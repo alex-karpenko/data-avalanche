@@ -11,9 +11,9 @@ describe('the snapshot jobs', () => {
   it('lists every job, the newest asked first, with its progress, who asked and its options', () => {
     const rows = jobRows(jobFacts(), NOW);
     expect(rows.map((r) => [r.short, r.pipeline, r.tables, r.state.label, r.state.tone, r.started, r.by, r.rows, r.took, r.options])).toEqual([
-      ['5e2f0a1b', 'billing-mysql', 'invoices', 'queued', 'grey', clock(NOW - MIN), 'Oleksii', '—', '—', ''],
-      ['7c3a9d5e', 'customers', '3 tables', 'running 41%', 'blue', clock(NOW - 32 * MIN), 'ci-bot', '1.1 M / ~2.7 M', 'ETA 22m 0s', 'truncate'],
-      ['0192f0c4', 'orders-pg', 'public.order_items', 'running 61%', 'blue', clock(NOW - 52 * MIN), 'Oleksii "backfill after the 12:40 outage"', '2.6 M / ~4.2 M', 'ETA 7m 0s', ''],
+      ['5e2f0a1b', 'billing-mysql', 'invoices', 'queued', 'grey', stamp(NOW - MIN, NOW), 'Oleksii', '—', '—', ''],
+      ['7c3a9d5e', 'customers', '3 tables', 'running 41%', 'blue', stamp(NOW - 32 * MIN, NOW), 'ci-bot', '1.1 M / ~2.7 M', 'ETA 22m 0s', 'truncate'],
+      ['0192f0c4', 'orders-pg', 'public.order_items', 'running 61%', 'blue', stamp(NOW - 52 * MIN, NOW), 'Oleksii "backfill after the 12:40 outage"', '2.6 M / ~4.2 M', 'ETA 7m 0s', ''],
       ['a41c2b10', 'inventory', 'public.items', 'failed', 'red', stamp(NOW - 14 * HOUR, NOW), 'Oleksii', '400 k / ~1.1 M', '31m 0s', 'public.items: SNAPSHOT_TIMEOUT'],
       ['9d5e2f0a', 'customers', 'public.contacts', 'cancelled', 'grey', stamp(NOW - 20 * HOUR, NOW), 'Oleksii', '100 k / ~300 k', '4m 0s', 'cancelled by Oleksii "wrong table"'],
       ['019aa0a1', 'orders-pg', 'public.order_items', 'completed', 'green', stamp(NOW - 50 * HOUR, NOW), 'Oleksii', '4.1 M / ~4 M', '1h 0m', 'retries 01914c2b'],
