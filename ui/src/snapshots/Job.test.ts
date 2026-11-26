@@ -97,6 +97,17 @@ describe("a job's page", () => {
     await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe("couldn't copy: select the id"));
   });
 
+  it('says so when a copy fails after one that worked', async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const t = render();
+    t.querySelector<HTMLButtonElement>('.parameters button.copy')!.click();
+    await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe('copied'));
+    t.querySelector<HTMLButtonElement>('.parameters button.copy')!.click();
+    await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe("couldn't copy: select the id"));
+    expect(writeText).toHaveBeenCalledTimes(2);
+  });
+
   it('says when no pipeline of the generation has the job', () => {
     expect(text(render({ missing: true }).querySelector('[role="alert"]'))).toBe(
       'There is no job customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60: its pipeline is gone, or keeps its 100 newest ended jobs only.',

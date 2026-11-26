@@ -47,6 +47,7 @@
       copied = true;
       copyFailed = false;
     } catch {
+      copied = false;
       copyFailed = true;
     }
   }
