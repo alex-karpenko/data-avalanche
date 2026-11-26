@@ -14,6 +14,7 @@ import type {
   SinkAt,
   SourceAt,
   TableItem,
+  Unreachable,
 } from './types';
 
 export interface Facts {
@@ -21,8 +22,12 @@ export interface Facts {
   cluster: ClusterStatus | null;
   config: ConfigNodes | null;
   jobs: Job[];
+  /** The pipelines whose jobs couldn't be read, and why. */
+  jobsUnreadable: { pipeline: string; error: string }[];
   /** Every pipeline's tables, as `GET /v1/tables` read them. */
   tables: TableItem[];
+  /** The pipelines whose holder couldn't be asked for their tables: only their halts are listed. */
+  tablesUnreachable: Unreachable[];
   /** Each pipeline's live figures, from the node that runs it. */
   figures: Record<string, Figures>;
   /** Each pipeline's lag over the last hour: `[unix seconds, seconds]`, oldest first. */
@@ -53,7 +58,9 @@ export function empty(): Facts {
     cluster: null,
     config: null,
     jobs: [],
+    jobsUnreadable: [],
     tables: [],
+    tablesUnreachable: [],
     figures: {},
     lag: {},
     events: [],

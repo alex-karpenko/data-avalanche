@@ -252,12 +252,18 @@ export class Model {
         case 'config':
           f.config = await this.#api.get<ConfigNodes>('/v1/config/nodes');
           break;
-        case 'jobs':
-          f.jobs = (await this.#api.get<{ jobs: Job[] }>('/v1/snapshots')).jobs;
+        case 'jobs': {
+          const read = await this.#api.get<{ jobs: Job[]; unreadable: Facts['jobsUnreadable'] }>('/v1/snapshots');
+          f.jobs = read.jobs;
+          f.jobsUnreadable = read.unreadable;
           break;
-        case 'tables':
-          f.tables = (await this.#api.get<Tables>('/v1/tables')).tables;
+        }
+        case 'tables': {
+          const read = await this.#api.get<Tables>('/v1/tables');
+          f.tables = read.tables;
+          f.tablesUnreachable = read.unreachable;
           break;
+        }
         case 'events':
           f.events = (
             await this.#api.get<{ events: EventItem[] }>(`/v1/events?limit=${EVENTS_READ}`)

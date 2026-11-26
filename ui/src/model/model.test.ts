@@ -73,6 +73,26 @@ describe("the console's model", () => {
     expect(later.read.pipelines.error).toBeNull();
   });
 
+  it("keeps the pipelines whose tables or jobs couldn't be read, with why", async () => {
+    const o = new Model(
+      api({
+        ...READS,
+        '/v1/tables': {
+          as_of: iso(NOW),
+          tables: facts().tables,
+          unreachable: [{ pipeline: 'inventory', code: 503, error: "n3 doesn't answer", node: 'n3' }],
+        },
+        '/v1/snapshots': { jobs: facts().jobs, unreadable: [{ pipeline: 'customers', error: 'the state location: down' }] },
+      }),
+    );
+    await o.load(['tables', 'jobs']);
+    expect(o.facts.tablesUnreachable).toEqual([{ pipeline: 'inventory', code: 503, error: "n3 doesn't answer", node: 'n3' }]);
+    expect(o.facts.jobsUnreadable).toEqual([{ pipeline: 'customers', error: 'the state location: down' }]);
+    // Each job as the server lists it: who asked, why, and each table's progress.
+    expect(o.facts.jobs[0].tables[0].lake).toBe('as_before');
+    expect(o.facts.jobs[0].requested_by).toBe('Oleksii');
+  });
+
   it("follows the stream: the newest owner's figures, a state, the lag's last hour", () => {
     const o = new Model(api({}));
     o.facts = facts();

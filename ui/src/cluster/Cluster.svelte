@@ -161,29 +161,6 @@
 {/if}
 
 <style>
-  .notice {
-    padding: 6px 10px;
-    border-radius: 6px;
-    background: var(--grey-bg);
-    margin: 0 0 10px;
-  }
-  .notice.failing {
-    background: var(--orange-bg);
-  }
-  .stale {
-    opacity: 0.55;
-  }
-  .panel {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin: 12px 0;
-  }
-  .panel h3 {
-    margin: 0 0 8px;
-    font-size: 14px;
-  }
   table {
     width: 100%;
     border-collapse: collapse;

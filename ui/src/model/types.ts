@@ -116,38 +116,63 @@ export interface TableItem {
   stale: boolean;
 }
 
+/** A pipeline whose holder couldn't be asked for its tables: its halted ones come from storage. */
+export interface Unreachable {
+  pipeline: string;
+  error: string;
+  code?: number;
+  /** The holder asked, `null` when none is known. */
+  node?: string | null;
+}
+
 /** `GET /v1/tables`. */
 export interface Tables {
   as_of: string;
   tables: TableItem[];
-  unreachable: { pipeline: string; error?: string }[];
+  unreachable: Unreachable[];
 }
 
-/** A snapshot job, as `GET /v1/snapshots` lists it. */
+export type JobStatus = 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+
+/** A job's table: its copy's progress, and what lake readers see of it. */
+export interface JobTable {
+  table: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  rows_done: number;
+  /** The source's row estimate. */
+  estimate: number | null;
+  started_at: string | null;
+  ended_at: string | null;
+  /** The halt the job brings it back from. */
+  from_halt: string | null;
+  lake: 'complete' | 'partial' | 'empty' | 'as_before';
+  error: string | null;
+}
+
+/** A snapshot job, as `GET /v1/snapshots` and `GET /v1/snapshots/{job_id}` show it. */
 export interface Job {
   /** `<pipeline>~<uuid>`. */
   job_id: string;
   pipeline: string;
-  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+  status: JobStatus;
+  tables: JobTable[];
   rows_done: number;
+  /** Every table's estimate summed; `null` while one has none. */
   estimate: number | null;
+  /** Rows a second, observed, once it has run a minute. */
+  rate: number | null;
   /** Seconds left at the observed rate, `null` until there is one. */
   eta_seconds: number | null;
   requested_at: string;
-  finished_at: string | null;
-  error: string | null;
-}
-
-/** A snapshot job as a pipeline's page shows it: who asked, why, and each table's progress. */
-export interface JobDetail extends Job {
-  tables: { table: string; status: string; rows_done: number; estimate: number | null }[];
-  /** Rows a second, observed. */
-  rate: number | null;
   requested_by: string;
   requested_role: string | null;
   note: string | null;
+  /** The job it retries. */
+  retry_of: string | null;
   truncate: boolean;
   cancel: { by: string; role: string | null; at: string; note: string | null } | null;
+  finished_at: string | null;
+  error: string | null;
 }
 
 /** PostgreSQL's source detail; MySQL's has no slot. */
@@ -207,6 +232,8 @@ export interface EventItem {
 export interface Series {
   name: string;
   pipeline?: string;
+  /** A table's series: the table, as its config key. */
+  table?: string;
   node?: string;
   points: [number, number][];
 }
@@ -300,4 +327,57 @@ export interface PrometheusStatus {
   state: 'unasked' | 'ok' | 'failing';
   at?: string;
   error?: string | null;
+}
+
+/** A table's column at the source against Delta's. */
+export interface Column {
+  name: string;
+  /** Its type at the source; `null` for a column only Delta has. */
+  source: string | null;
+  /** Its type in Delta; `null` when Delta hasn't it. */
+  delta: string | null;
+  /** A key column. */
+  key: boolean;
+  /** `kept`; `not_in_delta`; `soft_dropped` (gone from the source, kept and written NULL); `lineage`;
+   * `unknown` while Delta's can't be read. */
+  state: 'kept' | 'not_in_delta' | 'soft_dropped' | 'lineage' | 'unknown';
+}
+
+/** A job that copied the table, and how its copy went. */
+export interface TableJob {
+  job_id: string;
+  status: JobStatus;
+  requested_at: string;
+  requested_by: string;
+  note: string | null;
+  truncate: boolean;
+  table: Pick<JobTable, 'status' | 'rows_done' | 'started_at' | 'ended_at' | 'lake'>;
+}
+
+/** `GET /v1/pipelines/{id}/tables/{table}`. */
+export interface TableDetail {
+  pipeline: string;
+  table: string;
+  as_of: string;
+  /** The node that runs the pipeline; `null` when it couldn't be asked. */
+  node: string | null;
+  /** The worker's figures of it; `null` without a worker, or when its node couldn't be asked. */
+  live: Omit<TableItem, 'pipeline'> | null;
+  live_error: { code?: number; error: string; node?: string | null } | null;
+  /** Its recorded halt; `copy` for a halt a job's copy caused. */
+  halt: { code: string; detail: string; at: string; since: string | null; copy: boolean } | null;
+  /** The Delta table, read on request (kept 30 s); `null` when there is none, or it couldn't be read. */
+  delta: {
+    location: string | null;
+    version: number;
+    files: number | null;
+    bytes: number | null;
+    /** `null` unless every data file records its count. */
+    rows: number | null;
+    read_at: string;
+  } | null;
+  delta_error: string | null;
+  columns: Column[];
+  /** The jobs that copied it, newest first. */
+  jobs: TableJob[];
 }

@@ -5,7 +5,7 @@ import { ago, bytes, clock, duration } from '../lib/format';
 import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
 import { at, route } from '../model/facts';
-import type { ClusterStatus, EventItem, Figures, JobDetail, PipelineDetail, PipelineItem } from '../model/types';
+import type { ClusterStatus, EventItem, Figures, Job, PipelineDetail, PipelineItem } from '../model/types';
 import { shortJob, walPast } from '../overview/attention';
 import type { Tone } from '../overview/derive';
 
@@ -196,7 +196,7 @@ export interface Snapshot {
 const jobHref = (id: string) => `/ui/snapshots/${encodeURIComponent(id)}`;
 
 /** The running (or queued) job with its progress, and the three ended last. */
-export function snapshotPanel(jobs: JobDetail[], now: number): Snapshot {
+export function snapshotPanel(jobs: Job[], now: number): Snapshot {
   const newest = [...jobs].sort((a, b) => (at(b.requested_at) ?? 0) - (at(a.requested_at) ?? 0));
   const open = newest.find((j) => j.finished_at === null);
   let current: Snapshot['current'] = null;
