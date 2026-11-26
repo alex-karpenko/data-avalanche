@@ -79,6 +79,24 @@ describe("a job's page", () => {
     expect(text(t.querySelector('.parameters button.copy'))).toBe('copied');
   });
 
+  it("says when it couldn't copy the id: a clipboard that refuses, or none", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error('denied');
+    });
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const t = render();
+    t.querySelector<HTMLButtonElement>('.parameters button.copy')!.click();
+    await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe("couldn't copy: select the id"));
+    expect(writeText).toHaveBeenCalledWith(jobs()[1].job_id);
+  });
+
+  it('says when there is no clipboard to copy the id to', async () => {
+    vi.stubGlobal('navigator', {});
+    const t = render();
+    t.querySelector<HTMLButtonElement>('.parameters button.copy')!.click();
+    await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe("couldn't copy: select the id"));
+  });
+
   it('says when no pipeline of the generation has the job', () => {
     expect(text(render({ missing: true }).querySelector('[role="alert"]'))).toBe(
       'There is no job customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60: its pipeline is gone, or keeps its 100 newest ended jobs only.',

@@ -37,10 +37,18 @@
 
   let hovered = $state<string | null>(null);
   let copied = $state(false);
+  /** The clipboard refused, or there is none (a console served over plain HTTP). */
+  let copyFailed = $state(false);
 
   async function copyId() {
-    await navigator.clipboard?.writeText(page.id);
-    copied = true;
+    try {
+      if (navigator.clipboard === undefined) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(page.id);
+      copied = true;
+      copyFailed = false;
+    } catch {
+      copyFailed = true;
+    }
   }
 </script>
 
@@ -120,7 +128,7 @@
           <dd>
             {#if p.href !== null}<a href={p.href}>{p.value}</a>{:else}{p.value}{/if}
             {#if p.label === 'Full id'}
-              <button type="button" class="copy" onclick={copyId}>{copied ? 'copied' : 'copy'}</button>
+              <button type="button" class="copy" onclick={copyId}>{copied ? 'copied' : copyFailed ? "couldn't copy: select the id" : 'copy'}</button>
             {/if}
           </dd>
         {/each}
