@@ -7219,3 +7219,10 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
   "couldn't copy: select the id" (the id is shown beside it), also after a copy that worked, with
   three tests. The UI counts from here: Task 7 3 failed, 272 passed, then 279; Task 8 279. Task 7's diffs to `Job.svelte` and
   `Job.test.ts` apply with `git apply --3way`.
+- **Task 7.** Its diffs to `Job.svelte` and `Job.test.ts` met Task 6's copy-button fix at the
+  same lines; both sides only added code there, and the merge keeps both (`git apply --3way`,
+  the conflicts resolved by keeping each side).
+- **Task 8.** The console's eight browser flows on PostgreSQL 18 passed, before and after the
+  task's last step (193 s, 197 s): the first page drawn in 380 and 418 ms, the nine moves at most
+  29 ms (a node to the Tables 24 and 11 ms, the Tables to a table 8 and 8 ms, a table to the
+  Snapshots 5 and 14 ms); the Tables and Snapshots flow 1.5 and 1.4 min.
