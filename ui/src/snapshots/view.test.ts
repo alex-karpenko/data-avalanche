@@ -13,7 +13,7 @@ describe("a job's page", () => {
     expect(jobHeader(running(), jobFacts(), NOW)).toEqual({
       title: 'Job 7c3a9d5e',
       state: { label: 'running 41%', tone: 'blue' },
-      where: `customers on n1 · started ${clock(NOW - 32 * MIN)} by ci-bot (operator) · options: truncate · 3 tables`,
+      where: `customers on n1 · started ${stamp(NOW - 32 * MIN, NOW)} by ci-bot (operator) · options: truncate · 3 tables`,
     });
     const failed = jobs()[3];
     expect(jobHeader(failed, jobFacts(), NOW).where).toBe(
