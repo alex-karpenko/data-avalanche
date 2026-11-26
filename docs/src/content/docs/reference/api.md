@@ -654,7 +654,7 @@ The series the nodes sampled, over a range: a pipeline's, a table's or a node's,
 Least role: `viewer`.
 
 - Query parameter `pipeline`: a pipeline's id, or several comma-separated; without it or `node`, every pipeline.
-- Query parameter `table`: a table of the one pipeline asked, as its config key: the table's series.
+- Query parameter `table`: a table of the one pipeline asked, as its config key: the table's series; `*`, every table of the pipelines asked (every pipeline without `pipeline`).
 - Query parameter `node`: a node's name: the node's series.
 - Query parameter `series`: the series, comma-separated; by default every series of what is asked.
 - Query parameter `since`: from this time (RFC 3339); an hour before `until` by default.

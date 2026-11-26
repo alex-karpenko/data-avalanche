@@ -951,7 +951,7 @@
           {
             "name": "table",
             "in": "query",
-            "description": "a table of the one pipeline asked, as its config key: the table's series",
+            "description": "a table of the one pipeline asked, as its config key: the table's series; `*`, every table of the pipelines asked (every pipeline without `pipeline`)",
             "required": false,
             "schema": {
               "type": "string"
