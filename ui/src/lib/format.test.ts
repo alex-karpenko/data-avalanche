@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ago, bytes, clock, duration } from './format';
+import { ago, bytes, clock, duration, stamp } from './format';
 
 describe('the console writes', () => {
   it('a duration in its two largest units', () => {
@@ -8,6 +8,12 @@ describe('the console writes', () => {
     expect(duration(252)).toBe('4m 12s');
     expect(duration(7200)).toBe('2h 0m');
     expect(duration(90061)).toBe('1d 1h');
+  });
+
+  it("a time of today by its clock, an older one with its date", () => {
+    const now = new Date(2026, 10, 25, 14, 2).getTime();
+    expect(stamp(new Date(2026, 10, 25, 9, 5).getTime(), now)).toBe('09:05');
+    expect(stamp(new Date(2026, 10, 24, 23, 40).getTime(), now)).toBe('11-24 23:40');
   });
 
   it('how long ago, from now', () => {

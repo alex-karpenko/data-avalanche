@@ -45,6 +45,14 @@ export function isAppLink(a: HTMLAnchorElement, e: MouseEvent): boolean {
   return path.startsWith('/ui/') && !SERVER.some((p) => path === p || path.startsWith(p));
 }
 
+/** A link drawn in a picture (an SVG `<a>`), as the page's own links are read. */
+function asLink(svg: Element): HTMLAnchorElement {
+  const a = document.createElement('a');
+  a.href = svg.getAttribute('href') ?? '';
+  a.target = svg.getAttribute('target') ?? '';
+  return a;
+}
+
 /** Where the page is: its path and query. */
 export class Router {
   path = $state(location.pathname + location.search);
@@ -57,7 +65,8 @@ export class Router {
   /** Follows the app's links, and Back and Forward; returns the way to stop. */
   listen(): () => void {
     const click = (e: MouseEvent) => {
-      const a = (e.target as Element | null)?.closest('a');
+      const found = (e.target as Element | null)?.closest('a');
+      const a = found instanceof SVGElement ? asLink(found) : found;
       if (a === null || a === undefined || !isAppLink(a, e)) return;
       e.preventDefault();
       this.go(a.pathname + a.search);

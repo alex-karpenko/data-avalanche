@@ -189,6 +189,13 @@ describe('the app', () => {
     expect(asked.filter((p) => p.startsWith('/v1/events?object=a&q=public.refunds&'))).toHaveLength(1);
   });
 
+  it('shows the Snapshots page from the jobs the console read', async () => {
+    serve(operator);
+    const t = await open('/ui/snapshots');
+    expect(t.querySelector('h2')?.textContent).toBe('Snapshots');
+    expect(t.querySelector('.jobs')).not.toBeNull();
+  });
+
   it("reads a node's detail, charts and activity once as its page opens", async () => {
     const asked = serve(operator, { members: facts().cluster!.members, pipelines: [] });
     const t = await open('/ui/cluster/nodes/n2');

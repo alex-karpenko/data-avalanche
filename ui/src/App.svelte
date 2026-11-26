@@ -18,6 +18,7 @@
   import List from './pipelines/List.svelte';
   import { PipelinePage } from './pipelines/page.svelte';
   import Pipeline from './pipelines/Pipeline.svelte';
+  import Snapshots from './snapshots/Snapshots.svelte';
   import { TableLines } from './tables/lines.svelte';
   import { TablePage } from './tables/page.svelte';
   import { seedDetail } from './tables/view';
@@ -216,6 +217,8 @@
           offline={live.state === 'offline'}
         />
       {/key}
+    {:else if router.section === 'snapshots' && router.rest.length === 0}
+      <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else}

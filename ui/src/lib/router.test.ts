@@ -27,6 +27,26 @@ describe('the pages', () => {
   });
 });
 
+describe("the app's links", () => {
+  it('include those drawn in a picture: a click on one moves to its page in place', () => {
+    history.replaceState(null, '', '/ui/snapshots');
+    const r = new Router();
+    const stop = r.listen();
+    const box = document.createElement('div');
+    box.innerHTML =
+      '<svg><a href="/ui/snapshots/orders-pg~0192f0c4"><rect width="4" height="4"></rect></a>' +
+      '<a href="/ui/snapshots/x" target="_blank"><rect width="4" height="4"></rect></a></svg>';
+    document.body.replaceChildren(box);
+    const rects = box.querySelectorAll('rect');
+    const followed = !rects[0].dispatchEvent(new MouseEvent('click', { button: 0, bubbles: true, cancelable: true }));
+    expect(followed).toBe(true);
+    expect(r.path).toBe('/ui/snapshots/orders-pg~0192f0c4');
+    // One that opens elsewhere is the browser's.
+    expect(rects[1].dispatchEvent(new MouseEvent('click', { button: 0, bubbles: true, cancelable: true }))).toBe(true);
+    stop();
+  });
+});
+
 describe("a page's address", () => {
   it('names the object after the section, decoded', () => {
     expect(restOf('/ui/pipelines')).toEqual([]);

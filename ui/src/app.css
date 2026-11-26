@@ -17,6 +17,7 @@
   --orange-bg: rgba(255, 159, 10, 0.18);
   --yellow-bg: rgba(230, 194, 0, 0.18);
   --red-bg: rgba(255, 59, 48, 0.14);
+  --blue-bg: rgba(0, 122, 255, 0.16);
   --grey-bg: rgba(142, 142, 147, 0.18);
   color-scheme: light dark;
   font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -120,6 +121,10 @@ button {
 
 .chip.green {
   background: var(--green-bg);
+}
+
+.chip.blue {
+  background: var(--blue-bg);
 }
 
 .chip.orange {
