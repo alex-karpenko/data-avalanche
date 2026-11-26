@@ -196,9 +196,9 @@ Claude's calls (`doc/v1.1/M16c-console-tables.md`), on mockups 07 and 08:
 - **The table list.** Worst first (halted, stale, being copied, costly, streaming, copied). How
   fresh each is for a lake reader (the source time of the newest change committed; a halted
   table's, how far behind), its changes over 6 hours, Delta version, the last MERGE's files
-  rewritten of the table's (costly over half, D-MS.15), its schema (the day's change, the halt,
-  the soft-dropped columns). A pipeline whose figures couldn't be read is named, and only its
-  halted tables, which storage keeps, are listed: no stale "streaming" row.
+  rewritten of the table's (costly over half, D-MS.15), its schema (a halted table's halt, else
+  the day's change, else the soft-dropped columns). A pipeline whose figures couldn't be read is
+  named, and only its halted tables, which storage keeps, are listed: no stale "streaming" row.
 - **A table's page.** Drawn at once from what the console knows of the table (its figures, its
   halt, its Delta version), then from its detail, whose Delta log read can take most of a second:
   the columns and jobs say they are being read until it comes. The halt with since when, the code's fix in short and the runbook; three

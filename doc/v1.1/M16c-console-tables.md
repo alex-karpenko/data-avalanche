@@ -178,8 +178,8 @@ that touch these pages. The rest are Claude's calls.
   TABLE_DROPPED`, `stale`, `snapshot 41%`, `streaming`), fresh as of (a halted table's says how
   far behind), changes a minute over 6 hours (a sparkline from `table=*`, at a 5 min step, each
   sample the stream sends joining it), Delta version, files rewritten of the table's (orange over
-  half: D-MS.15), schema (the last day's change, else the halt's detail, else the soft-dropped
-  columns). Chips: All, Halted, Stale, Schema changed 24 h, Costly MERGE, Snapshotting. Filters:
+  half: D-MS.15), schema (a halted table's halt detail, else the last day's change, else the
+  soft-dropped columns). Chips: All, Halted, Stale, Schema changed 24 h, Costly MERGE, Snapshotting. Filters:
   pipeline, name. The schema changes come from `/v1/events?kind=schema&since=1 d`, then the
   stream. A pipeline whose tables couldn't be read is named at the top; only its halted tables
   are listed.
@@ -7194,4 +7194,13 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
 
 ## Deviations during execution
 
-None yet.
+- **Task 3, `ui/src/tables/rows.test.ts` (fix commit after the task's own).** The task review
+  found D-M16c.3's wording ("the last day's change, else the halt's detail") the reverse of the
+  code, which shows a halted table's halt detail first, and no test of a halted table with a
+  schema event that day. The code's order stands: the halt is why the table is behind, and an
+  `UNSAFE_DDL` halt's detail names the same change the day's event does. D-M16c.3 now says so,
+  and a test pins it (`names a halted table's halt, not the day's change to it`). The review's
+  other finding, streamed samples not thinned to the read's 5 min step, stands as planned: a
+  table's samples come every 60 s (`TABLE_SAMPLE_EVERY`) and the line keeps 6 hours, at most
+  about 430 points a table. The test makes each later task's UI count one higher than its steps
+  state (Task 4: 1 failed, 230 passed, then 247; and so on to 276).
