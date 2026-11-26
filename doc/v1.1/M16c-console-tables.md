@@ -7204,3 +7204,10 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
   table's samples come every 60 s (`TABLE_SAMPLE_EVERY`) and the line keeps 6 hours, at most
   about 430 points a table. The test makes each later task's UI count one higher than its steps
   state (Task 4: 1 failed, 230 passed, then 247; and so on to 276).
+- **Task 5, `ui/src/snapshots/rows.test.ts` (fix commit after the task's own).** The task review
+  found the list's test expecting the start time as `clock(…)` where `jobRows` writes it with
+  `stamp(…)`, which adds the date when the start falls on another local day than now: the test
+  failed where 14:02 UTC is just past local midnight (`TZ=Australia/Brisbane`, UTC+10). The
+  expectations are now `stamp(…)`, and the snapshots tests pass in UTC and UTC+10. An older test,
+  M16a's `pipelines/detail.test.ts` (the activity), fails the same way under UTC+10; it is left
+  for the whole-branch review.
