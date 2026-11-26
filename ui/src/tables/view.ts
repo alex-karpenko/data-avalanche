@@ -8,6 +8,7 @@ import { at, tablesOf, type Facts } from '../model/facts';
 import type { Column, TableDetail, TableJob } from '../model/types';
 import { shortJob } from '../overview/attention';
 import type { Tone } from '../overview/derive';
+import { jobHref } from '../snapshots/rows';
 
 /** The site's runbook for a halted table: each code's cause and fix. */
 export const RUNBOOK = 'https://alex-karpenko.github.io/data-avalanche/runbooks/halted-table/';
@@ -159,8 +160,6 @@ const MARKS: Record<TableJob['status'], string> = {
   failed: '✕ failed',
   cancelled: 'cancelled',
 };
-
-export const jobHref = (id: string) => `/ui/snapshots/${encodeURIComponent(id)}`;
 
 /** The jobs that copied it, newest first: how each went, its rows, who asked and why. */
 export function copies(jobs: TableJob[], now: number): Copy[] {

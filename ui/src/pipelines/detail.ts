@@ -8,6 +8,7 @@ import { at, route } from '../model/facts';
 import type { ClusterStatus, EventItem, Figures, Job, PipelineDetail, PipelineItem } from '../model/types';
 import { shortJob, walPast } from '../overview/attention';
 import type { Tone } from '../overview/derive';
+import { jobHref } from '../snapshots/rows';
 
 /** The events read for the page, and the newest shown in its activity. */
 export const ACTIVITY_READ = 50;
@@ -192,8 +193,6 @@ export interface Snapshot {
   current: { job: string; href: string; what: string; note: string | null; progress: string } | null;
   earlier: { job: string; href: string; text: string }[];
 }
-
-const jobHref = (id: string) => `/ui/snapshots/${encodeURIComponent(id)}`;
 
 /** The running (or queued) job with its progress, and the three ended last. */
 export function snapshotPanel(jobs: Job[], now: number): Snapshot {

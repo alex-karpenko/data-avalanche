@@ -12,7 +12,8 @@
   import type { Model } from '../model/model.svelte';
   import { activity, marks } from '../pipelines/detail';
   import { HISTORY_SINCE_S, TABLE_PART_NAMES, TABLE_PARTS, type TablePage } from './page.svelte';
-  import { columnRows, copies, copyLines, haltPanel, jobHref, RUNBOOK, tableHeader } from './view';
+  import { jobHref } from '../snapshots/rows';
+  import { columnRows, copies, copyLines, haltPanel, RUNBOOK, tableHeader } from './view';
 
   interface Props {
     page: TablePage;
