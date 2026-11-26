@@ -63,7 +63,7 @@ Rust 1.100.0, no new crate. No new package anywhere.
   `M13e-console-history.md` (a table's series), `M16a-console-pipelines.md` (the model, the
   chart, the dialog, lists), `M16b-console-cluster.md` (the notices, the browser flows).
 
-### Spec patch S-M16c.1 (proposed; applied only on Oleksii's approval, before Task 1)
+### Spec patch S-M16c.1 (approved and applied 2026-11-26)
 
 `doc/specs/System-Overview.md`, the Management API endpoints table, the Chart history row. The
 filters' part becomes:
@@ -7170,7 +7170,7 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
 
 ## Exit
 
-- Spec patch S-M16c.1 applied (on approval) before Task 1.
+- Spec patch S-M16c.1 applied before Task 1 (approved 2026-11-26).
 - Every task committed, one commit each, after the plan's commits; the gates pass on the last one
   (`cargo fmt --all --check`, both clippy runs, `cargo test --workspace`, and in `ui/`
   `npm run check`, `npm test`, `npm run build`).
