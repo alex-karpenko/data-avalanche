@@ -114,7 +114,7 @@ export function jobRows(f: Facts, now: number): JobRow[] {
 }
 
 /** The node that runs a pipeline: its live figures', else its lease holder. */
-function nodeOf(f: Facts, pipeline: string): string | null {
+export function nodeOf(f: Facts, pipeline: string): string | null {
   return f.figures[pipeline]?.node ?? f.pipelines.find((p) => p.id === pipeline)?.holder ?? null;
 }
 

@@ -1,8 +1,8 @@
 // The tests' snapshot jobs: mockup 08's, on the tests' cluster, in the API's shapes.
 
 import type { Facts } from '../model/facts';
-import { facts, iso, job, jobTable, NOW } from '../model/fixtures';
-import type { Job } from '../model/types';
+import { event, facts, iso, job, jobTable, NOW } from '../model/fixtures';
+import type { EventItem, Job } from '../model/types';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -85,4 +85,20 @@ export function jobFacts(): Facts {
   const f = facts();
   f.jobs = jobs();
   return f;
+}
+
+/** What was recorded of the running truncating job: its ask, and a table copied. */
+export function jobEvents(): EventItem[] {
+  const id = 'customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60';
+  return [
+    event({
+      kind: 'action.snapshot.start',
+      at: iso(NOW - 32 * MIN),
+      pipeline: 'customers',
+      object: id,
+      text: `started job 7c3a9d5e on customers`,
+      actor: { name: 'ci-bot', role: 'operator' },
+      outcome: 'accepted',
+    }),
+  ];
 }

@@ -2,7 +2,7 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import { RETRY_MS, type Session } from './lib/session';
-import { facts } from './model/fixtures';
+import { facts, job } from './model/fixtures';
 import { nodeDetail } from './nodes/fixtures';
 import { detail, liveFigures } from './pipelines/fixtures';
 import { tableDetail } from './tables/fixtures';
@@ -67,6 +67,10 @@ describe('the app', () => {
       if (path === '/v1/cluster/status') return json(cluster);
       if (path === '/v1/cluster/removals') return json({ removals: [] });
       if (path === '/v1/snapshots') return json({ jobs: [] });
+      if (path.startsWith('/v1/snapshots/')) {
+        const id = decodeURIComponent(path.slice('/v1/snapshots/'.length));
+        return json(job({ job_id: id, pipeline: id.split('~')[0], status: 'running' }));
+      }
       if (path === '/v1/config/nodes') return json(facts().config);
       if (path === '/v1/nodes/n2') return json(nodeDetail());
       if (path === '/v1/tables') return json({ tables: [], unreachable: [] });
@@ -194,6 +198,15 @@ describe('the app', () => {
     const t = await open('/ui/snapshots');
     expect(t.querySelector('h2')?.textContent).toBe('Snapshots');
     expect(t.querySelector('.jobs')).not.toBeNull();
+  });
+
+  it("reads a job, its charts and its events once as its page opens", async () => {
+    const asked = serve(operator);
+    const t = await open('/ui/snapshots/a~0192f0c47d5e');
+    expect(t.querySelector('h2')?.textContent).toContain('Job 0192f0c4');
+    expect(asked.filter((p) => p === '/v1/snapshots/a~0192f0c47d5e')).toHaveLength(1);
+    expect(asked.filter((p) => p.startsWith('/v1/history?pipeline=a&series=snapshot_rows_per_second'))).toHaveLength(1);
+    expect(asked.filter((p) => p === '/v1/events?object=a~0192f0c47d5e&limit=50')).toHaveLength(1);
   });
 
   it("reads a node's detail, charts and activity once as its page opens", async () => {

@@ -18,6 +18,8 @@
   import List from './pipelines/List.svelte';
   import { PipelinePage } from './pipelines/page.svelte';
   import Pipeline from './pipelines/Pipeline.svelte';
+  import Job from './snapshots/Job.svelte';
+  import { JobPage } from './snapshots/page.svelte';
   import Snapshots from './snapshots/Snapshots.svelte';
   import { TableLines } from './tables/lines.svelte';
   import { TablePage } from './tables/page.svelte';
@@ -66,6 +68,21 @@
     router.section === 'cluster' && router.rest.length === 2 && router.rest[0] === 'nodes' ? router.rest[1] : null,
   );
   let nodePage = $state<NodePage | null>(null);
+  /** The job whose page is shown: `/ui/snapshots/{job_id}`. */
+  const jobId = $derived(router.section === 'snapshots' && router.rest.length === 1 ? router.rest[0] : null);
+  let jobPage = $state<JobPage | null>(null);
+  $effect(() => {
+    if (jobId === null || !signedIn) {
+      jobPage = null;
+      return;
+    }
+    const id = jobId;
+    // The job the console's list has is drawn at once (Admin_Console §8: now first).
+    const p = new JobPage(api, id, untrack(() => model.facts.jobs.find((j) => j.job_id === id) ?? null));
+    jobPage = p;
+    void p.load();
+    return p.follow(live);
+  });
   /** The table whose page is shown: `/ui/tables/{pipeline}/{table}`. */
   const tableAt = $derived(
     router.section === 'tables' && router.rest.length === 2 ? { pipeline: router.rest[0], table: router.rest[1] } : null,
@@ -216,6 +233,10 @@
           last={live.last}
           offline={live.state === 'offline'}
         />
+      {/key}
+    {:else if jobPage !== null && jobPage.id === jobId}
+      {#key jobPage}
+        <Job page={jobPage} {model} {now} stale={live.stale(now)} last={live.last} />
       {/key}
     {:else if router.section === 'snapshots' && router.rest.length === 0}
       <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />
