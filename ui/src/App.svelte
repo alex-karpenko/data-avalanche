@@ -236,7 +236,17 @@
       {/key}
     {:else if jobPage !== null && jobPage.id === jobId}
       {#key jobPage}
-        <Job page={jobPage} {model} {now} stale={live.stale(now)} last={live.last} />
+        <Job
+          page={jobPage}
+          {model}
+          {session}
+          {api}
+          {router}
+          {now}
+          stale={live.stale(now)}
+          last={live.last}
+          offline={live.state === 'offline'}
+        />
       {/key}
     {:else if router.section === 'snapshots' && router.rest.length === 0}
       <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />

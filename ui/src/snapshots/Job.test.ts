@@ -1,6 +1,8 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Client } from '../lib/api';
+import { HttpError, type Client } from '../lib/api';
+import { Router } from '../lib/router.svelte';
+import type { Role, Session } from '../lib/session';
 import { NOW } from '../model/fixtures';
 import { Model } from '../model/model.svelte';
 import { jobEvents, jobFacts, jobs } from './fixtures';
@@ -30,21 +32,49 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const client: Client = { get: async <T,>() => ({}) as T, send: async <T,>() => ({}) as T };
+function client(fail: HttpError | null = null): Client & { sent: unknown[][] } {
+  const sent: unknown[][] = [];
+  return {
+    sent,
+    // The page reads the job again after a cancel: it is being cancelled now.
+    get: async <T,>(path: string) =>
+      (path.startsWith('/v1/snapshots/')
+        ? { ...jobs().find((j) => path.endsWith(encodeURIComponent(j.job_id)))!, status: 'cancelling' }
+        : {}) as T,
+    send: async <T,>(method: string, path: string, body?: unknown) => {
+      sent.push([method, path, body]);
+      if (fail !== null) throw fail;
+      return (path.endsWith('/retry') ? { job_id: 'customers~4d5e6f707d5e', status: 'queued' } : { status: 'cancelling' }) as T;
+    },
+  };
+}
 
-function render(over: { missing?: boolean; read?: Partial<JobPage['read']> } = {}) {
-  const model = new Model(client);
+const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
+
+function render(
+  over: { missing?: boolean; read?: Partial<JobPage['read']>; job?: number; role?: Role; offline?: boolean; fail?: HttpError } = {},
+) {
+  history.replaceState(null, '', '/ui/snapshots/x');
+  const router = new Router();
+  const api = client(over.fail ?? null);
+  const model = new Model(api);
   model.facts = jobFacts();
-  const page = new JobPage(client, jobs()[1].job_id, over.missing ? null : jobs()[1]);
+  const job = jobs()[over.job ?? 1];
+  const page = new JobPage(api, job.job_id, over.missing ? null : job);
   page.missing = over.missing ?? false;
   page.events = jobEvents();
   Object.assign(page.read, over.read ?? {});
   const target = document.createElement('div');
   document.body.replaceChildren(target);
-  mounted = mount(Job, { target, props: { page, model, now: NOW, stale: false, last: NOW } });
+  mounted = mount(Job, {
+    target,
+    props: { page, model, session: session(over.role ?? 'operator'), api, router, now: NOW, stale: false, last: NOW, offline: over.offline ?? false },
+  });
   flushSync();
-  return target;
+  return Object.assign(target, { api, router });
 }
+
+const button = (t: HTMLElement, label: string) => [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === label);
 
 const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
 
@@ -106,6 +136,59 @@ describe("a job's page", () => {
     t.querySelector<HTMLButtonElement>('.parameters button.copy')!.click();
     await vi.waitFor(() => expect(text(t.querySelector('.parameters button.copy'))).toBe("couldn't copy: select the id"));
     expect(writeText).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a running job through its dialog, recorded with its note', async () => {
+    const t = render();
+    expect(button(t, 'Retry…')).toBeUndefined();
+    button(t, 'Cancel…')!.click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    expect(text(dialog.querySelector('h3'))).toBe('Cancel job 7c3a9d5e on customers?');
+    expect(text(dialog)).toContain('public.entries halts (COPY_CANCELLED)');
+    expect(text(dialog)).toContain('Recorded as: cancelled by Oleksii (operator)');
+    expect(dialog.querySelector('button.go')?.classList.contains('destructive')).toBe(true);
+    const note = dialog.querySelector('textarea')!;
+    note.value = 'ledger DB maintenance window';
+    note.dispatchEvent(new Event('input', { bubbles: true }));
+    dialog.querySelector<HTMLButtonElement>('button.go')!.click();
+    await vi.waitFor(() => expect(t.querySelector('[role="dialog"]')).toBeNull());
+    expect(t.api.sent).toEqual([['POST', `/v1/snapshots/${jobs()[1].job_id}/cancel`, { note: 'ledger DB maintenance window' }]]);
+  });
+
+  it('retries an ended job through its dialog, the tables not copied by default, and opens the new one', async () => {
+    const t = render({ job: 4 });
+    expect(button(t, 'Cancel…')).toBeUndefined();
+    button(t, 'Retry…')!.click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    expect(text(dialog.querySelector('h3'))).toBe('Retry job 9d5e2f0a on customers?');
+    expect([...dialog.querySelectorAll<HTMLInputElement>('input[name="tables"]')].map((r) => [r.value, r.checked])).toEqual([
+      ['not_copied', true],
+      ['all', false],
+    ]);
+    dialog.querySelector<HTMLInputElement>('input[name="truncate"]')!.click();
+    flushSync();
+    expect(text(dialog)).toContain('Truncate empties each table first');
+    dialog.querySelector<HTMLButtonElement>('button.go')!.click();
+    await vi.waitFor(() => expect(t.router.path).toBe('/ui/snapshots/customers~4d5e6f707d5e'));
+    expect(t.api.sent).toEqual([['POST', `/v1/snapshots/${jobs()[4].job_id}/retry`, { tables: 'not_copied', truncate: true }]]);
+  });
+
+  it("keeps the dialog open, saying why, when the server refuses; offers a viewer nothing", async () => {
+    const t = render({ job: 5, fail: new HttpError(409, 'every table of the job was copied; retry it with "tables": "all"') });
+    button(t, 'Retry…')!.click();
+    flushSync();
+    // Every table was copied: only "all" copies anything.
+    expect(text(t.querySelector('[role="dialog"]'))).toContain('Every table was copied: choose all to copy them again.');
+    t.querySelector<HTMLInputElement>('[role="dialog"] input[value="all"]')!.click();
+    flushSync();
+    t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')!.click();
+    await vi.waitFor(() => expect(t.querySelector('[role="dialog"] .failed')).not.toBeNull());
+    expect(text(t.querySelector('[role="dialog"] .failed'))).toContain('every table of the job was copied');
+    unmount(mounted!);
+    mounted = undefined;
+    expect(render({ role: 'viewer' }).querySelector('.actions')).toBeNull();
   });
 
   it('says when no pipeline of the generation has the job', () => {

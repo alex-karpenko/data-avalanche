@@ -2,24 +2,36 @@
   // A job's page (Admin_Console §4, mockup 08): its header; each table's copy and what lake
   // readers see of it; its effect on the pipeline since it began; its parameters, the full id to
   // copy; what was recorded of it.
+  import type { Client } from '../lib/api';
+  import { mayAct, noteBody } from '../lib/actions';
   import Chart from '../lib/Chart.svelte';
+  import Dialog from '../lib/Dialog.svelte';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
+  import type { Router } from '../lib/router.svelte';
+  import type { Session } from '../lib/session';
   import { at } from '../model/facts';
   import type { Model } from '../model/model.svelte';
-  import { LAG_TARGET_S } from '../overview/attention';
+  import { LAG_TARGET_S, shortJob } from '../overview/attention';
   import { activity, marks } from '../pipelines/detail';
+  import { cancelLines, canCancel, canRetry, retried, retryLines, retryTables, type JobVerb, type Which } from './actions';
   import { EFFECT_LEAD_S, JOB_PART_NAMES, JOB_PARTS, type JobPage } from './page.svelte';
+  import { jobHref, nodeOf } from './rows';
   import { jobHeader, jobTables, parameters } from './view';
 
   interface Props {
     page: JobPage;
     model: Model;
+    session: Session;
+    api: Client;
+    router: Router;
     now: number;
     /** The live updates stopped: every number is as of `last`. */
     stale: boolean;
     last: number | null;
+    /** Offline: actions wait. */
+    offline: boolean;
   }
-  let { page, model, now, stale, last }: Props = $props();
+  let { page, model, session, api, router, now, stale, last, offline }: Props = $props();
 
   const j = $derived(page.job);
   const head = $derived(j === null ? null : jobHeader(j, model.facts, now));
@@ -39,6 +51,40 @@
   let copied = $state(false);
   /** The clipboard refused, or there is none (a console served over plain HTTP). */
   let copyFailed = $state(false);
+  let acting = $state<JobVerb | null>(null);
+  let which = $state<Which>('not_copied');
+  let truncate = $state(false);
+  const node = $derived(j === null ? null : nodeOf(model.facts, j.pipeline));
+  const blocked = $derived(
+    offline
+      ? 'Offline: actions wait until the console is live again.'
+      : acting === 'retry' && j !== null && retryTables(j, which).length === 0
+        ? 'Every table was copied: choose all to copy them again.'
+        : null,
+  );
+
+  /** Opens an action's dialog: a retry truncates as the job did, of the tables not copied. */
+  function open(v: JobVerb) {
+    which = 'not_copied';
+    truncate = j?.truncate ?? false;
+    acting = v;
+  }
+
+  async function act(v: JobVerb, note: string): Promise<string | null> {
+    const path = `/v1/snapshots/${encodeURIComponent(page.id)}/${v}`;
+    try {
+      if (v === 'cancel') {
+        await api.send('POST', path, noteBody(note));
+        void page.load(['job']);
+      } else {
+        const { job_id } = await api.send<{ job_id: string }>('POST', path, { tables: which, truncate, ...noteBody(note) });
+        router.go(jobHref(job_id));
+      }
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
 
   async function copyId() {
     try {
@@ -60,6 +106,14 @@
 {:else if j !== null && head !== null}
   <h2>{head.title} <span class="chip {head.state.tone}">{head.state.label}</span></h2>
   <p class="where muted"><a href={pipelineHref}>{j.pipeline}</a>{head.where.slice(j.pipeline.length)}</p>
+  {#if mayAct(session.role) && (canCancel(j) || canRetry(j))}
+    <div class="actions">
+      {#if canRetry(j)}<button type="button" disabled={offline} onclick={() => open('retry')}>Retry…</button>{/if}
+      {#if canCancel(j)}
+        <button type="button" class="destructive" disabled={offline} onclick={() => open('cancel')}>Cancel…</button>
+      {/if}
+    </div>
+  {/if}
   {#if stale}
     <p class="notice" role="status">{staleNotice(last, now)}</p>
   {/if}
@@ -159,6 +213,38 @@
   <p class="muted">Reading the job…</p>
 {/if}
 
+{#if acting === 'cancel' && j !== null}
+  <Dialog
+    title="Cancel job {shortJob(j.job_id)} on {j.pipeline}?"
+    lines={cancelLines(j, node)}
+    recorded={retried('cancel', session)}
+    confirm="Cancel the job"
+    destructive
+    {blocked}
+    onConfirm={(note) => act('cancel', note)}
+    onClose={() => (acting = null)}
+  />
+{:else if acting === 'retry' && j !== null}
+  <Dialog
+    title="Retry job {shortJob(j.job_id)} on {j.pipeline}?"
+    lines={retryLines(j, which, truncate, node)}
+    recorded={retried('retry', session)}
+    confirm="Retry the job"
+    {blocked}
+    onConfirm={(note) => act('retry', note)}
+    onClose={() => (acting = null)}
+  >
+    <fieldset class="which">
+      <legend>Tables</legend>
+      <label>
+        <input type="radio" name="tables" value="not_copied" bind:group={which} /> Only those not copied ({retryTables(j, 'not_copied').length})
+      </label>
+      <label><input type="radio" name="tables" value="all" bind:group={which} /> All ({j.tables.length})</label>
+    </fieldset>
+    <label><input type="checkbox" name="truncate" bind:checked={truncate} /> Truncate each table first</label>
+  </Dialog>
+{/if}
+
 <style>
   h2 {
     display: flex;
@@ -167,6 +253,22 @@
   }
   .where {
     margin: -6px 0 10px;
+  }
+  .actions {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .destructive {
+    color: var(--red);
+  }
+  .which {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin: 8px 0;
+  }
+  .which label {
+    display: block;
   }
   table {
     width: 100%;
