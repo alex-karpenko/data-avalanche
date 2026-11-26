@@ -1,0 +1,81 @@
+import { describe, expect, it } from 'vitest';
+import { clock } from '../lib/format';
+import { NOW } from '../model/fixtures';
+import { tableDetail, tableFacts } from './fixtures';
+import { columnRows, copies, copyLines, FIXES, haltPanel, seedDetail, tableHeader } from './view';
+
+const MIN = 60_000;
+/** The table's live figures, streaming again. */
+const streaming = () => ({ ...tableDetail().live!, state: 'streaming', halt: null });
+
+describe("a table's page", () => {
+  it('draws what the console knows of a table before its detail is read: its state, halt and Delta version', () => {
+    const seed = seedDetail(tableFacts(), 'orders-pg', 'public.refunds')!;
+    expect(tableHeader(seed)).toEqual({ state: { label: 'halted', tone: 'red' }, where: 'in orders-pg (on n2) · Delta · version 2210' });
+    expect(haltPanel(seed, NOW)?.title).toBe(`Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`);
+    expect([seed.columns, seed.jobs]).toEqual([[], []]);
+    expect(seedDetail(tableFacts(), 'orders-pg', 'public.nope')).toBeNull();
+  });
+
+  it('says in its header where the table lives and how big it is', () => {
+    expect(tableHeader(tableDetail())).toEqual({
+      state: { label: 'halted', tone: 'red' },
+      where: 'in orders-pg (on n2) · Delta s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
+    });
+    expect(tableHeader(tableDetail({ halt: null, live: streaming() })).state).toEqual({ label: 'running', tone: 'green' });
+    // The node couldn't be asked, Delta couldn't be read: the header says what it knows.
+    const unread = tableDetail({ node: null, live: null, delta: null, delta_error: 'the read ran past 2 s' });
+    expect(tableHeader(unread)).toEqual({
+      state: { label: 'halted', tone: 'red' },
+      where: "in orders-pg · Delta couldn't be read: the read ran past 2 s · key id",
+    });
+    const none = tableDetail({ node: null, halt: null, live: null, delta: null, columns: [] });
+    expect(tableHeader(none)).toEqual({ state: { label: 'not streamed now', tone: 'grey' }, where: 'in orders-pg · no Delta table yet' });
+  });
+
+  it('says since when a halted table is halted, why, how to fix it, and what its copy brings back', () => {
+    expect(haltPanel(tableDetail(), NOW)).toEqual({
+      title: `Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`,
+      detail: tableDetail().halt!.detail,
+      fix: FIXES.UNSAFE_DDL,
+      dropped: `Changes to this table since ${clock(NOW - 26 * MIN)} are dropped, not queued: a copy is what brings it back. Rows deleted at the source meanwhile stay in Delta unless the copy truncates first.`,
+    });
+    expect(haltPanel(tableDetail({ halt: null, live: streaming() }), NOW)).toBeNull();
+    // A halt recorded before 1.1.0 has no time; a code the page doesn't know links the runbook alone.
+    const old = haltPanel(tableDetail({ halt: { code: 'SOMETHING_NEW', detail: 'd', at: '', since: null, copy: false } }), NOW)!;
+    expect(old.title).toBe('Halted · SOMETHING_NEW · survives restarts and failovers');
+    expect(old.fix).toBe('See the runbook for this code.');
+    expect(old.dropped).toMatch(/^Changes to this table since its halt are dropped/);
+  });
+
+  it("lists its columns at the source against Delta's, the key marked", () => {
+    expect(columnRows(tableDetail().columns)).toEqual([
+      { name: 'id', key: true, source: 'bigint', delta: 'long', state: { label: '', tone: 'normal' } },
+      { name: 'order_id', key: false, source: 'bigint', delta: 'long', state: { label: '', tone: 'normal' } },
+      { name: 'amount', key: false, source: 'text', delta: 'integer', state: { label: '', tone: 'normal' } },
+      { name: 'reason', key: false, source: 'varchar(200)', delta: '—', state: { label: 'not in Delta yet', tone: 'orange' } },
+      { name: 'legacy_flag', key: false, source: '—', delta: 'boolean', state: { label: 'soft-dropped: kept, written NULL', tone: 'grey' } },
+      { name: '_op', key: false, source: '—', delta: 'string', state: { label: 'lineage', tone: 'grey' } },
+    ]);
+  });
+
+  it('lists the jobs that copied it, the newest first, each linking its page', () => {
+    expect(copies(tableDetail().jobs, NOW)).toEqual([
+      { job: '0192aa52', href: '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c3d4e5f60', text: '✓ 58 d ago · 1.7 M rows · took 6m 0s · by Oleksii' },
+      { job: '01914c2b', href: '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60', text: 'cancelled 74 d ago · 120 k rows · truncate · by ci-bot "wrong table"' },
+    ]);
+  });
+
+  it("says what copying it again does: a halted one's halt is cleared", () => {
+    const d = tableDetail();
+    expect(copyLines(d, false)).toEqual([
+      "The job clears the halt, takes public.refunds's schema from the source and copies the table; orders-pg restarts on n2 to take it, then keeps streaming.",
+      'Without truncate, lake readers see the table as it is while it copies; rows deleted at the source meanwhile stay in Delta.',
+    ]);
+    const running = tableDetail({ halt: null, live: streaming(), node: null });
+    expect(copyLines(running, true)).toEqual([
+      'A job copies public.refunds again from the source; orders-pg restarts to take it, then keeps streaming.',
+      'Truncate empties the table first: lake readers see it empty or partly copied until its copy ends.',
+    ]);
+  });
+});

@@ -1,0 +1,160 @@
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from '../lib/api';
+import { Router } from '../lib/router.svelte';
+import type { Role, Session } from '../lib/session';
+import { facts, NOW } from '../model/fixtures';
+import { Model } from '../model/model.svelte';
+import { tableDetail, tableEvents, tableFacts } from './fixtures';
+import { TablePage } from './page.svelte';
+import Table from './Table.svelte';
+import { seedDetail } from './view';
+
+vi.mock('uplot', () => ({
+  default: class {
+    bbox = { left: 0, top: 0, width: 600, height: 180 };
+    ctx = { save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, setLineDash() {}, lineWidth: 0, strokeStyle: '' };
+    cursor = { idx: null, left: -10 };
+    valToPos(v: number) {
+      return v % 600;
+    }
+    setData() {}
+    setScale() {}
+    setSize() {}
+    redraw() {}
+    destroy() {}
+  },
+}));
+
+let mounted: ReturnType<typeof mount> | undefined;
+afterEach(() => {
+  if (mounted !== undefined) unmount(mounted);
+  mounted = undefined;
+});
+
+const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
+
+function client(): Client & { sent: unknown[][] } {
+  const sent: unknown[][] = [];
+  return {
+    sent,
+    get: async <T,>() => ({}) as T,
+    send: async <T,>(method: string, path: string, body?: unknown) => {
+      sent.push([method, path, body]);
+      return { job_id: 'orders-pg~019abc0d7d5e7d5e8f0a1b2c3d4e5f60', status: 'queued' } as T;
+    },
+  };
+}
+
+function render(
+  over: {
+    role?: Role;
+    missing?: boolean;
+    read?: Partial<TablePage['read']>;
+    offline?: boolean;
+    desired?: 'running' | 'paused';
+    /** Only what the console knew before the detail was read. */
+    seed?: boolean;
+  } = {},
+) {
+  history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
+  const router = new Router();
+  const api = client();
+  const model = new Model(api);
+  model.facts = facts();
+  model.facts.pipelines[0].desired_state = over.desired ?? 'running';
+  const page = new TablePage(api, 'orders-pg', 'public.refunds');
+  page.detail = over.missing ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
+  page.missing = over.missing ?? false;
+  page.events = tableEvents();
+  Object.assign(page.read, over.read ?? {});
+  const target = document.createElement('div');
+  document.body.replaceChildren(target);
+  mounted = mount(Table, {
+    target,
+    props: { page, model, session: session(over.role ?? 'operator'), api, router, now: NOW, stale: false, last: NOW, offline: over.offline ?? false },
+  });
+  flushSync();
+  return { t: target, api, router };
+}
+
+const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
+
+describe("a table's page", () => {
+  it('shows its header, its halt, its charts, its columns, its history and the jobs that copied it', () => {
+    const { t } = render();
+    expect(text(t.querySelector('h2'))).toBe('public.refunds halted');
+    expect(text(t.querySelector('.where'))).toContain('in orders-pg (on n2) · Delta s3://lake/orders/public/refunds');
+    expect(t.querySelector('.where a[href="/ui/pipelines/orders-pg"]')).not.toBeNull();
+    expect(text(t.querySelector('.halt h3'))).toMatch(/^Halted at \d\d:\d\d · UNSAFE_DDL · 26m 0s · survives restarts and failovers$/);
+    expect(text(t.querySelector('.halt'))).toContain('To fix: decide whether the Delta table can keep its history');
+    expect(t.querySelector('.halt a[href$="/runbooks/halted-table/"]')).not.toBeNull();
+    expect([...t.querySelectorAll('figure.chart figcaption')].map((c) => c.textContent?.split(' ·')[0].trim())).toEqual([
+      'Changes/min, 24 h',
+      'Files rewritten / MERGE, 24 h',
+      'Commit duration, 24 h',
+    ]);
+    const columns = [...t.querySelectorAll('.columns tbody tr')].map((r) => [...r.querySelectorAll('td')].map((d) => text(d)));
+    expect(columns[0]).toEqual(['id 🔑', 'bigint', 'long', '']);
+    expect(columns[3]).toEqual(['reason', 'varchar(200)', '—', 'not in Delta yet']);
+    expect(text(t.querySelector('.history'))).toContain('public.refunds halted: UNSAFE_DDL');
+    expect([...t.querySelectorAll('.copies a')].map((a) => a.getAttribute('href'))).toEqual([
+      '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c3d4e5f60',
+      '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60',
+    ]);
+  });
+
+  it('copies the table again through its dialog, and opens the job', async () => {
+    const { t, api, router } = render();
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    expect(text(dialog.querySelector('h3'))).toBe('Copy public.refunds again?');
+    expect(text(dialog)).toContain('The job clears the halt');
+    expect(text(dialog)).toContain('Recorded as: snapshot started by Oleksii (operator)');
+    dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    flushSync();
+    expect(text(dialog)).toContain('Truncate empties the table first');
+    const note = dialog.querySelector('textarea')!;
+    note.value = 'after the type change';
+    note.dispatchEvent(new Event('input', { bubbles: true }));
+    dialog.querySelector<HTMLButtonElement>('button.go')!.click();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(api.sent).toEqual([
+      ['POST', '/v1/pipelines/orders-pg/snapshots', { tables: ['public.refunds'], truncate: true, note: 'after the type change' }],
+    ]);
+    expect(router.path).toBe('/ui/snapshots/orders-pg~019abc0d7d5e7d5e8f0a1b2c3d4e5f60');
+  });
+
+  it('offers a viewer no copy, and keeps one from being asked of a pipeline not running', () => {
+    expect(render({ role: 'viewer' }).t.querySelector('.actions')).toBeNull();
+    unmount(mounted!);
+    mounted = undefined;
+    const { t, api } = render({ desired: 'paused' });
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    expect(text(t.querySelector('[role="dialog"]'))).toContain('orders-pg is paused: resume it first, then copy the table.');
+    expect(t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')?.disabled).toBe(true);
+    expect(api.sent).toEqual([]);
+  });
+
+  it('draws its header and halt before its detail is read; its columns and jobs say they are being read', () => {
+    const { t } = render({ seed: true });
+    expect(text(t.querySelector('h2 .chip'))).toBe('halted');
+    expect(text(t.querySelector('.halt h3'))).toContain('UNSAFE_DDL');
+    expect(text(t.querySelector('table.columns tbody'))).toBe('Reading its columns…');
+    expect(text(t.querySelector('.copies'))).toBe('Reading its jobs…');
+  });
+
+  it("says when the pipeline has no trace of the table", () => {
+    const { t } = render({ missing: true });
+    expect(text(t.querySelector('[role="alert"]'))).toBe('orders-pg has no trace of a table public.refunds: none is configured, halted, copied or in the lake.');
+  });
+
+  it("says which parts couldn't be read", () => {
+    const { t } = render({ read: { history: { at: NOW - 60_000, error: 'the server answered 503' } } });
+    expect(text(t.querySelector('.notice.failing'))).toBe(
+      "Couldn't be read; showing what was last read: its charts (the server answered 503), last read 1 min ago",
+    );
+  });
+});

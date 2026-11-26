@@ -19,6 +19,9 @@
   import { PipelinePage } from './pipelines/page.svelte';
   import Pipeline from './pipelines/Pipeline.svelte';
   import { TableLines } from './tables/lines.svelte';
+  import { TablePage } from './tables/page.svelte';
+  import { seedDetail } from './tables/view';
+  import Table from './tables/Table.svelte';
   import Tables from './tables/Tables.svelte';
 
   // The server says why the session ended: its 401 or 403 page, or the sign-in.
@@ -62,6 +65,23 @@
     router.section === 'cluster' && router.rest.length === 2 && router.rest[0] === 'nodes' ? router.rest[1] : null,
   );
   let nodePage = $state<NodePage | null>(null);
+  /** The table whose page is shown: `/ui/tables/{pipeline}/{table}`. */
+  const tableAt = $derived(
+    router.section === 'tables' && router.rest.length === 2 ? { pipeline: router.rest[0], table: router.rest[1] } : null,
+  );
+  const tableKey = $derived(tableAt === null ? null : `${tableAt.pipeline}/${tableAt.table}`);
+  let tablePage = $state<TablePage | null>(null);
+  $effect(() => {
+    if (tableKey === null || !signedIn) {
+      tablePage = null;
+      return;
+    }
+    const at = untrack(() => tableAt!);
+    const p = new TablePage(api, at.pipeline, at.table, untrack(() => seedDetail(model.facts, at.pipeline, at.table)));
+    tablePage = p;
+    void p.load();
+    return p.follow(live);
+  });
   $effect(() => {
     if (nodeName === null || !signedIn) {
       nodePage = null;
@@ -181,6 +201,21 @@
         last={live.last}
         offline={live.state === 'offline'}
       />
+    {:else if tablePage !== null && tableKey === `${tablePage.pipeline}/${tablePage.table}`}
+      <!-- Each table's page starts clean: no dialog or choice carries over from the last. -->
+      {#key tablePage}
+        <Table
+          page={tablePage}
+          {model}
+          {session}
+          {api}
+          {router}
+          {now}
+          stale={live.stale(now)}
+          last={live.last}
+          offline={live.state === 'offline'}
+        />
+      {/key}
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else}
