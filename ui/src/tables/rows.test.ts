@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clock } from '../lib/format';
-import { NOW } from '../model/fixtures';
+import { NOW, event, iso } from '../model/fixtures';
 import { counts, listedAs, parseQuery, queryString, sortBy, tableRows, view } from './rows';
 import { schemaEvents, tableFacts } from './fixtures';
 
@@ -39,6 +39,22 @@ describe('the table list', () => {
       ['public.items', 'unchanged', false],
       ['public.orders', 'orders-pg: public.orders evolved: column reason added', true],
     ]);
+  });
+
+  it("names a halted table's halt, not the day's change to it", () => {
+    const refused = event({
+      kind: 'schema.refused',
+      at: iso(NOW - 26 * MIN),
+      pipeline: 'orders-pg',
+      object: 'public.refunds',
+      severity: 'error',
+      text: 'orders-pg: public.refunds refused: amount changed int → text',
+    });
+    const rows = tableRows(tableFacts(), [...schemaEvents(), refused], {}, NOW);
+    expect(rows.find((r) => r.table === 'public.refunds')).toMatchObject({
+      schema: 'amount changed int → text',
+      changed: true,
+    });
   });
 
   it("says nothing of the changes of a pipeline whose holder couldn't be asked: only its halts are listed", () => {
