@@ -169,6 +169,14 @@ describe('the app', () => {
     expect(renewals).toEqual(['n1', 'n2', 'n3'].map((n) => `/v1/history?node=${n}&series=lease_renew_seconds`));
   });
 
+  it("reads every table's lines and the day's schema changes once as the Tables page opens", async () => {
+    const asked = serve(operator);
+    const t = await open('/ui/tables');
+    expect(t.querySelector('h2')?.textContent).toBe('Tables');
+    expect(asked.filter((p) => p.startsWith('/v1/history?table=*&series=changes_per_minute&'))).toHaveLength(1);
+    expect(asked.filter((p) => p.startsWith('/v1/events?kind=schema&'))).toHaveLength(1);
+  });
+
   it("reads a node's detail, charts and activity once as its page opens", async () => {
     const asked = serve(operator, { members: facts().cluster!.members, pipelines: [] });
     const t = await open('/ui/cluster/nodes/n2');

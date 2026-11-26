@@ -18,6 +18,8 @@
   import List from './pipelines/List.svelte';
   import { PipelinePage } from './pipelines/page.svelte';
   import Pipeline from './pipelines/Pipeline.svelte';
+  import { TableLines } from './tables/lines.svelte';
+  import Tables from './tables/Tables.svelte';
 
   // The server says why the session ended: its 401 or 403 page, or the sign-in.
   const ended = () => location.reload();
@@ -37,6 +39,8 @@
   const model = new Model(api);
   /** Every pipeline's lag over 6 hours, read when the list is first shown. */
   const lag = new LagHistory(api);
+  /** Every table's changes over 6 hours and the day's schema changes, read when the Tables page is first shown. */
+  const tableLines = new TableLines(api, (id) => model.facts.pipelines.find((p) => p.id === id)?.source.type);
   /** Each member's lease renewals over the last hour, read each time the Cluster page is shown. */
   const renewals = new Renewals(api);
   const onCluster = $derived(router.section === 'cluster' && router.rest.length === 0);
@@ -97,6 +101,7 @@
       }),
       model.follow(live),
       lag.follow(live),
+      tableLines.follow(live),
     ];
     const read = (s: Session) => {
       session = s;
@@ -176,6 +181,8 @@
         last={live.last}
         offline={live.state === 'offline'}
       />
+    {:else if router.section === 'tables' && router.rest.length === 0}
+      <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else}
       <Later section={router.section} />
     {/if}

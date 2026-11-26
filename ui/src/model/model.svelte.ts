@@ -322,6 +322,8 @@ export interface SamplesMsg {
   pipeline?: string;
   at: number;
   series?: Record<string, number>;
+  /** A pipeline's tables' values, by table as the history keeps it (`schema.table`). */
+  tables?: Record<string, Record<string, number>>;
 }
 
 /** The stream's `peer` message. */

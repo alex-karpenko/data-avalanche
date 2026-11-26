@@ -1,6 +1,6 @@
 <script lang="ts">
-  // A pipeline's lag over the last hour, as a line; the target dashed once the lag reached it.
-  let { points, target }: { points: [number, number][]; target: number } = $props();
+  // A line over time: a pipeline's lag, a table's changes; a target dashed once the line reached it.
+  let { points, target = null }: { points: [number, number][]; target?: number | null } = $props();
 
   const W = 120;
   const H = 22;
@@ -12,8 +12,8 @@
     const y = (v: number) => (H - 2 - (v / top) * (H - 4)).toFixed(1);
     return {
       points: points.map(([t, v]) => `${(((t - t0) / span) * W).toFixed(1)},${y(v)}`).join(' '),
-      target: top >= target ? y(target) : null,
-      over: points[points.length - 1][1] > target,
+      target: target !== null && top >= target ? y(target) : null,
+      over: target !== null && points[points.length - 1][1] > target,
     };
   });
 </script>
