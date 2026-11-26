@@ -7211,3 +7211,11 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
   expectations are now `stamp(…)`, and the snapshots tests pass in UTC and UTC+10. An older test,
   M16a's `pipelines/detail.test.ts` (the activity), fails the same way under UTC+10; it is left
   for the whole-branch review.
+- **Task 6, `ui/src/snapshots/{view.test.ts,Job.svelte,Job.test.ts}` (two commits after the
+  task's own).** The implementer found the header test expecting `clock(…)` where `jobHeader`
+  writes `stamp(…)`, failing under UTC+10 as Task 5's did; it expects `stamp(…)` now. The task
+  review then found the full id's copy button saying "copied" when there is no clipboard (a
+  console served over plain HTTP) and leaving a refused write unhandled: it now says
+  "couldn't copy: select the id" (the id is shown beside it), also after a copy that worked, with
+  three tests. The UI counts from here: Task 7 3 failed, 272 passed, then 279; Task 8 279. Task 7's diffs to `Job.svelte` and
+  `Job.test.ts` apply with `git apply --3way`.
