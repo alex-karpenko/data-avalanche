@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-26
+updated: 2026-12-01
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -82,7 +82,7 @@ keeps them; ↑/↓ and Enter move and open.
 | **Cluster** | Members and their state (alive, suspect, leaving), each node's config generation, leases with holder, ring owner, epoch and time to renewal. **Pipelines held away from their ring owner** stand out (Oleksii; no hash-ring drawing): a tile, a panel with holder, owner, since when, why and when each goes back, orange lease rows, and per node "held / owned". A node page: its pipelines, lease renewals, memory, CPU and gossip figures, node actions. |
 | **Pipelines** | All pipelines with state, source → sink, node, lag, last commit, snapshot state, worst first; select several to act on them together (one at a time, stopping at the first failure). A pipeline page (accepted mockup): header with source, sink, node, lease; actions; lag chart; tables; source panel (PostgreSQL slot, WAL held vs `max_slot_wal_keep_size`, confirmed LSN, publication; MySQL binlog position or GTID and binlog lag); current snapshot with progress and ETA, earlier jobs; the pipeline's activity; its resolved config, secrets masked. |
 | **Tables** | Every table across pipelines: state (running, halted with reason), changes per minute, last commit, Delta version, files rewritten per MERGE, schema changes (applied, soft-dropped columns, refused). A table page with its own charts and events. Also answers a lake reader's "how fresh is table X?" |
-| **Snapshots** | All jobs, running and ended (each pipeline keeps its 100 newest ended jobs), with parameters, who started them and their note, progress, rows done vs estimate, rate, ETA, outcome; a 24 h timeline per pipeline. A job page: each table's progress and what lake readers see of it, the job's effect on lag. Job actions. A job is shown by the first 8 characters of its id's uuid, and copies the full id. |
+| **Snapshots** | All jobs, running and ended (each pipeline keeps its 100 newest ended jobs), with parameters, who started them and their note, progress, rows done vs estimate, rate, ETA, outcome; a 24 h timeline per pipeline. A job page: each table's progress and what lake readers see of it, the job's effect on lag. Job actions. A job is shown by the last 8 characters of its id's uuid, and copies the full id: the uuid is a v7, whose first characters are the time of asking, alike for every job asked within about 65 s, while its last are random. |
 | **Events** | The cluster's timeline (§6), filterable by kind, object, actor and time. |
 | **Config** | Four tabs: the running config (secrets masked); generations with a diff between any two, each change tagged with its class and what it did; Nodes: which generation each node runs, whether its own file matches it, restart-only changes waiting; Validate & reload: pick the node whose file to check (a reload publishes that node's file), the report and the changes, accept restart-only changes, a note. Reload only after the same file validated. |
 
