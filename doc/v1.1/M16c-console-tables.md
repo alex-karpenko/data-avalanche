@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-26
+updated: 2026-12-01
 domain: Architecture
 tags: [v1.1, implementation-plan, m16c, console, web-ui, svelte, tables, snapshots, jobs, job-actions, playwright]
 ---
@@ -175,7 +175,7 @@ that touch these pages. The rest are Claude's calls.
   panels, notices) to `app.css`, out of the Cluster's and a node's pages.
 - **D-M16c.3 The table list** (Task 3, mockup 07). Worst first: halted, stale, snapshot, costly,
   streaming, copied, then by pipeline and name. Columns: table, pipeline, state (`halted
-  TABLE_DROPPED`, `stale`, `snapshot 41%`, `streaming`), fresh as of (a halted table's says how
+  TABLE_DROPPED`, `stale`, `snapshot 41%`, `running` — listed internally as `streaming`), fresh as of (a halted table's says how
   far behind), changes a minute over 6 hours (a sparkline from `table=*`, at a 5 min step, each
   sample the stream sends joining it), Delta version, files rewritten of the table's (orange over
   half: D-MS.15), schema (a halted table's halt detail, else the last day's change, else the
@@ -7226,3 +7226,32 @@ git commit -m "test(e2e): the Tables and Snapshots pages and a job's actions in 
   task's last step (193 s, 197 s): the first page drawn in 380 and 418 ms, the nine moves at most
   29 ms (a node to the Tables 24 and 11 ms, the Tables to a table 8 and 8 ms, a table to the
   Snapshots 5 and 14 ms); the Tables and Snapshots flow 1.5 and 1.4 min.
+- **The whole-branch review (2026-12-01).** "With fixes": no Critical, two Important, seven Minor,
+  and the task reviews' deferred minors triaged. Fixed in four commits after `72e2c63`:
+  - (Important) A pipeline whose holder can't be asked listed its tables from the figures the
+    model kept from that holder, as green `running` rows, against Review Focus #3. `tablesOf`
+    (`model/facts.ts`) now takes such a pipeline's tables from storage (its halts). So the
+    Overview's counts, its attention list, the pipeline list and a table's seed no longer count
+    a silent holder's leftover figures either. The scoped re-review found that this kept a
+    recovered or new holder's figures hidden until a table event arrived, so a `lease.*` or
+    `member.*` event now also rereads the tables.
+  - (Important) A job's ids are UUIDv7, and their first 8 characters are the top of a millisecond
+    clock. Two retries asked within about 65 s showed the same short id, and the job page's
+    parameters, keyed by label and text, threw a duplicate key. They are keyed by their link now.
+    The short id stays the uuid's first 8 characters (Admin_Console §4, M13c's `job_event`); it
+    is raised with Oleksii as a separate question.
+  - (Minor) The site's console page now says `running`, as the UI does, with the halt first in the
+    schema column. D-M16c.3 now names `running` too. `table=*` has a MySQL test. The list groups
+    the day's schema events by pipeline once a pass. The 5 s rereads of the jobs and a job skip
+    a hidden tab. Queued and running jobs' times are stamped (they add the date). "Copy again…"
+    waits for the table's detail. Fresh figures clear the table page's "couldn't be asked".
+    M16a's activity uses `stamp`, so `pipelines/detail.test.ts` passes under UTC+10.
+  - Left as they are: the Snapshots list has no cap on its rows (it would take 50 pipelines each
+    with 100 ended jobs to reach 5 000). Addresses of an unknown shape fall to "not in this build
+    yet", as M16a's do. Review Focus #1's "the halt cleared only by the retry" is pinned by the
+    worker's unit test `a_cancelled_copy_of_a_halted_table_halts_it_again`, not by Task 8's
+    browser flow.
+  - After the fixes, every gate passes: the workspace's 1 856 tests and the UI's 286, in UTC and in
+    UTC+10, fmt, both clippy runs, svelte-check, the build and `cargo xtask docs --check`. The
+    console's eight browser flows pass (213 s). The first page was drawn in 293 ms, and the nine
+    moves took at most 19 ms.
