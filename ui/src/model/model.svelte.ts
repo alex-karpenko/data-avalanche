@@ -100,8 +100,8 @@ function partsOf(kind: string): Part[] {
   if (kind.startsWith('job.')) return ['jobs'];
   if (kind.startsWith('config.')) return ['config', 'removals'];
   if (kind === 'pipeline.removed') return ['pipelines', 'removals'];
-  if (kind.startsWith('lease.')) return ['cluster', 'pipelines', 'leases'];
-  if (kind.startsWith('member.')) return ['cluster', 'pipelines'];
+  if (kind.startsWith('lease.')) return ['cluster', 'pipelines', 'leases', 'tables'];
+  if (kind.startsWith('member.')) return ['cluster', 'pipelines', 'tables'];
   if (kind.startsWith('table.') || kind.startsWith('schema.')) return ['tables'];
   if (kind.startsWith('pipeline.')) return ['pipelines'];
   if (kind.startsWith('action.snapshot.')) return ['jobs'];
@@ -252,12 +252,18 @@ export class Model {
         case 'config':
           f.config = await this.#api.get<ConfigNodes>('/v1/config/nodes');
           break;
-        case 'jobs':
-          f.jobs = (await this.#api.get<{ jobs: Job[] }>('/v1/snapshots')).jobs;
+        case 'jobs': {
+          const read = await this.#api.get<{ jobs: Job[]; unreadable: Facts['jobsUnreadable'] }>('/v1/snapshots');
+          f.jobs = read.jobs;
+          f.jobsUnreadable = read.unreadable;
           break;
-        case 'tables':
-          f.tables = (await this.#api.get<Tables>('/v1/tables')).tables;
+        }
+        case 'tables': {
+          const read = await this.#api.get<Tables>('/v1/tables');
+          f.tables = read.tables;
+          f.tablesUnreachable = read.unreachable;
           break;
+        }
         case 'events':
           f.events = (
             await this.#api.get<{ events: EventItem[] }>(`/v1/events?limit=${EVENTS_READ}`)
@@ -316,6 +322,8 @@ export interface SamplesMsg {
   pipeline?: string;
   at: number;
   series?: Record<string, number>;
+  /** A pipeline's tables' values, by table as the history keeps it (`schema.table`). */
+  tables?: Record<string, Record<string, number>>;
 }
 
 /** The stream's `peer` message. */

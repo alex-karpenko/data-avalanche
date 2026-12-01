@@ -74,6 +74,10 @@ test(`moving between pages takes under ${MOVE_MS} ms`, async ({ page }) => {
     ['the pipelines to the Overview', await move(page, 'nav a[href="/ui/"]', '.tile', 5)],
     ['the Overview to the Cluster', await move(page, 'nav a[href="/ui/cluster"]', '.leases tbody tr', pipelines)],
     ['the Cluster to a node', await move(page, '.members a[href="/ui/cluster/nodes/n2"]', '.pipelines tbody tr a[href^="/ui/pipelines/"]', 1)],
+    ['a node to the Tables', await move(page, 'nav a[href="/ui/tables"]', 'tbody a.open[href^="/ui/tables/"]', pipelines)],
+    // The header, drawn from what the console knows; the columns come with the table's detail.
+    ['the Tables to a table', await move(page, 'tbody a.open[href^="/ui/tables/p01/"]', 'h2 .chip', 1)],
+    ['a table to the Snapshots', await move(page, 'nav a[href="/ui/snapshots"]', 'table.jobs tbody tr', 1)],
   ] as const;
   for (const [what, ms] of moves) console.log(`${what}: ${Math.round(ms)} ms`);
   for (const [what, ms] of moves) expect(ms, what).toBeLessThan(MOVE_MS);

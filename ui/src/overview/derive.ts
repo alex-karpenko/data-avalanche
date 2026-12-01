@@ -4,7 +4,8 @@ import { ago, bytes, duration } from '../lib/format';
 import { FAILED_WITHIN_S, LAG_TARGET_S, walPast } from './attention';
 import { at, lagOf, tablesOf, type Facts } from '../model/facts';
 
-export type Tone = 'normal' | 'green' | 'orange' | 'red' | 'grey';
+/** A state's colour; `blue` is a snapshot job's running. */
+export type Tone = 'normal' | 'green' | 'blue' | 'orange' | 'red' | 'grey';
 
 export interface Tile {
   key: string;

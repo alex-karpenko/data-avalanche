@@ -232,28 +232,6 @@
   .destructive {
     color: var(--red);
   }
-  .notice {
-    padding: 6px 10px;
-    border-radius: 6px;
-    background: var(--grey-bg);
-  }
-  .notice.failing {
-    background: var(--orange-bg);
-  }
-  .stale {
-    opacity: 0.55;
-  }
-  .panel {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin-bottom: 12px;
-  }
-  .panel h3 {
-    margin: 0 0 8px;
-    font-size: 14px;
-  }
   .three {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -313,21 +291,5 @@
     color: var(--text-2);
     min-width: 80px;
     font-variant-numeric: tabular-nums;
-  }
-  .chip {
-    font-size: 12px;
-    font-weight: normal;
-    padding: 1px 8px;
-    border-radius: 10px;
-    background: var(--grey-bg);
-  }
-  .chip.green {
-    background: var(--green-bg);
-  }
-  .chip.orange {
-    background: var(--orange-bg);
-  }
-  .chip.red {
-    background: var(--red-bg);
   }
 </style>

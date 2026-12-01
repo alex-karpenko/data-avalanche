@@ -1,7 +1,7 @@
 // The tests' cluster: mockup 01's, in the API's shapes.
 
 import type { Facts } from './facts';
-import type { Actual, ClusterStatus, Desired, EventItem, Figures, NodeFigures, PipelineItem, SourceAt, TableItem } from './types';
+import type { Actual, ClusterStatus, Desired, EventItem, Figures, Job, JobTable, NodeFigures, PipelineItem, SourceAt, TableItem } from './types';
 
 export const NOW = Date.UTC(2026, 10, 25, 14, 2, 0);
 const MIN = 60_000;
@@ -17,6 +17,44 @@ export function figures(over: Partial<Figures> & Pick<Figures, 'id' | 'node'>): 
     source: { detail: null },
     tables: [],
     worker: { lag_seconds: 1, degraded: null },
+    ...over,
+  };
+}
+
+/** A job's table: queued, nothing copied, its rows as they were for lake readers. */
+export function jobTable(table: string, over: Partial<JobTable> = {}): JobTable {
+  return {
+    table,
+    status: 'queued',
+    rows_done: 0,
+    estimate: null,
+    started_at: null,
+    ended_at: null,
+    from_halt: null,
+    lake: 'as_before',
+    error: null,
+    ...over,
+  };
+}
+
+/** A job of orders-pg asked an hour ago by Oleksii, one table, nothing more said. */
+export function job(over: Partial<Job> & Pick<Job, 'job_id' | 'status'>): Job {
+  return {
+    pipeline: 'orders-pg',
+    tables: [jobTable('public.order_items')],
+    rows_done: 0,
+    estimate: null,
+    rate: null,
+    eta_seconds: null,
+    requested_at: iso(NOW - 60 * MIN),
+    requested_by: 'Oleksii',
+    requested_role: 'operator',
+    note: null,
+    retry_of: null,
+    truncate: false,
+    cancel: null,
+    finished_at: null,
+    error: null,
     ...over,
   };
 }
@@ -160,9 +198,38 @@ export function facts(): Facts {
       ],
     },
     jobs: [
-      { job_id: 'customers~019ab5d07c3a7d5e8f0a1b2c3d4e5f60', pipeline: 'customers', status: 'running', rows_done: 62, estimate: 100, eta_seconds: 420, requested_at: iso(NOW - 20 * MIN), finished_at: null, error: null },
-      { job_id: 'billing-mysql~019ab4f25b1e7f40a3c2d1e0f9a8b7c6', pipeline: 'billing-mysql', status: 'failed', rows_done: 10, estimate: 50, eta_seconds: null, requested_at: iso(NOW - 200 * MIN), finished_at: iso(NOW - 180 * MIN), error: 'the source connection was lost' },
+      job({
+        job_id: 'customers~019ab5d07c3a7d5e8f0a1b2c3d4e5f60',
+        pipeline: 'customers',
+        status: 'running',
+        tables: [jobTable('public.customers', { status: 'running', rows_done: 62, estimate: 100, started_at: iso(NOW - 19 * MIN) })],
+        rows_done: 62,
+        estimate: 100,
+        eta_seconds: 420,
+        requested_at: iso(NOW - 20 * MIN),
+      }),
+      job({
+        job_id: 'billing-mysql~019ab4f25b1e7f40a3c2d1e0f9a8b7c6',
+        pipeline: 'billing-mysql',
+        status: 'failed',
+        tables: [
+          jobTable('invoices', {
+            status: 'failed',
+            rows_done: 10,
+            estimate: 50,
+            started_at: iso(NOW - 199 * MIN),
+            ended_at: iso(NOW - 180 * MIN),
+            error: 'the source connection was lost',
+          }),
+        ],
+        rows_done: 10,
+        estimate: 50,
+        requested_at: iso(NOW - 200 * MIN),
+        finished_at: iso(NOW - 180 * MIN),
+        error: 'the source connection was lost',
+      }),
     ],
+    jobsUnreadable: [],
     tables: [
       refunds,
       orders,
@@ -170,6 +237,7 @@ export function facts(): Facts {
       table('inventory', 'public.items', { last_commit: iso(NOW - 120 * MIN) }),
       table('customers', 'public.customers', { state: 'snapshot', snapshot: { rows_done: 62, waiting: false }, last_commit: iso(NOW - 12_000) }),
     ],
+    tablesUnreachable: [],
     figures: {
       'billing-mysql': figures({
         id: 'billing-mysql',

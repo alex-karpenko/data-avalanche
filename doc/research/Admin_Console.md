@@ -186,6 +186,44 @@ Claude's calls (`doc/v1.1/M16b-console-cluster.md`), on mockups 03, 04 and 11:
   renews; the renewal column is the hour's slowest, not a p99 (the history keeps each step's
   maximum); the node header has no pod name or incarnation, which the API doesn't have as such.
 
+### 4.5 The Tables and Snapshots as M16c builds them
+
+Claude's calls (`doc/v1.1/M16c-console-tables.md`), on mockups 07 and 08:
+
+- **The server's part.** The table list draws every table's changes over 6 hours; read a table
+  at a time it would ask the history hundreds of times on each open. `GET /v1/history` takes
+  `table=*`: every table of the pipelines asked, each series naming its table as the API does.
+- **The table list.** Worst first (halted, stale, being copied, costly, streaming, copied). How
+  fresh each is for a lake reader (the source time of the newest change committed; a halted
+  table's, how far behind), its changes over 6 hours, Delta version, the last MERGE's files
+  rewritten of the table's (costly over half, D-MS.15), its schema (a halted table's halt, else
+  the day's change, else the soft-dropped columns). A pipeline whose figures couldn't be read is
+  named, and only its halted tables, which storage keeps, are listed: no stale "streaming" row.
+- **A table's page.** Drawn at once from what the console knows of the table (its figures, its
+  halt, its Delta version), then from its detail, whose Delta log read can take most of a second:
+  the columns and jobs say they are being read until it comes. The halt with since when, the code's fix in short and the runbook; three
+  charts over a day (changes, files rewritten, commit time) with the table's events; its columns
+  at the source against Delta's; the jobs that copied it; its history (the pipeline's events
+  that name it: MySQL's events name a table with its database). Copy again opens the new job's
+  page, and waits while the pipeline isn't running.
+- **The snapshot jobs.** The running jobs as cards (progress against the estimate, rate, ETA,
+  node, who asked, what lake readers see meanwhile), the queued, the last 24 hours a lane a
+  pipeline (SVG: the console's CSP takes no `style` attribute), every job with its filters in
+  the address. A job's progress comes on no event, so while one runs or waits the jobs are read
+  again every 5 s, and a job's page reads its job every 5 s until it ends.
+- **A job's page.** Each table's rows against its estimate and what lake readers see, the rows
+  a second and the pipeline's lag from 10 min before the job, its parameters (the job it retries
+  and those retrying it, who cancelled it), its events, its full id to copy.
+- **Job actions.** Cancel (running or waiting) and Retry (ended), an operator's. The cancel's
+  dialog says what becomes of each table: copied stays copied; one being brought back from a
+  halt, or emptied first, halts (`COPY_CANCELLED`) and lake readers see it partly copied until a
+  new job copies it; the rest stay as they were; the pipeline restarts on its node to end the job
+  and keeps streaming. The retry copies the tables not copied (or all), truncating as the job
+  did unless changed, and is blocked when nothing is left to copy; its page opens.
+- **Where the mockups and the server differ.** The server gives a job's rate and ETA, not each
+  table's; the list's schema chip covers a day (the schema events read), not a week; a column's
+  type refusal has no date.
+
 ## 5. Actions
 
 Every action opens one dialog: what it does, to what, and its effect (for example: "The pipeline

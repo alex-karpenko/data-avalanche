@@ -30,8 +30,8 @@ cookies are `Secure`, which browsers send over plain HTTP only to `localhost`.
 
 Every page has the same top bar: the sections, the live connection's state, the cluster's config
 generation, and who is signed in, with their role and the sign-out. This build has the
-**Overview**, the **Cluster** and the **Pipelines**; the other sections say they aren't in this
-build yet.
+**Overview**, the **Cluster**, the **Pipelines**, the **Tables** and the **Snapshots**; the other
+sections say they aren't in this build yet.
 
 The page shows the cluster as it is when it opens, then follows the cluster's live updates
 (`GET /v1/stream`) through whichever node served it, so it changes as things happen without a
@@ -165,6 +165,44 @@ asked. While the page is offline, actions wait.
 
 An action on the list reaches only the selected pipelines the filters show. Those a filter hides
 stay ticked and come back, selected, when the filter is cleared.
+
+### The tables
+
+**Tables** lists every pipeline's tables, the halted first: the state (`halted` with its code,
+`stale`, `snapshot` with its progress, `running`), the pipeline, how fresh it is for a lake
+reader (the source time of the newest change committed; a halted table's says how far behind),
+its changes a minute over 6 hours, its Delta version, the files the last MERGE rewrote against the
+table's (orange when over half of them), and its schema (its halt first, else the last day's
+change, else its soft-dropped columns). The chips show the halted, the stale (older than the lag target while the
+source changes it), those whose schema changed in the last 24 hours, those with a costly MERGE and
+those being copied. The filters (chip, pipeline, name) and the sort are kept in the page's address,
+as on **Pipelines**. A pipeline whose figures couldn't be read is named at the top, and only its
+halted tables (from storage) are listed.
+
+A table's page has its state and pipeline, its halt (since when, what fixes it, a link to the
+runbook, and what happens to changes meanwhile), its changes a minute, MERGE cost and commit time
+over 24 hours with the events that marked them, its columns against the source's (soft-dropped
+ones marked), its jobs, and what happened to it. An `operator` or an `admin` can copy it again,
+truncated first or not, while its pipeline runs: the new job's page opens.
+
+### Snapshot jobs
+
+**Snapshots** shows the jobs running now (each one's progress against the source's row estimate,
+its node, who asked and what lake readers see meanwhile), the queued ones, the last 24 hours as a
+timeline (a job's bar from its start to its end, coloured by how it ended), and every job, the
+newest first, with filters by state, pipeline and who asked, kept in the address.
+
+A job's page has its tables, each with its rows against the estimate and what lake readers see,
+its rows a second and the pipeline's lag over the job, its parameters (who asked and why, its
+options, the job it retries or that retried it, who cancelled it), and its events. While a job
+runs the page reads it again every 5 s.
+
+An `operator` or an `admin` can cancel a job that runs or waits, and retry one that ended. The
+cancel's dialog says what becomes of each table: one copied stays copied, one the job was bringing
+back from a halt or had emptied first halts again (`COPY_CANCELLED`) until a new job copies it, and
+the rest stay as they were; the pipeline restarts on its node to end the job, and keeps streaming.
+The retry copies the tables not copied (or all of them), truncated first or not, as a new job that
+names the one it retries; its page opens.
 
 ## Signing in
 

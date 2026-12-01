@@ -39,3 +39,11 @@ export function clock(at: number, seconds = false): string {
   const hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
   return seconds ? `${hm}:${two(d.getSeconds())}` : hm;
 }
+
+/** A time as a list writes it: today's by its clock, an older one with its date too (`11-24 23:40`). */
+export function stamp(at: number, now: number): string {
+  const d = new Date(at);
+  if (d.toDateString() === new Date(now).toDateString()) return clock(at);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock(at)}`;
+}

@@ -1,7 +1,8 @@
-//! The console's app in a browser (Admin_Console §10; M15, M16a, M16b): Playwright's flows
+//! The console's app in a browser (Admin_Console §10; M15, M16a, M16b, M16c): Playwright's flows
 //! (`ui/e2e`) against a node under each `globals.api.auth` mode, the console switched off, the
-//! pipelines' pages and their actions, the Cluster pages and a node's actions, and the page
-//! budgets (§8) with 50 pipelines on three nodes. Needs
+//! pipelines' pages and their actions, the Cluster pages and a node's actions, the Tables and
+//! Snapshots pages and a job's actions, and the page budgets (§8) with 50 pipelines on three
+//! nodes. Needs
 //! `DATA_AVALANCHE_BROWSER=1`, the app built into the binary (`npm ci && npm run build` in `ui/`,
 //! then the binary) and Playwright's Chromium (`npx playwright install chromium` in `ui/`);
 //! without the variable each skips itself.
@@ -12,7 +13,7 @@ use std::time::Duration;
 use data_avalanche_testkit::require_it;
 
 use crate::console_sessions::session_key;
-use crate::harness::{Doc, E2e, Options, Proc, eventually};
+use crate::harness::{Doc, E2e, Options, Proc, Source, eventually};
 use crate::idp::{Idp, Provider};
 use crate::nodes::{Cluster, ITEMS, MORE};
 
@@ -233,6 +234,79 @@ async fn the_cluster_pages_and_a_node_s_actions_in_a_browser() {
     // n3 left the ring but keeps running, out of the cluster, until it is stopped.
     assert_eq!(c.proc("n3").answers("/health/live").await, Some(200));
     c.stop().await;
+}
+
+/// The Tables and Snapshots pages under `basic` (mockups 07, 08): a table dropped and created
+/// again halts, and is found under Halted; its page copies it again and opens the new job's page;
+/// the copy, paused partway, is cancelled through its dialog, which says the table halts again,
+/// and is recorded with its note; resumed, the job is retried through its dialog, the new job's
+/// page links the first and copies the table, which clears its halt; the Snapshots page lists both.
+#[tokio::test]
+async fn the_tables_and_snapshots_pages_and_a_job_s_actions_in_a_browser() {
+    require_it!();
+    require_browser!();
+    let e = E2e::new(
+        "console_app_tables",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         CREATE TABLE gone (id bigint PRIMARY KEY, doc text);",
+        Options {
+            tables: ", snapshots: { mode: never, chunk_size: 10 }",
+            pipeline: "schema_evolution: { rescan_interval: 2s }",
+            api: ", auth: basic, user: ops, password: s3cret",
+            globals: &console(""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.streaming().await;
+    e.exec("DROP TABLE gone; CREATE TABLE gone (id bigint PRIMARY KEY, doc text)")
+        .await;
+    // Enough rows, ten to a chunk, that the copy is still running when the flow pauses it.
+    e.insert_series("gone", 2_000, Doc::Row).await;
+    eventually("gone halts", Duration::from_secs(60), async || {
+        e.halts()
+            .await
+            .tables
+            .iter()
+            .any(|h| h.table.name == "gone")
+    })
+    .await;
+    let table = match e.source {
+        Source::Postgres { .. } => format!("{}.gone", e.schema),
+        Source::Mysql(_) => "gone".to_owned(),
+    };
+    let env = [
+        ("DA_USER", "ops"),
+        ("DA_PASSWORD", "s3cret"),
+        ("DA_PIPELINE", e.test.as_str()),
+        ("DA_TABLE", table.as_str()),
+    ];
+    playwright("tables.spec.ts", p.port(), &env).await;
+
+    // The server recorded the cancel with its note, and the retry.
+    for (kind, note) in [
+        ("action.snapshot.cancel", Some("the wrong table")),
+        ("action.snapshot.retry", None),
+    ] {
+        let (_, _, body) = p
+            .exchange_ok("GET", &format!("/v1/events?kind={kind}"), &[OPS], "")
+            .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        assert!(
+            v["events"].as_array().is_some_and(|e| e
+                .iter()
+                .any(|e| e["actor"]["name"] == "ops" && e["note"].as_str() == note)),
+            "{kind}: {body}"
+        );
+    }
+    assert!(
+        e.halts().await.tables.is_empty(),
+        "the retry cleared the halt"
+    );
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
 }
 
 /// Admin_Console §8: the Overview drawn under 1 s, and moving between pages under 300 ms, with 50

@@ -1,0 +1,96 @@
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Client } from '../lib/api';
+import { clock } from '../lib/format';
+import { Router } from '../lib/router.svelte';
+import { NOW } from '../model/fixtures';
+import { Model } from '../model/model.svelte';
+import { schemaEvents, tableFacts } from './fixtures';
+import { TableLines } from './lines.svelte';
+import Tables from './Tables.svelte';
+
+let mounted: ReturnType<typeof mount> | undefined;
+afterEach(() => {
+  if (mounted !== undefined) unmount(mounted);
+  mounted = undefined;
+});
+
+const client: Client = {
+  get: async <T,>() => ({ series: [], events: [] }) as T,
+  send: async <T,>() => ({}) as T,
+};
+
+function render(over: { path?: string; read?: Partial<Model['read']>; unreachable?: boolean; stale?: boolean } = {}) {
+  history.replaceState(null, '', over.path ?? '/ui/tables');
+  const router = new Router();
+  const model = new Model(client);
+  model.facts = tableFacts();
+  if (over.unreachable) model.facts.tablesUnreachable = [{ pipeline: 'inventory', error: "n3 doesn't answer", code: 503, node: 'n3' }];
+  Object.assign(model.read, over.read ?? {});
+  const lines = new TableLines(client, () => 'postgres');
+  lines.schema = schemaEvents();
+  lines.lines = { 'orders-pg/public.orders': [[NOW / 1000 - 600, 1700], [NOW / 1000 - 300, 1840]] };
+  const target = document.createElement('div');
+  document.body.replaceChildren(target);
+  mounted = mount(Tables, { target, props: { model, lines, router, now: NOW, stale: over.stale ?? false, last: NOW - 15_000 } });
+  flushSync();
+  return { t: target, router };
+}
+
+const cells = (tr: Element) => [...tr.querySelectorAll('td')].map((td) => td.textContent?.replace(/\s+/g, ' ').trim());
+
+describe('the Tables page', () => {
+  it('lists every table worst first, each linking its page and its pipeline, with its line', () => {
+    const { t } = render();
+    const rows = [...t.querySelectorAll('tbody tr')];
+    expect(rows.map((r) => r.querySelector('a.open')?.getAttribute('href'))).toEqual([
+      '/ui/tables/orders-pg/public.refunds',
+      '/ui/tables/billing-mysql/invoices',
+      '/ui/tables/customers/public.customers',
+      '/ui/tables/inventory/public.items',
+      '/ui/tables/orders-pg/public.orders',
+    ]);
+    expect(cells(rows[1])).toEqual(['invoices', 'billing-mysql', 'stale', '1 min ago', '1120', '9812', '310 of 340', expect.stringContaining('evolved in part')]);
+    expect(rows[1].querySelector('td.files')?.classList.contains('orange')).toBe(true);
+    expect(rows[0].querySelector('a[href="/ui/pipelines/orders-pg"]')).not.toBeNull();
+    expect(rows[4].querySelector('svg polyline')).not.toBeNull();
+    expect([...t.querySelectorAll('.chips a')].map((a) => a.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
+      'All 5',
+      'Halted 1',
+      'Stale 1',
+      'Schema changed, 24 h 2',
+      'Costly MERGE 2',
+      'Snapshotting 1',
+    ]);
+  });
+
+  it('shows the view its address names, and changes the address in place', () => {
+    const { t, router } = render({ path: '/ui/tables?show=halted' });
+    expect(t.querySelectorAll('tbody tr')).toHaveLength(1);
+    [...t.querySelectorAll<HTMLAnchorElement>('.chips a')].find((a) => a.textContent?.startsWith('Stale'))!.click();
+    flushSync();
+    expect(router.path).toBe('/ui/tables?show=stale');
+    const select = t.querySelector<HTMLSelectElement>('select[name="pipeline"]')!;
+    select.value = 'billing-mysql';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(router.path).toBe('/ui/tables?show=stale&pipeline=billing-mysql');
+    expect([...t.querySelectorAll('tbody a.open')].map((a) => a.textContent)).toEqual(['invoices']);
+  });
+
+  it("says which pipelines' holders couldn't be asked: only their halted tables are listed", () => {
+    const { t } = render({ unreachable: true });
+    expect(t.querySelector('.unreachable')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      "inventory: n3 doesn't answer. Only its halted tables are listed.",
+    );
+  });
+
+  it("says which parts couldn't be read and how old what it shows is", () => {
+    const { t } = render({ read: { tables: { at: NOW - 60_000, error: 'the server answered 503' } }, stale: true });
+    const notices = [...t.querySelectorAll('.notice')].map((n) => n.textContent?.trim());
+    expect(notices).toEqual([
+      `Not current: as of ${clock(NOW - 15_000, true)} · 15 s old`,
+      "Couldn't be read; showing what was last read: the tables (the server answered 503), last read 1 min ago",
+    ]);
+  });
+});

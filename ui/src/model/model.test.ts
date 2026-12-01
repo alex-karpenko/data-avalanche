@@ -73,6 +73,26 @@ describe("the console's model", () => {
     expect(later.read.pipelines.error).toBeNull();
   });
 
+  it("keeps the pipelines whose tables or jobs couldn't be read, with why", async () => {
+    const o = new Model(
+      api({
+        ...READS,
+        '/v1/tables': {
+          as_of: iso(NOW),
+          tables: facts().tables,
+          unreachable: [{ pipeline: 'inventory', code: 503, error: "n3 doesn't answer", node: 'n3' }],
+        },
+        '/v1/snapshots': { jobs: facts().jobs, unreadable: [{ pipeline: 'customers', error: 'the state location: down' }] },
+      }),
+    );
+    await o.load(['tables', 'jobs']);
+    expect(o.facts.tablesUnreachable).toEqual([{ pipeline: 'inventory', code: 503, error: "n3 doesn't answer", node: 'n3' }]);
+    expect(o.facts.jobsUnreadable).toEqual([{ pipeline: 'customers', error: 'the state location: down' }]);
+    // Each job as the server lists it: who asked, why, and each table's progress.
+    expect(o.facts.jobs[0].tables[0].lake).toBe('as_before');
+    expect(o.facts.jobs[0].requested_by).toBe('Oleksii');
+  });
+
   it("follows the stream: the newest owner's figures, a state, the lag's last hour", () => {
     const o = new Model(api({}));
     o.facts = facts();
@@ -153,6 +173,17 @@ describe("the console's model", () => {
     expect(client.asked).toContain(
       `/v1/events?kind=lease.lost,lease.takeover&since=${iso(NOW - 3_600_000 + REREAD_AFTER_MS)}&limit=1000`,
     );
+  });
+
+  it("reads the tables again after a lease or member event: a recovered holder's figures show again", async () => {
+    for (const kind of ['lease.acquired', 'member.joined']) {
+      const client = api(READS);
+      const o = new Model(client);
+      o.facts = facts();
+      o.event(event({ kind, at: iso(NOW), pipeline: 'customers' }));
+      await vi.advanceTimersByTimeAsync(REREAD_AFTER_MS);
+      expect(client.asked, kind).toContain('/v1/tables');
+    }
   });
 
   it('remembers since when a lease has had no holder, until one holds it', async () => {

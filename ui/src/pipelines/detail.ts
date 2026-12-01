@@ -1,13 +1,14 @@
 // A pipeline's page (mockup 06), worked out from what the page read and the stream sent: the
 // header, the tables, the source, the snapshot, the chart's events and the activity.
 
-import { ago, bytes, clock, duration } from '../lib/format';
+import { ago, bytes, clock, duration, stamp } from '../lib/format';
 import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
 import { at, route } from '../model/facts';
-import type { ClusterStatus, EventItem, Figures, JobDetail, PipelineDetail, PipelineItem } from '../model/types';
+import type { ClusterStatus, EventItem, Figures, Job, PipelineDetail, PipelineItem } from '../model/types';
 import { shortJob, walPast } from '../overview/attention';
 import type { Tone } from '../overview/derive';
+import { jobHref } from '../snapshots/rows';
 
 /** The events read for the page, and the newest shown in its activity. */
 export const ACTIVITY_READ = 50;
@@ -193,10 +194,8 @@ export interface Snapshot {
   earlier: { job: string; href: string; text: string }[];
 }
 
-const jobHref = (id: string) => `/ui/snapshots/${encodeURIComponent(id)}`;
-
 /** The running (or queued) job with its progress, and the three ended last. */
-export function snapshotPanel(jobs: JobDetail[], now: number): Snapshot {
+export function snapshotPanel(jobs: Job[], now: number): Snapshot {
   const newest = [...jobs].sort((a, b) => (at(b.requested_at) ?? 0) - (at(a.requested_at) ?? 0));
   const open = newest.find((j) => j.finished_at === null);
   let current: Snapshot['current'] = null;
@@ -282,18 +281,12 @@ export interface ActivityLine {
 
 /** The newest events, a line each: today's by their time, older ones by their date too. */
 export function activity(events: EventItem[], now: number): ActivityLine[] {
-  const today = new Date(now).toDateString();
-  return events.slice(0, ACTIVITY_SHOWN).map((e) => {
-    const t = at(e.at) ?? now;
-    const d = new Date(t);
-    const date = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    return {
-      key: e.key,
-      when: d.toDateString() === today ? clock(t) : `${date} ${clock(t)}`,
-      text: e.text,
-      who: e.actor === undefined ? null : `${e.actor.name} (${e.actor.role})`,
-      note: e.note ?? null,
-      severity: e.severity,
-    };
-  });
+  return events.slice(0, ACTIVITY_SHOWN).map((e) => ({
+    key: e.key,
+    when: stamp(at(e.at) ?? now, now),
+    text: e.text,
+    who: e.actor === undefined ? null : `${e.actor.name} (${e.actor.role})`,
+    note: e.note ?? null,
+    severity: e.severity,
+  }));
 }

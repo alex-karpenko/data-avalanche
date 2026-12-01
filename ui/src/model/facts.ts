@@ -14,6 +14,7 @@ import type {
   SinkAt,
   SourceAt,
   TableItem,
+  Unreachable,
 } from './types';
 
 export interface Facts {
@@ -21,8 +22,12 @@ export interface Facts {
   cluster: ClusterStatus | null;
   config: ConfigNodes | null;
   jobs: Job[];
+  /** The pipelines whose jobs couldn't be read, and why. */
+  jobsUnreadable: { pipeline: string; error: string }[];
   /** Every pipeline's tables, as `GET /v1/tables` read them. */
   tables: TableItem[];
+  /** The pipelines whose holder couldn't be asked for their tables: only their halts are listed. */
+  tablesUnreachable: Unreachable[];
   /** Each pipeline's live figures, from the node that runs it. */
   figures: Record<string, Figures>;
   /** Each pipeline's lag over the last hour: `[unix seconds, seconds]`, oldest first. */
@@ -53,7 +58,9 @@ export function empty(): Facts {
     cluster: null,
     config: null,
     jobs: [],
+    jobsUnreadable: [],
     tables: [],
+    tablesUnreachable: [],
     figures: {},
     lag: {},
     events: [],
@@ -68,12 +75,18 @@ export function empty(): Facts {
   };
 }
 
-/** Every pipeline's tables: from its live figures where the stream sent them, else as read. */
+/**
+ * Every pipeline's tables: from its live figures where the stream sent them, else as read. A
+ * pipeline whose holder couldn't be asked is as read: the figures it left behind are old.
+ */
 export function tablesOf(f: Facts): TableItem[] {
-  const live = new Set(Object.keys(f.figures));
+  const silent = new Set(f.tablesUnreachable.map((u) => u.pipeline));
+  const live = new Set(Object.keys(f.figures).filter((id) => !silent.has(id)));
   return [
     ...f.tables.filter((t) => !live.has(t.pipeline)),
-    ...Object.values(f.figures).flatMap((fig) => fig.tables.map((t) => ({ ...t, pipeline: fig.id }))),
+    ...Object.values(f.figures)
+      .filter((fig) => live.has(fig.id))
+      .flatMap((fig) => fig.tables.map((t) => ({ ...t, pipeline: fig.id }))),
   ];
 }
 

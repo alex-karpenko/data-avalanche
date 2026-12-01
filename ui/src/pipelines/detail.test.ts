@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
 import { activity, header, marks, position, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
@@ -131,6 +132,6 @@ describe("a pipeline's page", () => {
   it('lists the activity, who did each action and why', () => {
     const lines = activity(events(), NOW);
     expect(lines[3]).toMatchObject({ text: 'started job 0192f0c4 on orders-pg', who: 'Oleksii (operator)', note: 'backfill after the 12:40 outage' });
-    expect(lines[0].when).toMatch(/^\d\d:\d\d$/);
+    expect(lines[0].when).toBe(stamp(Date.parse(events()[0].at), NOW));
   });
 });

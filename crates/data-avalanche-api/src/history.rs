@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use data_avalanche_config::{Pipeline, Prometheus, ResolvedConfig};
+use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     ChartChunk, ChartScope, Fold, SERIES, Series, SeriesScope, StateError, series_of,
 };
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use crate::events::time;
 use crate::prometheus::{Outcome, promql};
-use crate::snapshots::{READ_AT_ONCE, named_table};
+use crate::snapshots::{READ_AT_ONCE, named_table, table_name};
 use crate::{Api, Failure, Node, body, starting};
 
 /// The query's parameters, as a page and `curl` write them.
@@ -28,7 +29,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ),
     (
         "table",
-        "a table of the one pipeline asked, as its config key: the table's series",
+        "a table of the one pipeline asked, as its config key: the table's series; `*`, every table of the pipelines asked (every pipeline without `pipeline`)",
     ),
     ("node", "a node's name: the node's series"),
     (
@@ -58,6 +59,8 @@ enum Asked {
     Pipelines(Vec<Pipeline>),
     /// A pipeline's table: as asked (its config key), and as the history keeps it.
     Table(Box<Pipeline>, String, String),
+    /// Every table of the pipelines, as their history keeps them (`table=*`).
+    Tables(Vec<Pipeline>),
     Node(String),
 }
 
@@ -117,6 +120,21 @@ fn query(
                 )
             })
     };
+    // The pipelines `pipeline` names, each once as first asked; every pipeline without it.
+    let pipelines = |ids: Option<&str>| -> Result<Vec<Pipeline>, Failure> {
+        let Some(ids) = ids else {
+            let mut all: Vec<Pipeline> = config.pipelines.values().cloned().collect();
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            return Ok(all);
+        };
+        let mut ids = list(ids);
+        if ids.is_empty() {
+            return Err(bad("pipeline names a pipeline's id"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids.iter().map(|id| pipeline(id)).collect()
+    };
     let asked = match (
         given.get("pipeline").copied(),
         given.get("table").copied(),
@@ -127,6 +145,7 @@ fn query(
         }
         (_, _, Some("")) => return Err(bad("node is a node's name")),
         (_, _, Some(node)) => Asked::Node(node.to_owned()),
+        (ids, Some("*"), None) => Asked::Tables(pipelines(ids)?),
         (Some(ids), Some(table), None) => {
             let ids = list(ids);
             let [id] = ids.as_slice() else {
@@ -137,29 +156,11 @@ fn query(
             Asked::Table(Box::new(p), table.to_owned(), t.to_string())
         }
         (None, Some(_), None) => return Err(bad("table is asked of one pipeline")),
-        (Some(ids), None, None) => {
-            let mut ids = list(ids);
-            if ids.is_empty() {
-                return Err(bad("pipeline names a pipeline's id"));
-            }
-            // Each once, as first asked.
-            let mut seen = std::collections::BTreeSet::new();
-            ids.retain(|id| seen.insert(id.clone()));
-            Asked::Pipelines(
-                ids.iter()
-                    .map(|id| pipeline(id))
-                    .collect::<Result<_, _>>()?,
-            )
-        }
-        (None, None, None) => {
-            let mut all: Vec<Pipeline> = config.pipelines.values().cloned().collect();
-            all.sort_by(|a, b| a.id.cmp(&b.id));
-            Asked::Pipelines(all)
-        }
+        (ids, None, None) => Asked::Pipelines(pipelines(ids)?),
     };
     let scope = match asked {
         Asked::Pipelines(_) => SeriesScope::Pipeline,
-        Asked::Table(..) => SeriesScope::Table,
+        Asked::Table(..) | Asked::Tables(_) => SeriesScope::Table,
         Asked::Node(_) => SeriesScope::Node,
     };
     let series: Vec<&'static Series> = match given.get("series") {
@@ -340,22 +341,57 @@ async fn answer(
             fold(json!({ "pipeline": p.id, "table": key }), &c, Some(kept))
         }
         Asked::Pipelines(ps) => {
-            let scopes: Vec<ChartScope> = ps
-                .iter()
-                .map(|p| ChartScope::Pipeline(p.id.clone()))
-                .collect();
-            let until = q.until;
-            let read: Vec<Vec<Arc<ChartChunk>>> = stream::iter(scopes)
-                .map(|scope| chunks(node, scope, from, until, now))
-                .buffered(READ_AT_ONCE)
-                .try_collect()
-                .await?;
+            let read = pipelines_chunks(node, ps, from, q.until, now).await?;
             ps.iter()
                 .zip(read)
                 .flat_map(|(p, c)| fold(json!({ "pipeline": p.id }), &c, None))
                 .collect()
         }
+        Asked::Tables(ps) => {
+            let read = pipelines_chunks(node, ps, from, q.until, now).await?;
+            ps.iter()
+                .zip(read)
+                .flat_map(|(p, c)| {
+                    let kept: std::collections::BTreeSet<&String> =
+                        c.iter().flat_map(|c| c.tables.keys()).collect();
+                    kept.into_iter()
+                        .flat_map(|kept| {
+                            let who = json!({ "pipeline": p.id, "table": api_name(p, kept) });
+                            fold(who, &c, Some(kept.as_str()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
     })
+}
+
+/// Each pipeline's chunks over `[from, until)`, read [`READ_AT_ONCE`] at a time, in `ps`' order.
+async fn pipelines_chunks(
+    node: &Node,
+    ps: &[Pipeline],
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Vec<Vec<Arc<ChartChunk>>>, StateError> {
+    let scopes: Vec<ChartScope> = ps
+        .iter()
+        .map(|p| ChartScope::Pipeline(p.id.clone()))
+        .collect();
+    stream::iter(scopes)
+        .map(|scope| chunks(node, scope, from, until, now))
+        .buffered(READ_AT_ONCE)
+        .try_collect()
+        .await
+}
+
+/// A table the history keeps as `schema.table`, named as the API names it: MySQL's without its
+/// database.
+fn api_name(p: &Pipeline, kept: &str) -> String {
+    match kept.split_once('.') {
+        Some((schema, name)) => table_name(p, &TableRef::new(schema, name)),
+        None => kept.to_owned(),
+    }
 }
 
 pub(crate) async fn read(State(api): State<Api>, RawQuery(raw): RawQuery) -> Response {
@@ -594,6 +630,20 @@ mod tests {
             matches!(&q.asked, Asked::Pipelines(p) if p.len() == 1),
             "a pipeline asked twice is answered once"
         );
+        // Every table of every pipeline asked: a table's series.
+        let names = |q: &Query| q.series.iter().map(|s| s.name).collect::<Vec<_>>();
+        let q = query(&params("table=*"), &c, now).unwrap();
+        assert_eq!(
+            names(&q),
+            ["changes_per_minute", "files_rewritten", "commit_seconds"]
+        );
+        let q = query(
+            &params("pipeline=orders&table=*&series=changes_per_minute"),
+            &c,
+            now,
+        )
+        .unwrap();
+        assert_eq!(names(&q), ["changes_per_minute"]);
     }
 
     #[test]
@@ -621,6 +671,12 @@ mod tests {
             ("step=0", 400, "step"),
             ("limit=3", 400, "unknown parameter"),
             ("node=a&node=b", 400, "given twice"),
+            ("node=a&table=*", 400, "node is asked alone"),
+            (
+                "table=*&series=lag_seconds",
+                400,
+                "no series \"lag_seconds\" of a table",
+            ),
         ] {
             let f = query(&params(q), &c, now).unwrap_err();
             assert_eq!(f.code.as_u16(), code, "{q}");
@@ -757,6 +813,106 @@ mod tests {
         assert_eq!(names, ["memory_bytes", "cpu_cores", "lease_renew_seconds"]);
         assert_eq!(v["series"][1]["points"][0][1], 0.25);
         assert_eq!(v["series"][0]["points"], json!([]));
+    }
+
+    /// `table=*`: each table's series of every pipeline asked, in one read of the pipelines'
+    /// chunks, each named by its pipeline and its table as the API names it.
+    #[tokio::test]
+    async fn every_table_s_series_are_read_at_once() {
+        let (addr, lone, _dir) = served("http://127.0.0.1:1", open()).await;
+        let now = Utc::now();
+        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
+        let t = now - TimeDelta::seconds(30);
+        let hour = if t < hour {
+            hour - TimeDelta::hours(1)
+        } else {
+            hour
+        };
+        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let mut p = chunk(ChartScope::Pipeline("orders".into()), hour, "e1");
+        p.series.insert("lag_seconds".into(), pts(&[(offset, 3.0)]));
+        for (table, n) in [("public.orders", 120.0), ("public.items", 7.0)] {
+            p.tables.insert(
+                table.into(),
+                [("changes_per_minute".to_owned(), pts(&[(offset, n)]))].into(),
+            );
+        }
+        written(&lone.node.charts, vec![p]).await;
+        let (code, v) = json_of(addr, "GET", "/v1/history?table=*&series=changes_per_minute").await;
+        assert_eq!(code, 200, "{v}");
+        let got: Vec<(&str, &str, f64)> = v["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["pipeline"].as_str().unwrap(),
+                    s["table"].as_str().unwrap(),
+                    s["points"][0][1].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("orders", "public.items", 7.0),
+                ("orders", "public.orders", 120.0)
+            ]
+        );
+    }
+
+    /// `table=*` names a MySQL pipeline's tables without their database, as the API names them,
+    /// and a PostgreSQL pipeline's with their schema.
+    #[tokio::test]
+    async fn every_table_s_series_name_a_mysql_table_without_its_database() {
+        let text = format!(
+            "{}  billing:\n    id: billing\n    source:\n      type: mysql\n      host: db.example.com\n      db: shop\n      user: cdc\n      password: pw\n      mysql: {{ server_id: 1001 }}\n    tables:\n      include: [invoices]\n    sink:\n      type: delta\n      bucket: lake\n",
+            crate::test_support::CONFIG.trim_start_matches('\n')
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, &text).unwrap();
+        let lone = lone_with(file, &text, Arc::new(ProcessEnv)).await;
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        let now = Utc::now();
+        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
+        let t = now - TimeDelta::seconds(30);
+        let hour = if t < hour {
+            hour - TimeDelta::hours(1)
+        } else {
+            hour
+        };
+        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let mut chunks = Vec::new();
+        for (pipeline, table, n) in [
+            ("orders", "public.orders", 120.0),
+            ("billing", "shop.invoices", 9.0),
+        ] {
+            let mut p = chunk(ChartScope::Pipeline(pipeline.into()), hour, "e1");
+            p.tables.insert(
+                table.into(),
+                [("changes_per_minute".to_owned(), pts(&[(offset, n)]))].into(),
+            );
+            chunks.push(p);
+        }
+        written(&lone.node.charts, chunks).await;
+        let (code, v) = json_of(addr, "GET", "/v1/history?table=*&series=changes_per_minute").await;
+        assert_eq!(code, 200, "{v}");
+        let mut got: Vec<(&str, &str)> = v["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["pipeline"].as_str().unwrap(),
+                    s["table"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("billing", "invoices"), ("orders", "public.orders")]);
     }
 
     /// Past the retention nothing is shown, though storage still holds the day: the history's

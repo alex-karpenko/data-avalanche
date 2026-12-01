@@ -16,6 +16,7 @@
   } from '../lib/actions';
   import Dialog from '../lib/Dialog.svelte';
   import { ago } from '../lib/format';
+  import { rowsNav } from '../lib/lists';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
   import { formatValue } from '../lib/series';
@@ -85,37 +86,6 @@
     selected = every
       ? selected.filter((id) => !ids.includes(id))
       : [...selected, ...ids.filter((id) => !selected.includes(id))];
-  }
-
-  /** The rows' keys and clicks: a click anywhere on a row opens it; ↑/↓ move between rows. */
-  function rowsNav(table: HTMLTableElement) {
-    const link = (tr: Element | null | undefined) => tr?.querySelector<HTMLAnchorElement>('a.open') ?? null;
-    const click = (e: MouseEvent) => {
-      const t = e.target as Element;
-      if (t.closest('a, button, input, label') !== null) return;
-      const a = link(t.closest('tbody tr'));
-      if (a !== null) router.go(a.pathname);
-    };
-    const keys = (e: KeyboardEvent) => {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const tr = (document.activeElement as Element | null)?.closest('tbody tr');
-      const next =
-        tr === null || tr === undefined
-          ? table.querySelector('tbody tr')
-          : e.key === 'ArrowDown'
-            ? tr.nextElementSibling
-            : tr.previousElementSibling;
-      const a = link(next);
-      if (a === null) return;
-      e.preventDefault();
-      a.focus();
-    };
-    table.addEventListener('click', click);
-    table.addEventListener('keydown', keys);
-    return () => {
-      table.removeEventListener('click', click);
-      table.removeEventListener('keydown', keys);
-    };
   }
 
   function lines(v: Verb, takes: ListRow[], not: ListRow[]): string[] {
@@ -239,7 +209,7 @@
   </div>
 {/if}
 
-<table class:stale {@attach rowsNav}>
+<table class:stale {@attach rowsNav((to) => router.go(to))}>
   <thead>
     <tr>
       {#if can}

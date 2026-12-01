@@ -1,7 +1,9 @@
 // The tests' pipeline page: mockup 06's orders-pg, in the API's shapes.
 
-import { event, facts, iso, NOW } from '../model/fixtures';
-import type { EventItem, Figures, JobDetail, PipelineDetail } from '../model/types';
+import { event, facts, iso, job, NOW } from '../model/fixtures';
+import type { EventItem, Figures, Job, PipelineDetail } from '../model/types';
+
+export { job };
 
 const MIN = 60_000;
 
@@ -41,27 +43,7 @@ export function liveFigures(): Figures {
   };
 }
 
-export function job(over: Partial<JobDetail> & Pick<JobDetail, 'job_id' | 'status'>): JobDetail {
-  return {
-    pipeline: 'orders-pg',
-    rows_done: 0,
-    estimate: null,
-    eta_seconds: null,
-    requested_at: iso(NOW - 60 * MIN),
-    finished_at: null,
-    error: null,
-    tables: [{ table: 'public.order_items', status: 'copying', rows_done: 0, estimate: null }],
-    rate: null,
-    requested_by: 'Oleksii',
-    requested_role: 'operator',
-    note: null,
-    truncate: false,
-    cancel: null,
-    ...over,
-  };
-}
-
-export function jobs(): JobDetail[] {
+export function jobs(): Job[] {
   return [
     job({ job_id: 'orders-pg~019aa0a1b2c37d5e8f0a1b2c3d4e5f60', status: 'completed', requested_at: iso(NOW - 3 * 86_400_000), finished_at: iso(NOW - 2 * 86_400_000) }),
     job({

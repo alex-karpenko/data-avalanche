@@ -5,7 +5,7 @@
 import { HttpError, type Client } from '../lib/api';
 import type { Live } from '../lib/live.svelte';
 import { REREAD_AFTER_MS, type PipelineMsg, type Read } from '../model/model.svelte';
-import type { EventItem, Figures, JobDetail, PipelineDetail } from '../model/types';
+import type { EventItem, Figures, Job, PipelineDetail } from '../model/types';
 import { ACTIVITY_READ } from './detail';
 import { LagHistory } from './lag.svelte';
 
@@ -33,7 +33,7 @@ export class PipelinePage {
   readonly id: string;
   detail = $state<PipelineDetail | null>(null);
   figures = $state<Figures | null>(null);
-  jobs = $state<JobDetail[]>([]);
+  jobs = $state<Job[]>([]);
   /** The newest events about it, newest first. */
   events = $state<EventItem[]>([]);
   read = $state<Record<PagePart, Read>>(
@@ -131,7 +131,7 @@ export class PipelinePage {
           this.figuresMsg(await this.#api.get<Figures>(`${this.#path}/live`));
           break;
         case 'jobs':
-          this.jobs = (await this.#api.get<{ jobs: JobDetail[] }>(`${this.#path}/snapshots`)).jobs;
+          this.jobs = (await this.#api.get<{ jobs: Job[] }>(`${this.#path}/snapshots`)).jobs;
           break;
         case 'events':
           this.events = (
