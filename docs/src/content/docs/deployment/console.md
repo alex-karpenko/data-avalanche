@@ -169,11 +169,11 @@ stay ticked and come back, selected, when the filter is cleared.
 ### The tables
 
 **Tables** lists every pipeline's tables, the halted first: the state (`halted` with its code,
-`stale`, `snapshot` with its progress, `streaming`), the pipeline, how fresh it is for a lake
+`stale`, `snapshot` with its progress, `running`), the pipeline, how fresh it is for a lake
 reader (the source time of the newest change committed; a halted table's says how far behind),
 its changes a minute over 6 hours, its Delta version, the files the last MERGE rewrote against the
-table's (orange when over half of them), and its schema (the last day's change, its halt, its
-soft-dropped columns). The chips show the halted, the stale (older than the lag target while the
+table's (orange when over half of them), and its schema (its halt first, else the last day's
+change, else its soft-dropped columns). The chips show the halted, the stale (older than the lag target while the
 source changes it), those whose schema changed in the last 24 hours, those with a costly MERGE and
 those being copied. The filters (chip, pipeline, name) and the sort are kept in the page's address,
 as on **Pipelines**. A pipeline whose figures couldn't be read is named at the top, and only its
