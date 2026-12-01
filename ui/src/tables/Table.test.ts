@@ -41,7 +41,7 @@ function client(): Client & { sent: unknown[][] } {
     get: async <T,>() => ({}) as T,
     send: async <T,>(method: string, path: string, body?: unknown) => {
       sent.push([method, path, body]);
-      return { job_id: 'orders-pg~019abc0d7d5e7d5e8f0a1b2c3d4e5f60', status: 'queued' } as T;
+      return { job_id: 'orders-pg~019abc0d7d5e7d5e8f0a1b2cadaca2c1', status: 'queued' } as T;
     },
   };
 }
@@ -107,8 +107,8 @@ describe("a table's page", () => {
     expect(columns[3]).toEqual(['reason', 'varchar(200)', '—', 'not in Delta yet']);
     expect(text(t.querySelector('.history'))).toContain('public.refunds halted: UNSAFE_DDL');
     expect([...t.querySelectorAll('.copies a')].map((a) => a.getAttribute('href'))).toEqual([
-      '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c3d4e5f60',
-      '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60',
+      '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c19b35e98',
+      '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2cd0e14adb',
     ]);
   });
 
@@ -131,7 +131,7 @@ describe("a table's page", () => {
     expect(api.sent).toEqual([
       ['POST', '/v1/pipelines/orders-pg/snapshots', { tables: ['public.refunds'], truncate: true, note: 'after the type change' }],
     ]);
-    expect(router.path).toBe('/ui/snapshots/orders-pg~019abc0d7d5e7d5e8f0a1b2c3d4e5f60');
+    expect(router.path).toBe('/ui/snapshots/orders-pg~019abc0d7d5e7d5e8f0a1b2cadaca2c1');
   });
 
   it('offers a viewer no copy, and keeps one from being asked of a pipeline not running', () => {

@@ -7,7 +7,7 @@ import { EFFECT_LEAD_S, JobPage } from './page.svelte';
 import { JOBS_REREAD_MS } from './rows';
 
 const MIN = 60_000;
-const ID = 'customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60';
+const ID = 'customers~7c3a9d5e7d5e7d5e8f0a1b2cb9cf79cb';
 const JOB = `/v1/snapshots/${ID}`;
 const HISTORY = `/v1/history?pipeline=customers&series=snapshot_rows_per_second,lag_seconds&since=${iso(NOW - 32 * MIN - 600_000)}`;
 const EVENTS = `/v1/events?object=${ID}&limit=50`;
@@ -112,11 +112,11 @@ describe("a job's page's reads", () => {
     await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
     await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
     expect(client.asked).toEqual([JOB, JOB]);
-    const done = event({ kind: 'job.completed', at: iso(NOW), pipeline: 'customers', object: ID, text: 'snapshot job 7c3a9d5e of customers completed' });
+    const done = event({ kind: 'job.completed', at: iso(NOW), pipeline: 'customers', object: ID, text: 'snapshot job b9cf79cb of customers completed' });
     l.emit('event', done);
     l.emit('event', done);
     l.emit('event', event({ kind: 'job.completed', at: iso(NOW), pipeline: 'customers', object: 'customers~other', text: 'another' }));
-    expect(p.events.map((e) => e.text)).toEqual(['snapshot job 7c3a9d5e of customers completed']);
+    expect(p.events.map((e) => e.text)).toEqual(['snapshot job b9cf79cb of customers completed']);
     await vi.advanceTimersByTimeAsync(REREAD_AFTER_MS);
     expect(client.asked).toEqual([JOB, JOB, JOB]);
     // Ended, its charts take no more samples.

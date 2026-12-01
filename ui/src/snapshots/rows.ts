@@ -121,7 +121,7 @@ export function nodeOf(f: Facts, pipeline: string): string | null {
 export interface Card {
   short: string;
   href: string;
-  /** `7c3a9d5e · customers · 3 tables · truncate · on n1`. */
+  /** `b9cf79cb · customers · 3 tables · truncate · on n1`. */
   title: string;
   /** `41% · table 2 of 3 · 1.1 M of ~2.7 M rows · 18 k rows/s · ETA 22m 0s`. */
   progress: string;
@@ -183,7 +183,7 @@ export interface Bar {
   x: number;
   w: number;
   tone: Tone;
-  /** `a41c2b10 failed · asked by Oleksii`. */
+  /** `8996abb4 failed · asked by Oleksii`. */
   title: string;
 }
 

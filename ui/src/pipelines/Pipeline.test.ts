@@ -141,7 +141,7 @@ describe("a pipeline's page", () => {
     flushSync();
     const dialog = t.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain('orders-pg stops on n2,');
-    expect(dialog.textContent).toContain('Its running snapshot 0192f0c4 carries on from its last chunk.');
+    expect(dialog.textContent).toContain('Its running snapshot 3d4e5f60 carries on from its last chunk.');
     expect(dialog.textContent).toContain('Recorded as: restarted by Oleksii (operator)');
     const area = dialog.querySelector('textarea')!;
     area.value = 'apply sink.prefix';

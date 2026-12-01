@@ -115,13 +115,13 @@ describe("a pipeline's page", () => {
   it('shows the running job with its progress, and the three ended last', () => {
     const s = snapshotPanel(jobs(), NOW);
     expect(s.current).toEqual({
-      job: '0192f0c4',
+      job: '3d4e5f60',
       href: '/ui/snapshots/orders-pg~0192f0c47d5e7d5e8f0a1b2c3d4e5f60',
       what: `public.order_items · started by Oleksii ${new Date(Date.UTC(2026, 10, 25, 13, 10)).toTimeString().slice(0, 5)}`,
       note: 'backfill after the 12:40 outage',
       progress: '61% · 2.6 M of ~4.2 M rows · ETA 7m 0s · 41 k rows/s',
     });
-    expect(s.earlier.map((j) => `${j.job} ${j.text}`)).toEqual(['019aa1c2 cancelled by ci-bot 1 d ago', '019aa0a1 ✓ 2 d ago']);
+    expect(s.earlier.map((j) => `${j.job} ${j.text}`)).toEqual(['4f5a6b7c cancelled by ci-bot 1 d ago', '3d4e9a17 ✓ 2 d ago']);
   });
 
   it("draws the last 6 hours' events it labels on the chart: actions carried out, halts, failovers, jobs", () => {
@@ -131,7 +131,7 @@ describe("a pipeline's page", () => {
 
   it('lists the activity, who did each action and why', () => {
     const lines = activity(events(), NOW);
-    expect(lines[3]).toMatchObject({ text: 'started job 0192f0c4 on orders-pg', who: 'Oleksii (operator)', note: 'backfill after the 12:40 outage' });
+    expect(lines[3]).toMatchObject({ text: 'started job 3d4e5f60 on orders-pg', who: 'Oleksii (operator)', note: 'backfill after the 12:40 outage' });
     expect(lines[0].when).toBe(stamp(Date.parse(events()[0].at), NOW));
   });
 });

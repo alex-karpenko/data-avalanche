@@ -1862,14 +1862,16 @@ impl PipelineController {
 
 /// The event of a snapshot job of pipeline `name` by its status: its kind, severity and text once
 /// it ended; nothing while it is queued or running. Every status is named, so a new one is
-/// decided here, not taken for an ending. The job is named as the console shows it: the first 8
-/// characters of its id's suffix (the uuid after `<pipeline>~`).
+/// decided here, not taken for an ending. The job is named as the console shows it: the last 8
+/// characters of its id's suffix (the uuid after `<pipeline>~`). The uuid is a v7, whose first
+/// characters are the time of asking, alike for every job asked within ~65 s; its last are random.
 fn job_event(name: &str, job: &SnapshotJobDoc) -> Option<(&'static str, EventSeverity, String)> {
     let suffix = job
         .job_id
         .split_once('~')
         .map_or(job.job_id.as_str(), |(_, s)| s);
-    let short: String = suffix.chars().take(8).collect();
+    let chars: Vec<char> = suffix.chars().collect();
+    let short: String = chars[chars.len().saturating_sub(8)..].iter().collect();
     match job.status {
         JobStatus::Queued | JobStatus::Running => None,
         JobStatus::Completed => Some((
@@ -2658,7 +2660,7 @@ mod tests {
     #[test]
     fn a_job_is_recorded_only_once_it_ended() {
         let mut job = SnapshotJobDoc::new(
-            "orders~0123456789".into(),
+            "orders~0192f0c47d5e7d5e8f0a1b2c3d4e5f60".into(),
             vec![t("a"), t("b")],
             "ops".into(),
             chrono::Utc::now(),
@@ -2673,7 +2675,7 @@ mod tests {
             Some((
                 "job.completed",
                 EventSeverity::Info,
-                "snapshot job 01234567 of orders completed: 2 tables copied".into()
+                "snapshot job 3d4e5f60 of orders completed: 2 tables copied".into()
             ))
         );
         job.status = JobStatus::Failed;
@@ -2683,7 +2685,7 @@ mod tests {
             Some((
                 "job.failed",
                 EventSeverity::Error,
-                "snapshot job 01234567 of orders failed: public.b failed".into()
+                "snapshot job 3d4e5f60 of orders failed: public.b failed".into()
             ))
         );
         job.status = JobStatus::Cancelled;
@@ -2700,7 +2702,7 @@ mod tests {
             Some((
                 "job.cancelled",
                 EventSeverity::Warning,
-                "snapshot job 01234567 of orders cancelled by Oleksii (operator): 1 of 2 tables copied"
+                "snapshot job 3d4e5f60 of orders cancelled by Oleksii (operator): 1 of 2 tables copied"
                     .into()
             ))
         );

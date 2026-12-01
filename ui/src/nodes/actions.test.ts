@@ -10,12 +10,12 @@ describe("a node's actions", () => {
 
   it('say what a leave hands off, where a running snapshot goes on, and how long it takes', () => {
     const t = nodeTarget('n1', facts(), 'n2');
-    expect(t).toEqual({ name: 'n1', pipelines: ['billing-mysql', 'customers'], snapshots: [{ job: '019ab5d0', pipeline: 'customers' }], members: 3, carriers: ['n2', 'n3'], via: 'n2', drainSeconds: 60 });
+    expect(t).toEqual({ name: 'n1', pipelines: ['billing-mysql', 'customers'], snapshots: [{ job: '6e1d2c3b', pipeline: 'customers' }], members: 3, carriers: ['n2', 'n3'], via: 'n2', drainSeconds: 60 });
     expect(NODE_ACTIONS.leave.title('n1')).toBe('n1 leaves the cluster?');
     expect(NODE_ACTIONS.leave.lines(t)).toEqual([
       'n1 hands its 2 pipelines to the others, one at a time, and leaves the ring. The process keeps running, out of the cluster, until it is stopped or restarted.',
       'Its pipelines: billing-mysql, customers. The ring places each on another node.',
-      'Its running snapshot 019ab5d0 of customers goes on from its last chunk where customers goes.',
+      'Its running snapshot 6e1d2c3b of customers goes on from its last chunk where customers goes.',
       "Each hand-off pauses its pipeline for a while; lag rises meanwhile. It ends when every hand-off is done, or after drain_timeout (60 s) for each round.",
     ]);
   });
