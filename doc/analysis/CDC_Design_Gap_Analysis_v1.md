@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-26
+updated: 2026-12-01
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1037,6 +1037,25 @@ page, and a job's cancel and retry, each dialog saying what becomes of each tabl
 plan proposes spec patch S-M16c.1 (`System-Overview.md`'s API table: the history's `table`
 filter), applied only on approval. No new gap.
 
+## 73. 1.1.0 console M16c merged; M16d — the plan (2026-12-01)
+
+M16c merged (#38): the Tables and Snapshots sections, a job's cancel and retry, and
+`GET /v1/history`'s `table=*`. Then #39: a job is shown by its uuid's last 8 characters
+(`Admin_Console.md` §4).
+
+M16d's plan (`doc/v1.1/M16d-console-events-config.md`) builds the console's last two sections
+(`Admin_Console.md` §4.6, as M16d builds it):
+- The Events page, with its histogram and its export as CSV or JSON.
+- The Config section: the running generation, the generations and their diff, the nodes, and a
+  node's file validated and reloaded.
+- The Overview's "who paused it", read past the events' 5 000-object scan limit.
+
+No server or spec change. The page holds at most 5 000 events and says so when a range has more;
+the export reads the range again, at most 100 000. The reload checks the file again and publishes
+nothing when the check differs: the page can't read the file, only its check. A file fingerprint
+in the check, which would close the case of a value edited again without changing the check, is
+left for a later release. No new gap.
+
 ---
 
 ### Counts (by status)
@@ -1048,7 +1067,7 @@ filter), applied only on approval. No new gap.
 > M7a's plan (§32), 2026-10-16 for M7a's exit (§33), 2026-10-17 for M7b's plan (§34),
 > 2026-10-20 for M7b's exit (§35), 2026-10-21 for M8a's plan (§36), 2026-10-22 for M8a's exit (§37),
 > 2026-10-22 for M8b's plan (§38), 2026-10-23 for M8b's exit (§39), 2026-10-23 for M9a's plan
-> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72).
+> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change).
 
 | Status | Count (v1 scope) | Notes |
 |---|---|---|
