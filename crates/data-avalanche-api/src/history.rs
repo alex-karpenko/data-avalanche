@@ -861,6 +861,60 @@ mod tests {
         );
     }
 
+    /// `table=*` names a MySQL pipeline's tables without their database, as the API names them,
+    /// and a PostgreSQL pipeline's with their schema.
+    #[tokio::test]
+    async fn every_table_s_series_name_a_mysql_table_without_its_database() {
+        let text = format!(
+            "{}  billing:\n    id: billing\n    source:\n      type: mysql\n      host: db.example.com\n      db: shop\n      user: cdc\n      password: pw\n      mysql: {{ server_id: 1001 }}\n    tables:\n      include: [invoices]\n    sink:\n      type: delta\n      bucket: lake\n",
+            crate::test_support::CONFIG.trim_start_matches('\n')
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, &text).unwrap();
+        let lone = lone_with(file, &text, Arc::new(ProcessEnv)).await;
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        let now = Utc::now();
+        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
+        let t = now - TimeDelta::seconds(30);
+        let hour = if t < hour {
+            hour - TimeDelta::hours(1)
+        } else {
+            hour
+        };
+        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let mut chunks = Vec::new();
+        for (pipeline, table, n) in [
+            ("orders", "public.orders", 120.0),
+            ("billing", "shop.invoices", 9.0),
+        ] {
+            let mut p = chunk(ChartScope::Pipeline(pipeline.into()), hour, "e1");
+            p.tables.insert(
+                table.into(),
+                [("changes_per_minute".to_owned(), pts(&[(offset, n)]))].into(),
+            );
+            chunks.push(p);
+        }
+        written(&lone.node.charts, chunks).await;
+        let (code, v) = json_of(addr, "GET", "/v1/history?table=*&series=changes_per_minute").await;
+        assert_eq!(code, 200, "{v}");
+        let mut got: Vec<(&str, &str)> = v["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["pipeline"].as_str().unwrap(),
+                    s["table"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("billing", "invoices"), ("orders", "public.orders")]);
+    }
+
     /// Past the retention nothing is shown, though storage still holds the day: the history's
     /// start is `kept_since`, and the range before it is Prometheus's.
     #[tokio::test]
