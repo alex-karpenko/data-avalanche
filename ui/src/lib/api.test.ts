@@ -40,10 +40,21 @@ describe('the calls to /v1', () => {
       .mockResolvedValueOnce(json(401, { error: 'the session ended' }))
       .mockResolvedValueOnce(json(403, { error: 'operator or above' }));
     const api = client({ fetch, csrf: () => null, ended });
-    await expect(api.get('/v1/pipelines')).rejects.toEqual(new HttpError(401, 'the session ended'));
+    await expect(api.get('/v1/pipelines')).rejects.toEqual(new HttpError(401, 'the session ended', { error: 'the session ended' }));
     expect(ended).toHaveBeenCalledOnce();
     const refused = api.send('POST', '/v1/pipelines/orders/pause');
     await expect(refused).rejects.toMatchObject({ status: 403, message: 'operator or above' });
     expect(ended).toHaveBeenCalledOnce();
+  });
+
+  it("send a text as is with its type, and keep a refusal's whole answer", async () => {
+    const report = { valid: false, errors: [{ rule: 'V-061', path: 'globals.cluster.tokens', message: 'fixed' }], warnings: [] };
+    const fetch = vi.fn().mockResolvedValue(json(422, { error: 'the config is invalid', report }));
+    const api = client({ fetch, csrf: () => 'token', ended: vi.fn() });
+    const checked = api.send('POST', '/v1/nodes/n2/config/validate', 'pipelines: {}\n', 'application/yaml');
+    await expect(checked).rejects.toMatchObject({ status: 422, message: 'the config is invalid', body: { report } });
+    const [, init] = fetch.mock.calls[0];
+    expect(init.body).toBe('pipelines: {}\n');
+    expect(init.headers['Content-Type']).toBe('application/yaml');
   });
 });

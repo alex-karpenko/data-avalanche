@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HttpError, type Client } from '../lib/api';
 import { event, facts, figures, iso, nodeFigures, NOW } from './fixtures';
 import type { Live } from '../lib/live.svelte';
-import { Model, PART_NAMES, REMOVALS_REREAD_MS, REREAD_AFTER_MS } from './model.svelte';
+import { ACTIONS_PAGES, Model, PART_NAMES, REMOVALS_REREAD_MS, REREAD_AFTER_MS } from './model.svelte';
 
 /** A `Client` answering each path from `answers`; a path not there fails. */
 function api(answers: Record<string, unknown>): Client & { asked: string[] } {
@@ -199,6 +199,49 @@ describe("the console's model", () => {
     status.pipelines[3].holder = 'n2';
     await o.load(['cluster']);
     expect(o.facts.unheld).toEqual({ inventory: NOW + 20_000 });
+  });
+
+  it("reads the pipelines' actions on past the server's scan limit until a paused one's is found", async () => {
+    const read = '/v1/events?kind=action.pipeline.pause,action.pipeline.stop,action.pipeline.resume&limit=1000';
+    const pause = facts().actions.inventory;
+    const client = api({
+      '/v1/pipelines': { pipelines: facts().pipelines },
+      // The first page stopped at the scan limit with none of inventory's.
+      [read]: { events: [], next: 'events/2026-11-20/k1' },
+      [`${read}&after=${encodeURIComponent('events/2026-11-20/k1')}`]: { events: [pause], next: 'events/2026-11-19/k2' },
+    });
+    const o = new Model(client);
+    await o.load(['pipelines', 'actions']);
+    expect(o.facts.actions.inventory).toEqual(pause);
+    // Found: the page after isn't read.
+    expect(client.asked.filter((p) => p.startsWith('/v1/events'))).toHaveLength(2);
+    expect(o.read.actions.error).toBeNull();
+  });
+
+  it(`reads at most ${ACTIONS_PAGES} pages of actions, and keeps what it found`, async () => {
+    const read = '/v1/events?kind=action.pipeline.pause,action.pipeline.stop,action.pipeline.resume&limit=1000';
+    const resumed = event({ kind: 'action.pipeline.resume', at: iso(NOW - 60_000), pipeline: 'customers', outcome: 'accepted' });
+    const answers: Record<string, unknown> = {
+      '/v1/pipelines': { pipelines: facts().pipelines },
+      [read]: { events: [resumed], next: 'k0' },
+    };
+    for (let i = 0; i < 30; i++) answers[`${read}&after=k${i}`] = { events: [], next: `k${i + 1}` };
+    const client = api(answers);
+    const o = new Model(client);
+    await o.load(['pipelines', 'actions']);
+    expect(client.asked.filter((p) => p.startsWith('/v1/events'))).toHaveLength(ACTIONS_PAGES);
+    expect(o.facts.actions.customers).toEqual(resumed);
+    expect(o.facts.actions.inventory).toBeUndefined();
+  });
+
+  it('keeps the newest action a page or the stream brought, whichever came first', async () => {
+    const read = '/v1/events?kind=action.pipeline.pause,action.pipeline.stop,action.pipeline.resume&limit=1000';
+    const older = event({ kind: 'action.pipeline.pause', at: iso(NOW - 3_600_000), pipeline: 'inventory', outcome: 'accepted' });
+    const o = new Model(api({ '/v1/pipelines': { pipelines: facts().pipelines }, [read]: { events: [older] } }));
+    const newer = event({ kind: 'action.pipeline.stop', at: iso(NOW), pipeline: 'inventory', outcome: 'accepted' });
+    o.event(newer);
+    await o.load(['pipelines', 'actions']);
+    expect(o.facts.actions.inventory).toEqual(newer);
   });
 
   it('lists an event once, and reads again what it changed, a burst at once', async () => {
