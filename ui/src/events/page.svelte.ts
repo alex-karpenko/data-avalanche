@@ -68,10 +68,14 @@ export class EventsPage {
         const path: string = after === null ? base : `${base}&after=${encodeURIComponent(after)}`;
         const page: Page = await this.#api.get<Page>(path);
         if (n !== this.#reads) return;
-        held = [...held, ...page.events].slice(0, EVENTS_HELD);
+        const merged = [...held, ...page.events];
+        held = merged.slice(0, EVENTS_HELD);
         after = page.next ?? null;
         this.events = held;
-        this.capped = after !== null && held.length >= EVENTS_HELD;
+        this.capped = merged.length > EVENTS_HELD || (after !== null && held.length >= EVENTS_HELD);
+        // An event the page brings is listed by it: the stream's copy waits no more.
+        const brought = new Set(page.events.map((e) => e.key));
+        this.fresh = this.fresh.filter((e) => !brought.has(e.key));
       } while (after !== null && !this.capped);
       this.read = { at: this.#now(), error: null };
     } catch (e) {
@@ -105,7 +109,10 @@ export class EventsPage {
 
   /** The events that arrived join the list, at its top. */
   showFresh(): void {
-    this.events = [...this.fresh, ...this.events].slice(0, EVENTS_HELD);
+    const listed = new Set(this.events.map((e) => e.key));
+    const all = [...this.fresh.filter((e) => !listed.has(e.key)), ...this.events];
+    this.events = all.slice(0, EVENTS_HELD);
+    if (all.length > EVENTS_HELD) this.capped = true;
     this.fresh = [];
   }
 }

@@ -142,4 +142,64 @@ describe("the events page's events", () => {
     expect(p.events).toHaveLength(2);
     await again;
   });
+
+  it('says it stopped when a page past the cap ends the range short of it', async () => {
+    const answers: Record<string, unknown> = {
+      [READ]: { events: many(1000, 0), next: 'n1' },
+      [`${READ}&after=n1`]: { events: many(1000, 1000), next: 'n2' },
+      [`${READ}&after=n2`]: { events: many(1000, 2000), next: 'n3' },
+      [`${READ}&after=n3`]: { events: many(1000, 3000), next: 'n4' },
+      [`${READ}&after=n4`]: { events: many(600, 4000), next: 'n5' },
+      [`${READ}&after=n5`]: { events: many(600, 4600), next: null },
+    };
+    const client = api(answers);
+    const p = new EventsPage(client, () => NOW);
+    await p.load(q());
+    expect(p.events).toHaveLength(EVENTS_HELD);
+    expect(p.capped).toBe(true);
+    expect(p.read.error).toBeNull();
+    expect(client.asked).toHaveLength(6);
+  });
+
+  it('says it stopped when the fresh events it shows pass the cap', async () => {
+    const answers: Record<string, unknown> = {
+      [READ]: { events: many(1000, 0), next: 'n1' },
+      [`${READ}&after=n1`]: { events: many(1000, 1000), next: 'n2' },
+      [`${READ}&after=n2`]: { events: many(1000, 2000), next: 'n3' },
+      [`${READ}&after=n3`]: { events: many(1000, 3000), next: 'n4' },
+      [`${READ}&after=n4`]: { events: many(990, 4000), next: null },
+    };
+    const p = new EventsPage(api(answers), () => NOW);
+    const l = live();
+    p.follow(l as unknown as Live);
+    await p.load(q());
+    expect(p.events).toHaveLength(4990);
+    expect(p.capped).toBe(false);
+    for (let i = 0; i < 20; i++) l.emit('event', event({ key: `f${i}`, kind: 'member.alive', at: iso(NOW + 1000 + i) }));
+    expect(p.fresh).toHaveLength(20);
+    p.showFresh();
+    expect(p.events).toHaveLength(EVENTS_HELD);
+    expect(p.capped).toBe(true);
+  });
+
+  it('lists an event the stream and a page both brought once, and leaves it out of fresh', async () => {
+    let release: () => void = () => {};
+    const slow = new Promise<void>((r) => (release = r));
+    const p = new EventsPage(api({ [READ]: async () => (await slow, { events: timeline(), next: null }) }), () => NOW);
+    const l = live();
+    p.follow(l as unknown as Live);
+    const reading = p.load(q());
+    const brought = timeline()[1];
+    const newer = event({ key: 'new', kind: 'job.completed', at: iso(NOW + 1000), pipeline: 'crm-pg' });
+    l.emit('event', brought);
+    l.emit('event', newer);
+    expect(p.fresh.map((e) => e.key)).toEqual(['new', 'e2']);
+    release();
+    await reading;
+    expect(p.fresh.map((e) => e.key)).toEqual(['new']);
+    p.showFresh();
+    const keys = p.events.map((e) => e.key);
+    expect(keys).toEqual(['new', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
 });
