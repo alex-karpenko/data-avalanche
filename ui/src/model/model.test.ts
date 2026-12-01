@@ -175,6 +175,17 @@ describe("the console's model", () => {
     );
   });
 
+  it("reads the tables again after a lease or member event: a recovered holder's figures show again", async () => {
+    for (const kind of ['lease.acquired', 'member.joined']) {
+      const client = api(READS);
+      const o = new Model(client);
+      o.facts = facts();
+      o.event(event({ kind, at: iso(NOW), pipeline: 'customers' }));
+      await vi.advanceTimersByTimeAsync(REREAD_AFTER_MS);
+      expect(client.asked, kind).toContain('/v1/tables');
+    }
+  });
+
   it('remembers since when a lease has had no holder, until one holds it', async () => {
     const status = structuredClone(facts().cluster!);
     status.pipelines[3].holder = null;

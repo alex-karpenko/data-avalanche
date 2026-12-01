@@ -100,8 +100,8 @@ function partsOf(kind: string): Part[] {
   if (kind.startsWith('job.')) return ['jobs'];
   if (kind.startsWith('config.')) return ['config', 'removals'];
   if (kind === 'pipeline.removed') return ['pipelines', 'removals'];
-  if (kind.startsWith('lease.')) return ['cluster', 'pipelines', 'leases'];
-  if (kind.startsWith('member.')) return ['cluster', 'pipelines'];
+  if (kind.startsWith('lease.')) return ['cluster', 'pipelines', 'leases', 'tables'];
+  if (kind.startsWith('member.')) return ['cluster', 'pipelines', 'tables'];
   if (kind.startsWith('table.') || kind.startsWith('schema.')) return ['tables'];
   if (kind.startsWith('pipeline.')) return ['pipelines'];
   if (kind.startsWith('action.snapshot.')) return ['jobs'];
