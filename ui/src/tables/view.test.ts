@@ -61,8 +61,8 @@ describe("a table's page", () => {
 
   it('lists the jobs that copied it, the newest first, each linking its page', () => {
     expect(copies(tableDetail().jobs, NOW)).toEqual([
-      { job: '0192aa52', href: '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c3d4e5f60', text: '✓ 58 d ago · 1.7 M rows · took 6m 0s · by Oleksii' },
-      { job: '01914c2b', href: '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60', text: 'cancelled 74 d ago · 120 k rows · truncate · by ci-bot "wrong table"' },
+      { job: '19b35e98', href: '/ui/snapshots/orders-pg~0192aa527d5e7d5e8f0a1b2c19b35e98', text: '✓ 58 d ago · 1.7 M rows · took 6m 0s · by Oleksii' },
+      { job: 'd0e14adb', href: '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2cd0e14adb', text: 'cancelled 74 d ago · 120 k rows · truncate · by ci-bot "wrong table"' },
     ]);
   });
 

@@ -43,7 +43,7 @@ export function tableFacts(): Facts {
   ];
   f.jobs = [
     job({
-      job_id: 'customers~019ab5d07c3a7d5e8f0a1b2c3d4e5f60',
+      job_id: 'customers~019ab5d07c3a7d5e8f0a1b2c6e1d2c3b',
       pipeline: 'customers',
       status: 'running',
       tables: [jobTable('public.customers', { status: 'running', rows_done: 50, estimate: 100 })],
@@ -122,7 +122,7 @@ export function tableDetail(over: Partial<TableDetail> = {}): TableDetail {
     ],
     jobs: [
       {
-        job_id: 'orders-pg~0192aa527d5e7d5e8f0a1b2c3d4e5f60',
+        job_id: 'orders-pg~0192aa527d5e7d5e8f0a1b2c19b35e98',
         status: 'completed',
         requested_at: iso(NOW - 58 * DAY),
         requested_by: 'Oleksii',
@@ -137,7 +137,7 @@ export function tableDetail(over: Partial<TableDetail> = {}): TableDetail {
         },
       },
       {
-        job_id: 'orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60',
+        job_id: 'orders-pg~01914c2b7d5e7d5e8f0a1b2cd0e14adb',
         status: 'cancelled',
         requested_at: iso(NOW - 74 * DAY),
         requested_by: 'ci-bot',

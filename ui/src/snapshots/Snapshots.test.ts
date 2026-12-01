@@ -45,17 +45,17 @@ describe('the Snapshots page', () => {
     const { t } = render();
     expect(text(t.querySelector('.running h3'))).toBe('Running now · 2 · queued 1');
     expect([...t.querySelectorAll('.running .card a.open')].map((a) => a.getAttribute('href'))).toEqual([
-      '/ui/snapshots/customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60',
+      '/ui/snapshots/customers~7c3a9d5e7d5e7d5e8f0a1b2cb9cf79cb',
       '/ui/snapshots/orders-pg~0192f0c47d5e7d5e8f0a1b2c3d4e5f60',
     ]);
     expect(text(t.querySelector('.running .card .lake'))).toBe('public.entries is partly copied for lake readers until it ends.');
     expect(text(t.querySelector('.queued'))).toContain("billing-mysql · invoices, waiting for the pipeline's owner to take it");
     expect([...t.querySelectorAll('.timeline .lane-name')].map((n) => n.textContent)).toEqual(['customers', 'inventory', 'orders-pg', 'billing-mysql']);
-    const bar = t.querySelector('.timeline a[href="/ui/snapshots/inventory~a41c2b107d5e7d5e8f0a1b2c3d4e5f60"]');
+    const bar = t.querySelector('.timeline a[href="/ui/snapshots/inventory~a41c2b107d5e7d5e8f0a1b2c8996abb4"]');
     expect(bar?.querySelector('rect')?.classList.contains('red')).toBe(true);
-    expect(bar?.querySelector('title')?.textContent).toBe('a41c2b10 failed · asked by Oleksii');
+    expect(bar?.querySelector('title')?.textContent).toBe('8996abb4 failed · asked by Oleksii');
     const rows = [...t.querySelectorAll('.jobs tbody tr')];
-    expect(rows.map((r) => r.querySelector('a.open')?.textContent)).toEqual(['5e2f0a1b', '7c3a9d5e', '0192f0c4', 'a41c2b10', '9d5e2f0a', '019aa0a1']);
+    expect(rows.map((r) => r.querySelector('a.open')?.textContent)).toEqual(['f130cc92', 'b9cf79cb', '3d4e5f60', '8996abb4', '34564c36', 'b1b41e71']);
     expect([...t.querySelectorAll('.chips a')].map((a) => text(a))).toEqual([
       'All 6',
       'Running 2',
@@ -76,7 +76,7 @@ describe('the Snapshots page', () => {
     by.dispatchEvent(new Event('change', { bubbles: true }));
     flushSync();
     expect(router.path).toBe('/ui/snapshots?show=running&by=ci-bot');
-    expect([...t.querySelectorAll('.jobs tbody a.open')].map((a) => a.textContent)).toEqual(['7c3a9d5e']);
+    expect([...t.querySelectorAll('.jobs tbody a.open')].map((a) => a.textContent)).toEqual(['b9cf79cb']);
   });
 
   it('reads the jobs again every 5 s while one runs or waits, and not once none does', async () => {

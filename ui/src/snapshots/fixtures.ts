@@ -11,14 +11,14 @@ const HOUR = 60 * MIN;
 export function jobs(): Job[] {
   return [
     job({
-      job_id: 'billing-mysql~5e2f0a1b7d5e7d5e8f0a1b2c3d4e5f60',
+      job_id: 'billing-mysql~5e2f0a1b7d5e7d5e8f0a1b2cf130cc92',
       pipeline: 'billing-mysql',
       status: 'queued',
       tables: [jobTable('invoices')],
       requested_at: iso(NOW - MIN),
     }),
     job({
-      job_id: 'customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60',
+      job_id: 'customers~7c3a9d5e7d5e7d5e8f0a1b2cb9cf79cb',
       pipeline: 'customers',
       status: 'running',
       truncate: true,
@@ -46,7 +46,7 @@ export function jobs(): Job[] {
       eta_seconds: 420,
     }),
     job({
-      job_id: 'inventory~a41c2b107d5e7d5e8f0a1b2c3d4e5f60',
+      job_id: 'inventory~a41c2b107d5e7d5e8f0a1b2c8996abb4',
       pipeline: 'inventory',
       status: 'failed',
       requested_at: iso(NOW - 14 * HOUR),
@@ -57,7 +57,7 @@ export function jobs(): Job[] {
       estimate: 1_100_000,
     }),
     job({
-      job_id: 'customers~9d5e2f0a7d5e7d5e8f0a1b2c3d4e5f60',
+      job_id: 'customers~9d5e2f0a7d5e7d5e8f0a1b2c34564c36',
       pipeline: 'customers',
       status: 'cancelled',
       requested_at: iso(NOW - 20 * HOUR),
@@ -68,11 +68,11 @@ export function jobs(): Job[] {
       estimate: 300_000,
     }),
     job({
-      job_id: 'orders-pg~019aa0a1b2c37d5e8f0a1b2c3d4e5f60',
+      job_id: 'orders-pg~019aa0a1b2c37d5e8f0a1b2cb1b41e71',
       status: 'completed',
       requested_at: iso(NOW - 50 * HOUR),
       finished_at: iso(NOW - 49 * HOUR),
-      retry_of: 'orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60',
+      retry_of: 'orders-pg~01914c2b7d5e7d5e8f0a1b2cd0e14adb',
       tables: [jobTable('public.order_items', { status: 'completed', rows_done: 4_100_000, estimate: 4_000_000, lake: 'complete' })],
       rows_done: 4_100_000,
       estimate: 4_000_000,
@@ -89,14 +89,14 @@ export function jobFacts(): Facts {
 
 /** What was recorded of the running truncating job: its ask, and a table copied. */
 export function jobEvents(): EventItem[] {
-  const id = 'customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60';
+  const id = 'customers~7c3a9d5e7d5e7d5e8f0a1b2cb9cf79cb';
   return [
     event({
       kind: 'action.snapshot.start',
       at: iso(NOW - 32 * MIN),
       pipeline: 'customers',
       object: id,
-      text: `started job 7c3a9d5e on customers`,
+      text: `started job b9cf79cb on customers`,
       actor: { name: 'ci-bot', role: 'operator' },
       outcome: 'accepted',
     }),

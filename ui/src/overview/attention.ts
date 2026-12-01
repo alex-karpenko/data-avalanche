@@ -43,9 +43,13 @@ const RANK: Record<Severity, number> = { red: 0, orange: 1, yellow: 2 };
 const pipelineHref = (id: string) => `/ui/pipelines/${encodeURIComponent(id)}`;
 export const nodeHref = (node: string) => `/ui/cluster/nodes/${encodeURIComponent(node)}`;
 
-/** A job's short name: the first 8 characters of its id's uuid, after the pipeline's `~`. */
+/**
+ * A job's short name: the last 8 characters of its id's uuid, after the pipeline's `~`. The uuid
+ * is a v7: its first characters are the time of asking, alike for every job asked within ~65 s,
+ * and its last ones are random.
+ */
 export function shortJob(id: string): string {
-  return id.slice(id.lastIndexOf('~') + 1).slice(0, 8);
+  return id.slice(id.lastIndexOf('~') + 1).slice(-8);
 }
 
 /** Whether a slot's WAL held is past its threshold. */

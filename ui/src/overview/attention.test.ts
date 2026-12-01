@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attention, LAG_TARGET_S, REMOVAL_PENDING_S } from './attention';
+import { attention, LAG_TARGET_S, REMOVAL_PENDING_S, shortJob } from './attention';
 import { event, facts, figures, iso, NOW } from '../model/fixtures';
 
 const MIN = 60_000;
@@ -11,7 +11,7 @@ describe('needs attention', () => {
     expect(lines()).toEqual([
       "red orders-pg › public.refunds halted: amount changed int → text, which can't be applied in place",
       `orange billing-mysql lag 4m 12s: and rising (target ${LAG_TARGET_S} s)`,
-      'orange Snapshot 019ab4f2 of billing-mysql failed: the source connection was lost',
+      'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
       'orange Slot da_inventory holds 3.2 GB of WAL: 80% of max_slot_wal_keep_size · pipeline inventory',
       'yellow inventory paused: by Oleksii',
       'yellow Restart-only change waiting on n2: globals.api.address',
@@ -39,7 +39,7 @@ describe('needs attention', () => {
       "orange n2 doesn't answer the console: its pipelines show as last known",
       'orange customers failed over: customers taken over from n1 by n3',
       `orange billing-mysql lag 4m 12s: and rising (target ${LAG_TARGET_S} s)`,
-      'orange Snapshot 019ab4f2 of billing-mysql failed: the source connection was lost',
+      'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
       'orange Slot da_inventory holds 3.2 GB of WAL: 80% of max_slot_wal_keep_size · pipeline inventory',
       "orange orders-pg can't commit: a commit failed: 503 from the store",
     ]);
@@ -117,13 +117,13 @@ describe('needs attention', () => {
     expect(attention(f, NOW)).toEqual([]);
   });
 
-  it("names a job by its uuid's first 8 characters, and links a node to its page", () => {
+  it("names a job by its uuid's last 8 characters, and links a node to its page", () => {
     const f = facts();
     f.cluster!.members[2].suspect = true;
     f.unreachable = { n2: NOW - 40_000 };
     const links = Object.fromEntries(attention(f, NOW).map((a) => [a.what, a.href]));
     expect(links).toMatchObject({
-      'Snapshot 019ab4f2 of billing-mysql failed': '/ui/snapshots/billing-mysql~019ab4f25b1e7f40a3c2d1e0f9a8b7c6',
+      'Snapshot f9a8b7c6 of billing-mysql failed': '/ui/snapshots/billing-mysql~019ab4f25b1e7f40a3c2d1e0f9a8b7c6',
       'n3 is down': '/ui/cluster/nodes/n3',
       "n2 doesn't answer the console": '/ui/cluster/nodes/n2',
       'n3 runs config generation 41': '/ui/cluster/nodes/n3',
@@ -171,5 +171,13 @@ describe('needs attention', () => {
       },
     ]);
     expect(REMOVAL_PENDING_S).toBe(120);
+  });
+
+  it("names a job by its uuid's last 8 characters: jobs asked in the same minute differ there", () => {
+    // UUIDv7: the first 8 characters are the time of asking, alike for every job within ~65 s;
+    // the last 8 are random.
+    expect(shortJob('orders-pg~0192f0c47d5e7d5e8f0a1b2c3d4e5f60')).toBe('3d4e5f60');
+    expect(shortJob('orders-pg~0192f0c47e017a2b9c0d1e2f3a4b5c6d')).toBe('3a4b5c6d');
+    expect(shortJob('0192f0c47d5e7d5e8f0a1b2c3d4e5f60')).toBe('3d4e5f60');
   });
 });

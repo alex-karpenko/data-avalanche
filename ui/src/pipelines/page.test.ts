@@ -74,7 +74,7 @@ describe("a pipeline's page data", () => {
   it('adds its events once, and reads again, once, what a burst of them changes', async () => {
     const a = api(READS);
     const p = new PipelinePage(a, 'orders-pg', null, () => NOW);
-    const done = event({ kind: 'job.completed', at: iso(NOW), pipeline: 'orders-pg', text: 'job 0192f0c4 completed' });
+    const done = event({ kind: 'job.completed', at: iso(NOW), pipeline: 'orders-pg', text: 'job 3d4e5f60 completed' });
     p.event(done);
     p.event(done);
     p.event(event({ kind: 'action.pipeline.pause', at: iso(NOW), pipeline: 'orders-pg', text: 'pause', outcome: 'accepted' }));

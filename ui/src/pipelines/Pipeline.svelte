@@ -215,7 +215,7 @@
         {#if snap.earlier.length > 0}
           <p class="muted">
             Earlier:
-            {#each snap.earlier as j, i (j.job)}{i > 0 ? ' · ' : ''}<a href={j.href}>{j.job}</a> {j.text}{/each}
+            {#each snap.earlier as j, i (j.href)}{i > 0 ? ' · ' : ''}<a href={j.href}>{j.job}</a> {j.text}{/each}
             · <a href="/ui/snapshots?pipeline={encodeURIComponent(id)}">all →</a>
           </p>
         {/if}

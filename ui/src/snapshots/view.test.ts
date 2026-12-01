@@ -11,7 +11,7 @@ const running = () => jobs()[1];
 describe("a job's page", () => {
   it('says in its header where the job runs, who asked and with what options', () => {
     expect(jobHeader(running(), jobFacts(), NOW)).toEqual({
-      title: 'Job 7c3a9d5e',
+      title: 'Job b9cf79cb',
       state: { label: 'running 41%', tone: 'blue' },
       where: `customers on n1 · started ${stamp(NOW - 32 * MIN, NOW)} by ci-bot (operator) · options: truncate · 3 tables`,
     });
@@ -64,7 +64,7 @@ describe("a job's page", () => {
       { label: 'Truncate', value: 'no', href: null },
       { label: 'Asked by', value: 'Oleksii (operator)', href: null },
       { label: 'Cancelled', value: `by Oleksii (operator) ${stamp(NOW - 20 * HOUR + 4 * MIN, NOW)} "wrong table"`, href: null },
-      { label: 'Retried by', value: '1b2c3d4e', href: '/ui/snapshots/customers~1b2c3d4e7d5e' },
+      { label: 'Retried by', value: '3d4e7d5e', href: '/ui/snapshots/customers~1b2c3d4e7d5e' },
       { label: 'Full id', value: cancelled.job_id, href: null },
     ]);
     const done = jobs()[5];
@@ -73,7 +73,7 @@ describe("a job's page", () => {
       ['Truncate', 'no', null],
       ['Asked by', 'Oleksii (operator)', null],
       ['Note', 'after the outage', null],
-      ['Retries', '01914c2b', '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2c3d4e5f60'],
+      ['Retries', 'd0e14adb', '/ui/snapshots/orders-pg~01914c2b7d5e7d5e8f0a1b2cd0e14adb'],
       ['Full id', done.job_id, null],
     ]);
     expect(parameters(jobs()[3], jobs(), NOW).find((p) => p.label === 'Error')?.value).toBe('public.items: SNAPSHOT_TIMEOUT');

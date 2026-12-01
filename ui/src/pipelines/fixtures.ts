@@ -45,9 +45,9 @@ export function liveFigures(): Figures {
 
 export function jobs(): Job[] {
   return [
-    job({ job_id: 'orders-pg~019aa0a1b2c37d5e8f0a1b2c3d4e5f60', status: 'completed', requested_at: iso(NOW - 3 * 86_400_000), finished_at: iso(NOW - 2 * 86_400_000) }),
+    job({ job_id: 'orders-pg~019aa0a1b2c37d5e8f0a1b2c3d4e9a17', status: 'completed', requested_at: iso(NOW - 3 * 86_400_000), finished_at: iso(NOW - 2 * 86_400_000) }),
     job({
-      job_id: 'orders-pg~019aa1c2d3e47d5e8f0a1b2c3d4e5f60',
+      job_id: 'orders-pg~019aa1c2d3e47d5e9b1c2d3e4f5a6b7c',
       status: 'cancelled',
       requested_at: iso(NOW - 26 * 3_600_000),
       finished_at: iso(NOW - 25 * 3_600_000),
@@ -75,7 +75,7 @@ export function events(): EventItem[] {
       kind: 'action.snapshot.start',
       at: iso(NOW - 52 * MIN),
       pipeline: 'orders-pg',
-      text: 'started job 0192f0c4 on orders-pg',
+      text: 'started job 3d4e5f60 on orders-pg',
       actor: { name: 'Oleksii', role: 'operator' },
       note: 'backfill after the 12:40 outage',
       outcome: 'accepted',

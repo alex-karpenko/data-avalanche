@@ -203,7 +203,7 @@ describe('the app', () => {
   it("reads a job, its charts and its events once as its page opens", async () => {
     const asked = serve(operator);
     const t = await open('/ui/snapshots/a~0192f0c47d5e');
-    expect(t.querySelector('h2')?.textContent).toContain('Job 0192f0c4');
+    expect(t.querySelector('h2')?.textContent).toContain('Job f0c47d5e');
     expect(asked.filter((p) => p === '/v1/snapshots/a~0192f0c47d5e')).toHaveLength(1);
     expect(asked.filter((p) => p.startsWith('/v1/history?pipeline=a&series=snapshot_rows_per_second'))).toHaveLength(1);
     expect(asked.filter((p) => p === '/v1/events?object=a~0192f0c47d5e&limit=50')).toHaveLength(1);

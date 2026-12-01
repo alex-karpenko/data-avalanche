@@ -29,7 +29,7 @@ describe("a job's actions", () => {
     expect(retryLines(cancelled, 'not_copied', false, 'n1')).toEqual([
       'A new job copies public.contacts again; customers restarts on n1 to take it, then keeps streaming.',
       'Without truncate, lake readers see each table as it is while it copies; rows deleted at the source meanwhile stay in Delta.',
-      'It is recorded as retrying 9d5e2f0a, and its page links the two.',
+      'It is recorded as retrying 34564c36, and its page links the two.',
     ]);
     const done = jobs()[5];
     expect(retryTables(done, 'not_copied')).toEqual([]);

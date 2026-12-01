@@ -30,9 +30,9 @@ describe("the pipeline list's rows", () => {
       snapshot: null,
     });
     expect(orders.state).toEqual({ label: '1 halted', tone: 'red', note: null });
-    expect(billing).toMatchObject({ away: false, changes: 2210, snapshot: '019ab4f2 ✕ failed 3 h ago', job: null });
+    expect(billing).toMatchObject({ away: false, changes: 2210, snapshot: 'f9a8b7c6 ✕ failed 3 h ago', job: null });
     // No live figures yet: its changes aren't known.
-    expect(customers).toMatchObject({ changes: null, snapshot: '62% · ETA 7m 0s', job: '019ab5d0' });
+    expect(customers).toMatchObject({ changes: null, snapshot: '62% · ETA 7m 0s', job: '6e1d2c3b' });
     expect(inventory).toMatchObject({ desired: 'paused', actual: 'paused', changes: 0 });
   });
 

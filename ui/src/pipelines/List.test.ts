@@ -130,7 +130,7 @@ describe('the pipeline list', () => {
     const dialog = t.querySelector('[role="dialog"]')!;
     expect(dialog.querySelector('h3')?.textContent).toBe('Restart 3 pipelines?');
     expect(dialog.textContent).toContain('orders-pg on n2 · billing-mysql on n1 · customers on n1');
-    expect(dialog.textContent).toContain("customers's running snapshot 019ab5d0 carries on from its last chunk after the restart.");
+    expect(dialog.textContent).toContain("customers's running snapshot 6e1d2c3b carries on from its last chunk after the restart.");
     expect(dialog.textContent).toContain("Not asked, restart doesn't apply: inventory (paused).");
     expect(dialog.textContent).toContain('Recorded as: restarted by Oleksii (operator), on each pipeline');
     const area = dialog.querySelector('textarea')!;

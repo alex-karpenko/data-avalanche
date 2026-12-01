@@ -61,7 +61,7 @@ function render(
   model.facts = jobFacts();
   const job = jobs()[over.job ?? 1];
   if (over.retriedTwice) {
-    // UUIDv7 ids asked within a minute share their first 8 characters.
+    // Two ids can still share their last 8 characters, the uuid's random part, rarely.
     for (const tail of ['1', '2']) {
       model.facts.jobs.push({ ...job, job_id: `customers~aaaaaaaa${tail}d5e7d5e8f0a1b2c3d4e5f60`, retry_of: job.job_id });
     }
@@ -87,7 +87,7 @@ const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, 
 describe("a job's page", () => {
   it('lists two retries whose short ids are the same, each with its own link', () => {
     const t = render({ retriedTwice: true });
-    const retried = [...t.querySelectorAll('.parameters dd a')].filter((a) => a.textContent === 'aaaaaaaa');
+    const retried = [...t.querySelectorAll('.parameters dd a')].filter((a) => a.textContent === '3d4e5f60');
     expect(retried.map((a) => a.getAttribute('href'))).toEqual([
       '/ui/snapshots/customers~aaaaaaaa1d5e7d5e8f0a1b2c3d4e5f60',
       '/ui/snapshots/customers~aaaaaaaa2d5e7d5e8f0a1b2c3d4e5f60',
@@ -96,7 +96,7 @@ describe("a job's page", () => {
 
   it('shows its header, its tables, its effect on the pipeline, its parameters and what was recorded', () => {
     const t = render();
-    expect(text(t.querySelector('h2'))).toBe('Job 7c3a9d5e running 41%');
+    expect(text(t.querySelector('h2'))).toBe('Job b9cf79cb running 41%');
     expect(text(t.querySelector('.where'))).toContain('customers on n1 · started');
     expect(t.querySelector('.where a[href="/ui/pipelines/customers"]')).not.toBeNull();
     expect([...t.querySelectorAll('.tables tbody a')].map((a) => a.getAttribute('href'))).toEqual([
@@ -110,7 +110,7 @@ describe("a job's page", () => {
       'customers lag (target 60 s)',
     ]);
     expect([...t.querySelectorAll('.parameters dt')].map((d) => d.textContent)).toEqual(['Tables', 'Truncate', 'Asked by', 'Full id']);
-    expect(text(t.querySelector('.events'))).toContain('started job 7c3a9d5e on customers');
+    expect(text(t.querySelector('.events'))).toContain('started job b9cf79cb on customers');
   });
 
   it('copies its full id', async () => {
@@ -159,7 +159,7 @@ describe("a job's page", () => {
     button(t, 'Cancel…')!.click();
     flushSync();
     const dialog = t.querySelector('[role="dialog"]')!;
-    expect(text(dialog.querySelector('h3'))).toBe('Cancel job 7c3a9d5e on customers?');
+    expect(text(dialog.querySelector('h3'))).toBe('Cancel job b9cf79cb on customers?');
     expect(text(dialog)).toContain('public.entries halts (COPY_CANCELLED)');
     expect(text(dialog)).toContain('Recorded as: cancelled by Oleksii (operator)');
     expect(dialog.querySelector('button.go')?.classList.contains('destructive')).toBe(true);
@@ -177,7 +177,7 @@ describe("a job's page", () => {
     button(t, 'Retry…')!.click();
     flushSync();
     const dialog = t.querySelector('[role="dialog"]')!;
-    expect(text(dialog.querySelector('h3'))).toBe('Retry job 9d5e2f0a on customers?');
+    expect(text(dialog.querySelector('h3'))).toBe('Retry job 34564c36 on customers?');
     expect([...dialog.querySelectorAll<HTMLInputElement>('input[name="tables"]')].map((r) => [r.value, r.checked])).toEqual([
       ['not_copied', true],
       ['all', false],
@@ -208,7 +208,7 @@ describe("a job's page", () => {
 
   it('says when no pipeline of the generation has the job', () => {
     expect(text(render({ missing: true }).querySelector('[role="alert"]'))).toBe(
-      'There is no job customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60: its pipeline is gone, or keeps its 100 newest ended jobs only.',
+      'There is no job customers~7c3a9d5e7d5e7d5e8f0a1b2cb9cf79cb: its pipeline is gone, or keeps its 100 newest ended jobs only.',
     );
   });
 

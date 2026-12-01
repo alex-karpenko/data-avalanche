@@ -143,7 +143,7 @@
     </tbody>
   </table>
   <p class="muted foot">
-    A job is shown by the first 8 characters of its id's uuid; its page has the full id. The list
+    A job is shown by the last 8 characters of its id's uuid; its page has the full id. The list
     has every running and queued job, and each pipeline keeps its 100 newest ended jobs.
   </p>
 </section>
