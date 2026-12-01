@@ -289,3 +289,16 @@ export function details(e: EventItem): [string, string][] {
   out.push(['Recorded by', e.node]);
   return out;
 }
+
+/** Where an event's objects are shown: its pipeline's page, its job's, its node's, its table's. */
+export function links(e: EventItem, nodes: string[]): { label: string; href: string }[] {
+  const out: { label: string; href: string }[] = [];
+  const enc = encodeURIComponent;
+  if (e.pipeline !== undefined) out.push({ label: e.pipeline, href: `/ui/pipelines/${enc(e.pipeline)}` });
+  const o = e.object;
+  if (o === undefined || o === e.pipeline) return out;
+  if (o.includes('~')) out.push({ label: `job ${o.slice(o.lastIndexOf('~') + 1).slice(-8)}`, href: `/ui/snapshots/${enc(o)}` });
+  else if (nodes.includes(o)) out.push({ label: o, href: `/ui/cluster/nodes/${enc(o)}` });
+  else if (e.pipeline !== undefined) out.push({ label: o, href: `/ui/tables/${enc(e.pipeline)}/${enc(o)}` });
+  return out;
+}

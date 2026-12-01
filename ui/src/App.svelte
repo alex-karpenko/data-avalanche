@@ -3,6 +3,9 @@
   import { onMount, untrack } from 'svelte';
   import Cluster from './cluster/Cluster.svelte';
   import { Renewals } from './cluster/renewals.svelte';
+  import Events from './events/Events.svelte';
+  import { EventsPage } from './events/page.svelte';
+  import { parseQuery as eventsQuery, serverKey } from './events/view';
   import Frame from './Frame.svelte';
   import Later from './Later.svelte';
   import { client } from './lib/api';
@@ -57,6 +60,19 @@
     const names = memberNames.split('\n');
     // The read follows the members, not the renewals it writes.
     untrack(() => void renewals.load(names));
+  });
+  /** The Events page's events: read again each time it is shown, and when its address asks the server for others. */
+  const eventsPage = new EventsPage(api);
+  const onEvents = $derived(router.section === 'events' && router.rest.length === 0);
+  const eventsKey = $derived(onEvents ? serverKey(eventsQuery(router.query)) : null);
+  $effect(() => {
+    if (eventsKey === null || !signedIn) return;
+    // The read follows the address's server part, not the events it writes.
+    untrack(() => void eventsPage.load(eventsQuery(router.query), model.facts.events));
+  });
+  $effect(() => {
+    if (!onEvents || !signedIn) return;
+    return eventsPage.follow(live);
   });
   /** The pipeline whose page is shown; its page reads and follows it while shown. */
   const pageId = $derived(router.section === 'pipelines' && router.rest.length === 1 ? router.rest[0] : null);
@@ -250,6 +266,8 @@
       {/key}
     {:else if router.section === 'snapshots' && router.rest.length === 0}
       <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />
+    {:else if onEvents}
+      <Events page={eventsPage} {model} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else}

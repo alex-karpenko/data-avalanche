@@ -193,6 +193,21 @@ describe('the app', () => {
     expect(asked.filter((p) => p.startsWith('/v1/events?object=a&q=public.refunds&'))).toHaveLength(1);
   });
 
+  it("reads the Events page's range once as it opens, and again only for the server's filters", async () => {
+    const asked = serve(operator);
+    const t = await open('/ui/events');
+    expect(t.querySelector('h2')?.textContent).toBe('Events');
+    const ranges = () => asked.filter((p) => p.startsWith('/v1/events?since='));
+    expect(ranges()).toHaveLength(1);
+    (t.querySelectorAll('.chips a')[1] as HTMLAnchorElement).click();
+    await settle();
+    expect(ranges()).toHaveLength(1);
+    (t.querySelector('.ranges a') as HTMLAnchorElement).click();
+    await settle();
+    expect(ranges()).toHaveLength(2);
+    expect(ranges()[1]).toMatch(/^\/v1\/events\?since=[^&]+&limit=1000$/);
+  });
+
   it('shows the Snapshots page from the jobs the console read', async () => {
     serve(operator);
     const t = await open('/ui/snapshots');

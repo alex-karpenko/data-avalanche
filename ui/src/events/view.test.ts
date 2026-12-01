@@ -6,6 +6,7 @@ import {
   days,
   details,
   histogram,
+  links,
   parseQuery,
   queryString,
   related,
@@ -108,5 +109,17 @@ describe('the events page', () => {
       ['Recorded by', 'n1'],
     ]);
     expect(related(halted, timeline()).map((e) => e.key)).toEqual(['e2']);
+  });
+
+  it("links an event to its objects' pages: its pipeline, its job, its node, its table", () => {
+    const [started, , suspected, halted, , , , failed] = timeline();
+    const nodes = ['node-a', 'node-b', 'node-c'];
+    expect(links(halted, nodes)).toEqual([
+      { label: 'orders-pg', href: '/ui/pipelines/orders-pg' },
+      { label: 'public.refunds', href: '/ui/tables/orders-pg/public.refunds' },
+    ]);
+    expect(links(suspected, nodes)).toEqual([{ label: 'node-a', href: '/ui/cluster/nodes/node-a' }]);
+    expect(links(failed, nodes)[1]).toEqual({ label: 'job a41c2b10', href: '/ui/snapshots/crm-pg~a41c2b10' });
+    expect(links(started, nodes)[1].href).toBe('/ui/tables/crm-pg/crm.contacts');
   });
 });
