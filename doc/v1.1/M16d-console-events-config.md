@@ -5036,3 +5036,22 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
 - Then, on Oleksii's request: the whole-branch review and its fixes, the push, the PR.
 
 ## Deviations during execution
+
+- **Task 2, `ui/src/events/{page.svelte.ts,page.test.ts}` (a fix commit after the task's own).**
+  The task review found two faults in the reads:
+  - The 5 000 held could leave events out without saying so. A last page that went past 5 000
+    with no `next` (4 600 held, then 600) was cut, and `capped` stayed false; `showFresh` cut the
+    same way. `capped` is now true whenever events were left out (Review Focus #2).
+  - An event the stream brought while a page was being read, which the page then brought too,
+    was listed twice after `showFresh` (a keyed list throws on that). A page now takes its
+    events out of `fresh`, and `showFresh` adds only events not listed.
+
+  Three tests pin them. The UI's counts from here run three higher than the steps state:
+  - Task 3: 2 failed, 307 passed, then 315.
+  - Task 4: 1 failed, 315 passed, then 319.
+  - Task 5: 2 failed, 319 passed, then 332.
+  - Task 6: 329 passed, then 340. Task 7: 340.
+
+  D-M16d.2's address names a range with `since` (`since=7d`), as the code and tests do, not
+  with `range`: one key says where the span starts, a range's id or a time.
+
