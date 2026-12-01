@@ -55,6 +55,8 @@ function render(
     desired?: 'running' | 'paused';
     /** Only what the console knew before the detail was read. */
     seed?: boolean;
+    /** Its detail failed to read, or isn't read yet. */
+    noDetail?: boolean;
   } = {},
 ) {
   history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
@@ -64,7 +66,7 @@ function render(
   model.facts = facts();
   model.facts.pipelines[0].desired_state = over.desired ?? 'running';
   const page = new TablePage(api, 'orders-pg', 'public.refunds');
-  page.detail = over.missing ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
+  page.detail = over.missing || over.noDetail ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
   page.missing = over.missing ?? false;
   page.events = tableEvents();
   Object.assign(page.read, over.read ?? {});
@@ -81,6 +83,12 @@ function render(
 const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
 
 describe("a table's page", () => {
+  it("disables 'Copy again…' while the table's detail isn't there", () => {
+    const { t } = render({ noDetail: true, read: { detail: { at: null, error: "the server answered 503" } } });
+    const b = [...t.querySelectorAll('button')].find((x) => x.textContent?.trim() === 'Copy again…');
+    expect(b?.disabled).toBe(true);
+  });
+
   it('shows its header, its halt, its charts, its columns, its history and the jobs that copied it', () => {
     const { t } = render();
     expect(text(t.querySelector('h2'))).toBe('public.refunds halted');

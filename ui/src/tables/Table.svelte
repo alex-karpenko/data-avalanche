@@ -94,7 +94,7 @@
   {/if}
   {#if mayAct(session.role)}
     <div class="actions">
-      <button type="button" disabled={offline} onclick={openCopy}>Copy again…</button>
+      <button type="button" disabled={offline || d === null} onclick={openCopy}>Copy again…</button>
     </div>
   {/if}
   {#if stale}

@@ -99,6 +99,23 @@ describe('the Snapshots page', () => {
     }
   });
 
+  it('skips its reread while the document is hidden', async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    try {
+      asked.length = 0;
+      render();
+      await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
+      expect(asked).toEqual([]);
+      hidden.mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
+      expect(asked).toEqual(['/v1/snapshots']);
+    } finally {
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("says which pipelines' jobs couldn't be read, and which parts", () => {
     const { t } = render({ unreadable: true, read: { jobs: { at: NOW - 60_000, error: 'the server answered 503' } } });
     expect(text(t.querySelector('.unreadable'))).toBe("inventory: the state location: down. Its jobs aren't listed.");

@@ -75,12 +75,18 @@ export function empty(): Facts {
   };
 }
 
-/** Every pipeline's tables: from its live figures where the stream sent them, else as read. */
+/**
+ * Every pipeline's tables: from its live figures where the stream sent them, else as read. A
+ * pipeline whose holder couldn't be asked is as read: the figures it left behind are old.
+ */
 export function tablesOf(f: Facts): TableItem[] {
-  const live = new Set(Object.keys(f.figures));
+  const silent = new Set(f.tablesUnreachable.map((u) => u.pipeline));
+  const live = new Set(Object.keys(f.figures).filter((id) => !silent.has(id)));
   return [
     ...f.tables.filter((t) => !live.has(t.pipeline)),
-    ...Object.values(f.figures).flatMap((fig) => fig.tables.map((t) => ({ ...t, pipeline: fig.id }))),
+    ...Object.values(f.figures)
+      .filter((fig) => live.has(fig.id))
+      .flatMap((fig) => fig.tables.map((t) => ({ ...t, pipeline: fig.id }))),
   ];
 }
 

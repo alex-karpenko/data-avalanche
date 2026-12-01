@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clock, stamp } from '../lib/format';
+import { stamp } from '../lib/format';
 import { iso, NOW } from '../model/fixtures';
 import { jobFacts, jobs } from './fixtures';
 import { counts, jobRows, parseQuery, queryString, runningCards, queuedLines, timeline, view, TIMELINE_S } from './rows';
@@ -29,7 +29,7 @@ describe('the snapshot jobs', () => {
         href: '/ui/snapshots/customers~7c3a9d5e7d5e7d5e8f0a1b2c3d4e5f60',
         title: '7c3a9d5e · customers · 3 tables · truncate · on n1',
         progress: '41% · table 2 of 3 · 1.1 M of ~2.7 M rows · 18 k rows/s · ETA 22m 0s',
-        by: `by ci-bot ${clock(NOW - 32 * MIN)}`,
+        by: `by ci-bot ${stamp(NOW - 32 * MIN, NOW)}`,
         lake: 'public.entries is partly copied for lake readers until it ends.',
       },
       {
@@ -37,7 +37,7 @@ describe('the snapshot jobs', () => {
         href: '/ui/snapshots/orders-pg~0192f0c47d5e7d5e8f0a1b2c3d4e5f60',
         title: '0192f0c4 · orders-pg · public.order_items · on n2',
         progress: '61% · 2.6 M of ~4.2 M rows · 41 k rows/s · ETA 7m 0s',
-        by: `by Oleksii ${clock(NOW - 52 * MIN)} "backfill after the 12:40 outage"`,
+        by: `by Oleksii ${stamp(NOW - 52 * MIN, NOW)} "backfill after the 12:40 outage"`,
         lake: null,
       },
     ]);
@@ -45,9 +45,18 @@ describe('the snapshot jobs', () => {
       {
         short: '5e2f0a1b',
         href: '/ui/snapshots/billing-mysql~5e2f0a1b7d5e7d5e8f0a1b2c3d4e5f60',
-        text: `billing-mysql · invoices, waiting for the pipeline's owner to take it (asked ${clock(NOW - MIN)})`,
+        text: `billing-mysql · invoices, waiting for the pipeline's owner to take it (asked ${stamp(NOW - MIN, NOW)})`,
       },
     ]);
+  });
+
+  it('dates a running job asked days ago and a queued one that has waited days, by their day too', () => {
+    const f = jobFacts();
+    const long = NOW - 3 * 24 * HOUR;
+    f.jobs = f.jobs.map((j) => (j.status === 'running' || j.status === 'queued' ? { ...j, requested_at: iso(long) } : j));
+    expect(stamp(long, NOW)).toMatch(/^\d\d-\d\d \d\d:\d\d/);
+    expect(runningCards(f, NOW).every((c) => c.by.includes(` ${stamp(long, NOW)}`))).toBe(true);
+    expect(queuedLines(f, NOW)[0].text).toContain(`(asked ${stamp(long, NOW)})`);
   });
 
   it('draws the last 24 hours a lane a pipeline, each job a bar from its ask to its end', () => {

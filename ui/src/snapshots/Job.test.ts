@@ -52,7 +52,7 @@ function client(fail: HttpError | null = null): Client & { sent: unknown[][] } {
 const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
 
 function render(
-  over: { missing?: boolean; read?: Partial<JobPage['read']>; job?: number; role?: Role; offline?: boolean; fail?: HttpError } = {},
+  over: { missing?: boolean; read?: Partial<JobPage['read']>; job?: number; role?: Role; offline?: boolean; fail?: HttpError; retriedTwice?: boolean } = {},
 ) {
   history.replaceState(null, '', '/ui/snapshots/x');
   const router = new Router();
@@ -60,6 +60,12 @@ function render(
   const model = new Model(api);
   model.facts = jobFacts();
   const job = jobs()[over.job ?? 1];
+  if (over.retriedTwice) {
+    // UUIDv7 ids asked within a minute share their first 8 characters.
+    for (const tail of ['1', '2']) {
+      model.facts.jobs.push({ ...job, job_id: `customers~aaaaaaaa${tail}d5e7d5e8f0a1b2c3d4e5f60`, retry_of: job.job_id });
+    }
+  }
   const page = new JobPage(api, job.job_id, over.missing ? null : job);
   page.missing = over.missing ?? false;
   page.events = jobEvents();
@@ -79,6 +85,15 @@ const button = (t: HTMLElement, label: string) => [...t.querySelectorAll('button
 const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
 
 describe("a job's page", () => {
+  it('lists two retries whose short ids are the same, each with its own link', () => {
+    const t = render({ retriedTwice: true });
+    const retried = [...t.querySelectorAll('.parameters dd a')].filter((a) => a.textContent === 'aaaaaaaa');
+    expect(retried.map((a) => a.getAttribute('href'))).toEqual([
+      '/ui/snapshots/customers~aaaaaaaa1d5e7d5e8f0a1b2c3d4e5f60',
+      '/ui/snapshots/customers~aaaaaaaa2d5e7d5e8f0a1b2c3d4e5f60',
+    ]);
+  });
+
   it('shows its header, its tables, its effect on the pipeline, its parameters and what was recorded', () => {
     const t = render();
     expect(text(t.querySelector('h2'))).toBe('Job 7c3a9d5e running 41%');

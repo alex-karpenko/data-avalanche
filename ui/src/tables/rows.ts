@@ -155,6 +155,13 @@ export function tableRows(
   const mysql = new Set(f.pipelines.filter((p) => p.source.type === 'mysql').map((p) => p.id));
   const unreachable = new Set(f.tablesUnreachable.map((u) => u.pipeline));
   const recent = schema.filter((e) => e.kind.startsWith('schema.') && now - (at(e.at) ?? 0) < SCHEMA_SHOWN_S * 1000);
+  // Each pipeline's changes, newest first, found once a call and not once a table.
+  const byPipeline = new Map<string, EventItem[]>();
+  for (const e of recent) {
+    const list = byPipeline.get(e.pipeline ?? '');
+    if (list === undefined) byPipeline.set(e.pipeline ?? '', [e]);
+    else list.push(e);
+  }
   const rank = (l: Listed) => LISTED.indexOf(l);
   return tablesOf(f)
     .map((t) => ({ t, listed: listedAs(t) }))
@@ -167,7 +174,7 @@ export function tableRows(
     .map(({ t, listed }, order) => {
       const fresh = at(t.fresh_as_of);
       const behind = fresh === null ? null : Math.max(0, (now - fresh) / 1000);
-      const change = recent.find((e) => e.pipeline === t.pipeline && names(mysql.has(t.pipeline), e.object, t.table));
+      const change = byPipeline.get(t.pipeline)?.find((e) => names(mysql.has(t.pipeline), e.object, t.table));
       const schemaText =
         t.halt !== null
           ? t.halt.detail

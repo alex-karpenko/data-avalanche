@@ -65,6 +65,27 @@ describe('the table list', () => {
     expect(rows.find((r) => r.table === 'invoices')?.changes).toBe(1120);
   });
 
+  it("lists a silent holder's halted tables from storage, never the figures it left behind", () => {
+    const f = tableFacts();
+    f.figures['orders-pg'] = {
+      id: 'orders-pg',
+      node: 'n2',
+      owner_epoch: 2,
+      actual: 'running',
+      as_of: new Date(NOW - 600_000).toISOString(),
+      error: null,
+      source: null,
+      tables: [{ ...f.tables[0], changes_per_minute: 2000 }],
+      worker: { lag_seconds: 1, degraded: null },
+    };
+    f.tablesUnreachable = [{ pipeline: 'orders-pg', error: "n2 doesn't answer", code: 503, node: 'n2' }];
+    const rows = tableRows(f, [], {}, NOW).filter((r) => r.pipeline === 'orders-pg');
+    expect(rows.map((r) => [r.table, r.state.label, r.changes])).toEqual([
+      ['public.refunds', 'halted UNSAFE_DDL', null],
+      ['public.orders', 'running', null],
+    ]);
+  });
+
   it("draws each table's line, the stream's figures over the list's", () => {
     const f = tableFacts();
     const line: [number, number][] = [

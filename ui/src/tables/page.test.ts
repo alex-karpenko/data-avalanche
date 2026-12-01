@@ -88,6 +88,10 @@ describe("a table's page's reads", () => {
     const { pipeline: _p, ...live } = table('orders-pg', 'public.refunds', { changes_per_minute: 7 });
     p.figuresMsg(figures({ id: 'orders-pg', node: 'n2', tables: [live] }));
     expect(p.detail?.live?.changes_per_minute).toBe(7);
+    // Figures arriving clear the note that the node couldn't be asked.
+    p.detail!.live_error = { error: "n2 doesn't answer" };
+    p.figuresMsg(figures({ id: 'orders-pg', node: 'n2', tables: [live] }));
+    expect(p.detail?.live_error).toBeNull();
     p.figuresMsg(figures({ id: 'inventory', node: 'n3', tables: [{ ...live, changes_per_minute: 9 }] }));
     expect(p.detail?.live?.changes_per_minute).toBe(7);
     const resumed = event({ kind: 'table.resumed', at: iso(NOW + 1_000), pipeline: 'orders-pg', object: 'public.refunds', text: 'public.refunds runs again' });

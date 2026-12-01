@@ -159,7 +159,7 @@ export function runningCards(f: Facts, now: number): Card[] {
         href: jobHref(j.job_id),
         title: title.filter((p) => p !== null).join(' · '),
         progress: progress.filter((p) => p !== null).join(' · '),
-        by: `by ${j.requested_by} ${clock(at(j.requested_at) ?? now)}${j.note === null ? '' : ` "${j.note}"`}`,
+        by: `by ${j.requested_by} ${stamp(at(j.requested_at) ?? now, now)}${j.note === null ? '' : ` "${j.note}"`}`,
         lake,
       };
     });
@@ -173,7 +173,7 @@ export function queuedLines(f: Facts, now: number): { short: string; href: strin
     .map((j) => ({
       short: shortJob(j.job_id),
       href: jobHref(j.job_id),
-      text: `${j.pipeline} · ${tablesOf(j)}, waiting for the pipeline's owner to take it (asked ${clock(at(j.requested_at) ?? now)})`,
+      text: `${j.pipeline} · ${tablesOf(j)}, waiting for the pipeline's owner to take it (asked ${stamp(at(j.requested_at) ?? now, now)})`,
     }));
 }
 

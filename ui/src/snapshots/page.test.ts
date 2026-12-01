@@ -75,6 +75,20 @@ describe("a job's page's reads", () => {
     ]);
   });
 
+  it('skips its 5 s reread while the document is hidden', async () => {
+    const client = api(ANSWERS());
+    const p = new JobPage(client, ID, jobs()[1]);
+    const stop = p.follow(live() as never);
+    vi.stubGlobal('document', { hidden: true });
+    await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
+    expect(client.asked).toEqual([]);
+    vi.stubGlobal('document', { hidden: false });
+    await vi.advanceTimersByTimeAsync(JOBS_REREAD_MS);
+    expect(client.asked).toEqual([JOB]);
+    stop();
+    vi.unstubAllGlobals();
+  });
+
   it('says when no pipeline of the generation has the job', async () => {
     const p = new JobPage(api({ [JOB]: new HttpError(404, 'no job') }), ID);
     await p.load();

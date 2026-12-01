@@ -69,6 +69,7 @@ export class JobPage {
       live.on('samples', (d) => this.sample(d as SamplesMsg)),
     ];
     const reread = setInterval(() => {
+      if (document.hidden) return;
       if (this.job !== null && this.job.finished_at === null) void this.load(['job']);
     }, JOBS_REREAD_MS);
     return () => {

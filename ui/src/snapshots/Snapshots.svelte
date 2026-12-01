@@ -46,6 +46,7 @@
 
   onMount(() => {
     const timer = setInterval(() => {
+      if (document.hidden) return;
       if (model.facts.jobs.some((j) => j.finished_at === null)) void model.load(['jobs']);
     }, JOBS_REREAD_MS);
     return () => clearInterval(timer);

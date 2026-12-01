@@ -178,7 +178,7 @@
     <section class="panel">
       <h3>Parameters</h3>
       <dl class="parameters">
-        {#each params as p (p.label + p.value)}
+        {#each params as p (p.label + (p.href ?? p.value))}
           <dt>{p.label}</dt>
           <dd>
             {#if p.href !== null}<a href={p.href}>{p.value}</a>{:else}{p.value}{/if}

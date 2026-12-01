@@ -80,6 +80,7 @@ export class TablePage {
     if (t === undefined) return;
     this.detail.live = t;
     this.detail.node = m.node;
+    this.detail.live_error = null;
   }
 
   /** An event naming it: kept once, at the top; its detail is read again. */
