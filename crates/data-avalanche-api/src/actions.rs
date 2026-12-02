@@ -93,7 +93,7 @@ fn outcome(code: StatusCode, answer: &Value) -> Option<(&'static str, EventSever
     match code.as_u16() {
         200..=299 if answer["unchanged"] == true => Some(("unchanged", EventSeverity::Info)),
         200..=299 => Some(("accepted", EventSeverity::Info)),
-        409 | 422 => Some(("refused", EventSeverity::Warning)),
+        409 | 412 | 422 => Some(("refused", EventSeverity::Warning)),
         _ => None,
     }
 }

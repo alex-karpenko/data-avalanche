@@ -234,6 +234,7 @@ mod tests {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
+    use data_avalanche_state::EventQuery;
     use data_avalanche_telemetry::Metrics;
     use serde_json::Value;
 
@@ -553,6 +554,22 @@ mod tests {
             )
         );
         assert_eq!(coordinator.latest().await.unwrap(), Some(1));
+        // The refusal is recorded like any refused action.
+        let mut page = lone.events.list(&EventQuery::default()).await.unwrap();
+        for _ in 0..50 {
+            if !page.events.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            page = lone.events.list(&EventQuery::default()).await.unwrap();
+        }
+        let refused: Vec<_> = page
+            .events
+            .iter()
+            .filter(|(_, e)| e.kind.starts_with("action."))
+            .map(|(_, e)| e.outcome.as_deref())
+            .collect();
+        assert_eq!(refused, [Some("refused")], "{page:?}");
 
         // Checked again: published, the hash percent-encoded beside restart=accept.
         let checked = check().await;
