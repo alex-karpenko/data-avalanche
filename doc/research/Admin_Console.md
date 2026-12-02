@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-01
+updated: 2026-12-02
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -259,8 +259,10 @@ it" follows the events' pages.
   is and never reloaded, since a reload publishes a node's file. The report, what a reload would
   change a line a field, restart-only changes accepted, a note, the line it will be recorded as.
   "Reload only after the same file validated": the page can't read a node's file, so the reload
-  checks it again and publishes nothing when the check says otherwise (generation, warnings or
-  changes), showing the new one.
+  checks it again and publishes nothing when the check says otherwise (the text's hash,
+  generation, warnings or changes), showing the new one. The reload then names the check's hash
+  (`?hash=`), and the node publishes no other text (412): a value edited again after its check,
+  which leaves the changes the same, is caught too (M16d's D-M16d.11, 2026-12-02).
 - **Where the mockups and the server differ.** The diff is one list, not side by side: the server
   sends changes, not lines. A node's time behind and a "ConfigMap updated" hint aren't shown: the
   server says neither.
