@@ -37,6 +37,8 @@ describe('Validate & reload', () => {
     expect(needsAccept(inPlace)).toBe(false);
     expect(sameCheck(checked(), checked())).toBe(true);
     expect(sameCheck(checked(), inPlace)).toBe(false);
+    // The same changes from another text: a value edited in a field the check listed already.
+    expect(sameCheck(checked(), { ...checked(), hash: 'blake3:77aa' })).toBe(false);
     expect(recordedAs({ name: 'Oleksii', role: 'operator' }, 43, 'n2')).toBe("generation 43 published by Oleksii (operator), from n2's file");
   });
 
@@ -77,7 +79,7 @@ describe('Validate & reload', () => {
     expect(c.published).toEqual({ generation: 43, restart_pending: ['globals.cluster.lease_renewal_interval'] });
     expect(client.sent.slice(1)).toEqual([
       ['POST', '/v1/nodes/n2/config/validate', undefined, undefined],
-      ['POST', '/v1/nodes/n2/config/reload?restart=accept', { note: 'faster flush' }, undefined],
+      ['POST', '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept', { note: 'faster flush' }, undefined],
     ]);
   });
 
@@ -91,6 +93,24 @@ describe('Validate & reload', () => {
     expect(c.result).toEqual({ source: { node: 'n2' }, checked: changed });
     expect(c.published).toBeNull();
     expect(client.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate', '/v1/nodes/n2/config/validate']);
+  });
+
+  it('publishes nothing when the file changed after its check again: the reload names the hash, and its 412 shows the check now', async () => {
+    const edited = { ...checked(), hash: 'blake3:77aa' };
+    const client = api([checked(), checked(), new HttpError(412, "the node's file changed since it was checked: nothing was published"), edited]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.changed).toBe(true);
+    expect(c.result).toEqual({ source: { node: 'n2' }, checked: edited });
+    expect(c.published).toBeNull();
+    expect(c.error).toBeNull();
+    expect(client.sent.map(([, path]) => path)).toEqual([
+      '/v1/nodes/n2/config/validate',
+      '/v1/nodes/n2/config/validate',
+      '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept',
+      '/v1/nodes/n2/config/validate',
+    ]);
   });
 
   it("shows a refused reload's report, and says why a reload failed outright", async () => {

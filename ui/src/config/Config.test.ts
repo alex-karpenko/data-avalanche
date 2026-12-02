@@ -121,7 +121,7 @@ describe('the Config section', () => {
     expect(sent).toEqual([
       ['/v1/nodes/n2/config/validate', undefined],
       ['/v1/nodes/n2/config/validate', undefined],
-      ['/v1/nodes/n2/config/reload?restart=accept', { note: 'faster flush' }],
+      ['/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept', { note: 'faster flush' }],
     ]);
     expect(text(t.querySelector('.validate .notice[role="status"]'))).toBe('Published generation 43. See what changed');
   });

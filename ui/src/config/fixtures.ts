@@ -52,5 +52,6 @@ export function checked(): Checked {
         { change: 'modified', id: 'crm-pg', name: 'crm', renamed_from: null, restart: true, fields: [{ path: 'pipelines.crm-pg.source.host', class: 'pr' }] },
       ],
     },
+    hash: 'blake3:5e0c',
   };
 }

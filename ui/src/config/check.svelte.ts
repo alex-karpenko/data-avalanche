@@ -63,9 +63,9 @@ export function needsAccept(c: Checked): boolean {
   return c.changes.globals.some((f) => f.class === 'proc') || c.changes.pipelines.some((p) => p.change === 'modified' && p.fields.some((f) => f.class === 'proc'));
 }
 
-/** Whether two checks of a file say the same: a file that changed in between says otherwise. */
+/** Whether two checks of a file say the same: a file that changed in between, by a byte, says otherwise. */
 export function sameCheck(a: Checked, b: Checked): boolean {
-  const key = (c: Checked) => JSON.stringify([c.against_generation, c.warnings, c.changes]);
+  const key = (c: Checked) => JSON.stringify([c.hash, c.against_generation, c.warnings, c.changes]);
   return key(a) === key(b);
 }
 
@@ -122,7 +122,11 @@ export class Check {
     );
   }
 
-  /** Reloads `node`'s file, once a check of it again says what the shown one does. */
+  /**
+   * Reloads `node`'s file, once a check of it again says what the shown one does. The reload
+   * names the checked text's hash: a file that changed after the check again is refused (412),
+   * and its check is shown instead.
+   */
   async reload(node: string, accept: boolean, note: string): Promise<void> {
     if (!this.canReload(node, accept)) return;
     const shown = this.result;
@@ -135,13 +139,17 @@ export class Check {
         this.changed = true;
         return;
       }
-      const query = accept && needsAccept(again.checked) ? '?restart=accept' : '';
+      const query = new URLSearchParams({ hash: shown.checked.hash });
+      if (accept && needsAccept(again.checked)) query.set('restart', 'accept');
       try {
-        this.published = await this.#api.send<Published>('POST', `/v1/nodes/${enc(node)}/config/reload${query}`, noteBody(note));
+        this.published = await this.#api.send<Published>('POST', `/v1/nodes/${enc(node)}/config/reload?${query}`, noteBody(note));
         this.error = null;
       } catch (e) {
         if (e instanceof HttpError && e.status === 422 && e.body !== null) {
           this.result = { source: { node }, refused: e.body as Refused };
+        } else if (e instanceof HttpError && e.status === 412) {
+          this.result = await this.#checked({ node });
+          this.changed = true;
         } else {
           throw e;
         }
