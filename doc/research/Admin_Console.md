@@ -264,7 +264,11 @@ it" follows the events' pages.
   (`?hash=`), and the node publishes no other text (412): a value edited again after its check,
   which leaves the changes the same, is caught too (M16d's D-M16d.11, 2026-12-02). The hash is
   the node file's fingerprint under the cluster's key, never its plain hash, and a pasted body's
-  check names none: either would let a reader check a guessed secret.
+  check names none: either would let a reader check a guessed secret. It also names the
+  generation its check was against (`?against=`): a generation another node published since,
+  even in the moment between the second check and the reload, refuses it (412, the generation
+  now), so the file never replaces a generation nobody compared it with (Task 6c, after the
+  whole-branch review).
 - **Where the mockups and the server differ.** The diff is one list, not side by side: the server
   sends changes, not lines. A node's time behind and a "ConfigMap updated" hint aren't shown: the
   server says neither.
