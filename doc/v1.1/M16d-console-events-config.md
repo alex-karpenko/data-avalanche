@@ -5055,3 +5055,7 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
   D-M16d.2's address names a range with `since` (`since=7d`), as the code and tests do, not
   with `range`: one key says where the span starts, a range's id or a time.
 
+- **Task 5, `ui/src/config/Config.test.ts` (in the task's own commit).** The test client answered
+  `/v1/config/nodes` with `{}`. The Nodes tab reads it again, the model took `{}` as its config,
+  and `nodeRows` threw outside any test: every test passed and `npm test` still exited 1. The
+  client now answers it with the fixtures' three nodes, the ones the test asserts.
