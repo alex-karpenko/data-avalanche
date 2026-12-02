@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-01
+updated: 2026-12-02
 domain: Architecture
 tags: [v1.1, implementation-plan, m16d, console, web-ui, svelte, events, histogram, export, config, generations, diff, validate, reload, playwright]
 ---
@@ -46,12 +46,16 @@ M16c's carried minor: an address that names no page says so.
   - The report and what a reload would change.
   - Restart-only changes accepted, a note, the line it will be recorded as.
   - The reload checks the file again first and publishes nothing if the check changed.
+- **Only the text checked is published** (Task 6b, `crates/data-avalanche-api/src/config.rs`,
+  added 2026-12-02): the check names its text's hash, and the reload names it back; a node whose
+  file has another refuses it (412).
 - **In a browser** (Task 7): the timeline and the config flows on one node, two more budget moves,
   and the site's console page.
 
 **Tech Stack:** Svelte 5.59.1, TypeScript 6.0.3, Vite 8.3.8, Vitest 5.1.1 with jsdom 31.0.1,
 svelte-check 4.7.8, `@playwright/test` 1.65.1 (Chromium), all as M16c left them. Rust 1.100.0,
-no new crate. No new package anywhere. No server change.
+no new crate. No new package anywhere. One server change, Task 6b's: the validate's answer gains
+`hash`, and the reload takes `?hash=` (D-M16d.11).
 
 **Spec:**
 - `doc/research/Admin_Console.md`:
@@ -90,7 +94,8 @@ no new crate. No new package anywhere. No server change.
     note).
   - Every call that changes something goes through M15's client (`X-CSRF-Token`).
 - **Reload only after the same file validated** (§4). The reload checks that node's file again.
-  When the check says anything else, nothing is published and the new check is shown.
+  When the check says anything else, nothing is published and the new check is shown. The
+  reload names the check's hash (`?hash=`), and the node publishes no other text (412; Task 6b).
 - **A reload is one dialog's parts** (§5): what it does, to what, its effect (the changes a line
   each, the restart-only ones refused unless accepted), an optional note (at most 500 characters)
   and the line it will be recorded as.
@@ -138,7 +143,10 @@ test in the task after the arrow.
    shows the new check.
    - Task 6: `publishes nothing when the file changed since its check, and shows the new check`;
      `checks the file again before it reloads it, with the note and the restart accepted`.
-   - Task 7: the config flow rewrites the file between the check and the reload.
+   - Task 6b: `a_reload_publishes_only_the_text_its_check_hashed`; `publishes nothing when the
+     file changed after its check again: the reload names the hash, and its 412 shows the check
+     now`.
+   - Task 7: the config flow rewrites a value the check listed, between the check and the reload.
 2. **A busy cluster's events cut short without saying so.** The server stops a page at 5 000
    objects scanned, and the page holds at most 5 000 events. A range past either must say where
    the list stops. The export must read the range in full rather than export the part held.
@@ -264,10 +272,9 @@ The rest are Claude's calls.
   every section is built.
 - **D-M16d.8 Where the mockups and the server differ** (rulings):
   - *"Reload only after the same file validated"*: the page can't read a node's file, only its
-    check. The second check is compared with the first: generation checked against, warnings and
-    changes. A change that leaves the check the same (a value already changing in place, edited
-    again) publishes the newer value. Closing that would need the server's file fingerprint in
-    the check (a later release).
+    check. The second check is compared with the first: the text's hash, the generation checked
+    against, warnings and changes. Superseded 2026-12-02 by D-M16d.11: a value already changing,
+    edited again, left the check the same and was published; the hash closes that.
   - *A side-by-side diff* (mockup 10): the diff is one list; the server sends changes, not the
     two texts' lines.
   - *How long a node has been behind, and "ConfigMap updated"* (mockup 10's Nodes): the server
@@ -277,8 +284,23 @@ The rest are Claude's calls.
 - **D-M16d.9 The navigation budget** (Task 7). Two more moves on the budget's cluster: the
   Snapshots to the Events (its first row) and the Events to the Config (the running generation's
   header), each under 300 ms.
-- **D-M16d.10 Rollback.** Nothing is stored and no server route changes; the UI's pages go with
-  the binary.
+- **D-M16d.10 Rollback.** Nothing is stored. The validate's answer gains a field and the reload an
+  optional query parameter (D-M16d.11): a caller that names no hash reloads as before. The UI's
+  pages go with the binary.
+- **D-M16d.11 The reload publishes only the text its check hashed** (Task 6b; added 2026-12-02,
+  on Oleksii's "close it" after Task 6's review).
+  - What a reload publishes is the node file's text; each node resolves its secrets itself
+    (Configuration §12.1). So the check names that text: `hash`, its `config_hash`
+    (`blake3:<64 hex>`, as the generations and the gossip name a file).
+  - The reload takes `?hash=`. The node reads its file, hashes it, and refuses another text: 412
+    Precondition Failed, its hash now, nothing published. 409 stays "other nodes published
+    first". The node route passes the query on, so the node that reads the file compares.
+  - Without `?hash=` the reload is as before (the CLI, scripts).
+  - The console's reload checks the file again (a generation published since shows), then names
+    the shown check's hash; a 412 (a change between the two calls) reads as a second check that
+    differs: the new check shown, nothing published.
+  - A `credentials_file` or `${VAR}` that changes in between isn't in the text: the reload
+    resolves secrets when it runs, as §12.1 says, and the check shows them masked only.
 
 ## File Structure
 
@@ -290,6 +312,7 @@ The rest are Claude's calls.
 | `ui/src/events/export.ts` (new), `ui/src/events/Events.svelte`, `ui/src/App.svelte` | The export (Task 4) |
 | `ui/src/config/{view.ts,page.svelte.ts,Config.svelte,fixtures.ts}` (new), `ui/src/NotFound.svelte` (new), `ui/src/Later.svelte` (gone), `ui/src/App.svelte` | The Config section; Not found (Task 5) |
 | `ui/src/config/check.svelte.ts` (new), `ui/src/config/Config.svelte`, `ui/src/App.svelte` | Validate & reload (Task 6) |
+| `crates/data-avalanche-api/src/{config,lib}.rs`, `crates/data-avalanche-api/openapi.json`, `docs/public/openapi.json`, `docs/…/reference/api.md`, `docs/…/runbooks/config-changes.md`, `ui/src/model/types.ts`, `ui/src/config/check.svelte.ts` | The reload publishes only the text its check hashed (Task 6b) |
 | `ui/e2e/{events.spec.ts (new),budget.spec.ts}`, `crates/data-avalanche/tests/e2e/{console_app,harness}.rs`, `docs/…/deployment/console.md` | In a browser; the site (Task 7) |
 
 The plan's commit also carries `doc/v1.1/README.md` (M16c merged, #38; this plan's row). Two
@@ -4624,6 +4647,545 @@ git commit -m "feat(ui): validate and reload a node's file: what it would change
 
 ---
 
+### Task 6b: The reload publishes only the text its check hashed (`crates/data-avalanche-api/src/config.rs`, `ui/src/config/check.svelte.ts`)
+
+Added 2026-12-02 (D-M16d.11), after Task 6's review: the second check can't see a value edited in
+a field the first check listed already, so the server names the checked text, and the reload
+publishes only that text.
+
+**Files:**
+- Modify: `crates/data-avalanche-api/src/config.rs`
+- Modify: `crates/data-avalanche-api/src/lib.rs`
+- Modify: `crates/data-avalanche-api/openapi.json` (generated)
+- Modify: `docs/public/openapi.json`, `docs/src/content/docs/reference/api.md` (generated)
+- Modify: `docs/src/content/docs/runbooks/config-changes.md`
+- Modify: `ui/src/model/types.ts`
+- Modify: `ui/src/config/check.svelte.ts`
+- Modify: `ui/src/config/check.test.ts`
+- Modify: `ui/src/config/Config.test.ts`
+- Modify: `ui/src/config/fixtures.ts`
+
+**Interfaces:**
+- Consumes: `data_avalanche_state::config_hash` (`blake3:<64 hex>`, the generations' and the
+  gossip's file hash); Task 6's `Check`, `sameCheck`, `canReload`.
+- Produces (D-M16d.11):
+  - `POST /v1/config/validate` (and the node route): the 200 gains `hash`, the checked text's
+    `config_hash` (the node's file, or the body).
+  - `POST /v1/config/reload` (and the node route, which passes the query on): `?hash=<a check's
+    hash>`, beside or without `restart=accept`, in any order, each once. A file whose hash isn't
+    it: `412` `{"error": "the node's file changed since it was checked: nothing was published",
+    "hash": <its hash now>}`, nothing published. Any other query: 400, as before.
+  - `Checked.hash: string`. `sameCheck` compares it too. `reload` sends `?hash=` (URL-encoded,
+    then `&restart=accept` when accepted and needed); its 412 checks the file again, shows that
+    check and sets `changed`, as a second check that differs does.
+
+- [ ] **Step 1: Write the failing tests**
+
+The check names its text's hash. A reload naming a hash its file no longer has is refused, 412
+with the hash now, nothing published; checked again, it publishes, the hash percent-encoded beside
+`restart=accept`; a hash twice, `restart=accept` twice or an empty hash is a 400. In the UI: two
+checks of different texts differ though their changes don't; the reload names the hash; its 412
+shows the file checked again.
+
+`crates/data-avalanche-api/src/config.rs`:
+
+````diff
+diff --git a/crates/data-avalanche-api/src/config.rs b/crates/data-avalanche-api/src/config.rs
+index d0d9cd1896245f57c0a928a8a5d47decee5b917a..e5af50f0f9810f25d73f549f624b330f1b9696b3 100644
+--- a/crates/data-avalanche-api/src/config.rs
++++ b/crates/data-avalanche-api/src/config.rs
+@@ -240,7 +240,8 @@ mod tests {
+             v,
+             json!({ "valid": true, "against_generation": 1, "warnings": [],
+                     "secrets_compared": true,
+-                    "changes": { "globals": [], "pipelines": [] } }),
++                    "changes": { "globals": [], "pipelines": [] },
++                    "hash": config_hash(CONFIG) }),
+             "the node's file, unchanged"
+         );
+         let (code, v) = check(CONFIG.replace("prefix: shop", "prefix: shop2")).await;
+@@ -475,4 +476,66 @@ mod tests {
+         assert_eq!(code, 503, "{v}");
+         assert_eq!(coordinator.latest().await.unwrap(), Some(3));
+     }
++
++    /// Review Focus #1 (M16d): a reload names the text its check hashed, and publishes only
++    /// that. A file that changed since is refused, 412 with its hash now, and nothing is
++    /// published; the hash travels percent-encoded or not, beside `restart=accept`.
++    #[tokio::test]
++    async fn a_reload_publishes_only_the_text_its_check_hashed() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = dir.path().join("config.yaml");
++        std::fs::write(&file, CONFIG).unwrap();
++        let lone = lone(file.clone()).await;
++        let coordinator = Arc::clone(&lone.node.coordinator);
++        let a = api(open());
++        a.node.set(lone.node.clone()).unwrap();
++        let addr = serve(a).await;
++        let check = || async move {
++            let (code, _, body) = request(addr, "POST", "/v1/config/validate", &[], "").await;
++            assert_eq!(code, 200, "{body}");
++            serde_json::from_str::<Value>(&body).unwrap()["hash"]
++                .as_str()
++                .unwrap()
++                .to_owned()
++        };
++
++        let faster = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 40s");
++        std::fs::write(&file, &faster).unwrap();
++        let checked = check().await;
++        assert_eq!(checked, config_hash(&faster));
++
++        // Changed after its check: refused, its hash now said, nothing published.
++        let fastest = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 35s");
++        std::fs::write(&file, &fastest).unwrap();
++        let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?hash={checked}")).await;
++        assert_eq!(
++            (code, v),
++            (
++                412,
++                json!({ "error": "the node's file changed since it was checked: nothing was published",
++                        "hash": config_hash(&fastest) })
++            )
++        );
++        assert_eq!(coordinator.latest().await.unwrap(), Some(1));
++
++        // Checked again: published, the hash percent-encoded beside restart=accept.
++        let checked = check().await;
++        let encoded = checked.replace(':', "%3A");
++        let (code, v) = json_of(
++            addr,
++            "POST",
++            &format!("/v1/config/reload?restart=accept&hash={encoded}"),
++        )
++        .await;
++        assert_eq!(
++            (code, v),
++            (202, json!({ "generation": 2, "restart_pending": [] }))
++        );
++
++        for query in ["hash=a&hash=b", "restart=accept&restart=accept", "hash"] {
++            let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?{query}")).await;
++            assert_eq!(code, 400, "{query}: {v}");
++        }
++        assert_eq!(coordinator.latest().await.unwrap(), Some(2));
++    }
+ }
+````
+
+`ui/src/config/fixtures.ts`:
+
+````diff
+diff --git a/ui/src/config/fixtures.ts b/ui/src/config/fixtures.ts
+index 914196beddd6389431832440abd23775d3c9eab4..9c4b8722e27b9c32c51763641b1d64dfcfcc6cbe 100644
+--- a/ui/src/config/fixtures.ts
++++ b/ui/src/config/fixtures.ts
+@@ -52,5 +52,6 @@ export function checked(): Checked {
+         { change: 'modified', id: 'crm-pg', name: 'crm', renamed_from: null, restart: true, fields: [{ path: 'pipelines.crm-pg.source.host', class: 'pr' }] },
+       ],
+     },
++    hash: 'blake3:5e0c',
+   };
+ }
+````
+
+`ui/src/config/check.test.ts`:
+
+````diff
+diff --git a/ui/src/config/check.test.ts b/ui/src/config/check.test.ts
+index 0d9ca0723132bdc2c57ae2b94b1eab6ec5ef7dcb..1df1dee139ff943915805afb7163f288fe3822f6 100644
+--- a/ui/src/config/check.test.ts
++++ b/ui/src/config/check.test.ts
+@@ -37,6 +37,8 @@ describe('Validate & reload', () => {
+     expect(needsAccept(inPlace)).toBe(false);
+     expect(sameCheck(checked(), checked())).toBe(true);
+     expect(sameCheck(checked(), inPlace)).toBe(false);
++    // The same changes from another text: a value edited in a field the check listed already.
++    expect(sameCheck(checked(), { ...checked(), hash: 'blake3:77aa' })).toBe(false);
+     expect(recordedAs({ name: 'Oleksii', role: 'operator' }, 43, 'n2')).toBe("generation 43 published by Oleksii (operator), from n2's file");
+   });
+ 
+@@ -77,7 +79,7 @@ describe('Validate & reload', () => {
+     expect(c.published).toEqual({ generation: 43, restart_pending: ['globals.cluster.lease_renewal_interval'] });
+     expect(client.sent.slice(1)).toEqual([
+       ['POST', '/v1/nodes/n2/config/validate', undefined, undefined],
+-      ['POST', '/v1/nodes/n2/config/reload?restart=accept', { note: 'faster flush' }, undefined],
++      ['POST', '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept', { note: 'faster flush' }, undefined],
+     ]);
+   });
+ 
+@@ -93,6 +95,24 @@ describe('Validate & reload', () => {
+     expect(client.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate', '/v1/nodes/n2/config/validate']);
+   });
+ 
++  it('publishes nothing when the file changed after its check again: the reload names the hash, and its 412 shows the check now', async () => {
++    const edited = { ...checked(), hash: 'blake3:77aa' };
++    const client = api([checked(), checked(), new HttpError(412, "the node's file changed since it was checked: nothing was published"), edited]);
++    const c = new Check(client);
++    await c.check({ node: 'n2' });
++    await c.reload('n2', true, '');
++    expect(c.changed).toBe(true);
++    expect(c.result).toEqual({ source: { node: 'n2' }, checked: edited });
++    expect(c.published).toBeNull();
++    expect(c.error).toBeNull();
++    expect(client.sent.map(([, path]) => path)).toEqual([
++      '/v1/nodes/n2/config/validate',
++      '/v1/nodes/n2/config/validate',
++      '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept',
++      '/v1/nodes/n2/config/validate',
++    ]);
++  });
++
+   it("shows a refused reload's report, and says why a reload failed outright", async () => {
+     const c = new Check(api([checked(), checked(), new HttpError(422, refused.error, refused)]));
+     await c.check({ node: 'n2' });
+````
+
+`ui/src/config/Config.test.ts`:
+
+````diff
+diff --git a/ui/src/config/Config.test.ts b/ui/src/config/Config.test.ts
+index c893e5c62dcebbc50909bb4a6d2d441106252663..8bb7a0a2daa1c8f3156dd2fba3c8370b043acb36 100644
+--- a/ui/src/config/Config.test.ts
++++ b/ui/src/config/Config.test.ts
+@@ -121,7 +121,7 @@ describe('the Config section', () => {
+     expect(sent).toEqual([
+       ['/v1/nodes/n2/config/validate', undefined],
+       ['/v1/nodes/n2/config/validate', undefined],
+-      ['/v1/nodes/n2/config/reload?restart=accept', { note: 'faster flush' }],
++      ['/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept', { note: 'faster flush' }],
+     ]);
+     expect(text(t.querySelector('.validate .notice[role="status"]'))).toBe('Published generation 43. See what changed');
+   });
+````
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `cargo test -p data-avalanche-api --lib config::`
+Expected: it doesn't compile: `config_hash` isn't in scope (`error[E0425]`, three times, in the
+tests).
+
+Run: `(cd ui && npm test)`
+Expected: 4 failed, 339 passed: `says what a reload would change…` (`sameCheck` ignores the
+hash), `checks the file again before it reloads it…` and the Config tab's `checks the chosen
+node's file and reloads it…` (no `hash` in the address), `publishes nothing when the file changed
+after its check again…` (the 412 is an error, not a check).
+
+- [ ] **Step 3: Implement**
+
+The validate names the hash, the reload's query takes it and refuses another file; the OpenAPI
+answers say so. In the UI the type carries it, `sameCheck` compares it, the reload names it and
+reads a 412 as a changed file. The runbook says how to use it.
+
+`crates/data-avalanche-api/src/config.rs`:
+
+````diff
+diff --git a/crates/data-avalanche-api/src/config.rs b/crates/data-avalanche-api/src/config.rs
+index e5af50f0f9810f25d73f549f624b330f1b9696b3..57767c8f859bbece6d3171e744402750f40d575a 100644
+--- a/crates/data-avalanche-api/src/config.rs
++++ b/crates/data-avalanche-api/src/config.rs
+@@ -8,7 +8,7 @@ use axum::http::{HeaderValue, StatusCode, header};
+ use axum::response::Response;
+ use data_avalanche_cluster::{Attribution, Checked, ReloadError, Reloaded, RestartFields};
+ use data_avalanche_config::Fingerprints;
+-use data_avalanche_state::Actor;
++use data_avalanche_state::{Actor, config_hash};
+ use serde_json::json;
+ 
+ use crate::actions::Noted;
+@@ -42,8 +42,9 @@ async fn node_file(node: &Node) -> Result<String, Failure> {
+ /// Checks a config and publishes nothing (D-M9a.7): the request's body, or the node's file when
+ /// the body is empty, loaded in this node's environment and diffed against the generation it
+ /// runs. 200 with the warnings and what a reload would change; 422 with the report when it is
+-/// invalid or changes a field only a process restart applies. The resolved config, secrets
+-/// and all, is not echoed. A body's secrets aren't compared with the running ones
++/// invalid or changes a field only a process restart applies. The 200 names the checked text's
++/// `hash`, the one a reload's `?hash=` takes. The resolved config, secrets and all, is not
++/// echoed. A body's secrets aren't compared with the running ones
+ /// (`secrets_compared: false`): whether a guess is the running secret isn't told. Every validate
+ /// is logged at info with its caller, its source, the body's size and the answer's status
+ /// (DA-API-20). A node takes posted bodies at [`crate::VALIDATE_PER_SECOND`] after a burst of
+@@ -69,14 +70,19 @@ pub(crate) async fn validate(
+                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+             break 'checked r;
+         }
+-        let (checked, fingerprints) = if posted {
++        let (checked, fingerprints, hash) = if posted {
+             (
+                 node.coordinator.check_posted(&text).await,
+                 Fingerprints::Ignored,
++                config_hash(&text),
+             )
+         } else {
+             match node_file(node).await {
+-                Ok(file) => (node.coordinator.check(&file).await, Fingerprints::Compared),
++                Ok(file) => (
++                    node.coordinator.check(&file).await,
++                    Fingerprints::Compared,
++                    config_hash(&file),
++                ),
+                 Err(failed) => break 'checked failed.into(),
+             }
+         };
+@@ -93,6 +99,7 @@ pub(crate) async fn validate(
+                     "warnings": warnings.to_json()["warnings"],
+                     "secrets_compared": fingerprints == Fingerprints::Compared,
+                     "changes": { "globals": changes.globals, "pipelines": changes.pipelines },
++                    "hash": hash,
+                 }),
+             ),
+             Err(e) => refused(&e),
+@@ -113,22 +120,31 @@ pub(crate) async fn validate(
+ /// changes a field only a process restart applies. With `?restart=accept` such a field is
+ /// published, and each node applies it at its next start (DA-OPS-12); a field the cluster keeps
+ /// for good is refused all the same. Both answers name the fields this node has pending.
++/// With `?hash=<a check's hash>` only that text is published: a file that changed since is
++/// refused (412, with its hash now), so a reload publishes what its check showed.
+ pub(crate) async fn reload(
+     State(api): State<Api>,
+     Extension(by): Extension<Principal>,
+     noted: Option<Extension<Noted>>,
+     RawQuery(query): RawQuery,
+ ) -> Response {
+-    let restart = match query.as_deref() {
+-        None | Some("") => RestartFields::Refuse,
+-        Some("restart=accept") => RestartFields::Accept,
+-        Some(other) => {
+-            return body(
+-                StatusCode::BAD_REQUEST,
+-                &json!({ "error": format!("unknown query {other:?}: the reload takes ?restart=accept only") }),
+-            );
++    let raw = query.unwrap_or_default();
++    let mut restart = RestartFields::Refuse;
++    let mut checked: Option<String> = None;
++    for (name, value) in url::form_urlencoded::parse(raw.as_bytes()) {
++        match (&*name, value) {
++            ("restart", v) if v == "accept" && restart == RestartFields::Refuse => {
++                restart = RestartFields::Accept;
++            }
++            ("hash", v) if checked.is_none() && !v.is_empty() => checked = Some(v.into_owned()),
++            _ => {
++                return body(
++                    StatusCode::BAD_REQUEST,
++                    &json!({ "error": format!("unknown query {raw:?}: the reload takes ?restart=accept and ?hash=<a check's hash> only") }),
++                );
++            }
+         }
+-    };
++    }
+     let Some(node) = api.node.get() else {
+         return starting();
+     };
+@@ -136,6 +152,15 @@ pub(crate) async fn reload(
+         Ok(text) => text,
+         Err(failed) => return failed.into(),
+     };
++    if let Some(checked) = checked {
++        let hash = config_hash(&text);
++        if hash != checked {
++            return body(
++                StatusCode::PRECONDITION_FAILED,
++                &json!({ "error": "the node's file changed since it was checked: nothing was published", "hash": hash }),
++            );
++        }
++    }
+     let asked = Attribution {
+         by: Some(Actor {
+             name: by.name,
+````
+
+`crates/data-avalanche-api/src/lib.rs`:
+
+````diff
+diff --git a/crates/data-avalanche-api/src/lib.rs b/crates/data-avalanche-api/src/lib.rs
+index 3d93d5bca94417fa47ad0930e0eaee68a4350f40..97e4f365b76aceb11fb0a77a2bdd96bf2be5e8cb 100644
+--- a/crates/data-avalanche-api/src/lib.rs
++++ b/crates/data-avalanche-api/src/lib.rs
+@@ -234,7 +234,10 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
+                     Operator,
+                     "Check a config, the body or else the node's file: what a reload of it would change. Nothing is published",
+                     &[
+-                        (200, "it loads: its warnings and the changes"),
++                        (
++                            200,
++                            "it loads: its warnings, the changes and the text's hash",
++                        ),
+                         (
+                             422,
+                             "invalid, or it changes a restart-only field: the report",
+@@ -256,15 +259,19 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
+                     "POST",
+                     "/v1/config/reload",
+                     Operator,
+-                    "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start",
++                    "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed",
+                     &[
+                         (200, "the file is the generation the cluster runs"),
+                         (
+                             202,
+                             "published: the generation, and this node's fields pending a restart",
+                         ),
+-                        (400, "a query other than restart=accept"),
++                        (400, "a query other than restart=accept and hash"),
+                         (409, "other nodes published first, every time"),
++                        (
++                            412,
++                            "the file changed since the check `?hash=` names: nothing published, its hash now",
++                        ),
+                         (
+                             422,
+                             "invalid, or it changes a restart-only field without restart=accept, or a field the cluster keeps for good: the report",
+@@ -764,7 +771,10 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
+                     Operator,
+                     "Check a node's own file (an empty body), or the body, on that node: its own `POST /v1/config/validate`",
+                     &[
+-                        (200, "it loads: its warnings and the changes"),
++                        (
++                            200,
++                            "it loads: its warnings, the changes and the text's hash",
++                        ),
+                         (
+                             422,
+                             "invalid, or it changes a restart-only field: the report",
+@@ -793,6 +803,10 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
+                         (200, "the file is the generation the cluster runs"),
+                         (202, "published"),
+                         (409, "other nodes published first, every time"),
++                        (
++                            412,
++                            "the file changed since the check `?hash=` names: nothing published",
++                        ),
+                         (
+                             422,
+                             "invalid, or a restart-only field without restart=accept",
+````
+
+`ui/src/model/types.ts`:
+
+````diff
+diff --git a/ui/src/model/types.ts b/ui/src/model/types.ts
+index 1110f3595d6bf251b4f1a32c3091e7e1af32e1fa..c5c2072ad92ffa7060410199424fc2aa6c9e5a4c 100644
+--- a/ui/src/model/types.ts
++++ b/ui/src/model/types.ts
+@@ -293,6 +293,8 @@ export interface Checked {
+   /** Whether its secrets were compared with the running ones (a node's file), or not (a body). */
+   secrets_compared: boolean;
+   changes: { globals: FieldChange[]; pipelines: PipelineChange[] };
++  /** The checked text's hash (`blake3:…`): a reload that names it publishes only that text. */
++  hash: string;
+ }
+ 
+ /** A refused check or reload's body (422): why, and the report. */
+````
+
+`ui/src/config/check.svelte.ts`:
+
+````diff
+diff --git a/ui/src/config/check.svelte.ts b/ui/src/config/check.svelte.ts
+index f980185611431a4c292f3379a4e04904446f0f6f..871b8c766021acd6541220b5875a290334bc0912 100644
+--- a/ui/src/config/check.svelte.ts
++++ b/ui/src/config/check.svelte.ts
+@@ -63,9 +63,9 @@ export function needsAccept(c: Checked): boolean {
+   return c.changes.globals.some((f) => f.class === 'proc') || c.changes.pipelines.some((p) => p.change === 'modified' && p.fields.some((f) => f.class === 'proc'));
+ }
+ 
+-/** Whether two checks of a file say the same: a file that changed in between says otherwise. */
++/** Whether two checks of a file say the same: a file that changed in between, by a byte, says otherwise. */
+ export function sameCheck(a: Checked, b: Checked): boolean {
+-  const key = (c: Checked) => JSON.stringify([c.against_generation, c.warnings, c.changes]);
++  const key = (c: Checked) => JSON.stringify([c.hash, c.against_generation, c.warnings, c.changes]);
+   return key(a) === key(b);
+ }
+ 
+@@ -122,7 +122,11 @@ export class Check {
+     );
+   }
+ 
+-  /** Reloads `node`'s file, once a check of it again says what the shown one does. */
++  /**
++   * Reloads `node`'s file, once a check of it again says what the shown one does. The reload
++   * names the checked text's hash: a file that changed after the check again is refused (412),
++   * and its check is shown instead.
++   */
+   async reload(node: string, accept: boolean, note: string): Promise<void> {
+     if (!this.canReload(node, accept)) return;
+     const shown = this.result;
+@@ -135,13 +139,17 @@ export class Check {
+         this.changed = true;
+         return;
+       }
+-      const query = accept && needsAccept(again.checked) ? '?restart=accept' : '';
++      const query = new URLSearchParams({ hash: shown.checked.hash });
++      if (accept && needsAccept(again.checked)) query.set('restart', 'accept');
+       try {
+-        this.published = await this.#api.send<Published>('POST', `/v1/nodes/${enc(node)}/config/reload${query}`, noteBody(note));
++        this.published = await this.#api.send<Published>('POST', `/v1/nodes/${enc(node)}/config/reload?${query}`, noteBody(note));
+         this.error = null;
+       } catch (e) {
+         if (e instanceof HttpError && e.status === 422 && e.body !== null) {
+           this.result = { source: { node }, refused: e.body as Refused };
++        } else if (e instanceof HttpError && e.status === 412) {
++          this.result = await this.#checked({ node });
++          this.changed = true;
+         } else {
+           throw e;
+         }
+````
+
+`docs/src/content/docs/runbooks/config-changes.md`:
+
+````diff
+diff --git a/docs/src/content/docs/runbooks/config-changes.md b/docs/src/content/docs/runbooks/config-changes.md
+index b8a3505e5cf3876c3cbd1ac8bced64e2322c9d8f..95e11024b84a47cd21907b5dcb89c84a3f3f4edf 100644
+--- a/docs/src/content/docs/runbooks/config-changes.md
++++ b/docs/src/content/docs/runbooks/config-changes.md
+@@ -16,17 +16,19 @@ sidebar:
+    ```
+ 
+    With no body it checks the node's file; with a YAML body, that text. The answer is the report
+-   (each error and warning with its rule and key) and what a reload would change: which pipelines
+-   are added, removed, restarted, or changed in place. Nothing is applied.
+-3. Apply it:
++   (each error and warning with its rule and key), what a reload would change (which pipelines
++   are added, removed, restarted, or changed in place) and the text's `hash`. Nothing is applied.
++3. Apply it, naming the hash the check gave:
+ 
+    ```sh
+-   curl -s -X POST https://cdc-0.example.internal/v1/config/reload
++   curl -s -X POST 'https://cdc-0.example.internal/v1/config/reload?hash=blake3:…'
+    ```
+ 
+    The node validates its file again and publishes it as the cluster's next config generation;
+    every node adopts it within seconds. A file with any error is refused whole, and the running
+-   config stays.
++   config stays. With `hash`, a file that changed since its check (an editor, a ConfigMap
++   update) is refused with `412` and its hash now, and nothing is published: check it again.
++   Without `hash`, the reload publishes the file as it is when the reload reads it.
+ 4. Check that every node runs it: `GET /v1/config/status` lists the generation and each member's.
+ 
+ A reload whose change to a pipeline is of class *pipeline restart* restarts it, which clears
+````
+
+Then regenerate the documents: `DATA_AVALANCHE_BLESS=1 cargo test -p data-avalanche-api --lib
+openapi` rewrites `crates/data-avalanche-api/openapi.json` (check its diff is the validate's 200,
+the reload's summary, its 400 and the two 412s), and `cargo xtask docs` rewrites
+`docs/public/openapi.json` and `docs/src/content/docs/reference/api.md`.
+
+- [ ] **Step 4: Run the tests and the gates**
+
+Run `cargo test -p data-avalanche-api --lib config::`: 6 passed. `(cd ui && npm test)`: 343
+passed. Then the gates of Task 1's Step 4, `cargo xtask docs --check`, and `(cd docs && npm run
+build)`. `cargo test --workspace`: 1 857 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/data-avalanche-api/openapi.json crates/data-avalanche-api/src/config.rs crates/data-avalanche-api/src/lib.rs docs/public/openapi.json docs/src/content/docs/reference/api.md docs/src/content/docs/runbooks/config-changes.md ui/src/model/types.ts ui/src/config/check.svelte.ts ui/src/config/check.test.ts ui/src/config/Config.test.ts ui/src/config/fixtures.ts
+git commit -m "feat(api): a reload publishes only the text its check hashed: the check names the hash, ?hash= refuses a file changed since (412); the console names it"
+```
+
+---
+
 ### Task 7: In a browser: the timeline and a node's file reloaded; two more moves (`ui/e2e`, the E2E suite, the site)
 
 **Files:**
@@ -4880,11 +5442,11 @@ index 0000000000000000000000000000000000000000..5d7acf762a54ba2e9eeed6ec8da06645
 +  await page.fill('.note textarea', 'faster flush');
 +  await expect(page.locator('.recorded')).toHaveText(`Recorded as: generation 2 published by ${user} (admin), from ${await page.locator('select[name="node"]').inputValue()}'s file`);
 +
-+  // The file changes after its check: the reload checks it again, shows it, and publishes nothing.
-+  writeFileSync(file, readFileSync(file, 'utf8').replace('flush: { seconds: 2 }', 'flush: { seconds: 2, rows: 500 }'));
++  // A value the check listed changes after it: the reload checks it again, shows it, publishes nothing.
++  writeFileSync(file, readFileSync(file, 'utf8').replace('flush: { seconds: 2 }', 'flush: { seconds: 3 }'));
 +  await page.click('text=Reload as generation 2');
 +  await expect(page.locator('.validate .notice.failing')).toContainText('changed since it was checked');
-+  await expect(would).toHaveCount(2);
++  await expect(would).toHaveCount(1);
 +  await expect(page.locator('.validate .notice[role="status"]')).toHaveCount(0);
 +
 +  // Reloaded as checked now: generation 2, its diff a click away.
@@ -4892,7 +5454,7 @@ index 0000000000000000000000000000000000000000..5d7acf762a54ba2e9eeed6ec8da06645
 +  await expect(page.locator('.validate .notice[role="status"]')).toHaveText('Published generation 2. See what changed');
 +  await page.click('text=See what changed');
 +  await expect(page).toHaveURL(/\/ui\/config\/generations\?to=2$/);
-+  await expect(page.locator('.diff h3')).toHaveText('1 → 2 · 2 changes · highest class: applied in place', { timeout: 15_000 });
++  await expect(page.locator('.diff h3')).toHaveText('1 → 2 · 1 change · highest class: applied in place', { timeout: 15_000 });
 +  await expect(page.locator('.list li.picked')).toHaveCount(2);
 +  await expect(page.locator('.list li').first()).toContainText(`2 · `);
 +  await expect(page.locator('.list li').first()).toContainText('"faster flush"');
@@ -4975,8 +5537,8 @@ index 6af2f9d172519946fab86ba47a4c46a71457ee8c..247414759e503ead5b8ba7262ca96bf3
 +  would change and how (in place, a pipeline restart, a node restart). A node's file that passed can
 +  be reloaded as the next generation, with a note kept with it; a restart-only change must be
 +  accepted first, and each node takes it at its next start. Pasted YAML is checked only. **Reload**
-+  checks the file again first: if what the check says has changed, the new check is shown and
-+  nothing is published.
++  checks the file again first and names the text its check hashed: a file changed since, by a byte,
++  is shown checked again, and nothing is published.
 +
  ## Signing in
  
@@ -5033,6 +5595,15 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
   - Two faults the browser found, which the unit tests didn't, are fixed in the tasks above:
     - A bootstrap generation (`by: null`) stopped the Generations tab (Task 5, Review Focus #5).
     - The report's heading, written across lines, didn't read as one line (Task 6).
+- Task 6b's verification (2026-12-02; the code above on `cbafa82`, red and green apart, the diffs
+  replayed to the same trees, Task 7's after it):
+  - Step 2 as stated: `config_hash` not in scope (three `E0425`); the UI's 4 failed, 339 passed.
+  - Green: `config::` 6 passed; the UI's 343 (34 in UTC+10 for the Config and App tests);
+    `cargo test --workspace` 1 857; both clippy runs, `cargo fmt --all --check`, svelte-check
+    (0 errors, 0 warnings), the build and `cargo xtask docs --check` clean. The site built
+    (32 pages; its `node_modules` copied, not linked).
+  - The console's nine browser flows passed, Task 7's with the value-only edit: the first page
+    drawn in 179 ms, the moves to the Events and the Config 44 and 40 ms.
 - Then, on Oleksii's request: the whole-branch review and its fixes, the push, the PR.
 
 ## Deviations during execution
@@ -5068,3 +5639,11 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
     for, so the next click accepted changes nobody saw. A new check unticks it; the note stays.
 
   Two tests pin them. The UI's count for Task 7 is 342, not 340.
+
+- **Amendment, 2026-12-02: Task 6b (D-M16d.11).** Task 6's review confirmed the case D-M16d.8 had
+  left for a later release: a value edited again after its check leaves the second check the same,
+  and the reload published it unseen. Oleksii chose to close it in M16d. The check names its
+  text's hash and the reload names it back (a server change, System-Overview's Config rows).
+  Task 7's config flow now edits a value the check listed (`seconds: 3`), the case the hash
+  catches, and its site text says so. From Task 7 on: the UI 343, `cargo test --workspace`
+  1 857.
