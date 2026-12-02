@@ -1086,10 +1086,11 @@ records it.
 M16d merged (#40), the console's last milestone, so 1.1.0 is released (Admin_Console §14) by the
 release checklist (`doc/v1.0/README.md`, Releases). The refresh moved deltalake-core 1.1.4 → 1.1.5,
 serde-saphyr 2.1 → 2.2, Rust 1.100.0 → 1.100.1, 119 crates' compatible versions in `Cargo.lock`,
-the test images, two CI actions, DuckDB 2.0.1, and the console's and the site's npm packages. The
-holds stand: arrow 59 (deltalake-core 1.1.5 requires `^59`), mysql_common 0.37 (mysql_async
-0.37.1, the newest, requires `^0.37`), TypeScript 6 (svelte-check 4.7.9 takes `^5 || ^6`), and the
-source images.
+the test images, two CI actions, and the console's and the site's npm packages. The holds stand:
+arrow 59 (deltalake-core 1.1.5 requires `^59`), mysql_common 0.37 (mysql_async 0.37.1, the newest,
+requires `^0.37`), TypeScript 6 (svelte-check 4.7.9 takes `^5 || ^6`), and the source images. One
+hold is new: DuckDB stays at 2.0.0, because 2.0.1 publishes no `delta` extension for `osx_amd64`
+and the Delta read-back tests fail on an Intel Mac.
 
 `cargo audit` reported one new notice in three advisories: chrono, chrono-tz and humantime are
 unmaintained (RUSTSEC-2026-0543, -0555, -0542; chrono's issue 1768; no patched version, no
@@ -1101,6 +1102,14 @@ we use, so they are accepted in `.cargo/audit.toml` until those move. Our own us
 | ID | Title | Sev | Status | Note |
 |---|---|---|---|---|
 | DA-DEP-6 | Our own code uses chrono (57 files: timestamps, the state documents, the API's times) and humantime (the config's durations, `units.rs`), both unmaintained | 🟢 | 🆕 🟥 | Planned for the 1.1.1 maintenance release (Oleksii, 2026-12-02): move both to `jiff`. Where arrow's or delta-rs's own API takes chrono types, convert at that edge. The binary keeps linking chrono until arrow and delta-rs move, so the audit exceptions stay; what the migration buys is that nothing of ours depends on an unmaintained crate, and the config's duration grammar is pinned by our tests, not by humantime's. |
+
+### 75.2 Verification
+
+The verification (`doc/v1.1/v1.1.0-release.md` §2): the hermetic suite 1859; integration with real
+GCS 1858 + the DuckDB test once held; E2E 68/68 on PostgreSQL 18 (with the browser flows) and on
+MySQL 8.4; bench 3/3 and chaos 4/4 on both, the targets met with 1.0.1's margins (p99 30.7 / 31.0 s,
+failover 53.5 / 53.1 s). MySQL's churn MERGE mean read 1.45 s in the full bench and 1.04 / 0.99 s
+run again alone: noise, not the engine. No gap opened or closed by the runs.
 
 ---
 
