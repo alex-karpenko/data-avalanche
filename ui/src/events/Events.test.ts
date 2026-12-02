@@ -19,18 +19,19 @@ const client: Client = {
   send: async <T,>() => ({}) as T,
 };
 
-function render(over: { path?: string; capped?: boolean; error?: string } = {}) {
+function render(over: { path?: string; capped?: boolean; error?: string; complete?: boolean; api?: Client; empty?: boolean } = {}) {
   history.replaceState(null, '', over.path ?? '/ui/events');
   const router = new Router();
   const model = new Model(client);
   model.facts = facts();
   const page = new EventsPage(client, () => NOW);
-  page.events = timeline();
+  page.events = over.empty ? [] : timeline();
   page.read = { at: NOW, error: over.error ?? null };
   page.capped = over.capped ?? false;
+  page.complete = over.complete ?? true;
   const target = document.createElement('div');
   document.body.replaceChildren(target);
-  mounted = mount(Events, { target, props: { page, model, api: client, router, now: NOW, stale: false, last: NOW } });
+  mounted = mount(Events, { target, props: { page, model, api: over.api ?? client, router, now: NOW, stale: false, last: NOW } });
   flushSync();
   return { t: target, router, page };
 }
@@ -162,5 +163,78 @@ describe('the Events page', () => {
     await vi.waitFor(() => expect(files).toHaveLength(2));
     expect(JSON.parse(await files[1].blob.text())).toHaveLength(5);
     click.mockRestore();
+  });
+
+  describe('the export', () => {
+    function stub() {
+      const files: { name: string; blob: Blob }[] = [];
+      let blob: Blob | null = null;
+      Object.assign(URL, { createObjectURL: (b: Blob) => ((blob = b), 'blob:events'), revokeObjectURL: () => {} });
+      onTestFinished(() => {
+        Reflect.deleteProperty(URL, 'createObjectURL');
+        Reflect.deleteProperty(URL, 'revokeObjectURL');
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        files.push({ name: this.download, blob: blob! });
+      });
+      onTestFinished(() => click.mockRestore());
+      return files;
+    }
+    const csv = (t: HTMLElement) => [...t.querySelectorAll('button')].find((b) => text(b) === 'Export CSV')!;
+    const range = [event({ key: 'r1', kind: 'member.alive', at: iso(NOW - 1000) }), event({ key: 'r2', kind: 'member.alive', at: iso(NOW - 2000) })];
+
+    it('reads the range in full when the page is still reading it', async () => {
+      const files = stub();
+      const asked: string[] = [];
+      const api: Client = { ...client, get: async <T,>(path: string) => (asked.push(path), { events: range, next: null } as T) };
+      const { t } = render({ complete: false, api });
+      csv(t).click();
+      await vi.waitFor(() => expect(files).toHaveLength(1));
+      flushSync();
+      expect(asked).toHaveLength(1);
+      expect(text(t.querySelector('.exported'))).toBe('Exported 2 events.');
+    });
+
+    it('reads the range in full when a later page of the page failed', async () => {
+      const files = stub();
+      const asked: string[] = [];
+      const api: Client = { ...client, get: async <T,>(path: string) => (asked.push(path), { events: range, next: null } as T) };
+      const { t } = render({ complete: false, error: 'HTTP 503', api });
+      csv(t).click();
+      await vi.waitFor(() => expect(files).toHaveLength(1));
+      expect(asked).toHaveLength(1);
+    });
+
+    it('writes what a complete read holds without a second read', async () => {
+      const files = stub();
+      const asked: string[] = [];
+      const api: Client = { ...client, get: async <T,>(path: string) => (asked.push(path), { events: [] } as T) };
+      const { t } = render({ api });
+      csv(t).click();
+      await vi.waitFor(() => expect(files).toHaveLength(1));
+      expect(asked).toEqual([]);
+    });
+
+    it('names the file for the span its content was read over, though the range moves meanwhile', async () => {
+      const files = stub();
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => (release = r));
+      const api: Client = { ...client, get: async <T,>() => (await gate, { events: range, next: null } as T) };
+      const { t, router } = render({ complete: false, api });
+      csv(t).click();
+      router.replace('/ui/events?since=7d');
+      flushSync();
+      release();
+      await vi.waitFor(() => expect(files).toHaveLength(1));
+      expect(files[0].name).toBe('events-20261124T1402Z-20261125T1402Z.csv');
+    });
+  });
+
+  it("doesn't say no event matches beside a read that failed", () => {
+    const { t } = render({ empty: true, error: 'HTTP 503' });
+    expect(text(t.querySelector('.events'))).toContain("The events couldn't be read.");
+    expect(text(t.querySelector('.events'))).not.toContain('No event in this range matches');
+    const { t: ok } = render({ empty: true });
+    expect(text(ok.querySelector('.events'))).toContain('No event in this range matches.');
   });
 });

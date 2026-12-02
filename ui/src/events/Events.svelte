@@ -75,11 +75,13 @@
     const stop = new AbortController();
     exporting = { read: 0, stop };
     exported = null;
+    // The span the content is read over: the file is named for it, though the range moves meanwhile.
+    const over = span;
     try {
-      const r = await exportEvents(api, q, span, { events: page.events, capped: page.capped }, (n) => {
+      const r = await exportEvents(api, q, over, { events: page.events, capped: page.capped || !page.complete }, (n) => {
         if (exporting !== null) exporting.read = n;
       }, stop.signal);
-      save(format === 'csv' ? csvOf(r.events) : jsonOf(r.events), fileName(span, format), format);
+      save(format === 'csv' ? csvOf(r.events) : jsonOf(r.events), fileName(over, format), format);
       exported = r.stopped
         ? `Exported the newest ${EXPORT_MOST.toLocaleString('en')} events of the view: narrow it for the rest.`
         : `Exported ${r.events.length} ${r.events.length === 1 ? 'event' : 'events'}.`;
@@ -242,7 +244,7 @@
       {/each}
     </ul>
   {:else}
-    <p class="muted">{page.reading ? 'Reading the events…' : 'No event in this range matches.'}</p>
+    <p class="muted">{page.reading ? 'Reading the events…' : page.read.error !== null ? "The events couldn't be read." : 'No event in this range matches.'}</p>
   {/each}
   {#if page.reading && page.events.length > 0}
     <p class="muted">Reading older events…</p>

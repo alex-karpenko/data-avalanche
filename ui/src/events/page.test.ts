@@ -202,4 +202,30 @@ describe("the events page's events", () => {
     expect(keys).toEqual(['new', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']);
     expect(new Set(keys).size).toBe(keys.length);
   });
+
+  it('says whether the last read of the query held the whole range: every page read, none failed, not replaced', async () => {
+    const after = encodeURIComponent('events/2026-11-25/k4');
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const p = new EventsPage(
+      api({
+        [READ]: { events: timeline().slice(0, 4), next: 'events/2026-11-25/k4' },
+        [`${READ}&after=${after}`]: async () => (await gate, { events: timeline().slice(4), next: null }),
+      }),
+      () => NOW,
+    );
+    const reading = p.load(q());
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect([p.reading, p.complete]).toEqual([true, false]);
+    release();
+    await reading;
+    expect(p.complete).toBe(true);
+
+    const failing = new EventsPage(api({ [READ]: { events: timeline().slice(0, 4), next: 'events/2026-11-25/k4' } }), () => NOW);
+    await failing.load(q());
+    expect(failing.read.error).not.toBeNull();
+    expect(failing.complete).toBe(false);
+    expect(failing.events).toHaveLength(4);
+  });
 });

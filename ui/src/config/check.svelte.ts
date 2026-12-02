@@ -83,8 +83,11 @@ export class Check {
   error = $state<string | null>(null);
   /** A call under way. */
   busy = $state<'check' | 'reload' | null>(null);
-  /** The reload checked the file again and found it changed: the new check is shown instead. */
-  changed = $state(false);
+  /**
+   * The reload checked the file again and found what was checked changed: the new check is shown
+   * instead. `file`: the file's text changed; `generation`: only the running generation moved.
+   */
+  changed = $state<'file' | 'generation' | null>(null);
   published = $state<Published | null>(null);
 
   #api: Client;
@@ -96,7 +99,7 @@ export class Check {
   /** Checks `source`: a node's file through that node, or the text pasted through the node asked. */
   async check(source: Source): Promise<void> {
     this.busy = 'check';
-    this.changed = false;
+    this.changed = null;
     this.published = null;
     try {
       this.result = await this.#checked(source);
@@ -113,11 +116,13 @@ export class Check {
     const r = this.result;
     return (
       this.busy === null &&
+      this.published === null &&
       node !== null &&
       r !== null &&
       'checked' in r &&
       'node' in r.source &&
       r.source.node === node &&
+      typeof r.checked.hash === 'string' &&
       (accept || !needsAccept(r.checked))
     );
   }
@@ -130,13 +135,15 @@ export class Check {
   async reload(node: string, accept: boolean, note: string): Promise<void> {
     if (!this.canReload(node, accept)) return;
     const shown = this.result;
-    if (shown === null || !('checked' in shown) || shown.checked.hash === null) return;
+    if (shown === null || !('checked' in shown) || typeof shown.checked.hash !== 'string') return;
     this.busy = 'reload';
+    this.error = null;
     try {
       const again = await this.#checked({ node });
       if (!('checked' in again) || !sameCheck(shown.checked, again.checked)) {
         this.result = again;
-        this.changed = true;
+        const moved = 'checked' in again && again.checked.hash === shown.checked.hash && again.checked.against_generation !== shown.checked.against_generation;
+        this.changed = moved ? 'generation' : 'file';
         return;
       }
       const query = new URLSearchParams({ hash: shown.checked.hash });
@@ -149,7 +156,7 @@ export class Check {
           this.result = { source: { node }, refused: e.body as Refused };
         } else if (e instanceof HttpError && e.status === 412) {
           this.result = await this.#checked({ node });
-          this.changed = true;
+          this.changed = 'file';
         } else {
           throw e;
         }

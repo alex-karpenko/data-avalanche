@@ -164,4 +164,47 @@ describe('the Config section', () => {
     expect(button('Reload as generation 43').disabled).toBe(true);
     expect(text(t.querySelector('.validate .notice.failing'))).toBe("n2's file changed since it was checked: this is its check now. Nothing was published.");
   });
+
+  it("says a generation was published since, when only the generation differs", async () => {
+    const later = { ...checked(), against_generation: 43 };
+    const answers: unknown[] = [checked(), later];
+    const api: Client = { ...client, send: async <T,>() => answers.shift() as T };
+    const { t } = render('/ui/config/validate?node=n2', 'operator', api);
+    const button = (label: string) => [...t.querySelectorAll('button')].find((b) => text(b)?.startsWith(label)) as HTMLButtonElement;
+    button('Validate').click();
+    await settle();
+    t.querySelector<HTMLInputElement>('.accept input')!.click();
+    flushSync();
+    button('Reload as generation 43').click();
+    await settle();
+    expect(text(t.querySelector('.validate .notice.failing'))).toBe(
+      "Generation 43 was published since n2's file was checked: this is its check now. Nothing was published.",
+    );
+  });
+
+  it("offers no reload of an older node's file: its check names no hash", async () => {
+    const { hash: _, ...old } = checked();
+    const api: Client = { ...client, send: async <T,>() => old as T };
+    const { t } = render('/ui/config/validate?node=n2', 'operator', api);
+    [...t.querySelectorAll('button')].find((b) => text(b)?.startsWith('Validate'))!.click();
+    await settle();
+    expect(text(t.querySelector('.validate .muted.nohash'))).toBe('n2 names no hash for its file: upgrade it to reload from here.');
+    t.querySelector<HTMLInputElement>('.accept input')!.click();
+    flushSync();
+    expect([...t.querySelectorAll('button')].find((b) => text(b)?.startsWith('Reload as'))!.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('turns Reload off once a generation is published', async () => {
+    const answers: unknown[] = [checked(), checked(), { generation: 43, restart_pending: [] }];
+    const api: Client = { ...client, send: async <T,>() => answers.shift() as T };
+    const { t } = render('/ui/config/validate?node=n2', 'operator', api);
+    const button = (label: string) => [...t.querySelectorAll('button')].find((b) => text(b)?.startsWith(label)) as HTMLButtonElement;
+    button('Validate').click();
+    await settle();
+    t.querySelector<HTMLInputElement>('.accept input')!.click();
+    flushSync();
+    button('Reload as generation 43').click();
+    await settle();
+    expect(button('Reload as generation 43').disabled).toBe(true);
+  });
 });

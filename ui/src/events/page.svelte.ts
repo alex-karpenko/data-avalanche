@@ -22,6 +22,8 @@ export class EventsPage {
   events = $state<EventItem[]>([]);
   /** Read past `EVENTS_HELD`: the range goes on before the oldest held. */
   capped = $state(false);
+  /** The last read of the current query ended with every page read: none failed, none replaced it. */
+  complete = $state(false);
   /** Pages are still being read. */
   reading = $state(false);
   /** Events that arrived live, newest first, held until asked for. */
@@ -49,6 +51,7 @@ export class EventsPage {
   async load(q: EventsQuery, known: EventItem[] = []): Promise<void> {
     const n = ++this.#reads;
     this.#query = q;
+    this.complete = false;
     const span = spanOf(q, this.#now());
     if (serverKey(q) !== this.#key) {
       this.#key = serverKey(q);
@@ -78,6 +81,7 @@ export class EventsPage {
         this.fresh = this.fresh.filter((e) => !brought.has(e.key));
       } while (after !== null && !this.capped);
       this.read = { at: this.#now(), error: null };
+      this.complete = after === null;
     } catch (e) {
       if (n !== this.#reads) return;
       this.read = { at: this.read.at, error: e instanceof Error ? e.message : String(e) };

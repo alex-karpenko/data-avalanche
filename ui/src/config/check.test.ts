@@ -97,7 +97,7 @@ describe('Validate & reload', () => {
     const c = new Check(client);
     await c.check({ node: 'n2' });
     await c.reload('n2', true, '');
-    expect(c.changed).toBe(true);
+    expect(c.changed).toBe('file');
     expect(c.result).toEqual({ source: { node: 'n2' }, checked: changed });
     expect(c.published).toBeNull();
     expect(client.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate', '/v1/nodes/n2/config/validate']);
@@ -109,7 +109,7 @@ describe('Validate & reload', () => {
     const c = new Check(client);
     await c.check({ node: 'n2' });
     await c.reload('n2', true, '');
-    expect(c.changed).toBe(true);
+    expect(c.changed).toBe('file');
     expect(c.result).toEqual({ source: { node: 'n2' }, checked: edited });
     expect(c.published).toBeNull();
     expect(c.error).toBeNull();
@@ -152,5 +152,48 @@ describe('Validate & reload', () => {
     await u.reload('n2', false, '');
     expect(unaccepted.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate']);
     expect(u.published).toBeNull();
+  });
+
+  it('offers no second reload once a generation is published: a new check is needed', async () => {
+    const client = api([checked(), checked(), { generation: 43, restart_pending: [] }]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.published).not.toBeNull();
+    expect(c.canReload('n2', true)).toBe(false);
+    await c.reload('n2', true, '');
+    expect(client.sent).toHaveLength(3);
+    expect(c.changed).toBeNull();
+  });
+
+  it('clears an earlier failure when a reload starts', async () => {
+    const client = api([checked(), checked(), new HttpError(409, 'other nodes published first, every time'), checked(), { generation: 43, restart_pending: [] }]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.error).toBe('other nodes published first, every time');
+    const mid = c.reload('n2', true, '');
+    expect(c.error).toBeNull();
+    await mid;
+    expect(c.published).not.toBeNull();
+  });
+
+  it('says a generation published since the check changed it, when the file is the same', async () => {
+    const later = { ...checked(), against_generation: 43 };
+    const c = new Check(api([checked(), later]));
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.changed).toBe('generation');
+    expect(c.result).toEqual({ source: { node: 'n2' }, checked: later });
+  });
+
+  it("sends no reload for an older node's check with no hash field at all", async () => {
+    const { hash: _, ...old } = checked();
+    const client = api([old]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    expect(c.canReload('n2', true)).toBe(false);
+    await c.reload('n2', true, '');
+    expect(client.sent).toHaveLength(1);
   });
 });

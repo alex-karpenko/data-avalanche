@@ -245,8 +245,10 @@
     {#if check.error !== null}
       <p class="notice failing" role="alert">{check.error}</p>
     {/if}
-    {#if check.changed && fromNode !== null}
+    {#if check.changed === 'file' && fromNode !== null}
       <p class="notice failing" role="alert">{fromNode}'s file changed since it was checked: this is its check now. Nothing was published.</p>
+    {:else if check.changed === 'generation' && fromNode !== null && result !== null && 'checked' in result}
+      <p class="notice failing" role="alert">Generation {result.checked.against_generation} was published since {fromNode}'s file was checked: this is its check now. Nothing was published.</p>
     {/if}
     {#if result !== null}
       <h3>{heading}</h3>
@@ -291,6 +293,9 @@
             Note (optional, kept with the generation)
             <textarea bind:value={note} maxlength={NOTE_MAX} rows="2"></textarea>
           </label>
+          {#if typeof result.checked.hash !== 'string'}
+            <p class="muted nohash">{fromNode} names no hash for its file: upgrade it to reload from here.</p>
+          {/if}
           <p class="recorded">Recorded as: {recordedAs(session, next, fromNode)}</p>
           <button
             type="button"
