@@ -262,7 +262,9 @@ it" follows the events' pages.
   checks it again and publishes nothing when the check says otherwise (the text's hash,
   generation, warnings or changes), showing the new one. The reload then names the check's hash
   (`?hash=`), and the node publishes no other text (412): a value edited again after its check,
-  which leaves the changes the same, is caught too (M16d's D-M16d.11, 2026-12-02).
+  which leaves the changes the same, is caught too (M16d's D-M16d.11, 2026-12-02). The hash is
+  the node file's fingerprint under the cluster's key, never its plain hash, and a pasted body's
+  check names none: either would let a reader check a guessed secret.
 - **Where the mockups and the server differ.** The diff is one list, not side by side: the server
   sends changes, not lines. A node's time behind and a "ConfigMap updated" hint aren't shown: the
   server says neither.
