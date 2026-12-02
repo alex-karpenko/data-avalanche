@@ -3,11 +3,14 @@
   import { onMount, untrack } from 'svelte';
   import Cluster from './cluster/Cluster.svelte';
   import { Renewals } from './cluster/renewals.svelte';
+  import Config from './config/Config.svelte';
+  import { ConfigPage } from './config/page.svelte';
+  import { tabOf } from './config/view';
   import Events from './events/Events.svelte';
   import { EventsPage } from './events/page.svelte';
   import { parseQuery as eventsQuery, serverKey } from './events/view';
   import Frame from './Frame.svelte';
-  import Later from './Later.svelte';
+  import NotFound from './NotFound.svelte';
   import { client } from './lib/api';
   import { Live } from './lib/live.svelte';
   import { Router } from './lib/router.svelte';
@@ -73,6 +76,17 @@
   $effect(() => {
     if (!onEvents || !signedIn) return;
     return eventsPage.follow(live);
+  });
+  /** The Overview is `/ui/` itself: another first name that is no section is no page. */
+  const onOverview = $derived(router.section === 'overview' && /^\/ui\/?$/.test(router.path.split(/[?#]/)[0]));
+  /** The Config section's tab, `null` off it (or at an address it doesn't have). */
+  const configTab = $derived(router.section === 'config' ? tabOf(router.rest) : null);
+  const configPage = new ConfigPage(api);
+  const onConfig = $derived(configTab !== null);
+  $effect(() => {
+    if (!onConfig || !signedIn) return;
+    untrack(() => void configPage.loadGenerations());
+    return configPage.follow(live);
   });
   /** The pipeline whose page is shown; its page reads and follows it while shown. */
   const pageId = $derived(router.section === 'pipelines' && router.rest.length === 1 ? router.rest[0] : null);
@@ -190,7 +204,7 @@
     status={consoleStatus({ state: live.state, via: live.via, last: live.last, facts: model.facts, read: model.read }, now)}
     onStatus={() => void model.load(['lag', 'events'])}
   >
-    {#if router.section === 'overview'}
+    {#if onOverview}
       <Overview {model} {now} stale={live.stale(now)} last={live.last} />
     {:else if onCluster}
       <Cluster {model} {renewals} {now} stale={live.stale(now)} last={live.last} />
@@ -270,8 +284,10 @@
       <Events page={eventsPage} {model} {api} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
+    {:else if configTab !== null}
+      <Config page={configPage} {model} {router} tab={configTab} {now} stale={live.stale(now)} last={live.last} />
     {:else}
-      <Later section={router.section} />
+      <NotFound path={router.path} />
     {/if}
   </Frame>
 {:else if unread !== null}
