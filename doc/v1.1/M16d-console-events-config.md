@@ -5774,3 +5774,10 @@ git commit -m "feat(api): a reload publishes only over the generation its check 
   Task 6c on Oleksii's request.
 - **Amendment, 2026-12-02: Task 6c (D-M16d.11's last bullet).** System-Overview's Config reload
   row names `?against=`.
+- **Task 6c, executed (commit `6da10d5`).** As written: `cargo test --workspace` 1 859, the UI's
+  360 in UTC and in UTC+10, the gates and `cargo xtask docs --check` clean. The full E2E suite on
+  PostgreSQL with the console required and Chromium: 67 passed, the console's nine flows among
+  them (the first page drawn in 623 ms; the Snapshots to the Events 19 ms, the Events to the
+  Config 80 ms). One failure, `streaming::a_large_transaction_lands_at_once` (two commits for the
+  50 000 rows, never seen in part), is DA-X-13's flake: this branch touches no streaming or sink
+  code, and alone it passed three times out of three.
