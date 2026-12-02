@@ -5059,3 +5059,12 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
   `/v1/config/nodes` with `{}`. The Nodes tab reads it again, the model took `{}` as its config,
   and `nodeRows` threw outside any test: every test passed and `npm test` still exited 1. The
   client now answers it with the fixtures' three nodes, the ones the test asserts.
+- **Task 6, `ui/src/config/{check.svelte.ts,Config.svelte}` (a fix commit after the task's own).**
+  The task review found two ways round Review Focus #1's guard:
+  - `reload()` trusted its caller: it sent a reload while another call was under way, for a node
+    other than the one checked, or after a check of pasted YAML. It now sends nothing unless
+    `canReload(node, accept)` holds.
+  - "Accept the restart-only change" stayed ticked when a new check replaced the one it was ticked
+    for, so the next click accepted changes nobody saw. A new check unticks it; the note stays.
+
+  Two tests pin them. The UI's count for Task 7 is 342, not 340.
