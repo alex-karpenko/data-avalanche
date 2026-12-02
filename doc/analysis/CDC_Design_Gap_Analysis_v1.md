@@ -1062,7 +1062,9 @@ Task 6's review found the case §73 left for later: a value already changing, ed
 its check, leaves the second check the same, and the reload published it unseen. On Oleksii's
 "close it", M16d gains Task 6b (D-M16d.11): `POST /v1/config/validate` names the checked text's
 `hash`, and `POST /v1/config/reload?hash=` publishes only that text, refusing another with `412`
-(System-Overview's Config rows). A reload that names no hash is as before. The console names it.
+(System-Overview's Config rows). The hash is the node file's fingerprint under the cluster's key,
+and a body's check names none: a plain hash beside the masked generation text, or any hash of a
+text the caller chose, would check a guessed secret (corrected after Task 6b's review). A reload that names no hash is as before. The console names it.
 Secrets resolved from `${VAR}` or a `credentials_file` aren't in the text: the reload resolves
 them when it runs (Configuration §12.1). No new gap.
 
