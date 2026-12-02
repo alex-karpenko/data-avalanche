@@ -19,7 +19,8 @@ ignore = [
     # issue 1768; no patched version). The lake's stack links them whatever we use: arrow 59
     # (arrow-array, -cast, -json, and chrono-tz), datafusion 55, deltalake-core 1.1.5 and
     # object_store 0.13 and 0.14 (humantime). Our own uses (timestamps; the config's durations)
-    # moving to jiff would not drop any of them from the binary. No vulnerability is reported.
+    # move to jiff in 1.1.1 (DA-DEP-6), which won't drop any of them from the binary. No
+    # vulnerability is reported.
     # Lifts when arrow and delta-rs move off chrono, or a maintained fork takes its name
     # (checked 2026-12-02).
     "RUSTSEC-2026-0542",
