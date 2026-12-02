@@ -290,8 +290,12 @@ The rest are Claude's calls.
 - **D-M16d.11 The reload publishes only the text its check hashed** (Task 6b; added 2026-12-02,
   on Oleksii's "close it" after Task 6's review).
   - What a reload publishes is the node file's text; each node resolves its secrets itself
-    (Configuration §12.1). So the check names that text: `hash`, its `config_hash`
-    (`blake3:<64 hex>`, as the generations and the gossip name a file).
+    (Configuration §12.1). So the check of a node's file names that text: `hash`, its
+    fingerprint under the cluster's key (`blake3:<64 hex>`, as the generations list names a
+    text), never its plain hash, which beside the masked text would let a reader check a guessed
+    secret offline. A body's check names none: the hash of a text the caller chose would tell
+    whether a guessed secret is the running one. (Corrected after Task 6b's review: the task's
+    code used `config_hash` and hashed a body too; see Deviations.)
   - The reload takes `?hash=`. The node reads its file, hashes it, and refuses another text: 412
     Precondition Failed, its hash now, nothing published. 409 stays "other nodes published
     first". The node route passes the query on, so the node that reads the file compares.
@@ -5647,3 +5651,15 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
   Task 7's config flow now edits a value the check listed (`seconds: 3`), the case the hash
   catches, and its site text says so. From Task 7 on: the UI 343, `cargo test --workspace`
   1 857.
+
+- **Task 6b, a fix commit after the task's own (Oleksii approved, with the spec's wording).**
+  The task review pointed at the hash's exposure, and it was a fault of D-M16d.11 as first
+  written: the check returned the node file's plain `config_hash`, and a body's too. The API
+  never shows a config text's plain hash (the generations list shows its fingerprint under the
+  cluster's key; the gossip's `file_hash` is keyed for the same reason): beside the masked text it
+  checks a guessed secret offline, and a body's hash, keyed or not, checks one online. The check
+  of a node's file now names its fingerprint under the cluster's key, a body's names none
+  (`null`), and the reload compares the fingerprint. The console's `Checked.hash` is
+  `string | null`; a reload of a check with none sends nothing. System-Overview's Config
+  validate row says so. One more UI test: from Task 7 on the UI's count is 344 (the workspace's
+  stays 1 857).
