@@ -14,17 +14,22 @@ use serde_json::json;
 use crate::actions::Noted;
 use crate::{Api, Failure, Node, Principal, body, starting};
 
-/// A refused reload or check: 422 with the report, 409 after the retries, 503 when
-/// `globals.state` fails or the node stops.
+/// A refused reload or check: 422 with the report, 409 after the retries, 412 with the
+/// generation a newer publish made (`?against=`), 503 when `globals.state` fails or the node
+/// stops.
 fn refused(e: &ReloadError) -> Response {
     let code = match e {
         ReloadError::Invalid(_) | ReloadError::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
         ReloadError::Contended => StatusCode::CONFLICT,
+        ReloadError::Moved { .. } => StatusCode::PRECONDITION_FAILED,
         ReloadError::State(_) | ReloadError::Stopped => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut v = json!({ "error": e.to_string() });
     if let ReloadError::Invalid(r) | ReloadError::Rejected(r) = e {
         v["report"] = r.to_json();
+    }
+    if let ReloadError::Moved { generation } = e {
+        v = json!({ "error": format!("{e}: nothing was published"), "generation": generation });
     }
     body(code, &v)
 }
@@ -123,7 +128,8 @@ pub(crate) async fn validate(
 /// for good is refused all the same. Both answers name the fields this node has pending.
 /// With `?hash=<a check's hash>` (the node's file's fingerprint under the cluster's key) only that
 /// text is published: a file that changed since is refused (412, with its hash now), so a reload
-/// publishes what its check showed.
+/// publishes what its check showed. With `?against=<the check's against_generation>` it publishes
+/// only over that generation: one published since refuses it (412, with that generation).
 pub(crate) async fn reload(
     State(api): State<Api>,
     Extension(by): Extension<Principal>,
@@ -133,16 +139,20 @@ pub(crate) async fn reload(
     let raw = query.unwrap_or_default();
     let mut restart = RestartFields::Refuse;
     let mut checked: Option<String> = None;
+    let mut against: Option<u64> = None;
     for (name, value) in url::form_urlencoded::parse(raw.as_bytes()) {
         match (&*name, value) {
             ("restart", v) if v == "accept" && restart == RestartFields::Refuse => {
                 restart = RestartFields::Accept;
             }
             ("hash", v) if checked.is_none() && !v.is_empty() => checked = Some(v.into_owned()),
+            ("against", v) if against.is_none() && v.parse::<u64>().is_ok() => {
+                against = v.parse().ok();
+            }
             _ => {
                 return body(
                     StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("unknown query {raw:?}: the reload takes ?restart=accept and ?hash=<a check's hash> only") }),
+                    &json!({ "error": format!("unknown query {raw:?}: the reload takes ?restart=accept, ?hash=<a check's hash> and ?against=<a check's generation> only") }),
                 );
             }
         }
@@ -170,7 +180,11 @@ pub(crate) async fn reload(
         }),
         note: noted.and_then(|Extension(Noted(note))| note),
     };
-    match node.coordinator.reload_as(&text, restart, asked).await {
+    match node
+        .coordinator
+        .reload_as(&text, restart, asked, against)
+        .await
+    {
         Ok(Reloaded {
             generation,
             published: true,
@@ -584,11 +598,99 @@ mod tests {
             (code, v),
             (202, json!({ "generation": 2, "restart_pending": [] }))
         );
-
         for query in ["hash=a&hash=b", "restart=accept&restart=accept", "hash"] {
             let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?{query}")).await;
             assert_eq!(code, 400, "{query}: {v}");
         }
         assert_eq!(coordinator.latest().await.unwrap(), Some(2));
+    }
+
+    /// D-M16d.11: a reload names the generation its check was against, and a generation
+    /// published since refuses it: 412 with that generation, nothing published, recorded as a
+    /// refused action.
+    #[tokio::test]
+    async fn a_reload_against_an_older_generation_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, CONFIG).unwrap();
+        let lone = lone(file.clone()).await;
+        let coordinator = Arc::clone(&lone.node.coordinator);
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        let check = || async move {
+            let (code, _, body) = request(addr, "POST", "/v1/config/validate", &[], "").await;
+            assert_eq!(code, 200, "{body}");
+            let v = serde_json::from_str::<Value>(&body).unwrap();
+            (
+                v["hash"].as_str().unwrap().to_owned(),
+                v["against_generation"].as_u64().unwrap(),
+            )
+        };
+
+        let faster = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 40s");
+        std::fs::write(&file, &faster).unwrap();
+        let (hash, against) = check().await;
+        assert_eq!(against, 1);
+        // Another node publishes meanwhile.
+        let other = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 30s");
+        coordinator
+            .reload_as(&other, RestartFields::Refuse, Attribution::default(), None)
+            .await
+            .unwrap();
+        let (code, v) = json_of(
+            addr,
+            "POST",
+            &format!("/v1/config/reload?hash={hash}&against={against}"),
+        )
+        .await;
+        assert_eq!(
+            (code, v),
+            (
+                412,
+                json!({ "error": "generation 2 was published since the check: nothing was published",
+                        "generation": 2 })
+            )
+        );
+        assert_eq!(coordinator.latest().await.unwrap(), Some(2));
+        let mut page = lone.events.list(&EventQuery::default()).await.unwrap();
+        for _ in 0..50 {
+            if page
+                .events
+                .iter()
+                .any(|(_, e)| e.kind.starts_with("action."))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            page = lone.events.list(&EventQuery::default()).await.unwrap();
+        }
+        let refused: Vec<_> = page
+            .events
+            .iter()
+            .filter(|(_, e)| e.kind.starts_with("action."))
+            .map(|(_, e)| e.outcome.as_deref())
+            .collect();
+        assert_eq!(refused, [Some("refused")], "{page:?}");
+
+        // Checked again: the query in either order.
+        let (hash, against) = check().await;
+        assert_eq!(against, 2);
+        let (code, v) = json_of(
+            addr,
+            "POST",
+            &format!("/v1/config/reload?against={against}&hash={hash}"),
+        )
+        .await;
+        assert_eq!(
+            (code, v),
+            (202, json!({ "generation": 3, "restart_pending": [] }))
+        );
+
+        for query in ["against=", "against=x", "against=1&against=1"] {
+            let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?{query}")).await;
+            assert_eq!(code, 400, "{query}: {v}");
+        }
+        assert_eq!(coordinator.latest().await.unwrap(), Some(3));
     }
 }

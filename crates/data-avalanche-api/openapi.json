@@ -588,7 +588,7 @@
         "tags": [
           "config"
         ],
-        "summary": "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed",
+        "summary": "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed, `?against=` only over the generation that check was against",
         "requestBody": {
           "description": "`note`: why, kept with the action's event (optional, at most 500 characters)",
           "content": {
@@ -610,7 +610,7 @@
             }
           },
           "400": {
-            "description": "a query other than restart=accept and hash",
+            "description": "a query other than restart=accept, hash and against",
             "content": {
               "application/json": {}
             }
@@ -634,7 +634,7 @@
             }
           },
           "412": {
-            "description": "the file changed since the check `?hash=` names: nothing published, its hash now",
+            "description": "the file changed since the check `?hash=` names (its hash now), or a generation was published since the check `?against=` names (that generation): nothing published",
             "content": {
               "application/json": {}
             }
@@ -1160,7 +1160,7 @@
         "tags": [
           "nodes"
         ],
-        "summary": "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query",
+        "summary": "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query (`restart`, `hash`, `against`)",
         "parameters": [
           {
             "name": "node",
@@ -1217,7 +1217,7 @@
             }
           },
           "412": {
-            "description": "the file changed since the check `?hash=` names: nothing published",
+            "description": "the file changed since the check `?hash=` names, or a generation was published since the check `?against=` names: nothing published",
             "content": {
               "application/json": {}
             }

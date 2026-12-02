@@ -79,7 +79,7 @@ describe('Validate & reload', () => {
     expect(c.published).toEqual({ generation: 43, restart_pending: ['globals.cluster.lease_renewal_interval'] });
     expect(client.sent.slice(1)).toEqual([
       ['POST', '/v1/nodes/n2/config/validate', undefined, undefined],
-      ['POST', '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept', { note: 'faster flush' }, undefined],
+      ['POST', '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&against=42&restart=accept', { note: 'faster flush' }, undefined],
     ]);
   });
 
@@ -116,7 +116,7 @@ describe('Validate & reload', () => {
     expect(client.sent.map(([, path]) => path)).toEqual([
       '/v1/nodes/n2/config/validate',
       '/v1/nodes/n2/config/validate',
-      '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&restart=accept',
+      '/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&against=42&restart=accept',
       '/v1/nodes/n2/config/validate',
     ]);
   });
@@ -195,5 +195,37 @@ describe('Validate & reload', () => {
     expect(c.canReload('n2', true)).toBe(false);
     await c.reload('n2', true, '');
     expect(client.sent).toHaveLength(1);
+  });
+
+  it('names the generation its check was against, after the hash and before the restart', async () => {
+    const plain = { ...checked(), against_generation: 7, changes: { globals: [], pipelines: [] } };
+    const client = api([plain, plain, { generation: 8, restart_pending: [] }]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', false, '');
+    expect(client.sent[2][1]).toBe('/v1/nodes/n2/config/reload?hash=blake3%3A5e0c&against=7');
+  });
+
+  it("says a generation published after the second check changed it, when the 412's check differs only there", async () => {
+    const later = { ...checked(), against_generation: 43 };
+    const client = api([checked(), checked(), new HttpError(412, 'generation 43 was published since the check: nothing was published'), later]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.changed).toBe('generation');
+    expect(c.result).toEqual({ source: { node: 'n2' }, checked: later });
+    expect(c.published).toBeNull();
+  });
+
+  it('forgets an earlier change notice when the next reload starts, and publishes', async () => {
+    const later = { ...checked(), against_generation: 43 };
+    const client = api([checked(), later, later, { generation: 44, restart_pending: [] }]);
+    const c = new Check(client);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(c.changed).toBe('generation');
+    await c.reload('n2', true, '');
+    expect(c.published).not.toBeNull();
+    expect(c.changed).toBeNull();
   });
 });

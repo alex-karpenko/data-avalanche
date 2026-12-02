@@ -69,6 +69,11 @@ export function sameCheck(a: Checked, b: Checked): boolean {
   return key(a) === key(b);
 }
 
+/** What a later check says changed since `shown`: only the running generation moved, or the file's text did. */
+function changeOf(shown: Checked, again: Result): 'file' | 'generation' {
+  return 'checked' in again && again.checked.hash === shown.hash && again.checked.against_generation !== shown.against_generation ? 'generation' : 'file';
+}
+
 /** The line a reload will be recorded as. */
 export function recordedAs(s: Pick<Session, 'name' | 'role'>, next: number, node: string): string {
   return `generation ${next} published by ${s.name} (${s.role}), from ${node}'s file`;
@@ -138,15 +143,15 @@ export class Check {
     if (shown === null || !('checked' in shown) || typeof shown.checked.hash !== 'string') return;
     this.busy = 'reload';
     this.error = null;
+    this.changed = null;
     try {
       const again = await this.#checked({ node });
       if (!('checked' in again) || !sameCheck(shown.checked, again.checked)) {
         this.result = again;
-        const moved = 'checked' in again && again.checked.hash === shown.checked.hash && again.checked.against_generation !== shown.checked.against_generation;
-        this.changed = moved ? 'generation' : 'file';
+        this.changed = changeOf(shown.checked, again);
         return;
       }
-      const query = new URLSearchParams({ hash: shown.checked.hash });
+      const query = new URLSearchParams({ hash: shown.checked.hash, against: String(shown.checked.against_generation) });
       if (accept && needsAccept(again.checked)) query.set('restart', 'accept');
       try {
         this.published = await this.#api.send<Published>('POST', `/v1/nodes/${enc(node)}/config/reload?${query}`, noteBody(note));
@@ -156,7 +161,7 @@ export class Check {
           this.result = { source: { node }, refused: e.body as Refused };
         } else if (e instanceof HttpError && e.status === 412) {
           this.result = await this.#checked({ node });
-          this.changed = 'file';
+          this.changed = changeOf(shown.checked, this.result);
         } else {
           throw e;
         }

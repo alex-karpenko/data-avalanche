@@ -246,7 +246,8 @@ of it, up to 100 000 events. In the CSV a value a spreadsheet would take for a f
   be reloaded as the next generation, with a note kept with it; a restart-only change must be
   accepted first, and each node takes it at its next start. Pasted YAML is checked only. **Reload**
   checks the file again first and names the text its check hashed: a file changed since, by a byte,
-  is shown checked again, and nothing is published.
+  is shown checked again, and nothing is published. It names the generation its check was
+  against too: one another node published since refuses the reload the same way.
 
 ## Signing in
 

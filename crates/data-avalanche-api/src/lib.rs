@@ -259,18 +259,18 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                     "POST",
                     "/v1/config/reload",
                     Operator,
-                    "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed",
+                    "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed, `?against=` only over the generation that check was against",
                     &[
                         (200, "the file is the generation the cluster runs"),
                         (
                             202,
                             "published: the generation, and this node's fields pending a restart",
                         ),
-                        (400, "a query other than restart=accept and hash"),
+                        (400, "a query other than restart=accept, hash and against"),
                         (409, "other nodes published first, every time"),
                         (
                             412,
-                            "the file changed since the check `?hash=` names: nothing published, its hash now",
+                            "the file changed since the check `?hash=` names (its hash now), or a generation was published since the check `?against=` names (that generation): nothing published",
                         ),
                         (
                             422,
@@ -798,14 +798,14 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                     "POST",
                     "/v1/nodes/{node}/config/reload",
                     Operator,
-                    "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query",
+                    "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query (`restart`, `hash`, `against`)",
                     &[
                         (200, "the file is the generation the cluster runs"),
                         (202, "published"),
                         (409, "other nodes published first, every time"),
                         (
                             412,
-                            "the file changed since the check `?hash=` names: nothing published",
+                            "the file changed since the check `?hash=` names, or a generation was published since the check `?against=` names: nothing published",
                         ),
                         (
                             422,
