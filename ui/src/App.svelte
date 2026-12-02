@@ -4,6 +4,7 @@
   import Cluster from './cluster/Cluster.svelte';
   import { Renewals } from './cluster/renewals.svelte';
   import Config from './config/Config.svelte';
+  import { Check } from './config/check.svelte';
   import { ConfigPage } from './config/page.svelte';
   import { tabOf } from './config/view';
   import Events from './events/Events.svelte';
@@ -82,6 +83,7 @@
   /** The Config section's tab, `null` off it (or at an address it doesn't have). */
   const configTab = $derived(router.section === 'config' ? tabOf(router.rest) : null);
   const configPage = new ConfigPage(api);
+  const configCheck = new Check(api);
   const onConfig = $derived(configTab !== null);
   $effect(() => {
     if (!onConfig || !signedIn) return;
@@ -285,7 +287,18 @@
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if configTab !== null}
-      <Config page={configPage} {model} {router} tab={configTab} {now} stale={live.stale(now)} last={live.last} />
+      <Config
+        page={configPage}
+        check={configCheck}
+        {model}
+        {session}
+        {router}
+        tab={configTab}
+        {now}
+        stale={live.stale(now)}
+        last={live.last}
+        offline={live.state === 'offline'}
+      />
     {:else}
       <NotFound path={router.path} />
     {/if}

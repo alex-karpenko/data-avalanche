@@ -3,24 +3,59 @@
   // the generations with a diff between any two, and which generation each node runs. The
   // console never edits config.
   import { untrack } from 'svelte';
+  import { mayAct, NOTE_MAX } from '../lib/actions';
   import { stamp } from '../lib/format';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
+  import type { Session } from '../lib/session';
   import { at } from '../model/facts';
   import { PART_NAMES, type Model } from '../model/model.svelte';
+  import { needsAccept, recordedAs, wouldChange, type Check } from './check.svelte';
   import { CONFIG_PART_NAMES, type ConfigPage } from './page.svelte';
   import { diffTitle, generationLines, nodeRows, pair, pick, sections, TABS, type Tab } from './view';
 
   interface Props {
     page: ConfigPage;
+    /** Validate & reload's check: kept while the console is open. */
+    check: Check;
     model: Model;
+    session: Session;
     router: Router;
     tab: Tab;
     now: number;
     stale: boolean;
     last: number | null;
+    /** No connection: a reload waits. */
+    offline: boolean;
   }
-  let { page, model, router, tab, now, stale, last }: Props = $props();
+  let { page, check, model, session, router, tab, now, stale, last, offline }: Props = $props();
+
+  const operator = $derived(mayAct(session.role));
+  /** The nodes whose file can be checked: those the cluster's config read names. */
+  const checkable = $derived((model.facts.config?.nodes ?? []).map((n) => n.node));
+  /** The node whose file is checked, as the address says, else the first. */
+  const node = $derived(router.query.get('node') ?? checkable[0] ?? null);
+  let pasting = $state(false);
+  let pasted = $state('');
+  let accept = $state(false);
+  let note = $state('');
+  const result = $derived(check.result);
+  const errors = $derived(result === null || !('refused' in result) ? [] : (result.refused.report?.errors ?? []));
+  const warnings = $derived(
+    result === null ? [] : 'checked' in result ? result.checked.warnings : (result.refused.report?.warnings ?? []),
+  );
+  const fromNode = $derived(result !== null && 'node' in result.source ? result.source.node : null);
+  const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+  /** `n2's file against generation 42 · 0 errors · 1 warning`. */
+  const heading = $derived(
+    result === null
+      ? ''
+      : [
+          `${'node' in result.source ? `${result.source.node}'s file` : 'The YAML pasted'}${'checked' in result ? ` against generation ${result.checked.against_generation}` : ''}`,
+          plural(errors.length, 'error'),
+          plural(warnings.length, 'warning'),
+        ].join(' · '),
+  );
 
   const current = $derived(page.current);
   const running = $derived(current === undefined ? null : (page.texts[current.generation] ?? null));
@@ -72,7 +107,7 @@
   <p class="notice failing" role="alert">{failing}</p>
 {/if}
 <nav class="tabs" aria-label="Config">
-  {#each TABS.filter((t) => t.id !== 'validate') as t (t.id)}
+  {#each TABS.filter((t) => t.id !== 'validate' || operator) as t (t.id)}
     <a href={t.path} aria-current={tab === t.id ? 'page' : undefined}>{t.label}</a>
   {/each}
 </nav>
@@ -166,6 +201,117 @@
       {#if model.read.config.at !== null}As of {stamp(model.read.config.at, now)}.{/if}
     </p>
   </section>
+{:else if tab === 'validate' && !operator}
+  <section class="panel">
+    <p class="muted">Checking and reloading the config is an operator's.</p>
+  </section>
+{:else if tab === 'validate'}
+  <section class="panel validate">
+    <form
+      class="source"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void check.check(pasting ? { pasted } : { node: node ?? '' });
+      }}
+    >
+      <label>
+        Check the file of
+        <select
+          name="node"
+          value={node ?? ''}
+          disabled={pasting}
+          onchange={(e) => router.replace(`/ui/config/validate?node=${encodeURIComponent(e.currentTarget.value)}`)}
+        >
+          {#each [...new Set([...checkable, ...(node === null ? [] : [node])])] as n (n)}<option value={n}>{n}</option>{/each}
+        </select>
+      </label>
+      or
+      <button type="button" aria-pressed={pasting} onclick={() => (pasting = !pasting)}>{pasting ? 'check a node\'s file' : 'paste YAML…'}</button>
+      <button type="submit" class="primary" disabled={check.busy !== null || (pasting ? pasted.trim() === '' : node === null)}>
+        {check.busy === 'check' ? 'Validating…' : 'Validate'}
+      </button>
+    </form>
+    {#if pasting}
+      <textarea class="pasted" aria-label="The YAML to check" rows="10" bind:value={pasted}></textarea>
+    {/if}
+    <p class="muted">A reload publishes the chosen node's own file, so pick the node whose file you changed. Pasted YAML can be validated, not reloaded.</p>
+
+    {#if check.error !== null}
+      <p class="notice failing" role="alert">{check.error}</p>
+    {/if}
+    {#if check.changed && fromNode !== null}
+      <p class="notice failing" role="alert">{fromNode}'s file changed since it was checked: this is its check now. Nothing was published.</p>
+    {/if}
+    {#if result !== null}
+      <h3>{heading}</h3>
+      {#if 'refused' in result}<p class="notice failing">{result.refused.error}</p>{/if}
+      {#if errors.length + warnings.length > 0}
+        <table class="report">
+          <tbody>
+            {#each [...errors, ...warnings] as d, i (i)}
+              <tr class={d.severity}>
+                <td><span class="chip {d.severity === 'error' ? 'red' : 'orange'}">{d.rule}</span></td>
+                <td><code>{d.path || '(the file)'}</code>{#if d.loc !== undefined}{' '}<span class="muted">line {d.loc.line}</span>{/if}</td>
+                <td>{d.message}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
+      {#if 'checked' in result}
+        {@const lines = wouldChange(result.checked)}
+        {#if !result.checked.secrets_compared}
+          <p class="muted">Its secrets weren't compared with the running ones: a pasted text's never are.</p>
+        {/if}
+        <table class="would">
+          <thead><tr><th>Would change</th><th>How</th></tr></thead>
+          <tbody>
+            {#each lines as l (l.what)}
+              <tr><td><code>{l.what}</code></td><td><span class="chip {l.tone}">{l.how}</span></td></tr>
+            {:else}
+              <tr><td colspan="2" class="muted">Nothing: it is generation {result.checked.against_generation} as written.</td></tr>
+            {/each}
+          </tbody>
+        </table>
+        {#if fromNode !== null}
+          {@const next = result.checked.against_generation + 1}
+          {#if needsAccept(result.checked)}
+            <label class="accept">
+              <input type="checkbox" bind:checked={accept} />
+              Accept the restart-only change: publish it now; each node takes it at its next start
+            </label>
+          {/if}
+          <label class="note">
+            Note (optional, kept with the generation)
+            <textarea bind:value={note} maxlength={NOTE_MAX} rows="2"></textarea>
+          </label>
+          <p class="recorded">Recorded as: {recordedAs(session, next, fromNode)}</p>
+          <button
+            type="button"
+            class="primary"
+            disabled={offline || !check.canReload(node, accept)}
+            onclick={() => void check.reload(fromNode, accept, note)}
+          >
+            {check.busy === 'reload' ? 'Reloading…' : `Reload as generation ${next}`}
+          </button>
+        {/if}
+      {/if}
+    {/if}
+    {#if check.published !== null}
+      <p class="notice" role="status">
+        {#if check.published.unchanged}
+          That file is generation {check.published.generation} already: nothing was published.
+        {:else}
+          Published generation {check.published.generation}.
+          <a href="/ui/config/generations?to={check.published.generation}">See what changed</a>
+        {/if}
+      </p>
+    {/if}
+    <p class="muted">
+      Reload stays off until a check of that same node's file passes, and checks it again on click: a file that changed in between
+      is shown again before anything is published.
+    </p>
+  </section>
 {/if}
 
 <style>
@@ -237,6 +383,48 @@
   }
   .after {
     color: var(--green);
+  }
+  .source {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .pasted {
+    width: 100%;
+    margin-top: 8px;
+    font-family: ui-monospace, monospace;
+  }
+  .report,
+  .would {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 8px;
+  }
+  .report td,
+  .would td,
+  .would th {
+    text-align: left;
+    padding: 3px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .accept,
+  .note {
+    display: block;
+    margin: 8px 0;
+  }
+  .note textarea {
+    display: block;
+    width: 100%;
+  }
+  .primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .primary:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
   .nodes {
     width: 100%;

@@ -1,11 +1,13 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Client } from '../lib/api';
+import type { Role, Session } from '../lib/session';
 import { Router } from '../lib/router.svelte';
 import { facts, NOW } from '../model/fixtures';
 import { Model } from '../model/model.svelte';
+import { Check } from './check.svelte';
 import Config from './Config.svelte';
-import { diff4142, generations, text42 } from './fixtures';
+import { checked, diff4142, generations, text42 } from './fixtures';
 import { ConfigPage } from './page.svelte';
 import { tabOf } from './view';
 
@@ -27,7 +29,9 @@ const client: Client = {
   send: async <T,>() => ({}) as T,
 };
 
-function render(path: string) {
+const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
+
+function render(path: string, role: Role = 'operator', api: Client = client) {
   history.replaceState(null, '', path);
   const router = new Router();
   const model = new Model(client);
@@ -38,14 +42,17 @@ function render(path: string) {
   page.read.generations = { at: NOW, error: null };
   const target = document.createElement('div');
   document.body.replaceChildren(target);
-  mounted = mount(Config, { target, props: { page, model, router, tab: tabOf(router.rest)!, now: NOW, stale: false, last: NOW } });
+  mounted = mount(Config, {
+    target,
+    props: { page, check: new Check(api), model, session: session(role), router, tab: tabOf(router.rest)!, now: NOW, stale: false, last: NOW, offline: false },
+  });
   flushSync();
   return { t: target, router, page };
 }
 
 const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
 const settle = async () => {
-  for (let i = 0; i < 3; i++) await Promise.resolve();
+  for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
   flushSync();
 };
 
@@ -83,5 +90,57 @@ describe('the Config section', () => {
     expect(t.querySelector('.nodes a[href="/ui/config/validate?node=n3"]')).not.toBeNull();
     // A file changes with no event: the tab reads the nodes again as it opens.
     expect(asked).toContain('/v1/config/nodes');
+  });
+
+  it("checks the chosen node's file and reloads it as the next generation, its restart accepted, with a note", async () => {
+    const sent: [string, unknown][] = [];
+    const answers: unknown[] = [checked(), checked(), { generation: 43, restart_pending: [] }];
+    const api: Client = { ...client, send: async <T,>(_: string, path: string, body?: unknown) => (sent.push([path, body]), answers.shift() as T) };
+    const { t } = render('/ui/config/validate?node=n2', 'operator', api);
+    expect(t.querySelector<HTMLSelectElement>('select[name="node"]')!.value).toBe('n2');
+    const button = (label: string) => [...t.querySelectorAll('button')].find((b) => text(b)?.startsWith(label)) as HTMLButtonElement;
+    button('Validate').click();
+    await settle();
+    expect(text(t.querySelector('.validate h3'))).toBe("n2's file against generation 42 · 0 errors · 1 warning");
+    expect([...t.querySelectorAll('.report td')].map(text)).toContain('V-052');
+    expect([...t.querySelectorAll('.would tbody tr')].map((r) => [...r.querySelectorAll('td')].map(text))).toEqual([
+      ['globals.cluster.lease_renewal_interval', 'needs a node restart: refused unless accepted below'],
+      ['payments-pg · sink.flush.seconds', 'applied in place'],
+      ['crm-pg · source.host', 'the pipeline restarts: lag rises for about 30 s'],
+    ]);
+    expect(text(t.querySelector('.recorded'))).toBe("Recorded as: generation 43 published by Oleksii (operator), from n2's file");
+    expect(button('Reload as generation 43').disabled).toBe(true);
+    t.querySelector<HTMLInputElement>('.accept input')!.click();
+    const note = t.querySelector<HTMLTextAreaElement>('.note textarea')!;
+    note.value = 'faster flush';
+    note.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(button('Reload as generation 43').disabled).toBe(false);
+    button('Reload as generation 43').click();
+    await settle();
+    expect(sent).toEqual([
+      ['/v1/nodes/n2/config/validate', undefined],
+      ['/v1/nodes/n2/config/validate', undefined],
+      ['/v1/nodes/n2/config/reload?restart=accept', { note: 'faster flush' }],
+    ]);
+    expect(text(t.querySelector('.validate .notice[role="status"]'))).toBe('Published generation 43. See what changed');
+  });
+
+  it('checks pasted YAML but never reloads it, and offers a viewer neither', async () => {
+    const api: Client = { ...client, send: async <T,>() => checked() as T };
+    const { t } = render('/ui/config/validate', 'operator', api);
+    [...t.querySelectorAll('button')].find((b) => text(b) === 'paste YAML…')!.click();
+    flushSync();
+    const area = t.querySelector<HTMLTextAreaElement>('textarea.pasted')!;
+    area.value = 'globals: {}\n';
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    [...t.querySelectorAll('button')].find((b) => text(b) === 'Validate')!.click();
+    await settle();
+    expect(text(t.querySelector('.validate h3'))).toBe('The YAML pasted against generation 42 · 0 errors · 1 warning');
+    expect([...t.querySelectorAll('button')].some((b) => text(b)?.startsWith('Reload'))).toBe(false);
+    const { t: viewer } = render('/ui/config/validate', 'viewer');
+    expect([...viewer.querySelectorAll('.tabs a')].map(text)).toEqual(['Running config', 'Generations', 'Nodes']);
+    expect(text(viewer.querySelector('.panel'))).toBe("Checking and reloading the config is an operator's.");
   });
 });
