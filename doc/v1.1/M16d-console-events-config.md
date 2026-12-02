@@ -285,7 +285,7 @@ The rest are Claude's calls.
   Snapshots to the Events (its first row) and the Events to the Config (the running generation's
   header), each under 300 ms.
 - **D-M16d.10 Rollback.** Nothing is stored. The validate's answer gains a field and the reload an
-  optional query parameter (D-M16d.11): a caller that names no hash reloads as before. The UI's
+  optional query parameters (D-M16d.11): a caller that names no hash and no generation reloads as before. The UI's
   pages go with the binary.
 - **D-M16d.11 The reload publishes only the text its check hashed** (Task 6b; added 2026-12-02,
   on Oleksii's "close it" after Task 6's review).
@@ -305,6 +305,16 @@ The rest are Claude's calls.
     differs: the new check shown, nothing published.
   - A `credentials_file` or `${VAR}` that changes in between isn't in the text: the reload
     resolves secrets when it runs, as §12.1 says, and the check shows them masked only.
+  - **And it publishes only over the generation its check was against** (Task 6c; added
+    2026-12-02 on Oleksii's "yes, in this pr" after the whole-branch review's M5). The reload
+    also takes `?against=<generation>`, the check's `against_generation`. Inside its publish loop
+    the coordinator adopts a newer generation first, as before, then refuses when the generation
+    running isn't `against`: `ReloadError::Moved { generation }`, 412 `{"error": "generation N
+    was published since the check: nothing was published", "generation": N}`, recorded as a
+    refused action. The publish is a conditional write, so a node that publishes in the last
+    moment sends the loop round again, and the loop refuses: the window closes, not only
+    narrows. A node that lagged adopts and refuses; checked again, the reload goes through.
+    Without `?against=` the reload is as before.
 
 ## File Structure
 
@@ -5575,6 +5585,88 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
 
 ---
 
+### Task 6c: The reload publishes only over the generation its check was against (`crates/data-avalanche-cluster/src/coordinator.rs`, `crates/data-avalanche-api/src/config.rs`, `ui/src/config/check.svelte.ts`)
+
+Added 2026-12-02 (D-M16d.11, its last bullet), after the whole-branch review (its M5): a generation
+another node publishes between the console's second check and its reload was overwritten by the
+file checked against the older one. It runs after Task 7 and the review's fix commits; its code is
+written from this text (no replay), and its review is the task review.
+
+**Files:**
+- Modify: `crates/data-avalanche-cluster/src/coordinator.rs`
+- Modify: `crates/data-avalanche-api/src/config.rs`, `crates/data-avalanche-api/src/lib.rs`
+- Modify: `crates/data-avalanche-api/openapi.json`, `docs/public/openapi.json`,
+  `docs/src/content/docs/reference/api.md` (generated)
+- Modify: `docs/src/content/docs/runbooks/config-changes.md`,
+  `docs/src/content/docs/deployment/console.md`
+- Modify: `ui/src/config/check.svelte.ts`, `ui/src/config/check.test.ts`,
+  `ui/src/config/Config.test.ts` (and `Config.svelte` only if a test needs it)
+
+**Interfaces:**
+- Consumes: Task 6b's `?hash=` parsing and 412; the fix wave's `changed: 'file' | 'generation' | null`.
+- Produces:
+  - `ConfigCoordinator::reload_as(&self, text: &str, restart: RestartFields, asked: Attribution,
+    against: Option<u64>) -> Result<Reloaded, ReloadError>`; `reload` passes `None`.
+  - `ReloadError::Moved { generation: u64 }`, message
+    `"generation {generation} was published since the check"`.
+  - `POST /v1/config/reload` (and the node route, which passes the query on): `?against=<u64>`,
+    beside `hash` and `restart=accept`, in any order, each once. Empty, not a `u64`, or twice:
+    400, as any other query. `Moved`: 412 `{"error": "generation N was published since the check:
+    nothing was published", "generation": N}`; the 412 records a refused action (fix `a9b33af`).
+  - The console's `reload` sends `against` = the shown check's `against_generation`, after
+    `hash`. Its 412 checks again and sets `changed` by what differs (the fix wave's rule).
+  - `reload()` sets `changed = null` when it starts (the fix wave's re-review: a changed-then-
+    published reload kept the "changed… Nothing was published" notice beside the published one).
+
+- [ ] **Step 1: Write the failing tests**
+  - `coordinator.rs`, `a_reload_against_an_older_generation_publishes_nothing`
+    (`#[tokio::test(start_paused = true)]`, `lone`, `publish_elsewhere`): with generation 2
+    published elsewhere, `reload_as(text, Refuse, Attribution::default(), Some(1))` is
+    `Err(ReloadError::Moved { generation: 2 })`; `latest()` stays `Some(2)` and `applied()` is 2
+    (adopted); then `reload_as(text, Refuse, Attribution::default(), Some(2))` publishes 3.
+  - `config.rs`, `a_reload_against_an_older_generation_is_refused`: check the file (its
+    `against_generation` 1); publish generation 2 through the coordinator (another text); reload
+    with `?hash=<the check's>&against=1` → `(412, {"error": "generation 2 was published since the
+    check: nothing was published", "generation": 2})`, `latest()` still 2, one action event with
+    outcome `refused`. Checked again, `?against=2&hash=<new>` in that order → 202, generation 3.
+    `?against=`, `?against=x`, `?against=1&against=1` → 400 each.
+  - `check.test.ts`: the reload's URL is
+    `/v1/nodes/n2/config/reload?hash=<encoded>&against=<the check's against_generation>`
+    (then `&restart=accept` when accepted and needed); a 412 whose re-check differs only in
+    `against_generation` sets `changed` to `'generation'`; after a reload that set `changed`, a
+    second reload that publishes leaves `changed` null.
+  - Update every existing expectation of the reload's URL to carry `&against=`.
+
+- [ ] **Step 2: Run the tests to see them fail**
+  `cargo test -p data-avalanche-cluster --lib coordinator`, `cargo test -p data-avalanche-api
+  --lib config::`: they don't compile (`reload_as` takes 3 arguments; no `Moved`). `(cd ui &&
+  npm test)`: the new and updated reload tests fail on the URL and on `changed`.
+
+- [ ] **Step 3: Implement**
+  - The coordinator: the parameter, the variant, and the check inside the publish loop right
+    after the adoption of a newer generation, before the diff (D-M16d.11).
+  - The API: parse `against` like `hash`; pass it on; `refused()` maps `Moved` to 412 with
+    `"generation"`. The OpenAPI texts of both reload routes name `against` and the 412's two
+    causes; re-bless (`DATA_AVALANCHE_BLESS=1 cargo test -p data-avalanche-api --lib openapi`)
+    and regenerate (`cargo xtask docs`).
+  - The console as in Interfaces.
+  - The runbook and the site's console page: a reload names the generation its check was
+    against too, and a generation published since refuses it.
+
+- [ ] **Step 4: Run the tests and the gates**
+  The gates of Task 1's Step 4, `TZ=Australia/Brisbane npm test` in `ui/`, `cargo xtask docs
+  --check`. Then, with the emulators up, the E2E suite's console flows (Task 7's command): nine
+  pass, within the budget.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add <the files above that changed>
+git commit -m "feat(api): a reload publishes only over the generation its check was against: ?against= refuses a generation published since (412); the console names it"
+```
+
+---
+
 ## Exit
 
 - Every task committed, one commit each, after the plan's commits. The gates pass on the last
@@ -5663,3 +5755,22 @@ git commit -m "test(e2e): the Events and Config pages in a browser, a node's fil
   `string | null`; a reload of a check with none sends nothing. System-Overview's Config
   validate row says so. One more UI test: from Task 7 on the UI's count is 344 (the workspace's
   stays 1 857).
+
+- **Whole-branch review, 2026-12-02 (fix commits `a9b33af`, `ad3c61e`).** One Important and five
+  Minor findings fixed in one wave:
+  - The export read the range in full only when the page said `capped`; while a read was still
+    paging, after a later page failed, or while a new query replaced the last, it wrote the part
+    held as the whole (Review Focus #2). `EventsPage.complete` now says the last read ended; the
+    export reads in full unless the page is complete and not capped.
+  - The export's file name takes the span its content came from.
+  - "No event in this range matches" no longer shows beside a failed read: `The events couldn't
+    be read.`
+  - A 412 refusal is recorded as a refused action, as 409 and 422 are.
+  - The reload's notice says what differed (the file, or `Generation N was published since…`);
+    Reload is off after a publish until a new check; a reload clears an earlier error.
+  - A check with no hash (a node older than 1.1) offers no reload and says why.
+
+  The UI's count is 357. The review's M5 (a generation published in the last moment) became
+  Task 6c on Oleksii's request.
+- **Amendment, 2026-12-02: Task 6c (D-M16d.11's last bullet).** System-Overview's Config reload
+  row names `?against=`.
