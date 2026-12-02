@@ -3,8 +3,15 @@
   import { onMount, untrack } from 'svelte';
   import Cluster from './cluster/Cluster.svelte';
   import { Renewals } from './cluster/renewals.svelte';
+  import Config from './config/Config.svelte';
+  import { Check } from './config/check.svelte';
+  import { ConfigPage } from './config/page.svelte';
+  import { tabOf } from './config/view';
+  import Events from './events/Events.svelte';
+  import { EventsPage } from './events/page.svelte';
+  import { parseQuery as eventsQuery, serverKey } from './events/view';
   import Frame from './Frame.svelte';
-  import Later from './Later.svelte';
+  import NotFound from './NotFound.svelte';
   import { client } from './lib/api';
   import { Live } from './lib/live.svelte';
   import { Router } from './lib/router.svelte';
@@ -57,6 +64,31 @@
     const names = memberNames.split('\n');
     // The read follows the members, not the renewals it writes.
     untrack(() => void renewals.load(names));
+  });
+  /** The Events page's events: read again each time it is shown, and when its address asks the server for others. */
+  const eventsPage = new EventsPage(api);
+  const onEvents = $derived(router.section === 'events' && router.rest.length === 0);
+  const eventsKey = $derived(onEvents ? serverKey(eventsQuery(router.query)) : null);
+  $effect(() => {
+    if (eventsKey === null || !signedIn) return;
+    // The read follows the address's server part, not the events it writes.
+    untrack(() => void eventsPage.load(eventsQuery(router.query), model.facts.events));
+  });
+  $effect(() => {
+    if (!onEvents || !signedIn) return;
+    return eventsPage.follow(live);
+  });
+  /** The Overview is `/ui/` itself: another first name that is no section is no page. */
+  const onOverview = $derived(router.section === 'overview' && /^\/ui\/?$/.test(router.path.split(/[?#]/)[0]));
+  /** The Config section's tab, `null` off it (or at an address it doesn't have). */
+  const configTab = $derived(router.section === 'config' ? tabOf(router.rest) : null);
+  const configPage = new ConfigPage(api);
+  const configCheck = new Check(api);
+  const onConfig = $derived(configTab !== null);
+  $effect(() => {
+    if (!onConfig || !signedIn) return;
+    untrack(() => void configPage.loadGenerations());
+    return configPage.follow(live);
   });
   /** The pipeline whose page is shown; its page reads and follows it while shown. */
   const pageId = $derived(router.section === 'pipelines' && router.rest.length === 1 ? router.rest[0] : null);
@@ -174,7 +206,7 @@
     status={consoleStatus({ state: live.state, via: live.via, last: live.last, facts: model.facts, read: model.read }, now)}
     onStatus={() => void model.load(['lag', 'events'])}
   >
-    {#if router.section === 'overview'}
+    {#if onOverview}
       <Overview {model} {now} stale={live.stale(now)} last={live.last} />
     {:else if onCluster}
       <Cluster {model} {renewals} {now} stale={live.stale(now)} last={live.last} />
@@ -250,10 +282,25 @@
       {/key}
     {:else if router.section === 'snapshots' && router.rest.length === 0}
       <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />
+    {:else if onEvents}
+      <Events page={eventsPage} {model} {api} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
+    {:else if configTab !== null}
+      <Config
+        page={configPage}
+        check={configCheck}
+        {model}
+        {session}
+        {router}
+        tab={configTab}
+        {now}
+        stale={live.stale(now)}
+        last={live.last}
+        offline={live.state === 'offline'}
+      />
     {:else}
-      <Later section={router.section} />
+      <NotFound path={router.path} />
     {/if}
   </Frame>
 {:else if unread !== null}

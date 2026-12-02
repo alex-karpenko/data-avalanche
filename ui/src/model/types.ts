@@ -226,6 +226,81 @@ export interface EventItem {
   note?: string;
   /** How an action ended: `accepted`, `unchanged`, `refused`, `denied`. */
   outcome?: string;
+  /** What else was recorded of it, by name (`why`, `lease`, `resumed from`). */
+  detail?: Record<string, string>;
+}
+
+/** `GET /v1/config/generations`' generation: who published it, from which node's file, and why. */
+export interface Generation {
+  generation: number;
+  /** Its text's fingerprint under the cluster's key; `null` when which text it is can't be said. */
+  hash: string | null;
+  /** The generation the cluster runs. */
+  current: boolean;
+  /** The node whose file it is; none of these for a generation nothing recorded. */
+  node?: string;
+  at?: string;
+  /** Who asked for it; `null` for a bootstrap. */
+  by?: { name: string; role: string } | null;
+  note?: string | null;
+  /** What it changed (`2 pipelines changed · 1 restart pending`), or `bootstrap`. */
+  summary?: string | null;
+}
+
+/** `GET /v1/config/generations/{generation}`: one generation and its text, secrets masked. */
+export interface GenerationText extends Generation {
+  text: string;
+}
+
+/** What a reload of a change does (`GET /v1/config/diff`). */
+export type ChangeClass = 'in_place' | 'tables' | 'pipeline_restart' | 'node_restart' | 'fixed';
+
+/** `GET /v1/config/diff`: what differs between two generations as written, secrets masked. */
+export interface ConfigDiff {
+  from: number;
+  to: number;
+  pipelines: { added: string[]; removed: string[] };
+  /** Outside the pipelines added and removed; a path names a pipeline by its id. */
+  changes: { path: string; class: ChangeClass; before: string | null; after: string | null }[];
+}
+
+/** A changed field as a check reports it: `r` in place, `pr` a pipeline restart, `proc` a node's. */
+export interface FieldChange {
+  path: string;
+  class: 'r' | 'pr_if_table_set_changes' | 'pr' | 'proc';
+}
+
+/** A pipeline a reload adds, removes or changes. */
+export type PipelineChange =
+  | { change: 'added'; id: string; name: string }
+  | { change: 'removed'; id: string; name: string }
+  | { change: 'modified'; id: string; name: string; renamed_from: string | null; restart: boolean; fields: FieldChange[] };
+
+/** One problem a check found: its rule (`V-052`), where, and why. */
+export interface Diagnostic {
+  path: string;
+  rule: string;
+  severity: 'error' | 'warning';
+  loc?: { line: number; column: number };
+  message: string;
+}
+
+/** `POST /v1/…/config/validate`'s 200: the file loads; what a reload of it would change. */
+export interface Checked {
+  valid: true;
+  against_generation: number;
+  warnings: Diagnostic[];
+  /** Whether its secrets were compared with the running ones (a node's file), or not (a body). */
+  secrets_compared: boolean;
+  changes: { globals: FieldChange[]; pipelines: PipelineChange[] };
+  /** The node's file's fingerprint under the cluster's key (`blake3:…`), null for pasted YAML: a reload that names it publishes only that text. */
+  hash: string | null;
+}
+
+/** A refused check or reload's body (422): why, and the report. */
+export interface Refused {
+  error: string;
+  report?: { valid: false; errors: Diagnostic[]; warnings: Diagnostic[] };
 }
 
 /** `GET /v1/history`'s series: points `[unix seconds, value]`, oldest first. */

@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-26
+updated: 2026-12-02
 domain: Architecture
 tags: [architecture, design, system, multi-sink, iceberg, delta-lake, v1-scope]
 sources: []
@@ -127,8 +127,8 @@ Functional endpoints are versioned under `/v1`; probes and metrics are unversion
 |---|---|---|---|
 | Liveness / readiness | `GET /health/live`, `GET /health/ready` | none | |
 | Metrics | `GET /metrics` | none | Prometheus exposition |
-| Config validate | `POST /v1/config/validate` | operator | dry-run of the full load pipeline (parse → validate → resolve) of the body, or of the node's file when the body is empty: the report and what a reload would change; the resolved config is not returned; nothing is published. A node takes posted bodies at 1 per second after a burst of 5: past it, `429` with `Retry-After` |
-| Config reload | `POST /v1/config/reload` | operator | publishes a new config generation cluster-wide; a process-restart field is refused unless `?restart=accept`, and then applied at each node's next start (`restart_pending`) |
+| Config validate | `POST /v1/config/validate` | operator | dry-run of the full load pipeline (parse → validate → resolve) of the body, or of the node's file when the body is empty: the report, what a reload would change and, for the node's file, its `hash` (its fingerprint under the cluster's key; none for a body); the resolved config is not returned; nothing is published. A node takes posted bodies at 1 per second after a burst of 5: past it, `429` with `Retry-After` |
+| Config reload | `POST /v1/config/reload` | operator | publishes a new config generation cluster-wide; a process-restart field is refused unless `?restart=accept`, and then applied at each node's next start (`restart_pending`); with `?hash=` (a check's) only that text is published: a file that changed since is refused (`412`, with its hash now); with `?against=` (the generation a check was against) a reload after a newer generation was published is refused (`412`, with the generation now) |
 | Config status | `GET /v1/config/status` | viewer | |
 | Cluster status | `GET /v1/cluster/status` | viewer | each member's state, API URL, config file hash and start (`started_at`); each pipeline's lease holder, its ring owner and when the lease expires; the cluster's settings (`tokens`, `lock_backend`, the lease duration, `rebalance_stabilization`, `max_concurrent_handoffs`, `drain_timeout`, and the console's history and events retention) |
 | Pending removals | `GET /v1/cluster/removals` | viewer | the removal tombstones not done yet (Configuration §12.3), oldest first: each pipeline's id, the generation that removed it and when; `503` when they can't be read |

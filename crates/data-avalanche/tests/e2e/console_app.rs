@@ -1,8 +1,8 @@
-//! The console's app in a browser (Admin_Console §10; M15, M16a, M16b, M16c): Playwright's flows
-//! (`ui/e2e`) against a node under each `globals.api.auth` mode, the console switched off, the
-//! pipelines' pages and their actions, the Cluster pages and a node's actions, the Tables and
-//! Snapshots pages and a job's actions, and the page budgets (§8) with 50 pipelines on three
-//! nodes. Needs
+//! The console's app in a browser (Admin_Console §10; M15, M16a–d): Playwright's flows (`ui/e2e`)
+//! against a node under each `globals.api.auth` mode, the console switched off, the pipelines'
+//! pages and their actions, the Cluster pages and a node's actions, the Tables and Snapshots pages
+//! and a job's actions, the Events and Config pages and a reload, and the page budgets (§8) with
+//! 50 pipelines on three nodes. Needs
 //! `DATA_AVALANCHE_BROWSER=1`, the app built into the binary (`npm ci && npm run build` in `ui/`,
 //! then the binary) and Playwright's Chromium (`npx playwright install chromium` in `ui/`);
 //! without the variable each skips itself.
@@ -305,6 +305,70 @@ async fn the_tables_and_snapshots_pages_and_a_job_s_actions_in_a_browser() {
         e.halts().await.tables.is_empty(),
         "the retry cleared the halt"
     );
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// The Events and Config pages under `basic` (mockups 09, 10): a pause arriving live, opened,
+/// filtered, narrowed and exported as CSV; the running generation, the node's changed file checked,
+/// changed again after its check (shown again, nothing published), then reloaded with a note.
+#[tokio::test]
+async fn the_events_and_config_pages_in_a_browser() {
+    require_it!();
+    require_browser!();
+    let (e, p) = node(
+        "console_app_events",
+        ", auth: basic, user: ops, password: s3cret",
+        &console(""),
+    )
+    .await;
+    // The file changed under the running node: its check says what a reload would change.
+    let file = e.config();
+    let changed = file.replace("flush: { seconds: 1 }", "flush: { seconds: 2 }");
+    assert_ne!(file, changed, "the pipeline's flush is in its file");
+    e.write_config(&changed);
+    eventually(
+        "the node gossips its changed file",
+        Duration::from_secs(60),
+        async || {
+            let (_, _, body) = p.exchange_ok("GET", "/v1/config/nodes", &[OPS], "").await;
+            serde_json::from_str::<serde_json::Value>(&body)
+                .is_ok_and(|v| v["nodes"][0]["file"] == "differs")
+        },
+    )
+    .await;
+    let path = e.config_path();
+    let env = [
+        ("DA_USER", "ops"),
+        ("DA_PASSWORD", "s3cret"),
+        ("DA_PIPELINE", e.test.as_str()),
+        ("DA_CONFIG_FILE", path.to_str().expect("a UTF-8 path")),
+    ];
+    playwright("events.spec.ts", p.port(), &env).await;
+
+    // The server published generation 2 by ops with the note, and recorded the reload.
+    let (_, _, body) = p
+        .exchange_ok("GET", "/v1/config/generations", &[OPS], "")
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let newest = &v["generations"][0];
+    assert_eq!(
+        (
+            &newest["generation"],
+            &newest["by"]["name"],
+            &newest["note"]
+        ),
+        (
+            &serde_json::json!(2),
+            &serde_json::json!("ops"),
+            &serde_json::json!("faster flush")
+        ),
+        "{body}"
+    );
+    let (_, _, body) = p
+        .exchange_ok("GET", "/v1/events?kind=action.config.reload", &[OPS], "")
+        .await;
+    assert!(body.contains("\"faster flush\""), "{body}");
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

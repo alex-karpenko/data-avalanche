@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-01
+updated: 2026-12-02
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -223,6 +223,57 @@ Claude's calls (`doc/v1.1/M16c-console-tables.md`), on mockups 07 and 08:
 - **Where the mockups and the server differ.** The server gives a job's rate and ETA, not each
   table's; the list's schema chip covers a day (the schema events read), not a week; a column's
   type refusal has no date.
+
+### 4.6 The Events and Config as M16d builds them
+
+Claude's calls (`doc/v1.1/M16d-console-events-config.md`), on mockups 09 and 10, with two of
+Oleksii's (2026-12-01): the Events page's data lives in the page, and the Overview's "who paused
+it" follows the events' pages.
+
+- **The Events page's data.** No new server work. The page reads `GET /v1/events` page after
+  page, newest first, and holds at most 5 000 events. The histogram and the chips' counts come
+  from those. A range with more says where the list stops. The server filters the span, object,
+  actor, node and text; the chips (problems, people's actions, cluster, config, snapshots, schema)
+  filter in the page, so each shows its count. The view lives in the address, a narrowed span too.
+- **New events wait.** While the range ends now, events the stream brings wait above the list
+  ("↑ 3 new events") until asked, so the list doesn't move under the reader.
+- **An event opened** shows what was recorded of it, links to its objects (pipeline, job, node,
+  table) and the events around it: within 15 min, naming the same pipeline or object.
+- **The export** is built in the browser, CSV or JSON, named for its span. When the page holds
+  only the range's newest 5 000, the range is read again in full, at most 100 000. A CSV field
+  that a spreadsheet would run as a formula (`=`, `+`, `-`, `@`, a tab, a carriage return first)
+  is prefixed with `'`.
+- **Who paused it.** The server stops a page of events at 5 000 objects scanned. The Overview's
+  paused and stopped rows read the actions on, page after page, while one has no action found, at
+  most 20 pages.
+- **The Config section.** Four tabs at their own addresses:
+  - The running generation and its text as the server masks it.
+  - The generations, 20 at a time, the newest two compared by default; a shift-click keeps the
+    other end. Each change says what a reload of it did: applied in place, restarted the
+    pipeline, restart pending on which nodes, or taken at each node's next start.
+  - Which generation each node runs and whether its file is the cluster's, read again on each
+    visit (the file's hash comes with the gossip, with no event). A node whose file differs links
+    its check.
+  - Validate & reload, an operator's: the tab is the action's dialog.
+- **Validate & reload.** A node's file is checked through that node; pasted YAML is checked as it
+  is and never reloaded, since a reload publishes a node's file. The report, what a reload would
+  change a line a field, restart-only changes accepted, a note, the line it will be recorded as.
+  "Reload only after the same file validated": the page can't read a node's file, so the reload
+  checks it again and publishes nothing when the check says otherwise (the text's hash,
+  generation, warnings or changes), showing the new one. The reload then names the check's hash
+  (`?hash=`), and the node publishes no other text (412): a value edited again after its check,
+  which leaves the changes the same, is caught too (M16d's D-M16d.11, 2026-12-02). The hash is
+  the node file's fingerprint under the cluster's key, never its plain hash, and a pasted body's
+  check names none: either would let a reader check a guessed secret. It also names the
+  generation its check was against (`?against=`): a generation another node published since,
+  even in the moment between the second check and the reload, refuses it (412, the generation
+  now), so the file never replaces a generation nobody compared it with (Task 6c, after the
+  whole-branch review).
+- **Where the mockups and the server differ.** The diff is one list, not side by side: the server
+  sends changes, not lines. A node's time behind and a "ConfigMap updated" hint aren't shown: the
+  server says neither.
+- **An address that names no page** says "Not found", where before it showed the Overview or "not
+  in this build yet".
 
 ## 5. Actions
 

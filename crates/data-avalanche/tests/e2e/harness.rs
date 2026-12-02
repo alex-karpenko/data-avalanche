@@ -201,7 +201,8 @@ impl E2e {
         e
     }
 
-    fn config_path(&self) -> PathBuf {
+    /// The config file every node reads.
+    pub fn config_path(&self) -> PathBuf {
         self.dir.path().join("config.yaml")
     }
 

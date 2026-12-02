@@ -39,6 +39,11 @@ export const CLUSTER_REREAD_MS = 5_000;
  * cadence): one the next generation undoes is marked done by the sweep, with no event.
  */
 export const REMOVALS_REREAD_MS = 30_000;
+/**
+ * The pages of the pipelines' actions read at most, each up to the server's scan limit, while a
+ * paused or stopped pipeline's newest action isn't found yet (who paused it, and when).
+ */
+export const ACTIONS_PAGES = 20;
 
 export type Part =
   | 'pipelines'
@@ -90,6 +95,13 @@ const LEASES = 'lease.lost,lease.takeover';
 /** An action that was carried out: a refused one is recorded under the same kind. */
 const accepted = (e: EventItem) => ACTIONS.split(',').includes(e.kind) && e.outcome === 'accepted';
 
+/** Keeps `e` as its pipeline's action when it is newer than the one kept. */
+function keepNewest(actions: Record<string, EventItem>, e: EventItem): void {
+  if (!accepted(e) || e.pipeline === undefined) return;
+  const had = actions[e.pipeline];
+  if (had === undefined || (at(had.at) ?? 0) < (at(e.at) ?? 0)) actions[e.pipeline] = e;
+}
+
 /** `r` with only the keys in `keep`. */
 function only<T>(r: Record<string, T>, keep: Set<string>): Record<string, T> {
   return Object.fromEntries(Object.entries(r).filter(([k]) => keep.has(k)));
@@ -118,6 +130,8 @@ export class Model {
   #api: Client;
   #pending = new Set<Part>();
   #timer: ReturnType<typeof setTimeout> | undefined;
+  /** The pipelines' read under way, which the actions' read waits for before reading on. */
+  #pipelines: Promise<void> | null = null;
 
   constructor(api: Client) {
     this.#api = api;
@@ -125,7 +139,13 @@ export class Model {
 
   /** Reads `parts` (every part by default), each on its own. */
   async load(parts: Part[] = PARTS): Promise<void> {
-    await Promise.all(parts.map((p) => this.#loadPart(p)));
+    await Promise.all(
+      parts.map((p) => {
+        const read = this.#loadPart(p);
+        if (p === 'pipelines') this.#pipelines = read;
+        return read;
+      }),
+    );
   }
 
   /** Follows `live`; returns the way to stop. */
@@ -194,9 +214,7 @@ export class Model {
     }
     if (this.facts.events.some((x) => x.key === e.key)) return;
     this.facts.events = [e, ...this.facts.events].slice(0, EVENTS_READ);
-    if (accepted(e) && e.pipeline !== undefined) {
-      this.facts.actions[e.pipeline] = e;
-    }
+    keepNewest(this.facts.actions, e);
     this.#reread(partsOf(e.kind));
   }
 
@@ -270,12 +288,20 @@ export class Model {
           ).events;
           break;
         case 'actions': {
-          const { events } = await this.#api.get<{ events: EventItem[] }>(
-            `/v1/events?kind=${ACTIONS}&limit=1000`,
-          );
-          const newest: Record<string, EventItem> = {};
-          for (const e of events) if (accepted(e) && e.pipeline !== undefined) newest[e.pipeline] ??= e;
-          f.actions = newest;
+          // A page stops at the server's scan limit and names where to go on: read on while a
+          // paused or stopped pipeline's action isn't found, the first page drawn already.
+          const read = `/v1/events?kind=${ACTIONS}&limit=1000`;
+          let page = await this.#api.get<{ events: EventItem[]; next?: string | null }>(read);
+          for (const e of page.events) keepNewest(f.actions, e);
+          await this.#pipelines;
+          const missing = () =>
+            f.pipelines.some(
+              (p) => (p.desired_state === 'paused' || p.desired_state === 'stopped') && f.actions[p.id] === undefined,
+            );
+          for (let pages = 1; pages < ACTIONS_PAGES && page.next != null && missing(); pages++) {
+            page = await this.#api.get(`${read}&after=${encodeURIComponent(page.next)}`);
+            for (const e of page.events) keepNewest(f.actions, e);
+          }
           break;
         }
         case 'leases': {

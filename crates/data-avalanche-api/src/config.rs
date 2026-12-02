@@ -14,17 +14,22 @@ use serde_json::json;
 use crate::actions::Noted;
 use crate::{Api, Failure, Node, Principal, body, starting};
 
-/// A refused reload or check: 422 with the report, 409 after the retries, 503 when
-/// `globals.state` fails or the node stops.
+/// A refused reload or check: 422 with the report, 409 after the retries, 412 with the
+/// generation a newer publish made (`?against=`), 503 when `globals.state` fails or the node
+/// stops.
 fn refused(e: &ReloadError) -> Response {
     let code = match e {
         ReloadError::Invalid(_) | ReloadError::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
         ReloadError::Contended => StatusCode::CONFLICT,
+        ReloadError::Moved { .. } => StatusCode::PRECONDITION_FAILED,
         ReloadError::State(_) | ReloadError::Stopped => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut v = json!({ "error": e.to_string() });
     if let ReloadError::Invalid(r) | ReloadError::Rejected(r) = e {
         v["report"] = r.to_json();
+    }
+    if let ReloadError::Moved { generation } = e {
+        v = json!({ "error": format!("{e}: nothing was published"), "generation": generation });
     }
     body(code, &v)
 }
@@ -42,8 +47,10 @@ async fn node_file(node: &Node) -> Result<String, Failure> {
 /// Checks a config and publishes nothing (D-M9a.7): the request's body, or the node's file when
 /// the body is empty, loaded in this node's environment and diffed against the generation it
 /// runs. 200 with the warnings and what a reload would change; 422 with the report when it is
-/// invalid or changes a field only a process restart applies. The resolved config, secrets
-/// and all, is not echoed. A body's secrets aren't compared with the running ones
+/// invalid or changes a field only a process restart applies. For the node's file the 200 names
+/// its `hash`: its fingerprint under the cluster's key, the one a reload's `?hash=` takes. A body
+/// gets a `null` hash: a hash of a chosen text would tell whether a guessed secret is the running
+/// one. The resolved config, secrets and all, is not echoed. A body's secrets aren't compared with the running ones
 /// (`secrets_compared: false`): whether a guess is the running secret isn't told. Every validate
 /// is logged at info with its caller, its source, the body's size and the answer's status
 /// (DA-API-20). A node takes posted bodies at [`crate::VALIDATE_PER_SECOND`] after a burst of
@@ -69,14 +76,19 @@ pub(crate) async fn validate(
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
             break 'checked r;
         }
-        let (checked, fingerprints) = if posted {
+        let (checked, fingerprints, hash) = if posted {
             (
                 node.coordinator.check_posted(&text).await,
                 Fingerprints::Ignored,
+                None,
             )
         } else {
             match node_file(node).await {
-                Ok(file) => (node.coordinator.check(&file).await, Fingerprints::Compared),
+                Ok(file) => (
+                    node.coordinator.check(&file).await,
+                    Fingerprints::Compared,
+                    Some(node.coordinator.fingerprint(&file)),
+                ),
                 Err(failed) => break 'checked failed.into(),
             }
         };
@@ -93,6 +105,7 @@ pub(crate) async fn validate(
                     "warnings": warnings.to_json()["warnings"],
                     "secrets_compared": fingerprints == Fingerprints::Compared,
                     "changes": { "globals": changes.globals, "pipelines": changes.pipelines },
+                    "hash": hash,
                 }),
             ),
             Err(e) => refused(&e),
@@ -113,22 +126,37 @@ pub(crate) async fn validate(
 /// changes a field only a process restart applies. With `?restart=accept` such a field is
 /// published, and each node applies it at its next start (DA-OPS-12); a field the cluster keeps
 /// for good is refused all the same. Both answers name the fields this node has pending.
+/// With `?hash=<a check's hash>` (the node's file's fingerprint under the cluster's key) only that
+/// text is published: a file that changed since is refused (412, with its hash now), so a reload
+/// publishes what its check showed. With `?against=<the check's against_generation>` it publishes
+/// only over that generation: one published since refuses it (412, with that generation).
 pub(crate) async fn reload(
     State(api): State<Api>,
     Extension(by): Extension<Principal>,
     noted: Option<Extension<Noted>>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let restart = match query.as_deref() {
-        None | Some("") => RestartFields::Refuse,
-        Some("restart=accept") => RestartFields::Accept,
-        Some(other) => {
-            return body(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("unknown query {other:?}: the reload takes ?restart=accept only") }),
-            );
+    let raw = query.unwrap_or_default();
+    let mut restart = RestartFields::Refuse;
+    let mut checked: Option<String> = None;
+    let mut against: Option<u64> = None;
+    for (name, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        match (&*name, value) {
+            ("restart", v) if v == "accept" && restart == RestartFields::Refuse => {
+                restart = RestartFields::Accept;
+            }
+            ("hash", v) if checked.is_none() && !v.is_empty() => checked = Some(v.into_owned()),
+            ("against", v) if against.is_none() && v.parse::<u64>().is_ok() => {
+                against = v.parse().ok();
+            }
+            _ => {
+                return body(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("unknown query {raw:?}: the reload takes ?restart=accept, ?hash=<a check's hash> and ?against=<a check's generation> only") }),
+                );
+            }
         }
-    };
+    }
     let Some(node) = api.node.get() else {
         return starting();
     };
@@ -136,6 +164,15 @@ pub(crate) async fn reload(
         Ok(text) => text,
         Err(failed) => return failed.into(),
     };
+    if let Some(checked) = checked {
+        let hash = node.coordinator.fingerprint(&text);
+        if hash != checked {
+            return body(
+                StatusCode::PRECONDITION_FAILED,
+                &json!({ "error": "the node's file changed since it was checked: nothing was published", "hash": hash }),
+            );
+        }
+    }
     let asked = Attribution {
         by: Some(Actor {
             name: by.name,
@@ -143,7 +180,11 @@ pub(crate) async fn reload(
         }),
         note: noted.and_then(|Extension(Noted(note))| note),
     };
-    match node.coordinator.reload_as(&text, restart, asked).await {
+    match node
+        .coordinator
+        .reload_as(&text, restart, asked, against)
+        .await
+    {
         Ok(Reloaded {
             generation,
             published: true,
@@ -207,6 +248,7 @@ mod tests {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
+    use data_avalanche_state::EventQuery;
     use data_avalanche_telemetry::Metrics;
     use serde_json::Value;
 
@@ -240,11 +282,13 @@ mod tests {
             v,
             json!({ "valid": true, "against_generation": 1, "warnings": [],
                     "secrets_compared": true,
-                    "changes": { "globals": [], "pipelines": [] } }),
+                    "changes": { "globals": [], "pipelines": [] },
+                    "hash": lone.node.coordinator.fingerprint(CONFIG) }),
             "the node's file, unchanged"
         );
         let (code, v) = check(CONFIG.replace("prefix: shop", "prefix: shop2")).await;
         assert_eq!(code, 200, "{v}");
+        assert_eq!(v["hash"], Value::Null, "a body names no hash: {v}");
         assert_eq!(v["changes"]["pipelines"][0]["change"], "modified", "{v}");
         assert_eq!(v["changes"]["pipelines"][0]["restart"], true, "{v}");
 
@@ -291,6 +335,8 @@ mod tests {
         assert_eq!(right["changes"], json!({ "globals": [], "pipelines": [] }));
         assert_eq!(right["secrets_compared"], false);
         assert_eq!(wrong["secrets_compared"], false);
+        assert_eq!(right["hash"], Value::Null);
+        assert_eq!(wrong["hash"], Value::Null);
 
         // The node's file, its secret rotated in the environment.
         vars.set("ORDERS_PASSWORD", "running-secret-2");
@@ -473,6 +519,178 @@ mod tests {
         coordinator.stop().await;
         let (code, v) = json_of(addr, "POST", "/v1/config/reload").await;
         assert_eq!(code, 503, "{v}");
+        assert_eq!(coordinator.latest().await.unwrap(), Some(3));
+    }
+
+    /// Review Focus #1 (M16d): a reload names the text its check hashed, and publishes only
+    /// that. The hash is the file's fingerprint under the cluster's key, never the plain hash.
+    /// A file that changed since is refused, 412 with its hash now, and nothing is published;
+    /// the hash travels percent-encoded or not, beside `restart=accept`.
+    #[tokio::test]
+    async fn a_reload_publishes_only_the_text_its_check_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, CONFIG).unwrap();
+        let lone = lone(file.clone()).await;
+        let coordinator = Arc::clone(&lone.node.coordinator);
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        let check = || async move {
+            let (code, _, body) = request(addr, "POST", "/v1/config/validate", &[], "").await;
+            assert_eq!(code, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["hash"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let faster = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 40s");
+        std::fs::write(&file, &faster).unwrap();
+        let checked = check().await;
+        assert_eq!(checked, coordinator.fingerprint(&faster));
+        assert_ne!(
+            checked,
+            data_avalanche_state::config_hash(&faster),
+            "keyed, never the plain hash"
+        );
+
+        // Changed after its check: refused, its hash now said, nothing published.
+        let fastest = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 35s");
+        std::fs::write(&file, &fastest).unwrap();
+        let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?hash={checked}")).await;
+        assert_eq!(
+            (code, v),
+            (
+                412,
+                json!({ "error": "the node's file changed since it was checked: nothing was published",
+                        "hash": coordinator.fingerprint(&fastest) })
+            )
+        );
+        assert_eq!(coordinator.latest().await.unwrap(), Some(1));
+        // The refusal is recorded like any refused action.
+        let mut page = lone.events.list(&EventQuery::default()).await.unwrap();
+        for _ in 0..50 {
+            if !page.events.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            page = lone.events.list(&EventQuery::default()).await.unwrap();
+        }
+        let refused: Vec<_> = page
+            .events
+            .iter()
+            .filter(|(_, e)| e.kind.starts_with("action."))
+            .map(|(_, e)| e.outcome.as_deref())
+            .collect();
+        assert_eq!(refused, [Some("refused")], "{page:?}");
+
+        // Checked again: published, the hash percent-encoded beside restart=accept.
+        let checked = check().await;
+        let encoded = checked.replace(':', "%3A");
+        let (code, v) = json_of(
+            addr,
+            "POST",
+            &format!("/v1/config/reload?restart=accept&hash={encoded}"),
+        )
+        .await;
+        assert_eq!(
+            (code, v),
+            (202, json!({ "generation": 2, "restart_pending": [] }))
+        );
+        for query in ["hash=a&hash=b", "restart=accept&restart=accept", "hash"] {
+            let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?{query}")).await;
+            assert_eq!(code, 400, "{query}: {v}");
+        }
+        assert_eq!(coordinator.latest().await.unwrap(), Some(2));
+    }
+
+    /// D-M16d.11: a reload names the generation its check was against, and a generation
+    /// published since refuses it: 412 with that generation, nothing published, recorded as a
+    /// refused action.
+    #[tokio::test]
+    async fn a_reload_against_an_older_generation_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, CONFIG).unwrap();
+        let lone = lone(file.clone()).await;
+        let coordinator = Arc::clone(&lone.node.coordinator);
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        let check = || async move {
+            let (code, _, body) = request(addr, "POST", "/v1/config/validate", &[], "").await;
+            assert_eq!(code, 200, "{body}");
+            let v = serde_json::from_str::<Value>(&body).unwrap();
+            (
+                v["hash"].as_str().unwrap().to_owned(),
+                v["against_generation"].as_u64().unwrap(),
+            )
+        };
+
+        let faster = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 40s");
+        std::fs::write(&file, &faster).unwrap();
+        let (hash, against) = check().await;
+        assert_eq!(against, 1);
+        // Another node publishes meanwhile.
+        let other = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 30s");
+        coordinator
+            .reload_as(&other, RestartFields::Refuse, Attribution::default(), None)
+            .await
+            .unwrap();
+        let (code, v) = json_of(
+            addr,
+            "POST",
+            &format!("/v1/config/reload?hash={hash}&against={against}"),
+        )
+        .await;
+        assert_eq!(
+            (code, v),
+            (
+                412,
+                json!({ "error": "generation 2 was published since the check: nothing was published",
+                        "generation": 2 })
+            )
+        );
+        assert_eq!(coordinator.latest().await.unwrap(), Some(2));
+        let mut page = lone.events.list(&EventQuery::default()).await.unwrap();
+        for _ in 0..50 {
+            if page
+                .events
+                .iter()
+                .any(|(_, e)| e.kind.starts_with("action."))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            page = lone.events.list(&EventQuery::default()).await.unwrap();
+        }
+        let refused: Vec<_> = page
+            .events
+            .iter()
+            .filter(|(_, e)| e.kind.starts_with("action."))
+            .map(|(_, e)| e.outcome.as_deref())
+            .collect();
+        assert_eq!(refused, [Some("refused")], "{page:?}");
+
+        // Checked again: the query in either order.
+        let (hash, against) = check().await;
+        assert_eq!(against, 2);
+        let (code, v) = json_of(
+            addr,
+            "POST",
+            &format!("/v1/config/reload?against={against}&hash={hash}"),
+        )
+        .await;
+        assert_eq!(
+            (code, v),
+            (202, json!({ "generation": 3, "restart_pending": [] }))
+        );
+
+        for query in ["against=", "against=x", "against=1&against=1"] {
+            let (code, v) = json_of(addr, "POST", &format!("/v1/config/reload?{query}")).await;
+            assert_eq!(code, 400, "{query}: {v}");
+        }
         assert_eq!(coordinator.latest().await.unwrap(), Some(3));
     }
 }

@@ -193,6 +193,40 @@ describe('the app', () => {
     expect(asked.filter((p) => p.startsWith('/v1/events?object=a&q=public.refunds&'))).toHaveLength(1);
   });
 
+  it("reads the Events page's range once as it opens, and again only for the server's filters", async () => {
+    const asked = serve(operator);
+    const t = await open('/ui/events');
+    expect(t.querySelector('h2')?.textContent).toBe('Events');
+    const ranges = () => asked.filter((p) => p.startsWith('/v1/events?since='));
+    expect(ranges()).toHaveLength(1);
+    (t.querySelectorAll('.chips a')[1] as HTMLAnchorElement).click();
+    await settle();
+    expect(ranges()).toHaveLength(1);
+    (t.querySelector('.ranges a') as HTMLAnchorElement).click();
+    await settle();
+    expect(ranges()).toHaveLength(2);
+    expect(ranges()[1]).toMatch(/^\/v1\/events\?since=[^&]+&limit=1000$/);
+  });
+
+  it('shows the Config section, reading its generations once as it opens', async () => {
+    const asked = serve(operator);
+    const t = await open('/ui/config/nodes');
+    expect(t.querySelector('h2')?.textContent).toBe('Config');
+    expect(asked.filter((p) => p.startsWith('/v1/config/generations'))).toEqual(['/v1/config/generations?limit=20']);
+    expect(t.querySelectorAll('.nodes tbody tr')).toHaveLength(3);
+  });
+
+  it('says an address names no page, rather than showing another', async () => {
+    serve(operator);
+    for (const path of ['/ui/nothing', '/ui/tables/orders-pg', '/ui/snapshots/a/b', '/ui/config/running', '/ui/cluster/n2']) {
+      const t = await open(path);
+      expect(t.querySelector('h2')?.textContent, path).toBe('Not found');
+      expect(t.querySelector('code')?.textContent, path).toBe(path);
+      if (mounted) unmount(mounted);
+      mounted = undefined;
+    }
+  });
+
   it('shows the Snapshots page from the jobs the console read', async () => {
     serve(operator);
     const t = await open('/ui/snapshots');

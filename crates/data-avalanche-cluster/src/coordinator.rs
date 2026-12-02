@@ -121,6 +121,12 @@ pub enum ReloadError {
     /// A field only a process restart applies changed (V-061, config §1.2).
     #[error("the config changes a field only a process restart applies")]
     Rejected(Report),
+    /// A generation was published since the check the reload named (`against`).
+    #[error("generation {generation} was published since the check")]
+    Moved {
+        /// The generation the cluster runs.
+        generation: u64,
+    },
     /// Other nodes published first, every time.
     #[error("other nodes published {PUBLISH_ATTEMPTS} times while this reload tried")]
     Contended,
@@ -362,20 +368,27 @@ impl ConfigCoordinator {
         text: &str,
         restart: RestartFields,
     ) -> Result<Reloaded, ReloadError> {
-        self.reload_as(text, restart, Attribution::default()).await
+        self.reload_as(text, restart, Attribution::default(), None)
+            .await
     }
 
     /// [`Self::reload`], the generation it publishes recorded as `asked`'s: who and why, with
     /// what it changed (`config/history/<generation>.json`). The record is written after the
     /// pointer; a failure to write it is logged, and the generation stands.
     ///
+    /// With `against`, the generation a check was against (D-M16d.11), the reload publishes
+    /// only when the cluster still runs it: a newer generation, adopted first, refuses it with
+    /// [`ReloadError::Moved`]. The publish is conditional, so a generation another node
+    /// publishes in the last moment sends the loop round again, and the loop refuses.
+    ///
     /// # Errors
-    /// As [`Self::reload`].
+    /// As [`Self::reload`], and [`ReloadError::Moved`].
     pub async fn reload_as(
         &self,
         text: &str,
         restart: RestartFields,
         asked: Attribution,
+        against: Option<u64>,
     ) -> Result<Reloaded, ReloadError> {
         let d = &self.inner.deps;
         let mut running = self.inner.running.lock().await;
@@ -398,6 +411,11 @@ impl ConfigCoordinator {
             let n = current.pointer.doc.generation;
             if n > running.generation.doc.generation {
                 self.inner.adopt(&mut running, current.clone()).await;
+            }
+            if let Some(against) = against
+                && n != against
+            {
+                return Err(ReloadError::Moved { generation: n });
             }
             let changes = diff(&running.config, &new, &|_, _| None);
             if changes.is_rejected()
@@ -1465,6 +1483,7 @@ mod tests {
                 &config_text(&["p", "q"]),
                 RestartFields::Refuse,
                 asked.clone(),
+                None,
             )
             .await
             .unwrap();
@@ -1490,6 +1509,39 @@ mod tests {
             text.starts_with("config generation 2 published by oleksii on n1: "),
             "{text}"
         );
+    }
+
+    /// D-M16d.11: a reload against a generation the cluster has left publishes nothing, and
+    /// adopts the newer one; against the one it runs, it publishes.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_against_an_older_generation_publishes_nothing() {
+        let n = lone(&["p"]).await;
+        assert_eq!(n.publish_elsewhere(&config_text(&["p", "q"])).await, 2);
+        let text = config_text(&["p", "r"]);
+        assert!(matches!(
+            n.coordinator
+                .reload_as(
+                    &text,
+                    RestartFields::Refuse,
+                    Attribution::default(),
+                    Some(1)
+                )
+                .await,
+            Err(ReloadError::Moved { generation: 2 })
+        ));
+        assert_eq!(n.coordinator.latest().await.unwrap(), Some(2));
+        assert_eq!(n.coordinator.applied(), 2);
+        let out = n
+            .coordinator
+            .reload_as(
+                &text,
+                RestartFields::Refuse,
+                Attribution::default(),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.generation, out.published), (3, true));
     }
 
     /// The file as the cluster runs it already: nothing is published.

@@ -588,7 +588,7 @@
         "tags": [
           "config"
         ],
-        "summary": "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start",
+        "summary": "Publish the node's file as the next config generation; `?restart=accept` publishes a restart-only field, applied at each node's next start; `?hash=` publishes only the text a check hashed, `?against=` only over the generation that check was against",
         "requestBody": {
           "description": "`note`: why, kept with the action's event (optional, at most 500 characters)",
           "content": {
@@ -610,7 +610,7 @@
             }
           },
           "400": {
-            "description": "a query other than restart=accept",
+            "description": "a query other than restart=accept, hash and against",
             "content": {
               "application/json": {}
             }
@@ -629,6 +629,12 @@
           },
           "409": {
             "description": "other nodes published first, every time",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "412": {
+            "description": "the file changed since the check `?hash=` names (its hash now), or a generation was published since the check `?against=` names (that generation): nothing published",
             "content": {
               "application/json": {}
             }
@@ -738,7 +744,7 @@
         },
         "responses": {
           "200": {
-            "description": "it loads: its warnings and the changes",
+            "description": "it loads: its warnings, the changes and, for the node's file, its keyed hash",
             "content": {
               "application/json": {}
             }
@@ -1154,7 +1160,7 @@
         "tags": [
           "nodes"
         ],
-        "summary": "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query",
+        "summary": "Publish a node's own file as the next generation, through any node: its own `POST /v1/config/reload`, with the query (`restart`, `hash`, `against`)",
         "parameters": [
           {
             "name": "node",
@@ -1206,6 +1212,12 @@
           },
           "409": {
             "description": "other nodes published first, every time",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "412": {
+            "description": "the file changed since the check `?hash=` names, or a generation was published since the check `?against=` names: nothing published",
             "content": {
               "application/json": {}
             }
@@ -1379,7 +1391,7 @@
         },
         "responses": {
           "200": {
-            "description": "it loads: its warnings and the changes",
+            "description": "it loads: its warnings, the changes and, for the node's file, its keyed hash",
             "content": {
               "application/json": {}
             }

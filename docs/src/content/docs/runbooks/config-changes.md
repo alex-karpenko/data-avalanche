@@ -16,17 +16,22 @@ sidebar:
    ```
 
    With no body it checks the node's file; with a YAML body, that text. The answer is the report
-   (each error and warning with its rule and key) and what a reload would change: which pipelines
-   are added, removed, restarted, or changed in place. Nothing is applied.
-3. Apply it:
+   (each error and warning with its rule and key), what a reload would change (which pipelines
+   are added, removed, restarted, or changed in place) and, for the node's file, its `hash` (its
+   fingerprint under the cluster's key; a YAML body gets none). Nothing is applied.
+3. Apply it, naming the hash and the generation the check gave (`against_generation`):
 
    ```sh
-   curl -s -X POST https://cdc-0.example.internal/v1/config/reload
+   curl -s -X POST 'https://cdc-0.example.internal/v1/config/reload?hash=blake3:…&against=7'
    ```
 
    The node validates its file again and publishes it as the cluster's next config generation;
    every node adopts it within seconds. A file with any error is refused whole, and the running
-   config stays.
+   config stays. With `hash`, a file that changed since its check (an editor, a ConfigMap
+   update) is refused with `412` and its hash now, and nothing is published: check it again.
+   With `against`, a generation another node published since the check is refused too, with
+   `412` and that generation: check again, then reload. Without `hash` or `against`, the reload
+   publishes the file as it is when the reload reads it, over whatever generation runs.
 4. Check that every node runs it: `GET /v1/config/status` lists the generation and each member's.
 
 A reload whose change to a pipeline is of class *pipeline restart* restarts it, which clears

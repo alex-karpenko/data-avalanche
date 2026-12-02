@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-26
+updated: 2026-12-02
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1037,6 +1037,49 @@ page, and a job's cancel and retry, each dialog saying what becomes of each tabl
 plan proposes spec patch S-M16c.1 (`System-Overview.md`'s API table: the history's `table`
 filter), applied only on approval. No new gap.
 
+## 73. 1.1.0 console M16c merged; M16d — the plan (2026-12-01)
+
+M16c merged (#38): the Tables and Snapshots sections, a job's cancel and retry, and
+`GET /v1/history`'s `table=*`. Then #39: a job is shown by its uuid's last 8 characters
+(`Admin_Console.md` §4).
+
+M16d's plan (`doc/v1.1/M16d-console-events-config.md`) builds the console's last two sections
+(`Admin_Console.md` §4.6, as M16d builds it):
+- The Events page, with its histogram and its export as CSV or JSON.
+- The Config section: the running generation, the generations and their diff, the nodes, and a
+  node's file validated and reloaded.
+- The Overview's "who paused it", read past the events' 5 000-object scan limit.
+
+No server or spec change. The page holds at most 5 000 events and says so when a range has more;
+the export reads the range again, at most 100 000. The reload checks the file again and publishes
+nothing when the check differs: the page can't read the file, only its check. A file fingerprint
+in the check, which would close the case of a value edited again without changing the check, is
+left for a later release. No new gap.
+
+## 74. M16d amended: a reload publishes only the text its check hashed (2026-12-02)
+
+Task 6's review found the case §73 left for later: a value already changing, edited again after
+its check, leaves the second check the same, and the reload published it unseen. On Oleksii's
+"close it", M16d gains Task 6b (D-M16d.11): `POST /v1/config/validate` names the checked text's
+`hash`, and `POST /v1/config/reload?hash=` publishes only that text, refusing another with `412`
+(System-Overview's Config rows). The hash is the node file's fingerprint under the cluster's key,
+and a body's check names none: a plain hash beside the masked generation text, or any hash of a
+text the caller chose, would check a guessed secret (corrected after Task 6b's review). A reload that names no hash is as before. The console names it.
+Secrets resolved from `${VAR}` or a `credentials_file` aren't in the text: the reload resolves
+them when it runs (Configuration §12.1). No new gap.
+
+Later the same day, M16d's whole-branch review found the reload's other blind spot: a generation
+another node published between the console's second check and the reload was overwritten by a
+file compared with the older one (the coordinator adopted the newer generation and published
+over it). On Oleksii's request, Task 6c: the reload also takes `?against=<generation>`, the
+check's `against_generation`, and refuses with `412` (the generation now) when the generation
+running isn't it. The check sits inside the coordinator's publish loop, after the adoption, so a
+publish that wins the race sends the loop round and the reload is refused: the window is closed,
+not narrowed (System-Overview's Config reload row). Without `?against=` the reload is as before.
+No new gap. DA-X-13's flake recurred once in M16d's full E2E run (2 commits for the 50 000-row
+transaction, its rows never seen in part); alone it passed three times out of three. Its row
+records it.
+
 ---
 
 ### Counts (by status)
@@ -1048,7 +1091,7 @@ filter), applied only on approval. No new gap.
 > M7a's plan (§32), 2026-10-16 for M7a's exit (§33), 2026-10-17 for M7b's plan (§34),
 > 2026-10-20 for M7b's exit (§35), 2026-10-21 for M8a's plan (§36), 2026-10-22 for M8a's exit (§37),
 > 2026-10-22 for M8b's plan (§38), 2026-10-23 for M8b's exit (§39), 2026-10-23 for M9a's plan
-> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72).
+> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change), and 2026-12-02 for M16d's amendment (§74, no change).
 
 | Status | Count (v1 scope) | Notes |
 |---|---|---|
@@ -2653,7 +2696,7 @@ the dump is watched by its connection id).
 |---|---|---|---|---|
 | DA-SRC-22 | MySQL `verify-ca` checks the host name too (`mysql_async` 0.37.1's name-error match misses rustls 0.23's text): it fails closed, so a `verify-ca` connection by an unnamed address is refused | 🟢 | M7a Task 4 (pinned by `verify_ca_by_an_unnamed_address_is_refused_like_verify_full`) | An upstream fix, or our own rustls verifier for `verify-ca`; the test notices when an upgrade lifts it |
 | DA-SNAP-14 | An `ENUM` key sorts by member index; a member reorder between the DDL and the stream's signal can make the next chunk skip or repeat rows (the chunk's read plan compares value types only) | 🟢 | M7a Task 10 (reasoned, not measured) | Record the members with the cursor and halt the table when they differ, or key an `ENUM` cursor by label |
-| DA-X-13 | One slice-1 E2E run beside a heavy build failed `streaming::a_large_transaction_lands_at_once`: the 50,000-row transaction counted more than one Delta commit, though its rows were never seen in part. Alone and in a full run without the load it passed | 🟢 | M7a planning, on the final scratch tree | Watch CI; if it recurs, find what made the second commit (a marker or position commit beside the transaction's). **✅ 2026-11-06 (§57):** closed with a pointer: not seen again in any E2E run, local or CI, from M7a through M12b |
+| DA-X-13 | One slice-1 E2E run beside a heavy build failed `streaming::a_large_transaction_lands_at_once`: the 50,000-row transaction counted more than one Delta commit, though its rows were never seen in part. Alone and in a full run without the load it passed | 🟢 | M7a planning, on the final scratch tree | Watch CI; if it recurs, find what made the second commit (a marker or position commit beside the transaction's). **✅ 2026-11-06 (§57):** closed with a pointer: not seen again in any E2E run, local or CI, from M7a through M12b. **Seen again 2026-12-02 (§74):** once in M16d's full E2E run on a branch that touches no streaming or sink code; alone it passed 3 of 3. Still unexplained: if it recurs, find what made the second commit |
 
 ---
 

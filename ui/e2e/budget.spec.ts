@@ -78,6 +78,9 @@ test(`moving between pages takes under ${MOVE_MS} ms`, async ({ page }) => {
     // The header, drawn from what the console knows; the columns come with the table's detail.
     ['the Tables to a table', await move(page, 'tbody a.open[href^="/ui/tables/p01/"]', 'h2 .chip', 1)],
     ['a table to the Snapshots', await move(page, 'nav a[href="/ui/snapshots"]', 'table.jobs tbody tr', 1)],
+    // The events the console holds, at once; the day's read replaces them.
+    ['the Snapshots to the Events', await move(page, 'nav a[href="/ui/events"]', '.events button.row', 1)],
+    ['the Events to the Config', await move(page, 'nav a[href="/ui/config"]', '.panel h3', 1)],
   ] as const;
   for (const [what, ms] of moves) console.log(`${what}: ${Math.round(ms)} ms`);
   for (const [what, ms] of moves) expect(ms, what).toBeLessThan(MOVE_MS);
