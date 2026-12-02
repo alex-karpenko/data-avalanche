@@ -29,9 +29,9 @@ cookies are `Secure`, which browsers send over plain HTTP only to `localhost`.
 ## What it shows
 
 Every page has the same top bar: the sections, the live connection's state, the cluster's config
-generation, and who is signed in, with their role and the sign-out. This build has the
-**Overview**, the **Cluster**, the **Pipelines**, the **Tables** and the **Snapshots**; the other
-sections say they aren't in this build yet.
+generation, and who is signed in, with their role and the sign-out. The sections are the
+**Overview**, the **Cluster**, the **Pipelines**, the **Tables**, the **Snapshots**, the **Events**
+and the **Config**. An address under `/ui/` that names no page says so.
 
 The page shows the cluster as it is when it opens, then follows the cluster's live updates
 (`GET /v1/stream`) through whichever node served it, so it changes as things happen without a
@@ -203,6 +203,50 @@ back from a halt or had emptied first halts again (`COPY_CANCELLED`) until a new
 the rest stay as they were; the pipeline restarts on its node to end the job, and keeps streaming.
 The retry copies the tables not copied (or all of them), truncated first or not, as a new job that
 names the one it retries; its page opens.
+
+### Events
+
+**Events** is the cluster's timeline and audit trail: what happened, to what, who did it and why,
+refused attempts included. It shows the last 24 hours by default, or the last hour, 7 days, 30 days,
+or a span you pick, filtered by object, actor, node and text in the event or its note; chips show
+everything, the problems (warnings and errors), people's actions, the cluster's own events
+(members, leases, pipelines), config, snapshot jobs and schema changes, each with its count. The
+view is kept in the address, so a link shows the same events.
+
+Above the list a histogram counts the span's events a bar a few minutes (a bar every 15 min over a
+day), red errors, orange warnings, blue people's actions; drag across it to narrow the list to
+those times. An event opens for what was recorded of it, links to its pipeline, table, job or node,
+and the events within 15 minutes that name the same thing. Events that happen while the page is
+open wait above the list until you show them, so the list doesn't move while you read it.
+
+The page reads at most 5 000 events of a span; past them it says how far back it got, and a
+narrower span or filter shows the rest. **Export CSV** and **Export JSON** save what the list shows
+(the chip and the narrowing included) as a file, read again in full when the page didn't hold all
+of it, up to 100 000 events. In the CSV a value a spreadsheet would take for a formula starts with
+`'`. Events are kept for `globals.console.events.retention` (30 days by default).
+
+### Config
+
+**Config** never edits the config; it shows it, and checks and reloads a node's own file.
+
+- **Running config**: the generation the cluster runs, who published it, when, why and from which
+  node's file, and its text with the secrets masked (a `${VAR}` as written, a literal as the start
+  of its fingerprint).
+- **Generations**: every generation, the newest first, with who published it and its note. Click
+  one to compare it with the one before, shift-click another to compare those two. Each change says
+  what a reload of it did: applied in place, restarted the pipeline, or a restart-only change taken
+  at each node's next start (with the nodes still waiting on it). A changed secret shows as a changed
+  fingerprint.
+- **Nodes**: the generation each node runs, whether its own file is the running generation (a link
+  checks one that differs), and the restart-only changes waiting on it. A node checks its file every
+  15 s, so a file changed under a running node shows here within that.
+- **Validate & reload** (an `operator`'s or an `admin`'s): pick the node whose file you changed, or
+  paste YAML, and **Validate**: the errors and warnings with their rule (`V-052`), and what a reload
+  would change and how (in place, a pipeline restart, a node restart). A node's file that passed can
+  be reloaded as the next generation, with a note kept with it; a restart-only change must be
+  accepted first, and each node takes it at its next start. Pasted YAML is checked only. **Reload**
+  checks the file again first and names the text its check hashed: a file changed since, by a byte,
+  is shown checked again, and nothing is published.
 
 ## Signing in
 
