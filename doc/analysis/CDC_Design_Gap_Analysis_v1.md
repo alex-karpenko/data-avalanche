@@ -1068,6 +1068,18 @@ text the caller chose, would check a guessed secret (corrected after Task 6b's r
 Secrets resolved from `${VAR}` or a `credentials_file` aren't in the text: the reload resolves
 them when it runs (Configuration §12.1). No new gap.
 
+Later the same day, M16d's whole-branch review found the reload's other blind spot: a generation
+another node published between the console's second check and the reload was overwritten by a
+file compared with the older one (the coordinator adopted the newer generation and published
+over it). On Oleksii's request, Task 6c: the reload also takes `?against=<generation>`, the
+check's `against_generation`, and refuses with `412` (the generation now) when the generation
+running isn't it. The check sits inside the coordinator's publish loop, after the adoption, so a
+publish that wins the race sends the loop round and the reload is refused: the window is closed,
+not narrowed (System-Overview's Config reload row). Without `?against=` the reload is as before.
+No new gap. DA-X-13's flake recurred once in M16d's full E2E run (2 commits for the 50 000-row
+transaction, its rows never seen in part); alone it passed three times out of three. Its row
+records it.
+
 ---
 
 ### Counts (by status)
@@ -2684,7 +2696,7 @@ the dump is watched by its connection id).
 |---|---|---|---|---|
 | DA-SRC-22 | MySQL `verify-ca` checks the host name too (`mysql_async` 0.37.1's name-error match misses rustls 0.23's text): it fails closed, so a `verify-ca` connection by an unnamed address is refused | 🟢 | M7a Task 4 (pinned by `verify_ca_by_an_unnamed_address_is_refused_like_verify_full`) | An upstream fix, or our own rustls verifier for `verify-ca`; the test notices when an upgrade lifts it |
 | DA-SNAP-14 | An `ENUM` key sorts by member index; a member reorder between the DDL and the stream's signal can make the next chunk skip or repeat rows (the chunk's read plan compares value types only) | 🟢 | M7a Task 10 (reasoned, not measured) | Record the members with the cursor and halt the table when they differ, or key an `ENUM` cursor by label |
-| DA-X-13 | One slice-1 E2E run beside a heavy build failed `streaming::a_large_transaction_lands_at_once`: the 50,000-row transaction counted more than one Delta commit, though its rows were never seen in part. Alone and in a full run without the load it passed | 🟢 | M7a planning, on the final scratch tree | Watch CI; if it recurs, find what made the second commit (a marker or position commit beside the transaction's). **✅ 2026-11-06 (§57):** closed with a pointer: not seen again in any E2E run, local or CI, from M7a through M12b |
+| DA-X-13 | One slice-1 E2E run beside a heavy build failed `streaming::a_large_transaction_lands_at_once`: the 50,000-row transaction counted more than one Delta commit, though its rows were never seen in part. Alone and in a full run without the load it passed | 🟢 | M7a planning, on the final scratch tree | Watch CI; if it recurs, find what made the second commit (a marker or position commit beside the transaction's). **✅ 2026-11-06 (§57):** closed with a pointer: not seen again in any E2E run, local or CI, from M7a through M12b. **Seen again 2026-12-02 (§74):** once in M16d's full E2E run on a branch that touches no streaming or sink code; alone it passed 3 of 3. Still unexplained: if it recurs, find what made the second commit |
 
 ---
 
