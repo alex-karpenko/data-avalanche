@@ -39,7 +39,7 @@ Work style: **plan-driven, test-first implementation**, with the design kept ali
 ```
 data-avalanche/
 ├── CLAUDE.md                                     ← this file
-├── Cargo.toml, Cargo.lock, rust-toolchain.toml   Cargo workspace (members crates/*), toolchain 1.100.0
+├── Cargo.toml, Cargo.lock, rust-toolchain.toml   Cargo workspace (members crates/*), toolchain 1.100.1
 ├── crates/                                       the application (roadmap §2 has the full target layout)
 │   ├── data-avalanche-core/                      domain types: values, events, positions, tables (no I/O)
 │   ├── data-avalanche-config/                    YAML config: parse, resolve, merge, V-rules, reload diff
