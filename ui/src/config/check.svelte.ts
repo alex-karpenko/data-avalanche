@@ -124,6 +124,7 @@ export class Check {
 
   /** Reloads `node`'s file, once a check of it again says what the shown one does. */
   async reload(node: string, accept: boolean, note: string): Promise<void> {
+    if (!this.canReload(node, accept)) return;
     const shown = this.result;
     if (shown === null || !('checked' in shown)) return;
     this.busy = 'reload';

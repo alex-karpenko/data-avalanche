@@ -143,4 +143,25 @@ describe('the Config section', () => {
     expect([...viewer.querySelectorAll('.tabs a')].map(text)).toEqual(['Running config', 'Generations', 'Nodes']);
     expect(text(viewer.querySelector('.panel'))).toBe("Checking and reloading the config is an operator's.");
   });
+
+  it('unticks the restart accepted for a check the re-check replaced: a new check is a new thing to accept', async () => {
+    const changed = { ...checked(), changes: { ...checked().changes, globals: [{ path: 'globals.cluster.lease_duration', class: 'proc' as const }] } };
+    const sent: string[] = [];
+    const answers: unknown[] = [checked(), changed];
+    const api: Client = { ...client, send: async <T,>(_: string, path: string) => (sent.push(path), answers.shift() as T) };
+    const { t } = render('/ui/config/validate?node=n2', 'operator', api);
+    const button = (label: string) => [...t.querySelectorAll('button')].find((b) => text(b)?.startsWith(label)) as HTMLButtonElement;
+    button('Validate').click();
+    await settle();
+    t.querySelector<HTMLInputElement>('.accept input')!.click();
+    flushSync();
+    expect(t.querySelector<HTMLInputElement>('.accept input')!.checked).toBe(true);
+    expect(button('Reload as generation 43').disabled).toBe(false);
+    button('Reload as generation 43').click();
+    await settle();
+    expect(sent).toEqual(['/v1/nodes/n2/config/validate', '/v1/nodes/n2/config/validate']);
+    expect(t.querySelector<HTMLInputElement>('.accept input')!.checked).toBe(false);
+    expect(button('Reload as generation 43').disabled).toBe(true);
+    expect(text(t.querySelector('.validate .notice.failing'))).toBe("n2's file changed since it was checked: this is its check now. Nothing was published.");
+  });
 });

@@ -104,4 +104,25 @@ describe('Validate & reload', () => {
     expect(contended.error).toBe('other nodes published first, every time');
     expect(contended.busy).toBeNull();
   });
+
+  it('sends nothing for a reload of pasted YAML, of another node than the one shown, or unaccepted', async () => {
+    const pasted = api([checked()]);
+    const p = new Check(pasted);
+    await p.check({ pasted: 'globals: {}\n' });
+    await p.reload('n2', true, '');
+    expect(pasted.sent.map(([, path]) => path)).toEqual(['/v1/config/validate']);
+
+    const other = api([checked()]);
+    const o = new Check(other);
+    await o.check({ node: 'n2' });
+    await o.reload('n1', true, '');
+    expect(other.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate']);
+
+    const unaccepted = api([checked()]);
+    const u = new Check(unaccepted);
+    await u.check({ node: 'n2' });
+    await u.reload('n2', false, '');
+    expect(unaccepted.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate']);
+    expect(u.published).toBeNull();
+  });
 });

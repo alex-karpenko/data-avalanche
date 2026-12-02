@@ -40,6 +40,12 @@
   let accept = $state(false);
   let note = $state('');
   const result = $derived(check.result);
+  // A new check, or a reload's re-check that found the file changed, is a new thing to accept: the
+  // box ticked for the last one is unticked (this effect writes `accept` and never reads it).
+  $effect(() => {
+    void check.result;
+    accept = false;
+  });
   const errors = $derived(result === null || !('refused' in result) ? [] : (result.refused.report?.errors ?? []));
   const warnings = $derived(
     result === null ? [] : 'checked' in result ? result.checked.warnings : (result.refused.report?.warnings ?? []),
