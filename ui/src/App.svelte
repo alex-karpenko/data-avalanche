@@ -267,7 +267,7 @@
     {:else if router.section === 'snapshots' && router.rest.length === 0}
       <Snapshots {model} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if onEvents}
-      <Events page={eventsPage} {model} {router} {now} stale={live.stale(now)} last={live.last} />
+      <Events page={eventsPage} {model} {api} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else if router.section === 'tables' && router.rest.length === 0}
       <Tables {model} lines={tableLines} {router} {now} stale={live.stale(now)} last={live.last} />
     {:else}

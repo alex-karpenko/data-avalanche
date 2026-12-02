@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Client } from '../lib/api';
 import { Router } from '../lib/router.svelte';
 import { event, facts, iso, NOW } from '../model/fixtures';
@@ -30,7 +30,7 @@ function render(over: { path?: string; capped?: boolean; error?: string } = {}) 
   page.capped = over.capped ?? false;
   const target = document.createElement('div');
   document.body.replaceChildren(target);
-  mounted = mount(Events, { target, props: { page, model, router, now: NOW, stale: false, last: NOW } });
+  mounted = mount(Events, { target, props: { page, model, api: client, router, now: NOW, stale: false, last: NOW } });
   flushSync();
   return { t: target, router, page };
 }
@@ -136,5 +136,31 @@ describe('the Events page', () => {
       "Couldn't be read; showing what was last read: the events (HTTP 503), last read 0 s ago",
     );
     expect(text(t.querySelector('.foot'))).toContain('Kept 30d 0h (globals.console.events.retention).');
+  });
+
+  it('exports what it lists as a file, CSV or JSON, named for its span', async () => {
+    const files: { name: string; blob: Blob }[] = [];
+    let blob: Blob | null = null;
+    // jsdom has no object URLs: the page's are stood in for, and taken away after.
+    Object.assign(URL, { createObjectURL: (b: Blob) => ((blob = b), 'blob:events'), revokeObjectURL: () => {} });
+    onTestFinished(() => {
+      Reflect.deleteProperty(URL, 'createObjectURL');
+      Reflect.deleteProperty(URL, 'revokeObjectURL');
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      files.push({ name: this.download, blob: blob! });
+    });
+    const { t } = render({ path: '/ui/events?show=problems' });
+    [...t.querySelectorAll('button')].find((b) => text(b) === 'Export CSV')!.click();
+    await vi.waitFor(() => expect(files).toHaveLength(1));
+    flushSync();
+    expect(files[0].name).toBe('events-20261124T1402Z-20261125T1402Z.csv');
+    expect(files[0].blob.type).toBe('text/csv;charset=utf-8');
+    expect((await files[0].blob.text()).trim().split('\r\n')).toHaveLength(6);
+    expect(text(t.querySelector('.exported'))).toBe('Exported 5 events.');
+    [...t.querySelectorAll('button')].find((b) => text(b) === 'Export JSON')!.click();
+    await vi.waitFor(() => expect(files).toHaveLength(2));
+    expect(JSON.parse(await files[1].blob.text())).toHaveLength(5);
+    click.mockRestore();
   });
 });

@@ -3,11 +3,13 @@
   // The range and the filters are in the address; the chips count what each shows; a drag across
   // the histogram narrows the list; an event opens for what was recorded of it, its objects and
   // the events around it. Events that arrive wait above the list until asked for.
+  import type { Client } from '../lib/api';
   import { clock, duration, stamp } from '../lib/format';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
   import { at } from '../model/facts';
   import type { Model } from '../model/model.svelte';
+  import { csvOf, EXPORT_MOST, exportEvents, fileName, jsonOf, save, type Format } from './export';
   import Histogram from './Histogram.svelte';
   import { EVENTS_HELD, oldest, type EventsPage } from './page.svelte';
   import {
@@ -31,12 +33,13 @@
   interface Props {
     page: EventsPage;
     model: Model;
+    api: Client;
     router: Router;
     now: number;
     stale: boolean;
     last: number | null;
   }
-  let { page, model, router, now, stale, last }: Props = $props();
+  let { page, model, api, router, now, stale, last }: Props = $props();
 
   const q = $derived(parseQuery(router.query));
   /** The span drawn: as of the last read, so the bars don't move each second. */
@@ -63,6 +66,29 @@
     return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
   };
   let custom = $state(false);
+  /** An export under way: how many events it has read, and the way to stop it. */
+  let exporting = $state<{ read: number; stop: AbortController } | null>(null);
+  /** How the last export ended. */
+  let exported = $state<string | null>(null);
+
+  async function exportAs(format: Format) {
+    const stop = new AbortController();
+    exporting = { read: 0, stop };
+    exported = null;
+    try {
+      const r = await exportEvents(api, q, span, { events: page.events, capped: page.capped }, (n) => {
+        if (exporting !== null) exporting.read = n;
+      }, stop.signal);
+      save(format === 'csv' ? csvOf(r.events) : jsonOf(r.events), fileName(span, format), format);
+      exported = r.stopped
+        ? `Exported the newest ${EXPORT_MOST.toLocaleString('en')} events of the view: narrow it for the rest.`
+        : `Exported ${r.events.length} ${r.events.length === 1 ? 'event' : 'events'}.`;
+    } catch (e) {
+      exported = stop.signal.aborted ? 'The export was stopped.' : `The export failed: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      exporting = null;
+    }
+  }
 
   const href = (l: EventsQuery) => `/ui/events${queryString(l)}`;
   const set = (change: Partial<EventsQuery>) => router.replace(href({ ...q, ...change }));
@@ -146,7 +172,17 @@
       value={q.q ?? ''}
       onchange={(e) => set({ q: e.currentTarget.value.trim() || null })}
     />
+    <span class="export">
+      {#if exporting === null}
+        <button type="button" onclick={() => exportAs('csv')}>Export CSV</button>
+        <button type="button" onclick={() => exportAs('json')}>Export JSON</button>
+      {:else}
+        <span role="status">Exporting… {exporting.read.toLocaleString('en')} read</span>
+        <button type="button" onclick={() => exporting?.stop.abort()}>Stop</button>
+      {/if}
+    </span>
   </div>
+  {#if exported !== null}<p class="muted exported" role="status">{exported}</p>{/if}
 
   <Histogram {h} from={q.from} to={q.to} onPick={(from, to) => set({ from, to })} />
   <p class="muted legend">
@@ -243,6 +279,12 @@
     gap: 8px;
     align-items: center;
     margin-bottom: 8px;
+  }
+  .export {
+    margin-left: auto;
+    display: flex;
+    gap: 6px;
+    align-items: center;
   }
   .legend {
     margin: 4px 0 0;
