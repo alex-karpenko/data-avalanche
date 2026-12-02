@@ -236,7 +236,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                     &[
                         (
                             200,
-                            "it loads: its warnings, the changes and the text's hash",
+                            "it loads: its warnings, the changes and, for the node's file, its keyed hash",
                         ),
                         (
                             422,
@@ -773,7 +773,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                     &[
                         (
                             200,
-                            "it loads: its warnings, the changes and the text's hash",
+                            "it loads: its warnings, the changes and, for the node's file, its keyed hash",
                         ),
                         (
                             422,

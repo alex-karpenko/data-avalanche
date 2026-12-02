@@ -8,7 +8,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use data_avalanche_cluster::{Attribution, Checked, ReloadError, Reloaded, RestartFields};
 use data_avalanche_config::Fingerprints;
-use data_avalanche_state::{Actor, config_hash};
+use data_avalanche_state::Actor;
 use serde_json::json;
 
 use crate::actions::Noted;
@@ -42,9 +42,10 @@ async fn node_file(node: &Node) -> Result<String, Failure> {
 /// Checks a config and publishes nothing (D-M9a.7): the request's body, or the node's file when
 /// the body is empty, loaded in this node's environment and diffed against the generation it
 /// runs. 200 with the warnings and what a reload would change; 422 with the report when it is
-/// invalid or changes a field only a process restart applies. The 200 names the checked text's
-/// `hash`, the one a reload's `?hash=` takes. The resolved config, secrets and all, is not
-/// echoed. A body's secrets aren't compared with the running ones
+/// invalid or changes a field only a process restart applies. For the node's file the 200 names
+/// its `hash`: its fingerprint under the cluster's key, the one a reload's `?hash=` takes. A body
+/// gets a `null` hash: a hash of a chosen text would tell whether a guessed secret is the running
+/// one. The resolved config, secrets and all, is not echoed. A body's secrets aren't compared with the running ones
 /// (`secrets_compared: false`): whether a guess is the running secret isn't told. Every validate
 /// is logged at info with its caller, its source, the body's size and the answer's status
 /// (DA-API-20). A node takes posted bodies at [`crate::VALIDATE_PER_SECOND`] after a burst of
@@ -74,14 +75,14 @@ pub(crate) async fn validate(
             (
                 node.coordinator.check_posted(&text).await,
                 Fingerprints::Ignored,
-                config_hash(&text),
+                None,
             )
         } else {
             match node_file(node).await {
                 Ok(file) => (
                     node.coordinator.check(&file).await,
                     Fingerprints::Compared,
-                    config_hash(&file),
+                    Some(node.coordinator.fingerprint(&file)),
                 ),
                 Err(failed) => break 'checked failed.into(),
             }
@@ -120,8 +121,9 @@ pub(crate) async fn validate(
 /// changes a field only a process restart applies. With `?restart=accept` such a field is
 /// published, and each node applies it at its next start (DA-OPS-12); a field the cluster keeps
 /// for good is refused all the same. Both answers name the fields this node has pending.
-/// With `?hash=<a check's hash>` only that text is published: a file that changed since is
-/// refused (412, with its hash now), so a reload publishes what its check showed.
+/// With `?hash=<a check's hash>` (the node's file's fingerprint under the cluster's key) only that
+/// text is published: a file that changed since is refused (412, with its hash now), so a reload
+/// publishes what its check showed.
 pub(crate) async fn reload(
     State(api): State<Api>,
     Extension(by): Extension<Principal>,
@@ -153,7 +155,7 @@ pub(crate) async fn reload(
         Err(failed) => return failed.into(),
     };
     if let Some(checked) = checked {
-        let hash = config_hash(&text);
+        let hash = node.coordinator.fingerprint(&text);
         if hash != checked {
             return body(
                 StatusCode::PRECONDITION_FAILED,
@@ -266,11 +268,12 @@ mod tests {
             json!({ "valid": true, "against_generation": 1, "warnings": [],
                     "secrets_compared": true,
                     "changes": { "globals": [], "pipelines": [] },
-                    "hash": config_hash(CONFIG) }),
+                    "hash": lone.node.coordinator.fingerprint(CONFIG) }),
             "the node's file, unchanged"
         );
         let (code, v) = check(CONFIG.replace("prefix: shop", "prefix: shop2")).await;
         assert_eq!(code, 200, "{v}");
+        assert_eq!(v["hash"], Value::Null, "a body names no hash: {v}");
         assert_eq!(v["changes"]["pipelines"][0]["change"], "modified", "{v}");
         assert_eq!(v["changes"]["pipelines"][0]["restart"], true, "{v}");
 
@@ -317,6 +320,8 @@ mod tests {
         assert_eq!(right["changes"], json!({ "globals": [], "pipelines": [] }));
         assert_eq!(right["secrets_compared"], false);
         assert_eq!(wrong["secrets_compared"], false);
+        assert_eq!(right["hash"], Value::Null);
+        assert_eq!(wrong["hash"], Value::Null);
 
         // The node's file, its secret rotated in the environment.
         vars.set("ORDERS_PASSWORD", "running-secret-2");
@@ -503,8 +508,9 @@ mod tests {
     }
 
     /// Review Focus #1 (M16d): a reload names the text its check hashed, and publishes only
-    /// that. A file that changed since is refused, 412 with its hash now, and nothing is
-    /// published; the hash travels percent-encoded or not, beside `restart=accept`.
+    /// that. The hash is the file's fingerprint under the cluster's key, never the plain hash.
+    /// A file that changed since is refused, 412 with its hash now, and nothing is published;
+    /// the hash travels percent-encoded or not, beside `restart=accept`.
     #[tokio::test]
     async fn a_reload_publishes_only_the_text_its_check_hashed() {
         let dir = tempfile::tempdir().unwrap();
@@ -527,7 +533,12 @@ mod tests {
         let faster = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 40s");
         std::fs::write(&file, &faster).unwrap();
         let checked = check().await;
-        assert_eq!(checked, config_hash(&faster));
+        assert_eq!(checked, coordinator.fingerprint(&faster));
+        assert_ne!(
+            checked,
+            data_avalanche_state::config_hash(&faster),
+            "keyed, never the plain hash"
+        );
 
         // Changed after its check: refused, its hash now said, nothing published.
         let fastest = CONFIG.replace("drain_timeout: 45s", "drain_timeout: 35s");
@@ -538,7 +549,7 @@ mod tests {
             (
                 412,
                 json!({ "error": "the node's file changed since it was checked: nothing was published",
-                        "hash": config_hash(&fastest) })
+                        "hash": coordinator.fingerprint(&fastest) })
             )
         );
         assert_eq!(coordinator.latest().await.unwrap(), Some(1));

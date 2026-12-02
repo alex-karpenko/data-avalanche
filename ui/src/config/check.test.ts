@@ -83,6 +83,14 @@ describe('Validate & reload', () => {
     ]);
   });
 
+  it('sends nothing for a reload of a node check that names no hash', async () => {
+    const unhashed = api([{ ...checked(), hash: null }]);
+    const c = new Check(unhashed);
+    await c.check({ node: 'n2' });
+    await c.reload('n2', true, '');
+    expect(unhashed.sent.map(([, path]) => path)).toEqual(['/v1/nodes/n2/config/validate']);
+  });
+
   it('publishes nothing when the file changed since its check, and shows the new check', async () => {
     const changed = { ...checked(), changes: { globals: [], pipelines: [] } };
     const client = api([checked(), changed]);

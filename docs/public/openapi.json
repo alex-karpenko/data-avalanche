@@ -744,7 +744,7 @@
         },
         "responses": {
           "200": {
-            "description": "it loads: its warnings, the changes and the text's hash",
+            "description": "it loads: its warnings, the changes and, for the node's file, its keyed hash",
             "content": {
               "application/json": {}
             }
@@ -1391,7 +1391,7 @@
         },
         "responses": {
           "200": {
-            "description": "it loads: its warnings, the changes and the text's hash",
+            "description": "it loads: its warnings, the changes and, for the node's file, its keyed hash",
             "content": {
               "application/json": {}
             }

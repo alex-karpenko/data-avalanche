@@ -418,7 +418,7 @@ Least role: `operator`.
 
 | Status | When |
 |---|---|
-| `200` | it loads: its warnings, the changes and the text's hash |
+| `200` | it loads: its warnings, the changes and, for the node's file, its keyed hash |
 | `422` | invalid, or it changes a restart-only field: the report |
 | `429` | with `basic`: the caller's address failed too many basic sign-ins, and waits: `Retry-After` says how long; or posted bodies past the node's rate: `Retry-After` says when |
 
@@ -564,7 +564,7 @@ Least role: `operator`.
 
 | Status | When |
 |---|---|
-| `200` | it loads: its warnings, the changes and the text's hash |
+| `200` | it loads: its warnings, the changes and, for the node's file, its keyed hash |
 | `404` | no member of that name in this node's view |
 | `421` | a request forwarded to a node that isn't its target |
 | `422` | invalid, or it changes a restart-only field: the report |

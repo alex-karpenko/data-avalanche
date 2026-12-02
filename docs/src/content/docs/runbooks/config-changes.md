@@ -17,7 +17,8 @@ sidebar:
 
    With no body it checks the node's file; with a YAML body, that text. The answer is the report
    (each error and warning with its rule and key), what a reload would change (which pipelines
-   are added, removed, restarted, or changed in place) and the text's `hash`. Nothing is applied.
+   are added, removed, restarted, or changed in place) and, for the node's file, its `hash` (its
+   fingerprint under the cluster's key; a YAML body gets none). Nothing is applied.
 3. Apply it, naming the hash the check gave:
 
    ```sh

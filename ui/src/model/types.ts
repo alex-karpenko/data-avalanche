@@ -293,8 +293,8 @@ export interface Checked {
   /** Whether its secrets were compared with the running ones (a node's file), or not (a body). */
   secrets_compared: boolean;
   changes: { globals: FieldChange[]; pipelines: PipelineChange[] };
-  /** The checked text's hash (`blake3:…`): a reload that names it publishes only that text. */
-  hash: string;
+  /** The node's file's fingerprint under the cluster's key (`blake3:…`), null for pasted YAML: a reload that names it publishes only that text. */
+  hash: string | null;
 }
 
 /** A refused check or reload's body (422): why, and the report. */
