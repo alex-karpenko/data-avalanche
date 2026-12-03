@@ -250,6 +250,13 @@ describe('a chart', () => {
     expect(s.values(made[0], [1, 1.5, 2], 1, 30, 0.5)).toEqual(['1.0 s', '1.5 s', '2.0 s']);
   });
 
+  it('labels its time axis in 24-hour clocks', async () => {
+    await render({});
+    const x = made[0].opts.axes[0] as unknown as { values: (u: unknown, t: number[], i: number, s: number, incr: number) => string[] };
+    const t = new Date(2026, 11, 3, 18, 0).getTime() / 1000;
+    expect(x.values(made[0], [t, t + 3600], 0, 50, 3600)).toEqual(['18:00\n12-03', '19:00']);
+  });
+
   it('lets uPlot go when it goes', async () => {
     await render({});
     unmount(mounted!);

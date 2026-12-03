@@ -3,6 +3,7 @@ import {
   axisIncrs,
   axisValue,
   CHAR_PX,
+  timeTicks,
   compact,
   drawOverlay,
   formatValue,
@@ -105,6 +106,22 @@ describe("a chart's y axis", () => {
     expect(ticks(2, 0.5).map((v) => axisValue('seconds', v, 0.5))).toEqual(['0 s', '500 ms', '1.0 s', '1.5 s', '2.0 s']);
     // Whole steps: as the readout writes them.
     expect([axisValue('seconds', 30, 10), axisValue('seconds', 300, 60), axisValue('rows/s', 41_000, 1000)]).toEqual(['30 s', '5m 0s', '41 k/s']);
+  });
+});
+
+describe("a chart's time axis", () => {
+  // Local times, as the page shows them: unix seconds.
+  const at = (d: number, h: number, m: number, s = 0) => new Date(2026, 11, d, h, m, s).getTime() / 1000;
+
+  it('writes 24-hour clocks, the date under the first tick and the first after midnight', () => {
+    expect(timeTicks([at(3, 13, 45), at(3, 14, 0), at(3, 14, 15)], 900)).toEqual(['13:45\n12-03', '14:00', '14:15']);
+    expect(timeTicks([at(3, 22, 0), at(3, 23, 0), at(4, 0, 0), at(4, 1, 0)], 3600)).toEqual(['22:00\n12-03', '23:00', '00:00\n12-04', '01:00']);
+    expect(timeTicks([at(3, 18, 0), at(3, 21, 0)], 3 * 3600).join(' ')).not.toMatch(/am|pm/i);
+  });
+
+  it('writes seconds when the ticks are under a minute apart, and dates alone when a day or more', () => {
+    expect(timeTicks([at(3, 18, 15, 30), at(3, 18, 15, 45)], 15)).toEqual(['18:15:30\n12-03', '18:15:45']);
+    expect(timeTicks([at(1, 0, 0), at(2, 0, 0), at(3, 0, 0)], 86_400)).toEqual(['12-01', '12-02', '12-03']);
   });
 });
 

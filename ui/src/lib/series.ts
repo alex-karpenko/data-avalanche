@@ -118,6 +118,26 @@ export function axisValue(unit: Unit, v: number, incr: number): string {
   return formatValue(unit, v);
 }
 
+const DAY_S = 86_400;
+const two = (n: number) => String(n).padStart(2, '0');
+const monthDay = (d: Date) => `${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+
+/** The time axis's ticks (unix seconds, `incr` apart) as the console writes times: 24-hour clocks
+ * (`18:15`, with seconds under a minute apart), the date (`12-03`) under the first tick and the
+ * first after midnight; a day or more apart, the dates alone. */
+export function timeTicks(ticks: number[], incr: number): string[] {
+  let day = '';
+  return ticks.map((t) => {
+    const d = new Date(t * 1000);
+    const date = monthDay(d);
+    if (incr >= DAY_S) return date;
+    const time = clock(t * 1000, incr < 60);
+    const label = date === day ? time : `${time}\n${date}`;
+    day = date;
+    return label;
+  });
+}
+
 /** What the crosshair reads at a point: `13:41:05 · 4 s`. */
 export function readout(at: number, v: number | null, unit: Unit): string {
   return `${clock(at * 1000, true)} · ${v === null ? 'no sample' : formatValue(unit, v)}`;
