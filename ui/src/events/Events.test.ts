@@ -60,6 +60,12 @@ describe('the Events page', () => {
       'Schema 1',
     ]);
     expect(t.querySelectorAll('svg.histogram g')).toHaveLength(97);
+    // Drawn at its size, not stretched to the panel; no label runs past its right edge.
+    const svg = t.querySelector('svg.histogram')!;
+    expect([svg.getAttribute('width'), svg.getAttribute('viewBox')]).toEqual(['720', '0 0 720 64']);
+    const ticks = [...svg.querySelectorAll('text.tick')];
+    expect(ticks.length).toBeGreaterThan(0);
+    expect(ticks.every((k) => Number(k.getAttribute('x')) + (k.textContent ?? '').length * 6 <= 720)).toBe(true);
   });
 
   it('keeps its chip, filters and range in the address, changed in place', () => {

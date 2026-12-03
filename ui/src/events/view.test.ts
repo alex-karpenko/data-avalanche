@@ -6,6 +6,7 @@ import {
   days,
   details,
   histogram,
+  HISTOGRAM_CHAR_PX,
   links,
   parseQuery,
   queryString,
@@ -13,6 +14,7 @@ import {
   serverFilter,
   spanOf,
   tagOf,
+  ticksThatFit,
   timeAt,
   toneOf,
   view,
@@ -81,6 +83,21 @@ describe('the events page', () => {
     expect(timeAt(h, 0)).toBe(h.bars[0].start);
     expect(timeAt(h, 1)).toBe(last.end);
     expect(histogram(timeline(), q('since=30d'), spanOf(q('since=30d'), NOW)).bucket).toBe(6 * HOUR);
+  });
+
+  it("keeps only the time labels that fit inside the chart's width", () => {
+    const h = histogram(timeline(), q(), spanOf(q(), NOW));
+    const wide = (l: string) => l.length * HISTOGRAM_CHAR_PX;
+    for (const width of [400, 720, 1500]) {
+      const kept = ticksThatFit(h.ticks, width);
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.every((k) => k.x * width + wide(k.label) <= width)).toBe(true);
+      // Only the last can be left out: the others start well inside.
+      expect(kept).toEqual(h.ticks.slice(0, kept.length));
+    }
+    // The day's last label starts in the last 2 % of the width: it is left out, not cut off.
+    expect(h.ticks.at(-1)!.x).toBeGreaterThan(0.97);
+    expect(ticksThatFit(h.ticks, 1500)).toHaveLength(h.ticks.length - 1);
   });
 
   it('lists the events by day, today first', () => {
