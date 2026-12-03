@@ -60,6 +60,9 @@ if ! kubectl -n "$ns" get secret data-avalanche-console >/dev/null 2>&1; then
 fi
 
 step "PostgreSQL, MySQL, MariaDB, RustFS and the loader"
+# A Job's pod template can't change (a new aws-cli image would be refused): the bucket's Job runs
+# again from scratch, harmless, since it creates the bucket only when it's missing.
+kubectl -n "$ns" delete job rustfs-bucket --ignore-not-found >/dev/null
 sed -e "s|@POSTGRES_IMAGE@|$pg|; s|@MYSQL_IMAGE@|$my|; s|@MARIADB_IMAGE@|$maria|" \
     -e "s|@RUSTFS_IMAGE@|$rustfs|; s|@AWSCLI_IMAGE@|$awscli|" "$here/manifests.yaml" |
   kubectl -n "$ns" apply -f -

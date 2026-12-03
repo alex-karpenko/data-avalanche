@@ -181,7 +181,7 @@ spec:
             - { name: DB_PASSWORD, value: avalanche }
             - { name: LOADER_SCALE, value: "1" }
             - { name: LOADER_WAVE_MINUTES, value: "15" }
-            - { name: LOADER_MAX_ROWS, value: "200000" }
+            - { name: LOADER_MAX_ROWS, value: "20000" }
           readinessProbe:
             exec: { command: ["test", "-f", "/tmp/ready"] }
             periodSeconds: 3

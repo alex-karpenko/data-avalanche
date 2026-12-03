@@ -17,8 +17,11 @@ env:
   - { name: AWS_REGION, value: us-east-1 }
   - { name: AWS_ENDPOINT_URL, value: "http://rustfs:9000" }
   - { name: AWS_ALLOW_HTTP, value: "true" }
+# The chart's default limit: a pod's MERGEs grow with its tables (random updates rewrite about the
+# whole table), and the loader's tables reached 200,000 rows then; at 1Gi three pipelines a pod were
+# OOMKilled, and delta-rs 1.1.5 sizes its upload budget from the limit (warning under ~1.6Gi).
 resources:
   requests: { cpu: 100m, memory: 256Mi }
-  limits: { memory: 1Gi }
+  limits: { memory: 2Gi }
 podDisruptionBudget:
   enabled: false
