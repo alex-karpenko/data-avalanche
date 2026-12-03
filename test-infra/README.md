@@ -176,6 +176,13 @@ The kubelet evicts only under 1% free disk (`compose.yaml`): a laptop's Docker d
 fuller than the default thresholds (10–15%) allow, which taints the node and schedules nothing.
 `test-infra/down.sh` stops k3s and the replica pair with the rest.
 
+## The manual-test setup (k3s)
+
+A whole cluster to try by hand through the web console: the chart's three pods on the same k3s,
+in the namespace `da-manual`, with PostgreSQL, MySQL, MariaDB and RustFS beside them, nine
+pipelines and a loader that keeps writing. `test-infra/manual/up.sh` starts it,
+`test-infra/manual/down.sh` destroys it; [`manual/README.md`](manual/README.md) has the rest.
+
 ## GCS: a real bucket, not an emulator
 
 `fake-gcs-server` 1.56.1 rejects `object_store`'s path-style PUT (`400 invalid uploadType`) and

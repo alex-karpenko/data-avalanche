@@ -1,0 +1,89 @@
+# The manual-test setup
+
+A whole data-avalanche cluster to try by hand through the web console: three pods of the Helm chart
+on test-infra's k3s, the image built from the working tree, nine pipelines from PostgreSQL, MySQL
+and MariaDB into Delta lakes on RustFS, and a loader that never stops writing. Everything lives
+in the namespace `da-manual`, apart from the test suites' containers and the CI smoke deploy.
+
+```sh
+test-infra/manual/up.sh              # build the image from the working tree, start everything
+test-infra/manual/up.sh --no-build   # use the data-avalanche:k3s image already built
+test-infra/manual/down.sh            # delete everything, stop k3s
+test-infra/manual/down.sh --keep-k3s # delete everything, leave k3s running
+```
+
+Then reach the console:
+
+```sh
+export KUBECONFIG=$PWD/test-infra/.k3s/kubeconfig.yaml
+kubectl -n da-manual port-forward svc/data-avalanche 8080:8080
+# http://localhost:8080/ui/ — user admin, password avalanche
+```
+
+Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20 minutes) and
+imports the servers' images into k3s; a later one with `--no-build` takes a few minutes.
+`up.sh` is safe to run again: it applies what changed and rolls the data-avalanche pods onto a
+rebuilt image. `down.sh` deletes every server's data, the lakes and the cluster's state; the next
+`up.sh` starts from nothing.
+
+## What runs
+
+| What | Where | Notes |
+|---|---|---|
+| data-avalanche | StatefulSet `data-avalanche`, 3 pods | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
+| PostgreSQL | `postgres:5432` | compose.yaml's `postgres-18` image and settings (`wal_level=logical`); user `avalanche` |
+| MySQL | `mysql:3306` | compose.yaml's `mysql-84` (row binlog, GTID); root and the pipelines' user `cdc` |
+| MariaDB | `mariadb:3306` | compose.yaml's `mariadb-118` (row binlog, `gtid_strict_mode`); root and `cdc` |
+| RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`) and the lakes (`lake/<pipeline>/`) |
+| The loader | Deployment `loader` | `loader/loader.py` |
+
+Every password is `avalanche`, as in the rest of test-infra; the servers' images and settings
+come from `compose.yaml`, so they move with each release's refresh. The servers keep their data on
+volumes: deleting a server's pod restarts it with its data.
+
+**The databases.** Each server has `shop`, `billing` and `inventory`, with four tables each:
+
+| Database | Tables (changes a second at scale 1) |
+|---|---|
+| `shop` | `customers` (0.5), `orders` (3), `order_items` (12), `reviews` (40) |
+| `billing` | `accounts` (0.5), `invoices` (3), `payments` (12), `ledger` (40) |
+| `inventory` | `products` (0.5), `warehouses` (3), `stock` (12), `movements` (40) |
+
+Every table has a `bigint` key `id` and `updated_at`, and columns of the common kinds: strings,
+integers, decimals, booleans (`TINYINT(1)` on MySQL and MariaDB), text, JSON and timestamps.
+
+**The pipelines.** One per database: `pg-shop`, `pg-billing`, `pg-inventory`, `my-…` (MySQL) and
+`maria-…` (MariaDB), each copying its tables first (`snapshots: { mode: initial }`) and then
+streaming, at the product's defaults (a 30 s flush, a 15 s lease).
+
+**The loader** creates the databases, the tables and the `cdc` user, then writes to every table on
+its own connection: about half inserts, a third updates and the rest deletes, until a table holds
+`LOADER_MAX_ROWS` rows, when it deletes more than it inserts. Each table's rate rises and falls
+(±80 %) over `LOADER_WAVE_MINUTES`, each at its own phase, so the console's charts move; at scale
+1 the nine databases take about 500 changes a second together. It logs what it did each minute,
+and reconnects on its own when a server restarts.
+
+```sh
+kubectl -n da-manual logs -f deployment/loader                   # what it wrote, each minute
+kubectl -n da-manual set env deployment/loader LOADER_SCALE=3    # three times the rates
+kubectl -n da-manual set env deployment/loader LOADER_WAVE_MINUTES=0  # steady rates
+kubectl -n da-manual scale deployment/loader --replicas=0        # stop writing
+```
+
+## Things to try
+
+- **A source restart:** `kubectl -n da-manual delete pod mysql-0` (or `postgres-0`, `mariadb-0`).
+- **A node lost:** `kubectl -n da-manual delete pod data-avalanche-1`. Its pipelines move to the
+  others, and move back when it returns.
+- **A storage outage:** `kubectl -n da-manual scale statefulset rustfs --replicas=0`, then `=1`.
+- **A config change:** edit the running config on the console's Config page, or change
+  `config.yaml` and run `up.sh --no-build`, wait about a minute for the mounted file to update,
+  then validate and reload from the Config page. A pod that restarts adopts the cluster's latest
+  config generation, not its file.
+- **A schema change:** `kubectl -n da-manual exec -it postgres-0 -- psql -U avalanche -d shop`,
+  then for example `ALTER TABLE orders ADD COLUMN note text;`.
+- **The actions:** pause, resume, restart and flush a pipeline, a node's leave and shutdown, a
+  snapshot job's cancel and retry; each lands in Events.
+
+The lakes can be read from the host with DuckDB after a port-forward to RustFS
+(`kubectl -n da-manual port-forward svc/rustfs 9000:9000`).
