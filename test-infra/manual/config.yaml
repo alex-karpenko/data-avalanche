@@ -1,0 +1,141 @@
+# The manual-test setup's data-avalanche config (up.sh installs it with the chart: --set-file
+# config=config.yaml). One pipeline per database: PostgreSQL's, MySQL's and MariaDB's shop, billing
+# and inventory, each into its own Delta lake under the RustFS bucket `lake`, at the product's
+# defaults (a 30 s flush). The console is on, signed in with `basic` (user admin, password
+# avalanche); its session key comes from the Secret up.sh makes. Change it and reload
+# (`POST /v1/config/reload`, or the console's Config page) to try a config change; a fresh `up.sh`
+# after `down.sh` starts from this file again.
+config_version: 1
+globals:
+  cloud: aws
+  state: { bucket: lake, prefix: globals }
+  api:
+    address: "0.0.0.0:8080"
+    auth: basic
+    user: admin
+    password: avalanche
+  console:
+    enabled: true
+    session_key: ${CONSOLE_SESSION_KEY}
+  cluster:
+    discovery: dns
+    discovery_dns_name: ${DATA_AVALANCHE_DISCOVERY_DNS_NAME}
+    memberlist: { node_name: "${POD_NAME}", advertise_addr: "${POD_IP}" }
+defaults:
+  tables: { snapshots: { mode: initial } }
+  sink: { type: delta, bucket: lake, delta: {} }
+pipelines:
+  pg-shop:
+    id: pg-shop
+    source:
+      host: postgres
+      port: 5432
+      db: shop
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_shop_pub, slot: da_shop }
+    tables: { include: ['public.*'] }
+    sink: { prefix: lake/pg-shop }
+  pg-billing:
+    id: pg-billing
+    source:
+      host: postgres
+      port: 5432
+      db: billing
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_billing_pub, slot: da_billing }
+    tables: { include: ['public.*'] }
+    sink: { prefix: lake/pg-billing }
+  pg-inventory:
+    id: pg-inventory
+    source:
+      host: postgres
+      port: 5432
+      db: inventory
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_inventory_pub, slot: da_inventory }
+    tables: { include: ['public.*'] }
+    sink: { prefix: lake/pg-inventory }
+  my-shop:
+    id: my-shop
+    source:
+      type: mysql
+      host: mysql
+      port: 3306
+      db: shop
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/my-shop }
+  my-billing:
+    id: my-billing
+    source:
+      type: mysql
+      host: mysql
+      port: 3306
+      db: billing
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/my-billing }
+  my-inventory:
+    id: my-inventory
+    source:
+      type: mysql
+      host: mysql
+      port: 3306
+      db: inventory
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/my-inventory }
+  maria-shop:
+    id: maria-shop
+    source:
+      type: mysql
+      host: mariadb
+      port: 3306
+      db: shop
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/maria-shop }
+  maria-billing:
+    id: maria-billing
+    source:
+      type: mysql
+      host: mariadb
+      port: 3306
+      db: billing
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/maria-billing }
+  maria-inventory:
+    id: maria-inventory
+    source:
+      type: mysql
+      host: mariadb
+      port: 3306
+      db: inventory
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink: { prefix: lake/maria-inventory }
