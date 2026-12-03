@@ -8,7 +8,7 @@ LOADER_SCALE, and it rises and falls on a wave of LOADER_WAVE_MINUTES, each tabl
 phase, so the console's charts move. A table past LOADER_MAX_ROWS deletes more than it inserts.
 
 Environment: PG_HOST, MYSQL_HOST, MARIADB_HOST (empty: that server is skipped), DB_PASSWORD,
-LOADER_SCALE (1), LOADER_WAVE_MINUTES (15; 0 = flat), LOADER_MAX_ROWS (200000).
+LOADER_SCALE (1), LOADER_WAVE_MINUTES (15; 0 = flat), LOADER_MAX_ROWS (20000).
 """
 
 import math
@@ -59,7 +59,7 @@ MY_TYPES = {"str": "VARCHAR(64)", "int": "BIGINT", "dec": "DECIMAL(14,2)", "bool
 PASSWORD = os.environ.get("DB_PASSWORD", "avalanche")
 SCALE = float(os.environ.get("LOADER_SCALE", "1"))
 WAVE = float(os.environ.get("LOADER_WAVE_MINUTES", "15")) * 60
-MAX_ROWS = int(os.environ.get("LOADER_MAX_ROWS", "200000"))
+MAX_ROWS = int(os.environ.get("LOADER_MAX_ROWS", "20000"))
 STATUSES = ["new", "paid", "shipped", "cancelled", "refunded", "open", "closed"]
 
 

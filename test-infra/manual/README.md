@@ -63,6 +63,12 @@ its own connection: about half inserts, a third updates and the rest deletes, un
 1 the nine databases take about 500 changes a second together. It logs what it did each minute,
 and reconnects on its own when a server restarts.
 
+**The lakes grow fast.** Random updates rewrite about a whole table's file each flush, and
+data-avalanche leaves vacuum to the lake's own maintenance, so every rewritten file stays: at a
+200,000-row cap the lakes grew about 14 GB an hour, filled Docker's disk in three and a half hours,
+and the node evicted every pod. Hence the cap of 20,000 rows; raise it only for a short test, and
+destroy the setup (`down.sh`) when you're done.
+
 ```sh
 kubectl -n da-manual logs -f deployment/loader                   # what it wrote, each minute
 kubectl -n da-manual set env deployment/loader LOADER_SCALE=3    # three times the rates
