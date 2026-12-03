@@ -1109,7 +1109,10 @@ The verification (`doc/v1.1/v1.1.0-release.md` §2): the hermetic suite 1859; in
 GCS 1858 + the DuckDB test once held; E2E 68/68 on PostgreSQL 18 (with the browser flows) and on
 MySQL 8.4; bench 3/3 and chaos 4/4 on both, the targets met with 1.0.1's margins (p99 30.7 / 31.0 s,
 failover 53.5 / 53.1 s). MySQL's churn MERGE mean read 1.45 s in the full bench and 1.04 / 0.99 s
-run again alone: noise, not the engine. No gap opened or closed by the runs.
+run again alone: noise, not the engine. The 24 h soak, re-run on request (2026-12-02/03) for the
+console's always-on work: 24/24 checks, 143 churn steps, 17.0M changes, 0 failed, node 1's RSS
+0.90×, as at 1.0.0; the test then failed in its cleanup, a RustFS bulk delete timing out at 30 s
+(the local emulator, not a measurement). No gap opened or closed by the runs.
 
 ---
 
