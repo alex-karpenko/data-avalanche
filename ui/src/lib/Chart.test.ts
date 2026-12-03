@@ -228,6 +228,28 @@ describe('a chart', () => {
     }
   });
 
+  it("puts an event's label left of its line at the plot's right edge, inside the chart", async () => {
+    // The fake plot is 1200 px wide from the range's start, a second a pixel.
+    const t = await render({ until: 2200, marks: [{ key: 'e1', at: 2195, label: 'snapshot' }] });
+    const label = t.querySelector<HTMLElement>('.label')!;
+    expect(parseFloat(label.style.left)).toBeLessThan(1195);
+    expect(parseFloat(label.style.left) + 'snapshot'.length * 6.5 + 10).toBeLessThanOrEqual(1195);
+  });
+
+  it('steps its y axis so no two ticks read alike', async () => {
+    await render({ unit: 'rows/s', points: [] });
+    const y = made[0].opts.axes[1] as unknown as { incrs: number[]; values: (u: unknown, t: number[], i: number, s: number, incr: number) => string[] };
+    expect(y.incrs[0]).toBe(1);
+    expect(y.values(made[0], [0, 1], 1, 30, 1)).toEqual(['0/s', '1/s']);
+    made.length = 0;
+    unmount(mounted!);
+    mounted = undefined;
+    await render({ unit: 'seconds' });
+    const s = made[0].opts.axes[1] as unknown as { incrs?: number[]; values: (u: unknown, t: number[], i: number, s: number, incr: number) => string[] };
+    expect(s.incrs).toBeUndefined();
+    expect(s.values(made[0], [1, 1.5, 2], 1, 30, 0.5)).toEqual(['1.0 s', '1.5 s', '2.0 s']);
+  });
+
   it('lets uPlot go when it goes', async () => {
     await render({});
     unmount(mounted!);

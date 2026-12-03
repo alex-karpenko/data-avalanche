@@ -237,7 +237,7 @@ export function timeline(jobs: Job[], now: number, width: number): Timeline {
   const day = new Date(now).toDateString();
   const ticks = [0, 1, 2, 3].map((k) => {
     const t = from + k * 6 * 3_600_000;
-    return { x: x(t), label: `${new Date(t).toDateString() === day ? '' : 'yday '}${clock(t)}`, anchor: k === 0 ? ('start' as const) : ('middle' as const) };
+    return { x: x(t), label: `${new Date(t).toDateString() === day ? '' : 'yesterday '}${clock(t)}`, anchor: k === 0 ? ('start' as const) : ('middle' as const) };
   });
   return { lanes, ticks: [...ticks, { x: width, label: 'now', anchor: 'end' }] };
 }
