@@ -69,8 +69,29 @@ Ingress: put the Service behind yours, and set `public_url` to the address peopl
 | `terminationGracePeriodSeconds` | `90` | Above `drain_timeout` (60 s): a deleted pod hands its pipelines off first; raise it with `globals.cluster.drain_timeout` |
 | `minReadySeconds` | `30` | Above `rebalance_stabilization` (15 s): a rolling update moves on once the replaced pod's pipelines are back |
 | `livenessProbe`, `readinessProbe`, `startupProbe` | `/health/live`, `/health/ready`, `/health/live` | HTTPS when the API's TLS is on |
-| `resources` | requests 500m, 1Gi; limit 2Gi | |
+| `resources` | requests 500m, 1Gi; limit 2Gi | Keep the limit at 2Gi or more: see [Memory](#memory) |
 | `podDisruptionBudget.enabled`, `.maxUnavailable` | `true`, `1` | |
 | `podSecurityContext`, `securityContext` | non-root (65532), read-only root, no capabilities | `/tmp` is an `emptyDir` |
 | `hostAliases` | `[]` | Names the pods resolve beside the cluster's DNS |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `extraVolumes`, `extraVolumeMounts`, `imagePullSecrets` | empty | |
+
+## Memory
+
+A pod's memory follows the size of the tables it writes more than the rate of changes. Each
+flush MERGEs every changed table: delta-rs reads the files the changes touch and writes them
+again, so changes spread over a whole table (random updates, say) rewrite about all of it, and
+the pod's memory rises with the size of those files. Size the limit for the largest tables a pod
+can own, and for more pipelines than its share: when a pod is lost, the others take its pipelines.
+
+Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
+limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
+about 1.6Gi it raises the budget to that floor anyway and logs `target file size is large for the
+memory available` on every commit.
+
+Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
+tables each, about 500 changes a second, 2026-12-03):
+
+| Tables | Limit | After an hour |
+|---|---|---|
+| Up to 20,000 rows | 2Gi | 250–370 MiB a pod, no restarts |
+| Up to 200,000 rows | 1Gi | Pods with three pipelines passed 1Gi in about 15 minutes and were OOMKilled. Each kill moved its pipelines onto the other pods, which then ran out in turn |

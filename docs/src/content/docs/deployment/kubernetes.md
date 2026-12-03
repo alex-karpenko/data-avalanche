@@ -72,6 +72,18 @@ with the number of pipelines per pod.
 
 The chart's PodDisruptionBudget lets one pod go at a time.
 
+## Memory
+
+A pod's memory follows the size of the tables it writes more than the rate of changes: each flush
+MERGEs every changed table, and changes spread over a whole table rewrite about all of it. Size
+the limit for the largest tables a pod can own, with room for a lost pod's pipelines.
+
+Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
+uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
+available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
+OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
+in turn; with 20,000-row tables and 2Gi they held 250–370 MiB.
+
 ## Probes
 
 | Probe | Path | Settings |
