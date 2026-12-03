@@ -1,0 +1,24 @@
+# The chart's values for the manual-test setup (up.sh): three pods of the image up.sh imported, the
+# API's Service a ClusterIP reached by port-forward, RustFS in the namespace as the S3 endpoint,
+# the console's session key from the Secret up.sh makes.
+replicaCount: 3
+image:
+  repository: data-avalanche
+  tag: k3s
+  pullPolicy: Never
+service:
+  type: ClusterIP
+env:
+  - name: CONSOLE_SESSION_KEY
+    valueFrom:
+      secretKeyRef: { name: data-avalanche-console, key: session-key }
+  - { name: AWS_ACCESS_KEY_ID, value: avalanche }
+  - { name: AWS_SECRET_ACCESS_KEY, value: avalanche-secret }
+  - { name: AWS_REGION, value: us-east-1 }
+  - { name: AWS_ENDPOINT_URL, value: "http://rustfs:9000" }
+  - { name: AWS_ALLOW_HTTP, value: "true" }
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { memory: 1Gi }
+podDisruptionBudget:
+  enabled: false

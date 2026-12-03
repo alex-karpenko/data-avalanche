@@ -1,0 +1,189 @@
+# The manual-test setup's servers, applied by up.sh into the da-manual namespace: PostgreSQL,
+# MySQL and MariaDB set up for change capture (the settings test-infra/compose.yaml gives them),
+# RustFS as the S3 store with its bucket `lake`, and the loader. up.sh fills each @…_IMAGE@ from
+# compose.yaml, so the release's refresh moves them too. Each server keeps its data on a volume:
+# deleting a pod restarts it with its data (a source restart); `down.sh` deletes everything.
+apiVersion: v1
+kind: Service
+metadata: { name: postgres }
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres }
+spec:
+  serviceName: postgres
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: "@POSTGRES_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "wal_level=logical", "-c", "max_replication_slots=32", "-c", "max_wal_senders=32",
+                 "-c", "max_connections=200"]
+          env:
+            - { name: POSTGRES_USER, value: avalanche }
+            - { name: POSTGRES_PASSWORD, value: avalanche }
+            - { name: POSTGRES_DB, value: avalanche }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "avalanche", "-d", "avalanche"] }
+            periodSeconds: 3
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mysql }
+spec:
+  selector: { app: mysql }
+  ports: [{ port: 3306 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: mysql }
+spec:
+  serviceName: mysql
+  selector: { matchLabels: { app: mysql } }
+  template:
+    metadata: { labels: { app: mysql } }
+    spec:
+      containers:
+        - name: mysql
+          image: "@MYSQL_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          args: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+                 "--binlog-row-metadata=FULL", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+          env:
+            - { name: MYSQL_ROOT_PASSWORD, value: avalanche }
+          ports: [{ containerPort: 3306 }]
+          readinessProbe:
+            exec: { command: ["mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pavalanche"] }
+            periodSeconds: 3
+          volumeMounts: [{ name: data, mountPath: /var/lib/mysql }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mariadb }
+spec:
+  selector: { app: mariadb }
+  ports: [{ port: 3306 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: mariadb }
+spec:
+  serviceName: mariadb
+  selector: { matchLabels: { app: mariadb } }
+  template:
+    metadata: { labels: { app: mariadb } }
+    spec:
+      containers:
+        - name: mariadb
+          image: "@MARIADB_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          args: ["--server-id=1", "--log-bin=mariadb-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+                 "--binlog-row-metadata=FULL", "--gtid-strict-mode=1"]
+          env:
+            - { name: MARIADB_ROOT_PASSWORD, value: avalanche }
+          ports: [{ containerPort: 3306 }]
+          readinessProbe:
+            exec: { command: ["healthcheck.sh", "--connect", "--innodb_initialized"] }
+            periodSeconds: 3
+          volumeMounts: [{ name: data, mountPath: /var/lib/mysql }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: rustfs }
+spec:
+  selector: { app: rustfs }
+  ports: [{ port: 9000 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: rustfs }
+spec:
+  serviceName: rustfs
+  selector: { matchLabels: { app: rustfs } }
+  template:
+    metadata: { labels: { app: rustfs } }
+    spec:
+      containers:
+        - name: rustfs
+          image: "@RUSTFS_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          args: ["/data"]
+          env:
+            - { name: RUSTFS_ACCESS_KEY, value: avalanche }
+            - { name: RUSTFS_SECRET_KEY, value: avalanche-secret }
+            - { name: RUSTFS_ADDRESS, value: ":9000" }
+            - { name: RUSTFS_CONSOLE_ENABLE, value: "false" }
+          ports: [{ containerPort: 9000 }]
+          readinessProbe:
+            tcpSocket: { port: 9000 }
+            periodSeconds: 3
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 10Gi } } }
+---
+# The bucket every pipeline's state and lake live in.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: rustfs-bucket }
+spec:
+  backoffLimit: 30
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: bucket
+          image: "@AWSCLI_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: AWS_ACCESS_KEY_ID, value: avalanche }
+            - { name: AWS_SECRET_ACCESS_KEY, value: avalanche-secret }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+          command: ["/bin/sh", "-c"]
+          args:
+            - aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket lake 2>/dev/null ||
+              aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket lake
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: loader }
+spec:
+  selector: { matchLabels: { app: loader } }
+  template:
+    metadata: { labels: { app: loader } }
+    spec:
+      containers:
+        - name: loader
+          image: da-manual-loader:dev
+          imagePullPolicy: Never
+          env:
+            - { name: PG_HOST, value: postgres }
+            - { name: MYSQL_HOST, value: mysql }
+            - { name: MARIADB_HOST, value: mariadb }
+            - { name: DB_PASSWORD, value: avalanche }
+            - { name: LOADER_SCALE, value: "1" }
+            - { name: LOADER_WAVE_MINUTES, value: "15" }
+            - { name: LOADER_MAX_ROWS, value: "200000" }
+          readinessProbe:
+            exec: { command: ["test", "-f", "/tmp/ready"] }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 200m, memory: 128Mi }
