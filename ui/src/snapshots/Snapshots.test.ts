@@ -51,6 +51,16 @@ describe('the Snapshots page', () => {
     expect(text(t.querySelector('.running .card .lake'))).toBe('public.entries is partly copied for lake readers until it ends.');
     expect(text(t.querySelector('.queued'))).toContain("billing-mysql · invoices, waiting for the pipeline's owner to take it");
     expect([...t.querySelectorAll('.timeline .lane-name')].map((n) => n.textContent)).toEqual(['customers', 'inventory', 'orders-pg', 'billing-mysql']);
+    // Drawn at its size, not stretched to the panel: its text stays the size of the other charts'.
+    const svg = t.querySelector('svg.timeline')!;
+    expect([svg.getAttribute('width'), svg.getAttribute('viewBox')]).toEqual(['840', '0 0 840 90']);
+    expect([...t.querySelectorAll('.timeline .lane-name')].map((n) => n.parentElement?.querySelector('title')?.textContent)).toEqual([
+      'customers',
+      'inventory',
+      'orders-pg',
+      'billing-mysql',
+    ]);
+    expect([...t.querySelectorAll('.timeline .tick')].map((k) => k.getAttribute('text-anchor'))).toEqual(['start', 'middle', 'middle', 'middle', 'end']);
     const bar = t.querySelector('.timeline a[href="/ui/snapshots/inventory~a41c2b107d5e7d5e8f0a1b2c8996abb4"]');
     expect(bar?.querySelector('rect')?.classList.contains('red')).toBe(true);
     expect(bar?.querySelector('title')?.textContent).toBe('8996abb4 failed · asked by Oleksii');

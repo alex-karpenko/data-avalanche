@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { iso, NOW } from '../model/fixtures';
 import { jobFacts, jobs } from './fixtures';
-import { counts, jobRows, parseQuery, queryString, runningCards, queuedLines, timeline, view, TIMELINE_S } from './rows';
+import { counts, jobRows, laneName, parseQuery, plotWidth, queryString, runningCards, queuedLines, timeline, view, TIMELINE_NAMES, TIMELINE_S } from './rows';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -73,6 +73,30 @@ describe('the snapshot jobs', () => {
     expect(t.lanes[3].bars.map((b) => [b.short, b.w])).toEqual([['f130cc92', 2]]);
     expect(t.ticks.map((k) => k.label)).toEqual([...t.ticks.slice(0, -1).map((k) => k.label), 'now']);
     expect(t.ticks.every((k) => k.x >= 0 && k.x <= 1000)).toBe(true);
+    // The edges' labels lean inwards: the first starts at the plot's left, "now" ends at its right.
+    expect(t.ticks.map((k) => [Math.round(k.x), k.anchor])).toEqual([
+      [0, 'start'],
+      [250, 'middle'],
+      [500, 'middle'],
+      [750, 'middle'],
+      [1000, 'end'],
+    ]);
+  });
+
+  it('is as wide as the panel holds, beside the names, and never narrower than 240', () => {
+    expect(TIMELINE_NAMES).toBe(120);
+    expect(plotWidth(1000)).toBe(880);
+    expect(plotWidth(1600)).toBe(1480);
+    expect(plotWidth(300)).toBe(240);
+    // Not measured yet (the first draw, or no layout): the width it had before.
+    expect(plotWidth(0)).toBe(720);
+  });
+
+  it("shortens a pipeline's name that wouldn't fit beside the lanes", () => {
+    expect(laneName('maria-inventory')).toBe('maria-inventory');
+    expect(laneName('a'.repeat(18))).toBe('a'.repeat(18));
+    expect(laneName('orders-postgres-eu-west')).toBe('orders-postgres-e…');
+    expect(laneName('orders-postgres-eu-west')).toHaveLength(18);
   });
 
   it('keeps its view in the address: a status, a pipeline, who asked', () => {

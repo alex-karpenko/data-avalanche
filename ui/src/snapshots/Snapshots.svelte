@@ -12,6 +12,7 @@
     JOBS_REREAD_MS,
     jobRows,
     parseQuery,
+    plotWidth,
     queryString,
     queuedLines,
     runningCards,
@@ -32,14 +33,23 @@
   }
   let { model, router, now, stale, last }: Props = $props();
 
-  const WIDTH = 720;
+  /** The timeline's panel, measured: the lanes take what the names leave. */
+  let span = $state(0);
+  const width = $derived(plotWidth(span));
+  const measure = (box: HTMLElement) => {
+    span = box.clientWidth;
+    if (typeof ResizeObserver === 'undefined') return;
+    const seen = new ResizeObserver(() => (span = box.clientWidth));
+    seen.observe(box);
+    return () => seen.disconnect();
+  };
   const q = $derived(parseQuery(router.query));
   const all = $derived(jobRows(model.facts, now));
   const shown = $derived(view(all, q));
   const n = $derived(counts(all));
   const cards = $derived(runningCards(model.facts, now));
   const queued = $derived(queuedLines(model.facts, now));
-  const day = $derived(timeline(model.facts.jobs, now, WIDTH));
+  const day = $derived(timeline(model.facts.jobs, now, width));
   const pipelines = $derived([...new Set([...model.facts.pipelines.map((p) => p.id), ...all.map((r) => r.pipeline)])].sort());
   const askers = $derived([...new Set(all.map((r) => r.requestedBy))].sort((a, b) => a.localeCompare(b)));
   const failing = $derived(failingNotice(failures([[PART_NAMES.jobs, model.read.jobs]], now)));
@@ -86,7 +96,7 @@
 
 <section class="panel" class:stale>
   <h3>Last 24 hours</h3>
-  <Timeline t={day} width={WIDTH} />
+  <div {@attach measure}><Timeline t={day} {width} /></div>
 </section>
 
 <section class="panel" class:stale>

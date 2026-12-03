@@ -61,8 +61,17 @@
       target: css.getPropertyValue('--grey').trim() || 'grey',
       mark: css.getPropertyValue('--text-2').trim() || 'grey',
       hovered: css.getPropertyValue('--accent').trim() || 'blue',
+      grid: css.getPropertyValue('--border').trim() || 'grey',
     };
   }
+
+  // uPlot draws its axes on the canvas, where CSS doesn't reach: left alone they are black, which
+  // the dark theme's panels all but hide. Functions, so each draw reads the theme in force.
+  const axis = {
+    stroke: () => ink().mark,
+    grid: { stroke: () => ink().grid, width: 1 },
+    ticks: { stroke: () => ink().grid, width: 1 },
+  };
 
   function draw(u: uPlot) {
     const ratio = devicePixelRatio || 1;
@@ -95,6 +104,10 @@
   onMount(() => {
     let gone = false;
     let resize: ResizeObserver | undefined;
+    // The system switching between light and dark changes the colours: draw again, the line too.
+    const scheme = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+    const repaint = () => plot?.redraw(true);
+    scheme?.addEventListener('change', repaint);
     void import('uplot').then(({ default: UPlot }) => {
       if (gone) return;
       plot = new UPlot(
@@ -103,8 +116,8 @@
           height,
           legend: { show: false },
           scales: { x: { time: true, min: since, max: until }, y: { range: (_u, _min, max) => [0, Math.max(max, target ?? 0) * 1.1 || 1] } },
-          axes: [{}, { values: (_u, ticks) => ticks.map((v) => formatValue(unit, v)), size: 60 }],
-          series: [{}, { label, stroke: ink().hovered, width: 1.5, points: { show: false } }],
+          axes: [axis, { ...axis, values: (_u, ticks) => ticks.map((v) => formatValue(unit, v)), size: 60 }],
+          series: [{}, { label, stroke: () => ink().hovered, width: 1.5, points: { show: false } }],
           hooks: { draw: [draw], setCursor: [cursor] },
         },
         data,
@@ -117,6 +130,7 @@
     });
     return () => {
       gone = true;
+      scheme?.removeEventListener('change', repaint);
       resize?.disconnect();
       plot?.destroy();
       plot = null;
@@ -205,8 +219,5 @@
     top: 50%;
     width: 100%;
     text-align: center;
-  }
-  .plot :global(.u-axis) {
-    color: var(--text-2);
   }
 </style>
