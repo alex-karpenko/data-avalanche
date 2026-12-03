@@ -14,6 +14,14 @@ k3s() { docker compose -f "$infra/compose.yaml" --profile k3s "$@"; }
 . "$here/k3s-start.sh"
 k3s_start
 kubectl delete namespace da-manual --ignore-not-found --wait=true --timeout=5m
+# k3s's local-path provisioner deletes a volume's directory with a helper pod. Under disk pressure
+# (the lakes are what fills the disk) that pod can't be scheduled, and the directory stays: once
+# 50 GB. So: give the provisioner a minute, then delete the setup's volumes and directories left.
+pvs() { kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="da-manual")]}{.metadata.name}{"\n"}{end}'; }
+for _ in $(seq 1 30); do [ -z "$(pvs)" ] && break; sleep 2; done
+left=$(pvs)
+[ -z "$left" ] || kubectl delete pv $left --wait=false >/dev/null
+k3s exec -T k3s sh -c 'rm -rf /var/lib/rancher/k3s/storage/*_da-manual_*'
 if [ "${1:-}" != --keep-k3s ]; then
   k3s stop k3s
 fi
