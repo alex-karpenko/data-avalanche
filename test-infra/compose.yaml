@@ -142,7 +142,7 @@ services:
   # Its API on host port 56443, its kubeconfig written to test-infra/.k3s/; the chart's API
   # NodePort 30080 on host port 58080. Profile k3s: test-infra/k3s.sh starts it.
   k3s:
-    image: "rancher/k3s:v1.37.2-k3s1"
+    image: "rancher/k3s:v1.37.3-k3s1"
     profiles: [k3s]
     privileged: true
     # One node name across recreations: the cluster's state outlives the container.
@@ -164,7 +164,7 @@ services:
     ports: ["56443:56443", "58080:30080"]
 
   rustfs-init:
-    image: "amazon/aws-cli:2.43.1"
+    image: "amazon/aws-cli:2.43.2"
     profiles: [init]
     environment: { AWS_ACCESS_KEY_ID: avalanche, AWS_SECRET_ACCESS_KEY: avalanche-secret, AWS_DEFAULT_REGION: us-east-1 }
     entrypoint: ["/bin/sh", "-c"]

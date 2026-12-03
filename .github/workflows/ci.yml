@@ -140,7 +140,7 @@ jobs:
             echo "GOOGLE_SERVICE_ACCOUNT_PATH=$RUNNER_TEMP/gcs-key.json" >> "$GITHUB_ENV"
           fi
       # uv runs the DuckDB cross-read of the Delta sink (R-12, crates/data-avalanche-sink-delta).
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
       # The console's app, built before the first cargo build embeds it, and Playwright's
       # Chromium for its flows (crates/data-avalanche/tests/e2e/console_app.rs).
       - uses: actions/setup-node@v7
@@ -213,7 +213,7 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       # uv runs the type scenario's DuckDB read.
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Start ${{ matrix.target }}, mysql-84, RustFS and Jaeger
         run: |
           docker compose -f test-infra/compose.yaml up -d --wait "${{ matrix.target }}" mysql-84 rustfs jaeger
