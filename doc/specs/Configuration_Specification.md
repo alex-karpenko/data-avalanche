@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-25
+updated: 2026-12-04
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -534,6 +534,15 @@ console:
     tls: { ca: /etc/cdc/tls/prom-ca.pem }
     extra_labels: { cluster: prod-eu }
     timeout: 5s
+  attention:                                 # the Overview's attention rules (Admin_Console §4.1)
+    lag_rising_over: 5m
+    wal_share: 0.5
+    wal_without_limit: 16GiB
+    paused_for: 1h
+    failed_jobs_within: 24h
+    lease_losses_within: 1h
+    unheld_for: 30s
+    removal_pending_for: 2m
 ```
 
 | Field | Type | Required | Default | Mutability | Notes |
@@ -553,6 +562,14 @@ console:
 | `prometheus.tls.ca` | PEM/path | no | system roots | R | §4.4. |
 | `prometheus.extra_labels` | map<string, string> | no | `{}` | R | Label matchers added to every query (`name="value"`), for labels a collector adds or renames, and so another cluster's series never mix in. Prometheus label names, not starting `__` (V-131). |
 | `prometheus.timeout` | duration | no | `5s` | R | Per query. |
+| `attention.lag_rising_over` | duration | no | `5m` | R | A pipeline over its `lag_target` (§9.8) needs attention when its lag is higher now than this long ago. 1 min – 1 h (V-139). |
+| `attention.wal_share` | float | no | `0.5` | R | A PostgreSQL slot needs attention when the WAL it holds passes this share of the server's `max_slot_wal_keep_size`. Over 0, at most 1 (V-139). Exported as `data_avalanche_wal_lag_threshold_bytes`. |
+| `attention.wal_without_limit` | ByteSize | no | `16GiB` | R | The same, for a server that sets no `max_slot_wal_keep_size`. ≥ 64 MiB (V-139). |
+| `attention.paused_for` | duration | no | `1h` | R | A pipeline a person paused or stopped this long ago. 1 min – 7 days (V-139). |
+| `attention.failed_jobs_within` | duration | no | `24h` | R | A snapshot job that failed this recently. 1 h – 30 days (V-139). |
+| `attention.lease_losses_within` | duration | no | `1h` | R | A lease lost or taken over this recently (`lease.lost`, `lease.takeover` events). 1 min – 24 h (V-139). |
+| `attention.unheld_for` | duration | no | `30s` | R | A lease with no holder, or one that stopped renewing, for this long. 5 s – 10 min (V-139). |
+| `attention.removal_pending_for` | duration | no | `2m` | R | A removed pipeline's teardown still pending this long. 30 s – 1 h (V-139). |
 
 ---
 
@@ -1006,6 +1023,12 @@ applies it within its declared capabilities: an operation the sink cannot perfor
 > (e.g. SELECT on the source catalog) are operational start-time preconditions, not config rules
 > — see §11.2.
 
+### 9.8 `lag_target` (per-pipeline)
+
+| Field | Type | Required | Default | Mutability | Notes |
+|---|---|---|---|---|---|
+| `lag_target` | duration | no | `60s` | R | The replication lag this pipeline should stay under. The console marks the pipeline against it (its lag tile, its lines, the attention list) and the node that runs the pipeline exports it as `data_avalanche_lag_target_seconds`, so an alert compares the lag with it. `defaults.lag_target` sets it for every pipeline. 1 s – 24 h (V-140). |
+
 ---
 
 ## 10. Storage path construction
@@ -1354,6 +1377,7 @@ errors.
 | V-121 | `source.mysql.heartbeat` | Between `1s` and `4294967s` (the server's heartbeat period range). | error | pipeline |
 | V-122 | `globals.cluster.memberlist` gossip timers | `gossip_interval`, `probe_interval`, `probe_timeout` and `push_pull_interval` above zero; `gossip_nodes` and `retransmit_factor` at least 1; `probe_timeout` below `probe_interval`. | error | config |
 | V-123 | `source.postgres.source_change_action` | ∈ {error, re_snapshot}. | error | pipeline |
+| V-140 | `lag_target` | 1 s – 24 h. | error | pipeline |
 
 ### 13.4 Cross-field / conditional
 
@@ -1421,6 +1445,7 @@ errors.
 | V-136 | `globals.console.enabled = true` with `api.auth = oauth2` | Requires `globals.console.public_url` and `globals.api.oauth2.client_id`. | error | config |
 | V-137 | `globals.console.prometheus` | Requires `url`; `basic` requires `user` and `password`. | error | config |
 | V-138 | `globals.api.advertise_url` | An absolute `http`/`https` URL with a host, without a path, query or fragment, at most 255 characters. | error | config |
+| V-139 | `globals.console.attention` | `lag_rising_over` 1 min – 1 h; `wal_share` over 0, at most 1; `wal_without_limit` ≥ 64 MiB; `paused_for` 1 min – 7 days; `failed_jobs_within` 1 h – 30 days; `lease_losses_within` 1 min – 24 h; `unheld_for` 5 s – 10 min; `removal_pending_for` 30 s – 1 h. | error | config |
 
 ### 13.7 Identity / naming
 
@@ -1519,8 +1544,10 @@ globals:
     prometheus:
       url: https://prometheus.observability:9090
       extra_labels: { cluster: prod-eu }
+    attention: { wal_share: 0.6, paused_for: 2h }  # the rest at their defaults (§6.8)
 
 defaults:
+  lag_target: 60s                              # each pipeline's; a pipeline may set its own (§9.8)
   source:
     type: postgres
     port: 5432
