@@ -372,7 +372,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                 "The members this node sees, and each pipeline's lease holder",
                 &[(
                     200,
-                    "the members and the holders, and the cluster's settings a console states (`settings`: its tokens, lock, lease and hand-off settings and the history's and the events' retention); a member's `file_hash` is its file's keyed fingerprint (first 16 hex), comparable across nodes of one cluster only",
+                    "the members and the holders, and the cluster's settings a console states (`settings`: its tokens, lock, lease and hand-off settings, the history's and the events' retention, and the console's attention thresholds); a member's `file_hash` is its file's keyed fingerprint (first 16 hex), comparable across nodes of one cluster only",
                 )],
             ),
             get(cluster::status),
@@ -392,7 +392,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                 "GET",
                 "/v1/pipelines",
                 Viewer,
-                "Every pipeline: its desired and actual states, its holder, and its source and sink",
+                "Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink",
                 &[(200, "the pipelines")],
             ),
             get(pipelines::list),
