@@ -6,7 +6,8 @@ tags: [v1.1, implementation-plan, index, console]
 
 # v1.1 planning artifacts
 
-This folder holds the plans for **building** 1.1.0, the embedded admin console. Its design is
+This folder holds the plans for **building** 1.1.0, the embedded admin console, and its 1.1.1
+maintenance release (below, "For 1.1.1"). 1.1.0's design is
 `doc/research/Admin_Console.md` and its spec changes are in `doc/specs/` (the web console,
 `globals.console`, V-128…V-136). The approved page mockups are in [`mockups/`](mockups/). When a
 plan and a spec disagree, the spec wins: stop and raise it.
@@ -34,6 +35,7 @@ merges (Admin_Console §14).
 | [`M16c-console-tables.md`](M16c-console-tables.md) | The Tables section: the list (worst first, freshness, changes over 6 hours, MERGE cost, schema; filters and sort in the address) and a table's page (halt and its fix, charts over a day, columns, jobs, history, copy again); the Snapshots section: the running and queued jobs, the day's timeline, every job, a job's page (each table's copy and what lake readers see, its effect on the pipeline, parameters, events); a job's cancel and retry, each saying what becomes of each table; `/v1/history`'s `table=*`; the row navigation and styles every list shares; the flows in a browser, three more moves within 300 ms | **Approved 2026-11-26**, with spec patch S-M16c.1 (applied); **Done**: eight tasks, fix rounds on Tasks 3 and 6, the whole-branch review and its fixes; deviations in the plan. **Merged (#38)** |
 | [`M16d-console-events-config.md`](M16d-console-events-config.md) | The Events section: the cluster's timeline (a range or a span, chips that count, filters and search in the address, a histogram to drag across, an event opened with its objects and what happened around it, new events held above the list) and its export as CSV or JSON (the range read again in full when the page holds only its newest 5 000, no formula in a cell); the Config section: the running generation, the generations and the diff between any two (each change with what a reload of it did), which generation each node runs and whether its file differs, a node's file validated and reloaded (restart-only changes accepted, a note, checked again before it publishes, and only the text checked published: the check's hash, `?hash=`, and the generation it was against, `?against=`); the Overview's actions read past the events' scan limit; an address that names no page says so; the flows in a browser, two more moves within 300 ms | **Approved 2026-12-01**; amended 2026-12-02 with spec patches for Tasks 6b and 6c (the check's `hash`, the reload's `?hash=` and `?against=`); **Done**: nine tasks, fix rounds on Tasks 2, 6 and 6b, the whole-branch review and its fixes; deviations in the plan. **Merged (#40)** |
 | [`v1.1.0-release.md`](v1.1.0-release.md) | The `1.1.0` release by `doc/v1.0/README.md`'s checklist: every dependency at its newest stable version or held (deltalake-core 1.1.5, serde-saphyr 2.2, Rust 1.100.1; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 held), chrono's unmaintained notices accepted (DA-DEP-6, their migration to jiff, planned for 1.1.1), the verification runs, the bump | **Released** 2026-12-04: `v1.1.0` on `8898e72` (#41, then #44, a third refresh pass because `deps --check` failed on #41's merge commit), `release.yml` run 47320249815 (images, chart, GitHub release). Verified before #41's merge: hermetic 1859; integration with real GCS; E2E 68/68 on PostgreSQL 18 and MySQL 8.4; bench 3/3 and chaos 4/4 on both; the 24 h soak 24/24 checks; `cloud.yml` green on S3, GCS and Azure |
+| [`M17a-thresholds.md`](M17a-thresholds.md) | 1.1.1: the console's attention thresholds as config (DA-OPS-15): each pipeline's `lag_target` and `globals.console.attention` (V-139, V-140, spec patch S-M17a), class R; the node that runs a pipeline exports its lag target and its slot's WAL threshold (`data_avalanche_lag_target_seconds`, `data_avalanche_wal_lag_threshold_bytes`) beside the lag and the WAL; the API sends them, the console reads them | **Plan written** 2026-12-04, verified in a scratch workspace (hermetic 1865; UI 379 in two zones; the E2E on PostgreSQL 18 and MySQL 8.4), for approval on `feat/claude/m17a-thresholds` |
 
 ## For the 1.1.0 release notes
 
@@ -54,7 +56,14 @@ to 1.0" (2026-12-02).
 
 ## For 1.1.1
 
-The next maintenance release. Each item gets its plan here when 1.1.1 starts.
+The next maintenance release, built as five plans, each on its own branch with its own PR
+(Oleksii, 2026-12-04): **M17a** the thresholds (first: M17b's alerts compare with its metrics),
+**M17b** the alerts and the dashboards, **M17c** jiff, **M17d** memory, then
+`v1.1.1-release.md` (the refresh, the verification, the bump). Settled with them: the nodes
+export the thresholds as metrics, so the alerts follow the configured values; the alerts and the
+dashboards ship as files and as chart options, off by default (a `PrometheusRule`, a
+`ServiceMonitor`, the dashboards in a ConfigMap labelled for Grafana's sidecar); the memory item
+adds a sink key for the target file size (a spec change) and the day-long run.
 
 - **jiff** (DA-DEP-6): our own chrono and humantime use moves to `jiff`; arrow's and delta-rs's
   chrono types are converted at their edge.
