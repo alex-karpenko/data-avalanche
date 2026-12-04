@@ -132,14 +132,15 @@
   const failing = $derived(
     failingNotice(failures(LIST_PARTS.map((p) => [PART_NAMES[p], model.read[p]]), now)),
   );
-  const headings: { column: Column | null; label: string }[] = [
+  // `width`: a column whose value ticks keeps that width (app.css), so the table stays still.
+  const headings: { column: Column | null; label: string; width?: string }[] = [
     { column: 'pipeline', label: 'Pipeline' },
     { column: 'state', label: 'State' },
     { column: null, label: 'Source → sink' },
     { column: 'node', label: 'Node' },
-    { column: 'lag', label: `Lag, 6 h · now / target` },
-    { column: 'changes', label: 'Changes/min' },
-    { column: 'commit', label: 'Last commit' },
+    { column: 'lag', label: `Lag, 6 h · now / target`, width: 'ws14' },
+    { column: 'changes', label: 'Changes/min', width: 'w8' },
+    { column: 'commit', label: 'Last commit', width: 'w10' },
     { column: null, label: 'Tables' },
     { column: null, label: 'Snapshot' },
     { column: null, label: '' },
@@ -223,7 +224,10 @@
         </th>
       {/if}
       {#each headings as h (h.label)}
-        <th aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}>
+        <th
+          class={h.width === undefined ? undefined : `tick ${h.width}`}
+          aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}
+        >
           {#if h.column !== null}
             {@const column = h.column}
             <a href={at(sortBy(q, column))} onclick={(e) => (e.preventDefault(), set(sortBy(q, column)))}>
@@ -244,12 +248,12 @@
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
         <td class="muted">{r.route}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
-        <td class="lag">
+        <td class="lag tick">
           <Sparkline points={r.points} target={LAG_TARGET_S} />
           {r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${LAG_TARGET_S} s`}
         </td>
-        <td>{r.changes === null ? '—' : r.changes}</td>
-        <td>{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
+        <td class="tick">{r.changes === null ? '—' : r.changes}</td>
+        <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
         <td>{r.halted > 0 ? `${r.tables - r.halted} of ${r.tables}` : r.tables}</td>
         <td>{r.snapshot ?? '—'}</td>
         <td class="note muted">{r.state.note ?? ''}</td>

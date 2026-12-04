@@ -77,6 +77,20 @@ describe('the Snapshots page', () => {
     expect(text(t.querySelector('.foot'))).toContain('each pipeline keeps its 100 newest ended jobs');
   });
 
+  it("keeps the width of a column whose value ticks: a job's state, rows and time (app.css .tick)", () => {
+    const { t } = render();
+    const fixed = [...t.querySelectorAll('thead th')]
+      .filter((h) => h.classList.contains('tick'))
+      .map((h) => [text(h), h.className.replace(/\s*svelte-\S+/, '')]);
+    expect(fixed).toEqual([
+      ['State', 'tick w14'],
+      ['Rows', 'tick w14'],
+      ['Took / ETA', 'tick w12'],
+    ]);
+    const first = t.querySelector('tbody tr');
+    expect([4, 7, 8].map((n) => first?.querySelector(`td:nth-child(${n})`)?.classList.contains('tick'))).toEqual([true, true, true]);
+  });
+
   it('shows the view its address names, and changes the address in place', () => {
     const { t, router } = render({ path: '/ui/snapshots?show=running' });
     expect(t.querySelectorAll('.jobs tbody tr')).toHaveLength(2);

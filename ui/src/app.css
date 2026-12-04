@@ -54,6 +54,43 @@ a {
   color: var(--accent);
 }
 
+/* Tables stay still while their values tick. Every digit is one width, so a number that changes
+   keeps its width. A column whose text changes length with every update (a duration, an "ago")
+   is .tick, on its <th> and its <td>s: one line, at a fixed width (.w8 … .w20, in ch) that holds
+   its widest usual value. The automatic layout then shares the spare width only among the columns
+   whose content stays put. */
+td {
+  font-variant-numeric: tabular-nums;
+}
+.tick {
+  white-space: nowrap;
+}
+th.w8 {
+  width: 8ch;
+}
+th.w10 {
+  width: 10ch;
+}
+th.w12 {
+  width: 12ch;
+}
+th.w14 {
+  width: 14ch;
+}
+th.w16 {
+  width: 16ch;
+}
+th.w20 {
+  width: 20ch;
+}
+/* A sparkline's column: its 120 px line, the gap, and the value beside it. */
+th.ws8 {
+  width: calc(128px + 8ch);
+}
+th.ws14 {
+  width: calc(128px + 14ch);
+}
+
 h2 {
   font-size: 18px;
   margin: 0 0 12px;

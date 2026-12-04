@@ -131,7 +131,7 @@
   <table class="jobs" {@attach rowsNav((to) => router.go(to))}>
     <thead>
       <tr>
-        <th>Job</th><th>Pipeline</th><th>Tables</th><th>State</th><th>Started</th><th>By</th><th>Rows</th><th>Took / ETA</th><th>Options</th>
+        <th>Job</th><th>Pipeline</th><th>Tables</th><th class="tick w14">State</th><th>Started</th><th>By</th><th class="tick w14">Rows</th><th class="tick w12">Took / ETA</th><th>Options</th>
       </tr>
     </thead>
     <tbody>
@@ -140,11 +140,11 @@
           <td><a class="open" href={r.href}>{r.short}</a></td>
           <td><a href={r.pipelineHref}>{r.pipeline}</a></td>
           <td>{r.tables}</td>
-          <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
+          <td class="tick"><span class="chip {r.state.tone}">{r.state.label}</span></td>
           <td>{r.started}</td>
           <td class="by">{r.by}</td>
-          <td>{r.rows}</td>
-          <td>{r.took}</td>
+          <td class="tick">{r.rows}</td>
+          <td class="tick">{r.took}</td>
           <td class="muted">{r.options}</td>
         </tr>
       {:else}

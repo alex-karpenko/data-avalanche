@@ -59,6 +59,19 @@ describe('the Cluster page', () => {
     expect(lease('billing-mysql')?.classList.contains('orange')).toBe(false);
   });
 
+  it('keeps the width of a column whose value ticks: Up, Expires and Since (app.css .tick)', async () => {
+    const t = await render({ prepare: (m) => (m.facts.removals = [{ id: 'payments', generation: 41, removed_at: iso(NOW - 4 * 60_000) }]) });
+    const fixed = (section: string) =>
+      [...t.querySelectorAll(`section.${section} thead th`)].filter((h) => h.classList.contains('tick')).map((h) => [text(h), h.className.replace(/\s*svelte-\S+/, '')]);
+    expect(fixed('members')).toEqual([['Up', 'tick w8']]);
+    expect(fixed('leases')).toEqual([['Expires', 'tick w16']]);
+    expect(fixed('removals')).toEqual([['Since', 'tick w10']]);
+    const cell = (section: string, column: number) => t.querySelector(`section.${section} tbody td:nth-child(${column})`);
+    expect(cell('members', 8)?.classList.contains('tick')).toBe(true);
+    expect(cell('leases', 5)?.classList.contains('tick')).toBe(true);
+    expect(cell('removals', 3)?.classList.contains('tick')).toBe(true);
+  });
+
   it('shows no away panel while every pipeline is on its owner', async () => {
     const t = await render({ prepare: (m) => (m.facts.cluster!.pipelines[0].ring_owner = 'n2') });
     expect(t.querySelector('section.away')).toBeNull();

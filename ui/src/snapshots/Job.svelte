@@ -124,13 +124,13 @@
   <section class="panel" class:stale>
     <h3>Tables</h3>
     <table class="tables">
-      <thead><tr><th>Table</th><th>State</th><th>Rows</th><th>Copy</th><th>Lake readers see</th></tr></thead>
+      <thead><tr><th>Table</th><th class="w14">State</th><th class="tick w14">Rows</th><th class="w14">Copy</th><th class="w16">Lake readers see</th></tr></thead>
       <tbody>
         {#each tables as t (t.table)}
           <tr>
             <td><a href={t.href}>{t.table}</a></td>
             <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
-            <td>{t.rows}</td>
+            <td class="tick">{t.rows}</td>
             <td>{t.copy}</td>
             <td class={t.lake.tone}>{t.lake.label}</td>
           </tr>
