@@ -1,10 +1,10 @@
 // The Cluster page (Admin_Console §4, mockup 03), worked out from what the console knows: the
 // tiles, the members, the pipelines held away from their owner, the leases, the pending removals.
 
-import { ago, clock, duration } from '../lib/format';
+import { ago, clock, duration, span } from '../lib/format';
 import { formatValue } from '../lib/series';
 import { at, type Facts } from '../model/facts';
-import { LEASE_LOSS_WITHIN_S, nodeHref, REMOVAL_PENDING_S } from '../overview/attention';
+import { nodeHref, thresholds } from '../overview/attention';
 import type { Tile, Tone } from '../overview/derive';
 
 /** A pipeline away from its owner for longer than this, with no hand-off to say why, is red. */
@@ -62,8 +62,8 @@ export function clusterTiles(f: Facts, _now: number): Tile[] {
       value: String(away),
       detail:
         lastAt === null
-          ? `no lease lost or taken over in ${LEASE_LOSS_WITHIN_S / 3600} h`
-          : `last taken over at ${clock(lastAt)} · ${f.leaseLosses.length} lost or taken over in ${LEASE_LOSS_WITHIN_S / 3600} h`,
+          ? `no lease lost or taken over in ${span(thresholds(f).leaseLossWithinS)}`
+          : `last taken over at ${clock(lastAt)} · ${f.leaseLosses.length} lost or taken over in ${span(thresholds(f).leaseLossWithinS)}`,
       tone: away === 0 ? 'normal' : 'orange',
     },
     {
@@ -235,7 +235,7 @@ export function removalRows(f: Facts, now: number): RemovalRow[] {
         id: r.id,
         generation: r.generation,
         since: ago(since, now),
-        tone: now - since > REMOVAL_PENDING_S * 1000 ? 'orange' : 'normal',
+        tone: now - since > thresholds(f).removalPendingS * 1000 ? 'orange' : 'normal',
       };
     });
 }

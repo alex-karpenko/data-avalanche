@@ -2,11 +2,11 @@
   // The Cluster page (Admin_Console §4, mockup 03): its members, the pipelines held away from
   // their ring owner, every lease, and the removals waiting for their teardown (DA-API-21).
   import { onMount } from 'svelte';
-  import { clock } from '../lib/format';
+  import { clock, span } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import Tiles from '../lib/Tiles.svelte';
   import { CLUSTER_REREAD_MS, PART_NAMES, type Model, type Part } from '../model/model.svelte';
-  import { REMOVAL_PENDING_S } from '../overview/attention';
+  import { thresholds } from '../overview/attention';
   import { awayRows, clusterTiles, leaseRows, memberRows, removalRows } from './derive';
   import type { Renewals } from './renewals.svelte';
 
@@ -155,7 +155,7 @@
     <p class="muted">
       Its owner tears a removed pipeline down; one no node owns, the node the ring places it on
       within a sweep (every 30 s). Needs attention lists one still pending after
-      {REMOVAL_PENDING_S / 60} min.
+      {span(thresholds(model.facts).removalPendingS)}.
     </p>
   </section>
 {/if}

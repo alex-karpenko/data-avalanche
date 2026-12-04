@@ -15,14 +15,13 @@
     type Verb,
   } from '../lib/actions';
   import Dialog from '../lib/Dialog.svelte';
-  import { ago } from '../lib/format';
+  import { ago, span } from '../lib/format';
   import { rowsNav } from '../lib/lists';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
   import { formatValue } from '../lib/series';
   import type { Session } from '../lib/session';
   import { PART_NAMES, type Model, type Part } from '../model/model.svelte';
-  import { LAG_TARGET_S } from '../overview/attention';
   import Sparkline from '../overview/Sparkline.svelte';
   import type { LagHistory } from './lag.svelte';
   import {
@@ -249,8 +248,8 @@
         <td class="muted">{r.route}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
         <td class="lag tick">
-          <Sparkline points={r.points} target={LAG_TARGET_S} />
-          {r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${LAG_TARGET_S} s`}
+          <Sparkline points={r.points} target={r.target} />
+          {r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${span(r.target)}`}
         </td>
         <td class="tick">{r.changes === null ? '—' : r.changes}</td>
         <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>

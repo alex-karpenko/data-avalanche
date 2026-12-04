@@ -25,6 +25,8 @@ export interface PipelineItem {
   name: string;
   desired_state: Desired;
   actual_state: Actual | null;
+  /** Its `lag_target`; absent from a node before 1.1.1. */
+  lag_target_seconds?: number;
   holder: string | null;
   holder_stale: boolean;
   source: SourceAt;
@@ -55,6 +57,20 @@ export interface ClusterSettings {
   drain_timeout_seconds: number;
   history_retention_seconds: number;
   events_retention_seconds: number;
+  /** `globals.console.attention`; absent from a node before 1.1.1. */
+  attention?: AttentionSettings;
+}
+
+/** `globals.console.attention` as `GET /v1/cluster/status` sends it (DA-OPS-15). */
+export interface AttentionSettings {
+  lag_rising_over_seconds: number;
+  wal_share: number;
+  wal_without_limit_bytes: number;
+  paused_for_seconds: number;
+  failed_jobs_within_seconds: number;
+  lease_losses_within_seconds: number;
+  unheld_for_seconds: number;
+  removal_pending_for_seconds: number;
 }
 
 /** `GET /v1/cluster/status`. */

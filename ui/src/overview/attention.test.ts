@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attention, LAG_TARGET_S, REMOVAL_PENDING_S, shortJob } from './attention';
+import { attention, DEFAULT_THRESHOLDS, lagTarget, lagTargets, shortJob, thresholds } from './attention';
 import { event, facts, figures, iso, NOW } from '../model/fixtures';
 
 const MIN = 60_000;
@@ -10,7 +10,7 @@ describe('needs attention', () => {
   it("lists mockup 01's cluster red, then orange, then yellow, the newest first", () => {
     expect(lines()).toEqual([
       "red orders-pg › public.refunds halted: amount changed int → text, which can't be applied in place",
-      `orange billing-mysql lag 4m 12s: and rising (target ${LAG_TARGET_S} s)`,
+      'orange billing-mysql lag 4m 12s: and rising (target 60 s)',
       'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
       'orange Slot da_inventory holds 3.2 GB of WAL: 80% of max_slot_wal_keep_size · pipeline inventory',
       'yellow inventory paused: by Oleksii',
@@ -38,7 +38,7 @@ describe('needs attention', () => {
       "red n3 is down: the other nodes' probes get no answer",
       "orange n2 doesn't answer the console: its pipelines show as last known",
       'orange customers failed over: customers taken over from n1 by n3',
-      `orange billing-mysql lag 4m 12s: and rising (target ${LAG_TARGET_S} s)`,
+      'orange billing-mysql lag 4m 12s: and rising (target 60 s)',
       'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
       'orange Slot da_inventory holds 3.2 GB of WAL: 80% of max_slot_wal_keep_size · pipeline inventory',
       "orange orders-pg can't commit: a commit failed: 503 from the store",
@@ -105,7 +105,7 @@ describe('needs attention', () => {
     expect(orange).toEqual([
       expect.objectContaining({
         what: 'customers failed over',
-        why: 'customers taken over from n1 by n3 · 2 in the last hour',
+        why: 'customers taken over from n1 by n3 · 2 within 1 h',
         since: NOW - 5 * MIN,
         href: '/ui/pipelines/customers',
       }),
@@ -153,10 +153,54 @@ describe('needs attention', () => {
     f.actions = {};
     expect(attention(f, NOW)).toEqual([]);
   });
+  it("keeps to the cluster's thresholds and each pipeline's own lag target (DA-OPS-15)", () => {
+    const f = facts();
+    f.cluster!.settings!.attention = {
+      ...f.cluster!.settings!.attention!,
+      wal_share: 0.9,
+      lease_losses_within_seconds: 7200,
+      removal_pending_for_seconds: 600,
+      paused_for_seconds: 86_400,
+    };
+    f.pipelines.find((p) => p.id === 'billing-mysql')!.lag_target_seconds = 300;
+    f.removals = [{ id: 'payments', generation: 41, removed_at: iso(NOW - 5 * MIN) }];
+    f.leaseLosses.unshift(event({ kind: 'lease.lost', at: iso(NOW - 90 * MIN), pipeline: 'customers', text: 'customers lost its lease' }));
+    expect(lines(f)).toEqual([
+      "red orders-pg › public.refunds halted: amount changed int → text, which can't be applied in place",
+      'orange customers lost its lease: customers lost its lease',
+      'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
+      'yellow Restart-only change waiting on n2: globals.api.address',
+      'yellow n3 runs config generation 41: the cluster is on 42',
+    ]);
+    expect(lagTarget(f, 'billing-mysql')).toBe(300);
+    expect(lagTarget(f, 'orders-pg')).toBe(60);
+    expect(lagTargets(f)).toBe('60 s to 5 min');
+  });
+
+  it('keeps to the defaults until the cluster says, or when a node before 1.1.1 says nothing', () => {
+    const f = facts();
+    expect(thresholds(f)).toEqual(DEFAULT_THRESHOLDS);
+    delete f.cluster!.settings!.attention;
+    expect(thresholds(f)).toEqual(DEFAULT_THRESHOLDS);
+    f.cluster = null;
+    expect(thresholds(f)).toEqual(DEFAULT_THRESHOLDS);
+    expect(lagTargets(f)).toBe('60 s');
+    expect(DEFAULT_THRESHOLDS).toEqual({
+      risingOverS: 300,
+      walShare: 0.5,
+      walUnlimitedBytes: 16 * 1024 ** 3,
+      pausedForS: 3600,
+      failedWithinS: 86_400,
+      leaseLossWithinS: 3600,
+      unheldForS: 30,
+      removalPendingS: 120,
+    });
+  });
+
   it('says when a removal has waited past its threshold for its teardown, and links the cluster', () => {
     const f = facts();
     f.removals = [
-      { id: 'payments', generation: 41, removed_at: iso(NOW - REMOVAL_PENDING_S * 1000 - 1_000) },
+      { id: 'payments', generation: 41, removed_at: iso(NOW - DEFAULT_THRESHOLDS.removalPendingS * 1000 - 1_000) },
       { id: 'audit', generation: 42, removed_at: iso(NOW - 30_000) },
     ];
     const pending = attention(f, NOW).filter((a) => a.what.startsWith('Removal'));
@@ -165,12 +209,12 @@ describe('needs attention', () => {
         severity: 'yellow',
         what: 'Removal of payments pending',
         why: 'its teardown hasn\'t finished since generation 41 removed it',
-        since: NOW - REMOVAL_PENDING_S * 1000 - 1_000,
+        since: NOW - DEFAULT_THRESHOLDS.removalPendingS * 1000 - 1_000,
         href: '/ui/cluster',
         link: 'Cluster',
       },
     ]);
-    expect(REMOVAL_PENDING_S).toBe(120);
+    expect(DEFAULT_THRESHOLDS.removalPendingS).toBe(120);
   });
 
   it("names a job by its uuid's last 8 characters: jobs asked in the same minute differ there", () => {

@@ -1,20 +1,8 @@
 <script lang="ts">
   // The Overview (Admin_Console §4, mockup 01): is anything wrong? The headline tiles, what needs
   // attention, the pipelines worst first with their lag over the last hour, the newest events.
-  import { ago, bytes, clock, duration } from '../lib/format';
-  import {
-    FAILED_WITHIN_S,
-    LAG_TARGET_S,
-    LEASE_LOSS_WITHIN_S,
-    PAUSED_FOR_S,
-    REMOVAL_PENDING_S,
-    RISING_OVER_S,
-    UNHELD_FOR_S,
-    WAL_SHARE,
-    WAL_UNLIMITED_BYTES,
-    attention,
-    nodeHref,
-  } from './attention';
+  import { ago, bytes, clock, duration, span } from '../lib/format';
+  import { attention, lagTargets as targetsOf, nodeHref, thresholds } from './attention';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import { rows, tiles } from './derive';
   import { EVENTS_SHOWN, PART_NAMES, PARTS, type Model } from '../model/model.svelte';
@@ -31,6 +19,8 @@
   let { model, now, stale, last }: Props = $props();
 
   const list = $derived(attention(model.facts, now));
+  const rules = $derived(thresholds(model.facts));
+  const lagTargets = $derived(targetsOf(model.facts));
   const shown = $derived(tiles(model.facts, now));
   const table = $derived(rows(model.facts, now));
   const events = $derived(model.facts.events.slice(0, EVENTS_SHOWN));
@@ -64,11 +54,11 @@
   </ul>
 {/if}
 <p class="rules muted">
-  Lag target {LAG_TARGET_S} s, rising over {RISING_OVER_S / 60} min · a slot's WAL past
-  {WAL_SHARE * 100}% of max_slot_wal_keep_size, or {bytes(WAL_UNLIMITED_BYTES)} without one ·
-  paused or stopped by a person for over {PAUSED_FOR_S / 3600} h · snapshot jobs failed in the last
-  {FAILED_WITHIN_S / 3600} h · leases lost in the last {LEASE_LOSS_WITHIN_S / 3600} h, or with no
-  holder for over {UNHELD_FOR_S} s · a removal pending for over {REMOVAL_PENDING_S / 60} min
+  Lag target {lagTargets}, rising over {span(rules.risingOverS)} · a slot's WAL past {Math.round(rules.walShare * 100)}% of max_slot_wal_keep_size, or
+  {bytes(rules.walUnlimitedBytes)} without one · paused or stopped by a person for over
+  {span(rules.pausedForS)} · snapshot jobs failed in the last {span(rules.failedWithinS)} · leases
+  lost in the last {span(rules.leaseLossWithinS)}, or with no holder for over
+  {span(rules.unheldForS)} · a removal pending for over {span(rules.removalPendingS)}
 </p>
 
 <div class="two">
@@ -88,7 +78,7 @@
             </td>
             <td>{#if r.node !== null}<a href={nodeHref(r.node)}>{r.node}</a>{/if}</td>
             <td class="tick">
-              <Sparkline points={r.points} target={LAG_TARGET_S} />
+              <Sparkline points={r.points} target={r.target} />
               {r.lag === null ? '' : duration(r.lag)}
             </td>
             <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>

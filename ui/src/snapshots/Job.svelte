@@ -11,7 +11,8 @@
   import type { Session } from '../lib/session';
   import { at } from '../model/facts';
   import type { Model } from '../model/model.svelte';
-  import { LAG_TARGET_S, shortJob } from '../overview/attention';
+  import { lagTarget, shortJob } from '../overview/attention';
+  import { span } from '../lib/format';
   import { activity, marks } from '../pipelines/detail';
   import { cancelLines, canCancel, canRetry, retried, retryLines, retryTables, type JobVerb, type Which } from './actions';
   import { EFFECT_LEAD_S, JOB_PART_NAMES, JOB_PARTS, type JobPage } from './page.svelte';
@@ -160,12 +161,12 @@
         height={140}
       />
       <Chart
-        label="{j.pipeline} lag (target {LAG_TARGET_S} s)"
+        label="{j.pipeline} lag (target {span(lagTarget(model.facts, j.pipeline))})"
         unit="seconds"
         points={series('lag_seconds')}
         {since}
         {until}
-        target={LAG_TARGET_S}
+        target={lagTarget(model.facts, j.pipeline)}
         marks={drawn}
         {hovered}
         onHover={(k) => (hovered = k)}

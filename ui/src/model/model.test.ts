@@ -259,7 +259,15 @@ describe("the console's model", () => {
     expect(client.asked).toEqual([]);
     await vi.advanceTimersByTimeAsync(REREAD_AFTER_MS);
     // A person's pause, stop or resume changes the pipeline's desired state: its row reads again.
-    expect(client.asked.sort()).toEqual(['/v1/cluster/removals', '/v1/config/nodes', '/v1/pipelines', '/v1/snapshots']);
+    // A published generation may change the thresholds, the lag targets and the lease window.
+    expect(client.asked.sort()).toEqual([
+      '/v1/cluster/removals',
+      '/v1/cluster/status',
+      '/v1/config/nodes',
+      expect.stringMatching(/^\/v1\/events\?kind=lease\./),
+      '/v1/pipelines',
+      '/v1/snapshots',
+    ]);
   });
   it("keeps each member's own figures, the newest a node sent, and drops a node no longer a member", async () => {
     const o = new Model(api(READS));

@@ -4,7 +4,7 @@
 
 import type { Client } from '../lib/api';
 import type { Live } from '../lib/live.svelte';
-import { LEASE_LOSS_WITHIN_S } from '../overview/attention';
+import { thresholds } from '../overview/attention';
 import { at, empty, type Facts } from './facts';
 import type {
   Actual,
@@ -110,7 +110,9 @@ function only<T>(r: Record<string, T>, keep: Set<string>): Record<string, T> {
 /** The parts an event's kind changes. */
 function partsOf(kind: string): Part[] {
   if (kind.startsWith('job.')) return ['jobs'];
-  if (kind.startsWith('config.')) return ['config', 'removals'];
+  // A reload may change the thresholds (`cluster`), a pipeline's lag target (`pipelines`) and the
+  // lease losses' window (`leases`).
+  if (kind.startsWith('config.')) return ['config', 'removals', 'cluster', 'pipelines', 'leases'];
   if (kind === 'pipeline.removed') return ['pipelines', 'removals'];
   if (kind.startsWith('lease.')) return ['cluster', 'pipelines', 'leases', 'tables'];
   if (kind.startsWith('member.')) return ['cluster', 'pipelines', 'tables'];
@@ -132,6 +134,8 @@ export class Model {
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** The pipelines' read under way, which the actions' read waits for before reading on. */
   #pipelines: Promise<void> | null = null;
+  /** The cluster's read under way, whose thresholds the lease losses' read waits for. */
+  #cluster: Promise<void> | null = null;
 
   constructor(api: Client) {
     this.#api = api;
@@ -143,6 +147,7 @@ export class Model {
       parts.map((p) => {
         const read = this.#loadPart(p);
         if (p === 'pipelines') this.#pipelines = read;
+        if (p === 'cluster') this.#cluster = read;
         return read;
       }),
     );
@@ -305,7 +310,8 @@ export class Model {
           break;
         }
         case 'leases': {
-          const since = new Date(Date.now() - LEASE_LOSS_WITHIN_S * 1000).toISOString();
+          await this.#cluster;
+          const since = new Date(Date.now() - thresholds(f).leaseLossWithinS * 1000).toISOString();
           const { events } = await this.#api.get<{ events: EventItem[] }>(
             `/v1/events?kind=${LEASES}&since=${since}&limit=1000`,
           );
