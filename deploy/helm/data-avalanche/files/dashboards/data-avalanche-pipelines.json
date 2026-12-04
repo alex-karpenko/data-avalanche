@@ -1,0 +1,702 @@
+{
+  "uid": "data-avalanche-pipelines",
+  "title": "data-avalanche / Pipelines",
+  "description": "Every pipeline of a data-avalanche cluster: state, lag, throughput, sources and sink.",
+  "tags": ["data-avalanche"],
+  "editable": true,
+  "graphTooltip": 1,
+  "time": {"from": "now-6h", "to": "now"},
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "version": 1,
+  "links": [
+    {
+      "type": "dashboards",
+      "tags": ["data-avalanche"],
+      "asDropdown": true,
+      "title": "data-avalanche",
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "job",
+        "label": "Job",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "query": {
+          "query": "label_values(data_avalanche_cluster_members, job)",
+          "refId": "job"
+        },
+        "definition": "label_values(data_avalanche_cluster_members, job)",
+        "refresh": 2,
+        "sort": 1,
+        "current": {},
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0},
+      "type": "row",
+      "title": "Pipelines",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 2,
+      "gridPos": {"h": 4, "w": 4, "x": 0, "y": 1},
+      "type": "stat",
+      "title": "Running",
+      "description": "Pipelines running.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(data_avalanche_pipeline_status{job=\"$job\",status=\"running\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "gridPos": {"h": 4, "w": 4, "x": 4, "y": 1},
+      "type": "stat",
+      "title": "Paused or stopped",
+      "description": "Pipelines an operator paused or stopped.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(data_avalanche_pipeline_status{job=\"$job\",status=~\"paused|stopped\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "gridPos": {"h": 4, "w": 4, "x": 8, "y": 1},
+      "type": "stat",
+      "title": "In error",
+      "description": "Pipelines stopped on an error an operator must act on.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(data_avalanche_pipeline_status{job=\"$job\",status=\"error\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "gridPos": {"h": 4, "w": 4, "x": 12, "y": 1},
+      "type": "stat",
+      "title": "Over lag target",
+      "description": "Pipelines whose lag is above their lag_target.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "count(data_avalanche_replication_lag_seconds{job=\"$job\"} > data_avalanche_lag_target_seconds{job=\"$job\"}) or vector(0)",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "gridPos": {"h": 4, "w": 4, "x": 16, "y": 1},
+      "type": "stat",
+      "title": "Halted tables",
+      "description": "Tables the pipelines halted.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(data_avalanche_halted_tables{job=\"$job\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "gridPos": {"h": 4, "w": 4, "x": 20, "y": 1},
+      "type": "stat",
+      "title": "Snapshot jobs failed",
+      "description": "Snapshot jobs that failed over the range shown.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(increase(data_avalanche_snapshot_jobs_total{job=\"$job\",outcome=\"failed\"}[$__range])) or vector(0)",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5},
+      "type": "timeseries",
+      "title": "Replication lag",
+      "description": "Each pipeline's oldest change read and not yet in the sink. Click a line for the pipeline's dashboard.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "max by (pipeline) (data_avalanche_replication_lag_seconds{job=\"$job\"})",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5},
+      "type": "timeseries",
+      "title": "Lag over target",
+      "description": "Each pipeline's lag as a share of its lag_target: above 100%, it is late.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "max by (pipeline) (data_avalanche_replication_lag_seconds{job=\"$job\"} / data_avalanche_lag_target_seconds{job=\"$job\"})",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
+      "type": "timeseries",
+      "title": "Rows read",
+      "description": "Rows read from the sources, changes and snapshot rows.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (pipeline) (rate(data_avalanche_rows_read_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
+      "type": "timeseries",
+      "title": "Rows written",
+      "description": "Rows the sink's commits wrote.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (pipeline) (rate(data_avalanche_rows_written_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 21},
+      "type": "row",
+      "title": "Sources",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 13,
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 22},
+      "type": "timeseries",
+      "title": "WAL held over threshold (PostgreSQL)",
+      "description": "The WAL each slot holds as a share of its threshold (globals.console.attention).",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "max by (pipeline) (data_avalanche_wal_lag_bytes{job=\"$job\"} / data_avalanche_wal_lag_threshold_bytes{job=\"$job\"})",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 22},
+      "type": "timeseries",
+      "title": "Binlog lag over expiry (MySQL, MariaDB)",
+      "description": "How far each binlog stream reads behind, as a share of how long the server keeps its binlogs.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "max by (pipeline) (data_avalanche_binlog_lag_seconds{job=\"$job\"} / data_avalanche_binlog_expire_seconds{job=\"$job\"})",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 22},
+      "type": "timeseries",
+      "title": "Source reconnects",
+      "description": "Stream sessions reopened after a source failure.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (pipeline) (increase(data_avalanche_source_reconnects_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 30},
+      "type": "row",
+      "title": "Sink",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 17,
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 31},
+      "type": "timeseries",
+      "title": "Commit time (p99)",
+      "description": "The slowest commits of each pipeline, retries included.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (pipeline, le) (rate(data_avalanche_sink_commit_duration_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 31},
+      "type": "timeseries",
+      "title": "Commit failures",
+      "description": "Failed commit attempts, retried ones included.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (pipeline) (increase(data_avalanche_sink_commit_failures_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 31},
+      "type": "timeseries",
+      "title": "Rows copied per row written",
+      "description": "What a MERGE rewrites unchanged for each row it writes: high with random keys over large tables.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0,
+          "links": [
+            {
+              "title": "${__field.labels.pipeline}",
+              "url": "/d/data-avalanche-pipeline/data-avalanche-pipeline?var-pipeline=${__field.labels.pipeline}&${datasource:queryparam}&${job:queryparam}&${__url_time_range}"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (pipeline) (rate(data_avalanche_sink_merge_rows_copied_total{job=\"$job\"}[$__rate_interval])) / sum by (pipeline) (rate(data_avalanche_rows_written_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{pipeline}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

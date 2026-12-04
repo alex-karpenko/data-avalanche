@@ -71,6 +71,33 @@ between pods' counters; scrape the pods instead. With the API's TLS on, tell the
 reach the pods over HTTPS through `ingress.annotations` (ingress-nginx:
 `nginx.ingress.kubernetes.io/backend-protocol: HTTPS`).
 
+### Prometheus and Grafana
+
+With the [Prometheus Operator](https://prometheus-operator.dev/) (kube-prometheus-stack, say),
+the chart can add what scrapes the pods and what watches them; each is off by default:
+
+| Value | Adds |
+|---|---|
+| `monitoring.serviceMonitor.enabled` | A ServiceMonitor of every pod's `/metrics`, under the job `data-avalanche` |
+| `monitoring.prometheusRule.enabled` | A PrometheusRule of the alert rules ([`deploy/prometheus/alerts.yaml`](https://github.com/alex-karpenko/data-avalanche/blob/main/deploy/prometheus/alerts.yaml)) |
+| `monitoring.dashboards.enabled` | A ConfigMap of the three Grafana dashboards ([`deploy/grafana`](https://github.com/alex-karpenko/data-avalanche/tree/main/deploy/grafana)), labelled for Grafana's dashboard sidecar |
+
+The rules and the dashboards select the job `data-avalanche`: scraped another way, name the
+job so. Give each object the labels your Prometheus and Grafana select by
+(`monitoring.*.labels`, e.g. `release: kube-prometheus-stack`). With the API's TLS on, the
+ServiceMonitor scrapes over HTTPS: give it the CA in `monitoring.serviceMonitor.tlsConfig`.
+
+```sh
+helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.1.1 \
+  --set-file config=config.yaml -f values.yaml \
+
+  --set monitoring.serviceMonitor.enabled=true,monitoring.prometheusRule.enabled=true \
+
+  --set monitoring.dashboards.enabled=true \
+  --set-string monitoring.serviceMonitor.labels.release=kube-prometheus-stack \
+  --set-string monitoring.prometheusRule.labels.release=kube-prometheus-stack
+```
+
 ## Values
 
 | Key | Default | |
@@ -94,6 +121,10 @@ reach the pods over HTTPS through `ingress.annotations` (ingress-nginx:
 | `podSecurityContext`, `securityContext` | non-root (65532), read-only root, no capabilities | `/tmp` is an `emptyDir` |
 | `hostAliases` | `[]` | Names the pods resolve beside the cluster's DNS |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `extraVolumes`, `extraVolumeMounts`, `imagePullSecrets` | empty | |
+| `monitoring.serviceMonitor.enabled`, `.labels`, `.interval`, `.tlsConfig` | `false`, `{}`, `30s`, `{}` | See [Prometheus and Grafana](#prometheus-and-grafana) |
+| `monitoring.prometheusRule.enabled`, `.labels` | `false`, `{}` | |
+| `monitoring.dashboards.enabled`, `.labels`, `.annotations` | `false`, `{grafana_dashboard: "1"}`, `{}` | |
+
 
 ## Memory
 

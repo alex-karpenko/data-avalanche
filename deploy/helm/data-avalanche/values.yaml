@@ -153,3 +153,28 @@ affinity: {}
 topologySpreadConstraints: []
 extraVolumes: []
 extraVolumeMounts: []
+
+# Prometheus Operator and Grafana objects (1.1.1), each off by default. The ServiceMonitor and the
+# PrometheusRule need the operator's CRDs (monitoring.coreos.com/v1). The rules and the dashboards
+# are the ones in the repository's deploy/prometheus and deploy/grafana, which name the scrape job
+# data-avalanche: the ServiceMonitor names it so.
+monitoring:
+  serviceMonitor:
+    enabled: false
+    # Labels the Prometheus selects its ServiceMonitors by, e.g. { release: kube-prometheus-stack }.
+    labels: {}
+    interval: 30s
+    # The scrape's TLS when the API's TLS is on (the ServiceMonitor's tlsConfig), e.g.
+    # { ca: { secret: { name: cdc-ca, key: ca.crt } }, serverName: data-avalanche }.
+    tlsConfig: {}
+  prometheusRule:
+    enabled: false
+    # Labels the Prometheus selects its rules by.
+    labels: {}
+  dashboards:
+    enabled: false
+    # The label Grafana's dashboard sidecar looks for (kube-prometheus-stack's default).
+    labels:
+      grafana_dashboard: "1"
+    # E.g. { grafana_folder: data-avalanche } for the sidecar's folder annotation.
+    annotations: {}

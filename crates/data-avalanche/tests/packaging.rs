@@ -135,10 +135,52 @@ fn the_examples_configs_validate_with_the_pod_s_environment() {
         "ci/example-values.yaml",
         "ci/tls-values.yaml",
         "ci/console-values.yaml",
+        "ci/monitoring-values.yaml",
     ] {
         let config = block(&chart(example), "config");
         let report = validate_str(&config, &pod_env());
         assert!(report.is_ok(), "{example}: {:#?}\n{config}", report.errors);
+    }
+}
+
+/// The chart renders the alert rules and the dashboards from its own copies (Helm reads no file
+/// outside the chart): each the same as the one in `deploy/` that CI tests.
+#[test]
+fn the_chart_s_monitoring_files_are_deploy_s() {
+    assert_eq!(
+        chart("files/alerts.yaml"),
+        repo("deploy/prometheus/alerts.yaml"),
+        "files/alerts.yaml"
+    );
+    let names = |dir: &str| -> Vec<String> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir);
+        let mut names: Vec<String> = std::fs::read_dir(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .map(|e| {
+                e.expect("an entry")
+                    .file_name()
+                    .into_string()
+                    .expect("UTF-8")
+            })
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        names.sort();
+        names
+    };
+    let dashboards = names("deploy/grafana");
+    assert_eq!(dashboards.len(), 3, "{dashboards:?}");
+    assert_eq!(
+        names("deploy/helm/data-avalanche/files/dashboards"),
+        dashboards
+    );
+    for name in dashboards {
+        assert_eq!(
+            chart(&format!("files/dashboards/{name}")),
+            repo(&format!("deploy/grafana/{name}")),
+            "{name}"
+        );
     }
 }
 
