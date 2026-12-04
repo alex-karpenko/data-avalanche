@@ -234,28 +234,72 @@ fn selectors(text: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// The example alert rules (`deploy/prometheus/alerts.yaml`, roadmap M10) name only series of
-/// the catalogue, and match only on the labels those carry; promtool runs them in CI.
+/// The node series of the catalogue with labels of their own, which `CATALOGUE` can't say: the
+/// alert rules match on them.
+const NODE_LABELLED: &[(&str, &[&str])] = &[
+    ("data_avalanche_gossip_suspicions_total", &["direction"]),
+    ("data_avalanche_process_memory_limit_bytes", &[]),
+];
+
+/// The labels a catalogued series carries; a histogram's bucket, named by its `_count`, adds `le`.
+fn carried(name: &str) -> Vec<&'static str> {
+    if let Some(histogram) = name.strip_suffix("_bucket") {
+        let mut labels = carried(&format!("{histogram}_count"));
+        labels.push("le");
+        return labels;
+    }
+    if let Some((_, extra)) = CATALOGUE.iter().find(|(n, _)| *n == name) {
+        return match extra {
+            Some(extra) => PIPELINE.iter().chain(*extra).copied().collect(),
+            None => Vec::new(),
+        };
+    }
+    let (_, labels) = NODE_LABELLED
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
+    labels.to_vec()
+}
+
+const RUNBOOKS: &str = "https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/";
+
+/// The alert rules (`deploy/prometheus/alerts.yaml`, DA-OBS-11) name only series of the
+/// catalogue and match only on the labels those carry; each has a severity, a summary and a
+/// description, and a runbook: the section of the site's Alerts runbook named after it. promtool
+/// runs them in CI.
 #[test]
-fn the_alert_rules_name_only_catalogued_series_and_labels() {
-    let rules = include_str!(concat!(
+fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../deploy/prometheus/alerts.yaml"
     ));
-    let named = selectors(rules);
-    assert_eq!(named.len(), 6, "{named:?}");
-    for (name, labels) in named {
-        let (_, extra) = CATALOGUE
-            .iter()
-            .find(|(n, _)| *n == name)
-            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
-        let carried: Vec<&str> = PIPELINE
-            .iter()
-            .chain(extra.unwrap_or_default())
-            .copied()
-            .collect();
-        for label in labels {
-            assert!(carried.contains(&label.as_str()), "{name} has no {label}");
+    let rules: serde_json::Value = serde_saphyr::from_str(text).expect("the rules parse");
+    let mut count = 0;
+    for group in rules["groups"].as_array().expect("groups") {
+        for rule in group["rules"].as_array().expect("a group's rules") {
+            count += 1;
+            let alert = rule["alert"].as_str().expect("an alert");
+            let severity = rule["labels"]["severity"].as_str();
+            assert!(
+                matches!(severity, Some("critical" | "warning" | "info")),
+                "{alert}: {severity:?}"
+            );
+            let runbook = format!("{RUNBOOKS}#{}", alert.to_lowercase());
+            assert_eq!(
+                rule["annotations"]["runbook_url"].as_str(),
+                Some(runbook.as_str()),
+                "{alert}"
+            );
+            for key in ["summary", "description"] {
+                assert!(rule["annotations"][key].is_string(), "{alert}: {key}");
+            }
+            for (name, labels) in selectors(rule["expr"].as_str().expect("an expr")) {
+                let carried = carried(&name);
+                for label in labels {
+                    assert!(carried.contains(&label.as_str()), "{name} has no {label}");
+                }
+            }
         }
     }
+    assert_eq!(count, 23, "the rules alerts.test.yaml tests");
 }

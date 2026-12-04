@@ -1,95 +1,477 @@
-# promtool test rules deploy/prometheus/alerts.test.yaml (CI: the check job).
+# promtool test rules deploy/prometheus/alerts.test.yaml (CI: the check job). One group of
+# tests per group of rules; each rule is checked just before it fires and when it does.
 rule_files:
-  - alerts.yaml
+- alerts.yaml
 evaluation_interval: 1m
 tests:
-  - interval: 1m
-    input_series:
-      - series: 'data_avalanche_replication_lag_seconds{pipeline="orders",source_host="db1",source_db="shop"}'
-        values: "30 90x10"
-      - series: 'data_avalanche_lease_state{pipeline="orders",source_host="db1",source_db="shop",state="degraded"}'
-        values: "0 1x5"
-      - series: 'data_avalanche_halted_tables{pipeline="orders",source_host="db1",source_db="shop"}'
-        values: "0 2"
-      - series: 'data_avalanche_pipeline_status{pipeline="orders",source_host="db1",source_db="shop",status="error"}'
-        values: "0 1"
-      - series: 'data_avalanche_wal_lag_bytes{pipeline="orders",source_host="db1",source_db="shop"}'
-        values: "1073741824 21474836480x15"
-      - series: 'data_avalanche_events_dropped_total{instance="node-a:8080"}'
-        values: "0x20 3x20"
-    alert_rule_test:
-      - eval_time: 5m
-        alertname: DataAvalancheReplicationLag
-        exp_alerts: []
-      - eval_time: 6m
-        alertname: DataAvalancheReplicationLag
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              pipeline: orders
-              source_host: db1
-              source_db: shop
-            exp_annotations:
-              summary: "orders is 1m 30s behind its source"
-      - eval_time: 2m
-        alertname: DataAvalancheLeaseDegraded
-        exp_alerts: []
-      - eval_time: 3m
-        alertname: DataAvalancheLeaseDegraded
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              pipeline: orders
-              source_host: db1
-              source_db: shop
-              state: degraded
-            exp_annotations:
-              summary: "orders's lease isn't renewed"
-      - eval_time: 0m
-        alertname: DataAvalancheTablesHalted
-        exp_alerts: []
-      - eval_time: 1m
-        alertname: DataAvalancheTablesHalted
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              pipeline: orders
-              source_host: db1
-              source_db: shop
-            exp_annotations:
-              summary: "orders has 2 halted tables"
-      - eval_time: 1m
-        alertname: DataAvalanchePipelineError
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              pipeline: orders
-              source_host: db1
-              source_db: shop
-              status: error
-            exp_annotations:
-              summary: "orders is in ERROR"
-      - eval_time: 10m
-        alertname: DataAvalancheWalLag
-        exp_alerts: []
-      - eval_time: 11m
-        alertname: DataAvalancheWalLag
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              pipeline: orders
-              source_host: db1
-              source_db: shop
-            exp_annotations:
-              summary: "orders's slot retains 20GiB of WAL"
-      - eval_time: 15m
-        alertname: DataAvalancheEventsDropped
-        exp_alerts: []
-      - eval_time: 22m
-        alertname: DataAvalancheEventsDropped
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              instance: "node-a:8080"
-            exp_annotations:
-              summary: "node-a:8080 dropped events from the cluster's timeline"
+- interval: 1m
+  input_series:
+  - series: 'up{instance="node-a:8080",job="data-avalanche"}'
+    values: 1x20
+  - series: 'up{instance="node-b:8080",job="data-avalanche"}'
+    values: 1 0x10
+  - series: 'data_avalanche_events_dropped_total{instance="node-a:8080",job="data-avalanche"}'
+    values: 0x20 3x20
+  - series: 'process_resident_memory_bytes{instance="node-a:8080",job="data-avalanche"}'
+    values: 500 950x15
+  - series: 'data_avalanche_process_memory_limit_bytes{instance="node-a:8080",job="data-avalanche"}'
+    values: 1000x16
+  - series: 'data_avalanche_gossip_suspicions_total{direction="received",instance="node-a:8080",job="data-avalanche"}'
+    values: 0x5 10x20
+  - series: 'data_avalanche_gossip_suspicions_total{direction="raised",instance="node-a:8080",job="data-avalanche"}'
+    values: 0x5 10x20
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: DataAvalancheNodeDown
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: DataAvalancheNodeDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        instance: 'node-b:8080'
+        job: data-avalanche
+      exp_annotations:
+        summary: 'node-b:8080 is down'
+        description: Prometheus hasn't scraped the node for 2 minutes. Its pipelines move to the other nodes once their leases expire.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchenodedown'
+  - eval_time: 15m
+    alertname: DataAvalancheEventsDropped
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: DataAvalancheEventsDropped
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: 'node-a:8080'
+        job: data-avalanche
+      exp_annotations:
+        summary: 'node-a:8080 dropped events from the cluster''s timeline'
+        description: 'The timeline has gaps: the state store kept failing, or events came faster than the node writes them.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheeventsdropped'
+  - eval_time: 10m
+    alertname: DataAvalancheMemoryNearLimit
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: DataAvalancheMemoryNearLimit
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: 'node-a:8080'
+        job: data-avalanche
+      exp_annotations:
+        summary: 'node-a:8080 uses 95% of its memory limit'
+        description: Over 90% of the container's memory limit for 10 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchememorynearlimit'
+  - eval_time: 5m
+    alertname: DataAvalancheGossipSuspicions
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheGossipSuspicions
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: 'node-a:8080'
+        job: data-avalanche
+        direction: received
+      exp_annotations:
+        summary: 'node-a:8080 was suspected 10 times in 15 minutes'
+        description: Other members' probes of the node keep failing; it refutes each, but its leases may move.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchegossipsuspicions'
+- interval: 1m
+  input_series:
+  - series: 'up{instance="node-a:8080",job="data-avalanche"}'
+    values: 1x20
+  - series: 'up{instance="node-b:8080",job="data-avalanche"}'
+    values: 1x20
+  - series: 'up{instance="node-c:8080",job="data-avalanche"}'
+    values: 1x20
+  - series: 'data_avalanche_cluster_members{instance="node-a:8080",job="data-avalanche"}'
+    values: 3x20
+  - series: 'data_avalanche_cluster_members{instance="node-b:8080",job="data-avalanche"}'
+    values: 3x20
+  - series: 'data_avalanche_cluster_members{instance="node-c:8080",job="data-avalanche"}'
+    values: 3 2x20
+  - series: 'data_avalanche_config_generation{instance="node-a:8080",job="data-avalanche"}'
+    values: 4x20
+  - series: 'data_avalanche_config_generation{instance="node-b:8080",job="data-avalanche"}'
+    values: 4 5x20
+  - series: 'data_avalanche_config_generation{instance="node-c:8080",job="data-avalanche"}'
+    values: 4 5x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: DataAvalancheMembersMissing
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheMembersMissing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: 'node-c:8080'
+        job: data-avalanche
+      exp_annotations:
+        summary: 'node-c:8080 sees 2 members, fewer than the nodes up'
+        description: 'The node''s gossip doesn''t reach every running node: the cluster may be split into groups.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemembersmissing'
+  - eval_time: 10m
+    alertname: DataAvalancheConfigGenerationsDiffer
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: DataAvalancheConfigGenerationsDiffer
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: data-avalanche
+      exp_annotations:
+        summary: The nodes run different config generations
+        description: For 10 minutes, a node hasn't applied the newest config generation (the newest is 5).
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheconfiggenerationsdiffer'
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_lease_state{pipeline="orders",source_host="db1",source_db="shop",state="degraded"}'
+    values: 0 1x5
+  - series: 'data_avalanche_lease_renew_failures_total{pipeline="orders",source_host="db1",source_db="shop",class="lost",instance="node-a:8080",job="data-avalanche"}'
+    values: 0x5 1x20
+  - series: 'data_avalanche_lease_renew_failures_total{pipeline="orders",source_host="db1",source_db="shop",class="transient",instance="node-a:8080",job="data-avalanche"}'
+    values: 0x5 9x20
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: DataAvalancheLeaseDegraded
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: DataAvalancheLeaseDegraded
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        state: degraded
+      exp_annotations:
+        summary: orders's lease isn't renewed
+        description: The node's renewals of the pipeline's lease fail; it stops the pipeline at the lease's safety deadline.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheleasedegraded'
+  - eval_time: 5m
+    alertname: DataAvalancheLeaseLost
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheLeaseLost
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        instance: 'node-a:8080'
+        job: data-avalanche
+        class: lost
+      exp_annotations:
+        summary: 'node-a:8080 lost orders''s lease'
+        description: The pipeline stopped on this node and runs again on whichever node takes its lease.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheleaselost'
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_replication_lag_seconds{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 30 90x10 700x30
+  - series: 'data_avalanche_lag_target_seconds{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 60x45
+  - series: 'data_avalanche_pipeline_status{pipeline="orders",source_host="db1",source_db="shop",status="error"}'
+    values: 0 1
+  - series: 'data_avalanche_pipeline_status{pipeline="audit",source_host="db1",source_db="shop",status="paused"}'
+    values: 1x70
+  - series: 'data_avalanche_pipeline_status{pipeline="audit",source_host="db1",source_db="shop",status="running"}'
+    values: '0x70'
+  - series: 'data_avalanche_halted_tables{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0 2
+  - series: 'data_avalanche_source_reconnects_total{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0x5 10x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: DataAvalancheReplicationLag
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheReplicationLag
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders is 1m 30s behind its source
+        description: Above its lag_target for 5 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag'
+  - eval_time: 27m
+    alertname: DataAvalancheReplicationLag
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders is 11m 40s behind its source
+        description: Above its lag_target for 5 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag'
+    - exp_labels:
+        severity: critical
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders is 11m 40s behind its source
+        description: Above ten times its lag_target for 15 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag'
+  - eval_time: 0m
+    alertname: DataAvalanchePipelineError
+    exp_alerts: []
+  - eval_time: 1m
+    alertname: DataAvalanchePipelineError
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        status: error
+      exp_annotations:
+        summary: orders is in ERROR
+        description: The pipeline stopped on an error an operator must act on.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelineerror'
+  - eval_time: 59m
+    alertname: DataAvalanchePipelineNotRunning
+    exp_alerts: []
+  - eval_time: 60m
+    alertname: DataAvalanchePipelineNotRunning
+    exp_alerts:
+    - exp_labels:
+        severity: info
+        pipeline: audit
+        source_host: db1
+        source_db: shop
+        status: paused
+      exp_annotations:
+        summary: audit has been paused for an hour
+        description: 'Its source keeps its changes meanwhile: a PostgreSQL slot holds WAL, a MySQL binlog may expire.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelinenotrunning'
+  - eval_time: 0m
+    alertname: DataAvalancheTablesHalted
+    exp_alerts: []
+  - eval_time: 1m
+    alertname: DataAvalancheTablesHalted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders has 2 halted tables
+        description: The pipeline goes on without them until an operator copies them again.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchetableshalted'
+  - eval_time: 5m
+    alertname: DataAvalancheSourceReconnects
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheSourceReconnects
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders reconnected to db1 10 times in 15 minutes
+        description: The stream keeps failing and reopening; the pipeline's log says why.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesourcereconnects'
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_wal_lag_bytes{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 1073741824 21474836480x15
+  - series: 'data_avalanche_wal_lag_threshold_bytes{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 5368709120x16
+  - series: 'data_avalanche_binlog_lag_seconds{pipeline="audit",source_host="db2",source_db="shop"}'
+    values: 60 4000x10 6000x10
+  - series: 'data_avalanche_binlog_expire_seconds{pipeline="audit",source_host="db2",source_db="shop"}'
+    values: 7200x25
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: DataAvalancheWalLag
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: DataAvalancheWalLag
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders's slot retains 20GiB of WAL
+        description: Above its threshold for 10 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchewallag'
+  - eval_time: 5m
+    alertname: DataAvalancheBinlogExpiring
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheBinlogExpiring
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: audit
+        source_host: db2
+        source_db: shop
+      exp_annotations:
+        summary: audit reads 1h 6m 40s behind, past half its binlogs' expiry
+        description: The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring'
+  - eval_time: 13m
+    alertname: DataAvalancheBinlogExpiring
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: audit
+        source_host: db2
+        source_db: shop
+      exp_annotations:
+        summary: audit reads 1h 40m 0s behind, past half its binlogs' expiry
+        description: The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring'
+    - exp_labels:
+        severity: critical
+        pipeline: audit
+        source_host: db2
+        source_db: shop
+      exp_annotations:
+        summary: audit reads 1h 40m 0s behind, past 80% of its binlogs' expiry
+        description: The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring'
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_sink_commit_failures_total{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta"}'
+    values: 0x5 20x20
+  - series: 'data_avalanche_sink_commit_duration_seconds_bucket{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta",le="30"}'
+    values: '0x40'
+  - series: 'data_avalanche_sink_commit_duration_seconds_bucket{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta",le="60"}'
+    values: '0x40'
+  - series: 'data_avalanche_sink_commit_duration_seconds_bucket{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta",le="120"}'
+    values: 0+1x40
+  - series: 'data_avalanche_sink_commit_duration_seconds_bucket{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta",le="+Inf"}'
+    values: 0+1x40
+  - series: 'data_avalanche_sink_merge_rows_copied_total{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0+1000000x60
+  - series: 'data_avalanche_rows_written_total{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0+5000x60
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: DataAvalancheCommitFailures
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheCommitFailures
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        sink_type: delta
+      exp_annotations:
+        summary: orders's commits failed 20 times in 15 minutes
+        description: The sink's store throttles or refuses; the pipeline's log says why.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchecommitfailures'
+  - eval_time: 15m
+    alertname: DataAvalancheSlowCommits
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: DataAvalancheSlowCommits
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        sink_type: delta
+      exp_annotations:
+        summary: orders's slowest commits take 1m 59s
+        description: The 99th percentile of its commits is above a minute for 15 minutes.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheslowcommits'
+  - eval_time: 48m
+    alertname: DataAvalancheMergeAmplification
+    exp_alerts: []
+  - eval_time: 49m
+    alertname: DataAvalancheMergeAmplification
+    exp_alerts:
+    - exp_labels:
+        severity: info
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders's MERGEs copy 200 rows for each row they write
+        description: 'Each flush rewrites much more of its tables than it changes: over 10,000 rows copied a second.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergeamplification'
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_snapshot_jobs_total{pipeline="orders",source_host="db1",source_db="shop",outcome="failed"}'
+    values: 0x5 1x20
+  - series: 'data_avalanche_snapshot_jobs_total{pipeline="orders",source_host="db1",source_db="shop",outcome="completed"}'
+    values: 0x5 3x20
+  - series: 'data_avalanche_snapshot_state{pipeline="orders",source_host="db1",source_db="shop",state="running"}'
+    values: 1x80
+  - series: 'data_avalanche_snapshot_state{pipeline="orders",source_host="db1",source_db="shop",state="waiting"}'
+    values: '0x80'
+  - series: 'data_avalanche_snapshot_rows_done{pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0+100x10 1000x70
+  - series: 'data_avalanche_snapshot_state{pipeline="audit",source_host="db1",source_db="shop",state="running"}'
+    values: '0x80'
+  - series: 'data_avalanche_snapshot_state{pipeline="audit",source_host="db1",source_db="shop",state="waiting"}'
+    values: 0 2x80
+  - series: 'data_avalanche_snapshot_rows_done{pipeline="audit",source_host="db1",source_db="shop"}'
+    values: '0x80'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: DataAvalancheSnapshotJobFailed
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: DataAvalancheSnapshotJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+        outcome: failed
+      exp_annotations:
+        summary: A snapshot job of orders failed
+        description: The job's tables that failed say why; a job is retried by asking for it again.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotjobfailed'
+  - eval_time: 53m
+    alertname: DataAvalancheSnapshotStalled
+    exp_alerts: []
+  - eval_time: 54m
+    alertname: DataAvalancheSnapshotStalled
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders's snapshots copied nothing for 30 minutes
+        description: Its running table snapshots read no rows; the source may hold them, or a chunk keeps failing.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotstalled'
+  - eval_time: 60m
+    alertname: DataAvalancheSnapshotWaiting
+    exp_alerts: []
+  - eval_time: 61m
+    alertname: DataAvalancheSnapshotWaiting
+    exp_alerts:
+    - exp_labels:
+        severity: info
+        pipeline: audit
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: audit has 2 table snapshots waiting for an hour
+        description: They read nothing until the transactions or the schema change they wait on end.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotwaiting'

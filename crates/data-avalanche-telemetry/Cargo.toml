@@ -23,6 +23,9 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 [dev-dependencies]
 data-avalanche-testkit.workspace = true
 rcgen.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+
 reqwest = { workspace = true, features = ["blocking"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time"] }
