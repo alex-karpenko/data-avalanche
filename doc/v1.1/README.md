@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-01
+updated: 2026-12-04
 domain: Architecture
 tags: [v1.1, implementation-plan, index, console]
 ---
@@ -33,7 +33,7 @@ merges (Admin_Console §14).
 | [`M16b-console-cluster.md`](M16b-console-cluster.md) | The Cluster section: the page (tiles, members with their slowest lease renewal of the hour, the pipelines away from their owner with why and when they go back, the leases, the pending removals), a node's page (header, its pipelines, lease renewals, memory and CPU over 6 hours, its activity and gossip), a node's leave and shutdown (an admin's; the shutdown confirmed by the node's name); `/v1/cluster/status` names each member's start and the cluster's settings, `GET /v1/cluster/removals` and the yellow rule for a removal pending over 2 min (DA-API-21); the console's status in the user menu; every page's notices worded alike, a pipeline's lease after a failed cluster read; the Cluster flows in a browser on three nodes, two more moves within 300 ms | **Approved 2026-11-26**, with spec patch S-M16b.1 (applied); **Done**: seven tasks, fix rounds on Tasks 3 and 6, the whole-branch review and its fixes; deviations in the plan. **Merged (#36)** |
 | [`M16c-console-tables.md`](M16c-console-tables.md) | The Tables section: the list (worst first, freshness, changes over 6 hours, MERGE cost, schema; filters and sort in the address) and a table's page (halt and its fix, charts over a day, columns, jobs, history, copy again); the Snapshots section: the running and queued jobs, the day's timeline, every job, a job's page (each table's copy and what lake readers see, its effect on the pipeline, parameters, events); a job's cancel and retry, each saying what becomes of each table; `/v1/history`'s `table=*`; the row navigation and styles every list shares; the flows in a browser, three more moves within 300 ms | **Approved 2026-11-26**, with spec patch S-M16c.1 (applied); **Done**: eight tasks, fix rounds on Tasks 3 and 6, the whole-branch review and its fixes; deviations in the plan. **Merged (#38)** |
 | [`M16d-console-events-config.md`](M16d-console-events-config.md) | The Events section: the cluster's timeline (a range or a span, chips that count, filters and search in the address, a histogram to drag across, an event opened with its objects and what happened around it, new events held above the list) and its export as CSV or JSON (the range read again in full when the page holds only its newest 5 000, no formula in a cell); the Config section: the running generation, the generations and the diff between any two (each change with what a reload of it did), which generation each node runs and whether its file differs, a node's file validated and reloaded (restart-only changes accepted, a note, checked again before it publishes, and only the text checked published: the check's hash, `?hash=`, and the generation it was against, `?against=`); the Overview's actions read past the events' scan limit; an address that names no page says so; the flows in a browser, two more moves within 300 ms | **Approved 2026-12-01**; amended 2026-12-02 with spec patches for Tasks 6b and 6c (the check's `hash`, the reload's `?hash=` and `?against=`); **Done**: nine tasks, fix rounds on Tasks 2, 6 and 6b, the whole-branch review and its fixes; deviations in the plan. **Merged (#40)** |
-| [`v1.1.0-release.md`](v1.1.0-release.md) | The `1.1.0` release by `doc/v1.0/README.md`'s checklist: every dependency at its newest stable version or held (deltalake-core 1.1.5, serde-saphyr 2.2, Rust 1.100.1; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 held), chrono's unmaintained notices accepted (DA-DEP-6, their migration to jiff, planned for 1.1.1), the verification runs, the bump | **In progress** on `feat/claude/v1.1.0-release`: refreshed, verified locally (hermetic 1859; integration with real GCS; E2E 68/68 on PostgreSQL 18 and MySQL 8.4; bench 3/3 and chaos 4/4 on both, p99 30.7 / 31.0 s, failover 53.5 / 53.1 s; the 24 h soak 24/24 checks, node 1's RSS 0.90×), bumped. PR #41: CI green at `213a294` (`ci.yml` run 46893772104, `docs.yml` run 46893771884), `cloud.yml` run 46893809078 green on S3, GCS and Azure, the `release.yml` dry run 46893815375 green (nothing published) |
+| [`v1.1.0-release.md`](v1.1.0-release.md) | The `1.1.0` release by `doc/v1.0/README.md`'s checklist: every dependency at its newest stable version or held (deltalake-core 1.1.5, serde-saphyr 2.2, Rust 1.100.1; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 held), chrono's unmaintained notices accepted (DA-DEP-6, their migration to jiff, planned for 1.1.1), the verification runs, the bump | **Released** 2026-12-04: `v1.1.0` on `8898e72` (#41, then #44, a third refresh pass because `deps --check` failed on #41's merge commit), `release.yml` run 47320249815 (images, chart, GitHub release). Verified before #41's merge: hermetic 1859; integration with real GCS; E2E 68/68 on PostgreSQL 18 and MySQL 8.4; bench 3/3 and chaos 4/4 on both; the 24 h soak 24/24 checks; `cloud.yml` green on S3, GCS and Azure |
 
 ## For the 1.1.0 release notes
 
@@ -51,3 +51,23 @@ to 1.0" (2026-12-02).
 - **Rolling back to 1.0 leaves the chart history** (M13e): 1.1 keeps it under `history/` in
   `globals.state`, which a 1.0 node neither reads nor expires. Delete that folder after rolling
   back, or leave it: nothing else reads it.
+
+## For 1.1.1
+
+The next maintenance release. Each item gets its plan here when 1.1.1 starts.
+
+- **jiff** (DA-DEP-6): our own chrono and humantime use moves to `jiff`; arrow's and delta-rs's
+  chrono types are converted at their edge.
+- **Memory** (`v1.1.0-release.md` §2): a day-long run at steady table sizes, and a smaller target
+  file size for small pods.
+- **Grafana dashboards** (DA-OBS-10, Oleksii, 2026-12-04): dashboard(s) for the cluster, the
+  pipelines and the tables, over everything useful in the metrics, shipped beside
+  `deploy/prometheus/` and referenced from the site's observability page.
+- **Prometheus alerts** (DA-OBS-11, Oleksii, 2026-12-04): a full example file of useful alerts
+  in place of the six-rule starting set, each with a `promtool` test, documented in the site's
+  Alerts section.
+- **Configurable attention thresholds** (DA-OPS-15, Oleksii, 2026-12-04): the console's fixed
+  thresholds (the lag target 60 s, the WAL share 50% or 16 GiB, paused for 1 h, failed jobs in
+  24 h, lease losses in 1 h, an unheld lease's 30 s grace) move into `globals.console`, with a
+  per-pipeline lag target. A spec change (new fields and V-rules, approved before the plan runs);
+  the alerts above are written against the same thresholds.
