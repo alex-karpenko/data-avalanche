@@ -90,9 +90,7 @@ ServiceMonitor scrapes over HTTPS: give it the CA in `monitoring.serviceMonitor.
 ```sh
 helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.1.1 \
   --set-file config=config.yaml -f values.yaml \
-
   --set monitoring.serviceMonitor.enabled=true,monitoring.prometheusRule.enabled=true \
-
   --set monitoring.dashboards.enabled=true \
   --set-string monitoring.serviceMonitor.labels.release=kube-prometheus-stack \
   --set-string monitoring.prometheusRule.labels.release=kube-prometheus-stack
@@ -124,7 +122,6 @@ helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.1
 | `monitoring.serviceMonitor.enabled`, `.labels`, `.interval`, `.tlsConfig` | `false`, `{}`, `30s`, `{}` | See [Prometheus and Grafana](#prometheus-and-grafana) |
 | `monitoring.prometheusRule.enabled`, `.labels` | `false`, `{}` | |
 | `monitoring.dashboards.enabled`, `.labels`, `.annotations` | `false`, `{grafana_dashboard: "1"}`, `{}` | |
-
 
 ## Memory
 
