@@ -73,6 +73,11 @@ jobs:
           # The console on: the notes give its address.
           helm install --dry-run=client ci "$chart" -f "$chart/ci/console-values.yaml" \
             | grep -qx '  https://cdc.example.com/ui/'
+          # The Ingress routes the console's paths, and /metrics only when asked.
+          ingress() { helm template ci "$chart" -f "$chart/ci/console-values.yaml" "$@" -s templates/ingress.yaml | sed -n 's/^ *- path: //p' | tr '\n' ' '; }
+          [ "$(ingress)" = "/ /ui /v1 " ]
+          [ "$(ingress --set ingress.metrics=true)" = "/ /ui /v1 /metrics " ]
+          [ -z "$(helm template ci "$chart" -f "$chart/ci/example-values.yaml" | grep 'kind: Ingress')" ]
       - name: Workflows
         run: docker run --rm -v "$PWD:/repo:ro" --workdir /repo rhysd/actionlint:1.7.12 -no-color
       # RustSec advisory audit of Cargo.lock. Non-blocking by design: a vulnerable dependency is

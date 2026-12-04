@@ -48,10 +48,28 @@ would change.
 The console is in the config (`globals.console`), so the chart has no switch of its own: with
 `enabled: true` every pod serves it under `/ui/` on the API's port, through the chart's Service,
 and the install's notes give its address. Its session key (and an OAuth2 client secret) reach the
-config through `env` from a Secret; the key must be the same on every pod. The chart has no
-Ingress: put the Service behind yours, and set `public_url` to the address people's browsers use
-(required with `auth: oauth2`, where the provider sends them back to it).
-`ci/console-values.yaml` is a complete example, with sign-in through an OpenID provider.
+config through `env` from a Secret; the key must be the same on every pod. Set `public_url` to
+the address people's browsers use (required with `auth: oauth2`, where the provider sends them
+back to it). `ci/console-values.yaml` is a complete example, with sign-in through an OpenID
+provider and the chart's Ingress.
+
+### The Ingress
+
+`ingress.enabled: true` adds an Ingress to the API's Service, at the root of each of
+`ingress.hosts` (the console's paths are absolute):
+
+| Path | Type | |
+|---|---|---|
+| `/` | Exact | Redirected to `/ui/` while the console is on |
+| `/ui` | Prefix | The console, its sign-in and its OAuth2 callback |
+| `/v1` | Prefix | The API, its live streams included |
+| `/metrics` | Exact | Only with `ingress.metrics: true` |
+
+The probes stay inside the cluster. `/metrics` is off by default: it has no authentication, and
+each scrape through the Ingress lands on a random pod, so Prometheus would see one series jump
+between pods' counters; scrape the pods instead. With the API's TLS on, tell the controller to
+reach the pods over HTTPS through `ingress.annotations` (ingress-nginx:
+`nginx.ingress.kubernetes.io/backend-protocol: HTTPS`).
 
 ## Values
 
@@ -66,6 +84,8 @@ Ingress: put the Service behind yours, and set `public_url` to the address peopl
 | `env`, `envFrom` | `[]` | The secrets the config names |
 | `serviceAccount.create`, `.name`, `.annotations` | `true`, `""`, `{}` | |
 | `service.type`, `.nodePort`, `.annotations` | `ClusterIP`, `null`, `{}` | The API, `/metrics` and the probes |
+| `ingress.enabled`, `.className`, `.annotations`, `.hosts`, `.tls` | `false`, `""`, `{}`, `[]`, `[]` | `/`, `/ui` and `/v1` at the root of each host (empty: any host); see [The Ingress](#the-ingress) |
+| `ingress.metrics` | `false` | Also route `/metrics` |
 | `terminationGracePeriodSeconds` | `90` | Above `drain_timeout` (60 s): a deleted pod hands its pipelines off first; raise it with `globals.cluster.drain_timeout` |
 | `minReadySeconds` | `30` | Above `rebalance_stabilization` (15 s): a rolling update moves on once the replaced pod's pipelines are back |
 | `livenessProbe`, `readinessProbe`, `startupProbe` | `/health/live`, `/health/ready`, `/health/live` | HTTPS when the API's TLS is on |
