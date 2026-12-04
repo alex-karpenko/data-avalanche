@@ -234,11 +234,13 @@ fn selectors(text: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// The node series of the catalogue with labels of their own, which `CATALOGUE` can't say: the
-/// alert rules match on them.
+/// The node series of the catalogue `CATALOGUE` leaves to `metrics.rs`, with their labels: one
+/// with a label of its own, and the container's limits, which only a process reading sets. The
+/// alert rules and the dashboards use them.
 const NODE_LABELLED: &[(&str, &[&str])] = &[
     ("data_avalanche_gossip_suspicions_total", &["direction"]),
     ("data_avalanche_process_memory_limit_bytes", &[]),
+    ("data_avalanche_process_cpu_limit_cores", &[]),
 ];
 
 /// The labels a catalogued series carries; a histogram's bucket, named by its `_count`, adds `le`.
@@ -302,4 +304,92 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
         }
     }
     assert_eq!(count, 23, "the rules alerts.test.yaml tests");
+}
+
+/// The labels Prometheus adds to every series it scrapes.
+const SCRAPED: &[&str] = &["job", "instance"];
+
+/// The Grafana dashboards (`deploy/grafana`, DA-OBS-10), by uid.
+const DASHBOARDS: &[(&str, &str)] = &[
+    (
+        "data-avalanche-cluster",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-cluster.json"
+        )),
+    ),
+    (
+        "data-avalanche-pipelines",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-pipelines.json"
+        )),
+    ),
+    (
+        "data-avalanche-pipeline",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-pipeline.json"
+        )),
+    ),
+];
+
+/// The dashboards query only series of the catalogue, on the labels those carry and the ones a
+/// scrape adds, through the data source their variable picks; together they show every series
+/// of the catalogue.
+#[test]
+fn the_dashboards_show_every_catalogued_series_and_only_those() {
+    let source = serde_json::json!({"type": "prometheus", "uid": "${datasource}"});
+    let mut shown = BTreeSet::new();
+    let mut check = |at: &str, expr: &str| {
+        for (name, labels) in selectors(expr) {
+            let carried = carried(&name);
+            for label in labels {
+                assert!(
+                    carried.contains(&label.as_str()) || SCRAPED.contains(&label.as_str()),
+                    "{at}: {name} has no {label}"
+                );
+            }
+            let name = name
+                .strip_suffix("_bucket")
+                .map_or(name.clone(), |h| format!("{h}_count"));
+            shown.insert(name);
+        }
+    };
+    for (uid, text) in DASHBOARDS {
+        let d: serde_json::Value =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{uid}: {e}"));
+        assert_eq!(d["uid"], *uid);
+        let variables = d["templating"]["list"].as_array().expect("variables");
+        assert!(
+            variables.iter().any(|v| v["name"] == "datasource"
+                && v["type"] == "datasource"
+                && v["query"] == "prometheus"),
+            "{uid}: no data source variable"
+        );
+        for v in variables.iter().filter(|v| v["type"] == "query") {
+            assert_eq!(v["datasource"], source, "{uid}: {}", v["name"]);
+            check(uid, v["definition"].as_str().expect("a definition"));
+        }
+        for p in d["panels"].as_array().expect("panels") {
+            if p["type"] == "row" {
+                continue;
+            }
+            let title = p["title"].as_str().expect("a title");
+            let at = format!("{uid}: {title}");
+            assert_eq!(p["datasource"], source, "{at}");
+            assert!(p["description"].is_string(), "{at}: no description");
+            for t in p["targets"].as_array().expect("targets") {
+                assert_eq!(t["datasource"], source, "{at}");
+                check(&at, t["expr"].as_str().expect("an expr"));
+            }
+        }
+    }
+    let catalogued = CATALOGUE
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(NODE_LABELLED.iter().map(|(n, _)| *n));
+    for name in catalogued {
+        assert!(shown.contains(name), "no panel shows {name}");
+    }
 }
