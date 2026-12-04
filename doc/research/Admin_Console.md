@@ -114,8 +114,11 @@ live stream (Oleksii, 2026-11-25):
 
 A pending removal (tombstone) wasn't in M15's list: the API didn't expose `removals/` (DA-API-21).
 M16b adds `GET /v1/cluster/removals` and the rule: a removal pending over 2 min is yellow (past
-one 30 s round of every node's tombstone check and a teardown), linking the Cluster page. **Later release:** the thresholds become configurable (Oleksii,
-2026-11-25; DA-OPS-15); until then they are the defaults above.
+one 30 s round of every node's tombstone check and a teardown), linking the Cluster page. **1.1.1 (DA-OPS-15, M17a):** the thresholds are configurable, the
+defaults above: each pipeline's `lag_target` (config §9.8) and the cluster's
+`globals.console.attention` (§6.8, V-139, V-140), sent in `GET /v1/pipelines` and
+`GET /v1/cluster/status`; the node that runs a pipeline exports its lag target and its slot's WAL
+threshold beside the lag and the WAL, for the alerts.
 
 ### 4.2 Charts
 

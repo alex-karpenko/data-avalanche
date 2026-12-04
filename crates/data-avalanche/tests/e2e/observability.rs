@@ -371,3 +371,76 @@ async fn the_flushes_commits_and_chunks_are_traced_to_the_collector() {
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
+
+/// DA-OPS-15: the node that runs a pipeline exports its `lag_target` and, on PostgreSQL, its
+/// slot's WAL threshold (`globals.console.attention`) beside the lag and the WAL they bound; a
+/// reload of either (class R) reaches the scrape without restarting the pipeline.
+#[tokio::test]
+async fn the_thresholds_are_exported_and_a_reload_moves_them() {
+    require_it!();
+    let e = E2e::new(
+        "thresholds",
+        ITEMS,
+        Options {
+            tables: ", snapshots: { mode: never }",
+            postgres: ", heartbeat: 2s",
+            mysql: ", heartbeat: 2s",
+            pipeline: "lag_target: 30s",
+            globals: "console: { attention: { wal_share: 0.5 } }",
+            ..Options::default()
+        },
+    )
+    .await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.streaming().await;
+    let labels = e.labels();
+    let wal = "data_avalanche_wal_lag_threshold_bytes";
+    p.metric(&format!(
+        "data_avalanche_lag_target_seconds{{{labels}}} 30.0"
+    ))
+    .await;
+    let before = if e.source.is_postgres() {
+        eventually(
+            "the slot's threshold, once the slot is read",
+            Duration::from_secs(60),
+            async || sample(&p.metrics().await, wal, &labels, "").is_some(),
+        )
+        .await;
+        sample(&p.metrics().await, wal, &labels, "")
+    } else {
+        None
+    };
+    assert_eq!(
+        before.is_some(),
+        e.source.is_postgres(),
+        "a binlog has no slot to bound"
+    );
+
+    let first = e.config();
+    let reloaded = first
+        .replace("lag_target: 30s", "lag_target: 45s")
+        .replace("wal_share: 0.5", "wal_share: 0.25, wal_without_limit: 1GiB");
+    assert_ne!(reloaded, first);
+    e.write_config(&reloaded);
+    let (code, v) = p.reload().await;
+    assert_eq!(code, 202, "{v}");
+    p.metric(&format!(
+        "data_avalanche_lag_target_seconds{{{labels}}} 45.0"
+    ))
+    .await;
+    if let Some(b) = before {
+        // The server's `max_slot_wal_keep_size` decides which: none ⇒ 16 GiB, then 1 GiB; one ⇒
+        // half of it, then a quarter.
+        let after = if b == (16u64 << 30) as f64 {
+            1u64 << 30
+        } else {
+            (b / 2.0) as u64
+        };
+        p.metric(&format!("{wal}{{{labels}}} {after}")).await;
+    }
+    assert!(
+        !p.log().contains("restarted for a reload"),
+        "a threshold restarts nothing"
+    );
+}
