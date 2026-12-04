@@ -6220,3 +6220,25 @@ M17b's index row merged, and 1.1.1's release notes say that `DataAvalancheReplic
     blank line in the Dashboards section and before `### DataAvalancheSlowCommits`, and one at
     the end of `kubernetes.md`. The commit leaves out the one in Dashboards; a fix commit
     (`fix(site): the observability page's series table in one piece; …`) removes the other three.
+- The whole-branch review (one fix commit, `fix(telemetry,deploy,site): the whole-branch review —
+  …`):
+  - A counter created by its first event is born at 1, and the client exports no `_created`, so
+    `increase()` never saw a node's first lease loss (`DataAvalancheLeaseLost`): the renew
+    failures by class and the commit failures are created at 0 by `status()`, the gossip
+    suspicions by direction at 0 by `Metrics::new()`, as D-M17b.2 does for the snapshot jobs.
+  - D-M17b.5 assumed one job per cluster, but the chart names every release's job
+    `data-avalanche`: `DataAvalancheMembersMissing` and `DataAvalancheConfigGenerationsDiffer`
+    compare a release's nodes within `(job, namespace, service)`, the target labels the
+    Prometheus Operator adds (absent elsewhere, where the grouping changes nothing); the pages
+    say the dashboards show every release under the job.
+  - `DataAvalancheSnapshotStalled` counts a running snapshot with no `snapshot_rows_done` yet (a
+    per-table one before its first chunk) as one that copied nothing.
+  - The catalogue test also checks the dashboards' panel ids and the Pipelines dashboard's link,
+    a runbook section per alert exactly once, and a promtool test per alert.
+  - The site: the import picks no data source (the variable does), the sidecar's
+    `searchNamespace`, a failed job counted before a new owner's first scrape, the binlog expiry
+    on servers that keep it elsewhere. The 1.1.1 release notes are collected in
+    `doc/v1.1/README.md`.
+  - Not done: a reload's relabel racing a commit (or any other setter) can leave a series under
+    the old labels. Holding the labels in `committed()` would invert the lock order of the
+    setters that hold `seen`; a fix shares one lock between the relabel and every setter.
