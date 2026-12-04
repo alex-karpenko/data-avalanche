@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use data_avalanche_telemetry::{
-    LeaseState, Metrics, PipelineLabels, PipelineStatus, Reading, RenewFailure, RowsRead,
-    SnapshotState, Suspicion, Totals,
+    JobOutcome, LeaseState, Metrics, PipelineLabels, PipelineStatus, Reading, RenewFailure,
+    RowsRead, SnapshotState, Suspicion, Totals, Written,
 };
 
 const L: &str = r#"pipeline="orders",source_host="db1",source_db="shop""#;
@@ -106,8 +106,6 @@ fn counters_keep_counting_across_workers() {
     let p = m.pipeline(labels(), false);
     let totals = |n| Totals {
         source_reconnects: n,
-        sink_merge_files_rewritten: 10 * n,
-        sink_merge_rows_copied: 100 * n,
         rows_read: RowsRead {
             insert: n,
             update: 2 * n,
@@ -123,18 +121,6 @@ fn counters_keep_counting_across_workers() {
     assert_eq!(
         samples(&text, "data_avalanche_source_reconnects_total"),
         [format!("data_avalanche_source_reconnects_total{{{L}}} 4")]
-    );
-    assert_eq!(
-        samples(&text, "data_avalanche_sink_merge_files_rewritten_total"),
-        [format!(
-            "data_avalanche_sink_merge_files_rewritten_total{{{L}}} 40"
-        )]
-    );
-    assert_eq!(
-        samples(&text, "data_avalanche_sink_merge_rows_copied_total"),
-        [format!(
-            "data_avalanche_sink_merge_rows_copied_total{{{L}}} 400"
-        )]
     );
     assert_eq!(
         samples(&text, "data_avalanche_rows_read_total"),
@@ -189,15 +175,16 @@ fn a_pipeline_the_node_no_longer_owns_loses_its_series_but_its_renew_failures() 
             insert: 1,
             ..RowsRead::default()
         },
-        ..Totals::default()
     });
     p.replication_lag(Duration::from_secs(1));
     p.binlog_lag(Some(Duration::from_secs(1)));
+    p.binlog_expire_seconds(Some(86_400));
+    p.snapshot_job_ended(JobOutcome::Failed);
     p.transaction_buffer_bytes(1);
     p.soft_dropped_columns(1);
     p.snapshot_state(&[("public.a".to_owned(), SnapshotState::Running)]);
     p.flushed(1, Duration::from_millis(1));
-    p.committed(1, Duration::from_millis(1));
+    p.committed("public.a", written(1, 1, 1), Duration::from_millis(1));
     p.commit_failed();
     p.chunk_read(Duration::from_millis(1));
     m.owned_by(1);
@@ -298,16 +285,25 @@ fn the_thresholds_sit_beside_what_they_bound() {
     assert!(!m.encode().contains("data_avalanche_lag_target_seconds{"));
 }
 
+fn written(rows: u64, files_rewritten: u64, rows_copied: u64) -> Written {
+    Written {
+        rows,
+        files_rewritten,
+        rows_copied,
+    }
+}
+
 /// A flush and a commit are observed when they happen: the histograms count each one, the
-/// commit's series carry the sink type, and a failed attempt counts once.
+/// commit's series carry the sink type, a commit's rows and cost add up over the pipeline's
+/// tables, and a failed attempt counts once.
 #[test]
 fn flushes_and_commits_are_timed_and_counted() {
     let m = Metrics::new();
     let p = m.pipeline(labels(), false);
     p.flushed(40, Duration::from_millis(30));
     p.flushed(2, Duration::from_millis(10));
-    p.committed(25, Duration::from_millis(20));
-    p.committed(15, Duration::from_millis(20));
+    p.committed("public.a", written(25, 3, 100), Duration::from_millis(20));
+    p.committed("public.b", written(15, 1, 7), Duration::from_millis(20));
     p.commit_failed();
     p.chunk_read(Duration::from_millis(8));
     let text = m.encode();
@@ -317,6 +313,8 @@ fn flushes_and_commits_are_timed_and_counted() {
         format!("data_avalanche_flush_rows_count{{{L}}} 2"),
         format!("data_avalanche_flush_rows_sum{{{L}}} 42.0"),
         format!("data_avalanche_rows_written_total{{{L}}} 40"),
+        format!("data_avalanche_sink_merge_files_rewritten_total{{{L}}} 4"),
+        format!("data_avalanche_sink_merge_rows_copied_total{{{L}}} 107"),
         format!("data_avalanche_sink_commit_duration_seconds_count{{{L},{s}}} 2"),
         format!("data_avalanche_sink_commit_failures_total{{{L},{s}}} 1"),
         format!("data_avalanche_snapshot_chunk_duration_seconds_count{{{L}}} 1"),
@@ -521,4 +519,81 @@ fn the_event_counters_count() {
         samples(&text, "data_avalanche_events_dropped_total"),
         ["data_avalanche_events_dropped_total 1"]
     );
+}
+
+/// With `per_table`, the rows written and the MERGE cost are counted per table, and their sum is
+/// the pipeline's; the node losing the pipeline drops every table's series.
+#[test]
+fn per_table_counts_each_tables_writes_and_their_cost() {
+    let m = Metrics::new();
+    let p = m.pipeline(labels(), true);
+    p.committed("public.a", written(25, 3, 100), Duration::from_millis(20));
+    p.committed("public.b", written(15, 1, 7), Duration::from_millis(20));
+    p.committed("public.a", written(5, 2, 0), Duration::from_millis(20));
+    let text = m.encode();
+    for (name, a, b) in [
+        ("data_avalanche_rows_written_total", 30, 15),
+        ("data_avalanche_sink_merge_files_rewritten_total", 5, 1),
+        ("data_avalanche_sink_merge_rows_copied_total", 100, 7),
+    ] {
+        assert_eq!(
+            samples(&text, name),
+            [
+                format!(r#"{name}{{{L},table="public.a"}} {a}"#),
+                format!(r#"{name}{{{L},table="public.b"}} {b}"#),
+            ]
+        );
+    }
+    p.remove();
+    let text = m.encode();
+    assert!(!text.contains(r#"table="public."#), "{text}");
+}
+
+/// The binlog's expiry, in seconds, beside the lag it bounds; unknown, or never expiring, it has
+/// no series.
+#[test]
+fn the_binlog_expiry_sits_beside_the_binlog_lag() {
+    let m = Metrics::new();
+    let p = m.pipeline(labels(), false);
+    p.binlog_expire_seconds(Some(604_800));
+    assert_eq!(
+        samples(&m.encode(), "data_avalanche_binlog_expire_seconds"),
+        [format!(
+            "data_avalanche_binlog_expire_seconds{{{L}}} 604800"
+        )]
+    );
+    p.binlog_expire_seconds(None);
+    assert!(!m.encode().contains("data_avalanche_binlog_expire_seconds{"));
+}
+
+/// The snapshot jobs that ended, by outcome: every outcome is at zero once the node holds the
+/// pipeline, so a first failure is an increase; a new owner counts from zero again.
+#[test]
+fn snapshot_jobs_count_by_outcome_from_zero() {
+    let m = Metrics::new();
+    let p = m.pipeline(labels(), false);
+    p.status(PipelineStatus::Running);
+    let jobs = "data_avalanche_snapshot_jobs_total";
+    assert_eq!(
+        samples(&m.encode(), jobs),
+        [
+            format!(r#"{jobs}{{{L},outcome="cancelled"}} 0"#),
+            format!(r#"{jobs}{{{L},outcome="completed"}} 0"#),
+            format!(r#"{jobs}{{{L},outcome="failed"}} 0"#),
+        ]
+    );
+    p.snapshot_job_ended(JobOutcome::Completed);
+    p.snapshot_job_ended(JobOutcome::Failed);
+    p.snapshot_job_ended(JobOutcome::Failed);
+    p.status(PipelineStatus::Paused);
+    assert_eq!(
+        samples(&m.encode(), jobs),
+        [
+            format!(r#"{jobs}{{{L},outcome="cancelled"}} 0"#),
+            format!(r#"{jobs}{{{L},outcome="completed"}} 1"#),
+            format!(r#"{jobs}{{{L},outcome="failed"}} 2"#),
+        ]
+    );
+    p.remove();
+    assert!(samples(&m.encode(), jobs).is_empty());
 }

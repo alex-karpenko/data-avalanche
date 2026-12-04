@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use data_avalanche_telemetry::{
-    LeaseState, Metrics, PipelineLabels, PipelineStatus, RenewFailure, RowsRead, SnapshotState,
-    Totals,
+    JobOutcome, LeaseState, Metrics, PipelineLabels, PipelineStatus, RenewFailure, RowsRead,
+    SnapshotState, Totals, Written,
 };
 
 const PIPELINE: &[&str] = &["pipeline", "source_host", "source_db"];
@@ -24,6 +24,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     // Source health
     ("data_avalanche_wal_lag_bytes", Some(&[])),
     ("data_avalanche_binlog_lag_seconds", Some(&[])),
+    ("data_avalanche_binlog_expire_seconds", Some(&[])),
     ("data_avalanche_source_reconnects_total", Some(&[])),
     // Snapshot
     ("data_avalanche_snapshot_rows_done", Some(&[])),
@@ -32,6 +33,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
         "data_avalanche_snapshot_chunk_duration_seconds_count",
         Some(&[]),
     ),
+    ("data_avalanche_snapshot_jobs_total", Some(&["outcome"])),
     ("data_avalanche_reconcile_log_entries", Some(&[])),
     ("data_avalanche_reconcile_log_keys", Some(&[])),
     // Sink
@@ -58,6 +60,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     ),
     ("data_avalanche_cluster_members", None),
     ("data_avalanche_owned_pipelines", None),
+    ("data_avalanche_config_generation", None),
     ("data_avalanche_ring_generation", None),
     // Status
     ("data_avalanche_pipeline_status", Some(&["status"])),
@@ -77,6 +80,12 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
 const PER_TABLE: &[(&str, &[&str])] = &[
     ("data_avalanche_snapshot_rows_done", &["table"]),
     ("data_avalanche_snapshot_state", &["table", "state"]),
+    ("data_avalanche_rows_written_total", &["table"]),
+    (
+        "data_avalanche_sink_merge_files_rewritten_total",
+        &["table"],
+    ),
+    ("data_avalanche_sink_merge_rows_copied_total", &["table"]),
 ];
 
 fn labels() -> PipelineLabels {
@@ -116,6 +125,8 @@ fn everything(per_table: bool) -> Metrics {
     p.renewed(Duration::from_millis(5));
     p.wal_lag_bytes(Some(1));
     p.binlog_lag(Some(Duration::from_secs(1)));
+    p.binlog_expire_seconds(Some(1));
+    p.snapshot_job_ended(JobOutcome::Failed);
     p.snapshot_rows_done(&[("public.a".to_owned(), 5)]);
     p.snapshot_state(&[("public.a".to_owned(), SnapshotState::Running)]);
     p.halted_tables(0);
@@ -126,13 +137,19 @@ fn everything(per_table: bool) -> Metrics {
     p.transaction_buffer_bytes(0);
     p.soft_dropped_columns(0);
     p.flushed(1, Duration::from_millis(1));
-    p.committed(1, Duration::from_millis(1));
+    p.committed(
+        "public.a",
+        Written {
+            rows: 1,
+            files_rewritten: 1,
+            rows_copied: 1,
+        },
+        Duration::from_millis(1),
+    );
     p.commit_failed();
     p.chunk_read(Duration::from_millis(1));
     p.totals(Totals {
         source_reconnects: 1,
-        sink_merge_files_rewritten: 1,
-        sink_merge_rows_copied: 1,
         rows_read: RowsRead {
             insert: 1,
             ..RowsRead::default()
@@ -140,6 +157,7 @@ fn everything(per_table: bool) -> Metrics {
     });
     m.owned_by(1);
     m.set_cluster_members(1);
+    m.set_config_generation(1);
     m.set_ring_generation(1);
     m.gossip_probe_rtt(Duration::from_millis(1));
     m
@@ -166,7 +184,7 @@ fn every_mandatory_series_is_exported_with_its_labels() {
 }
 
 #[test]
-fn per_table_adds_the_table_label_to_the_snapshot_series_only() {
+fn per_table_adds_the_table_label_to_the_per_table_series_only() {
     let found = samples(&everything(true).encode());
     for (name, extra) in PER_TABLE {
         let want: BTreeSet<String> = PIPELINE

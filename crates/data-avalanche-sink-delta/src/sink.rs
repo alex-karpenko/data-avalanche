@@ -7,8 +7,8 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
-    SinkCapabilities, SinkError, SinkKind, SinkStats, SinkTableState, SourcePosition,
-    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, WriteMode,
+    SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeSet,
+    TableFacts, TableRef, TableSpec, TransformKind, WriteMode,
 };
 use deltalake::DeltaTableError;
 use deltalake::kernel::Transaction;
@@ -28,7 +28,8 @@ use crate::write::{check_columns, check_keys, marker_only, merge, truncate};
 pub const COMMIT_ATTEMPTS: usize = 3;
 
 /// What the sink has done since it was built (the merge metrics of Data-Flow §Delta Lake
-/// realization, item 4; M10 exports them).
+/// realization, item 4), for its tests and the load bench. The node's metrics count each
+/// commit's [`CommitCost`] instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeltaStats {
     pub commits: u64,
@@ -39,11 +40,10 @@ pub struct DeltaStats {
     pub rows_inserted: u64,
     pub rows_updated: u64,
     pub rows_deleted: u64,
-    /// Rows rewritten unchanged because they share a file with a changed row
-    /// (`data_avalanche_sink_merge_rows_copied`).
+    /// Rows rewritten unchanged because they share a file with a changed row.
     pub rows_copied: u64,
     pub files_added: u64,
-    /// Files a MERGE replaced or a truncate removed (`data_avalanche_sink_merge_files_rewritten`).
+    /// Files a MERGE replaced or a truncate removed.
     pub files_removed: u64,
 }
 
@@ -331,14 +331,6 @@ impl Sink for DeltaSink {
 
     fn capabilities(&self) -> &SinkCapabilities {
         &self.capabilities
-    }
-
-    fn stats(&self) -> SinkStats {
-        let s = DeltaSink::stats(self);
-        SinkStats {
-            files_rewritten: s.files_removed,
-            rows_copied: s.rows_copied,
-        }
     }
 
     async fn table_state(&self, table: &TableRef) -> Result<SinkTableState, SinkError> {

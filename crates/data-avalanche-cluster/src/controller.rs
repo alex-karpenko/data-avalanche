@@ -28,7 +28,8 @@ use data_avalanche_state::{
     PipelineDocs, RemovalDoc, Removals, RequestsDoc, SnapshotJobDoc, StatusDoc,
 };
 use data_avalanche_telemetry::{
-    Metrics, PipelineLabels, PipelineMetrics, PipelineStatus, RowsRead, SnapshotState, Totals,
+    JobOutcome, Metrics, PipelineLabels, PipelineMetrics, PipelineStatus, RowsRead, SnapshotState,
+    Totals, Written,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -456,8 +457,13 @@ impl Observer for Observed {
         self.metrics.flushed(rows, took);
     }
 
-    fn committed(&self, _: &TableRef, rows: u64, _: CommitCost, took: Duration) {
-        self.metrics.committed(rows, took);
+    fn committed(&self, table: &TableRef, rows: u64, cost: CommitCost, took: Duration) {
+        let written = Written {
+            rows,
+            files_rewritten: cost.files_rewritten,
+            rows_copied: cost.rows_copied,
+        };
+        self.metrics.committed(&table.to_string(), written, took);
     }
 
     fn commit_failed(&self) {
@@ -594,7 +600,6 @@ fn now_micros() -> i64 {
 struct Running {
     handle: WorkerHandle,
     task: JoinHandle<Result<Exit, WorkerError>>,
-    sink: Arc<dyn Sink>,
     /// Held while the worker is in Phase 0.
     permit: Option<OwnedSemaphorePermit>,
     /// A pause was sent and not yet undone.
@@ -1350,7 +1355,7 @@ impl PipelineController {
         let parts = self.factory.build(&self.pipeline)?;
         let deps = WorkerDeps {
             source: parts.source,
-            sink: Arc::clone(&parts.sink),
+            sink: parts.sink,
             docs: self.docs.clone(),
             owner_epoch: run.owner_epoch,
             guard: run.guard.clone(),
@@ -1372,7 +1377,6 @@ impl PipelineController {
                 tokio::time::sleep(jitter).await;
                 worker.run().await
             }),
-            sink: parts.sink,
             permit: Some(permit),
             paused: false,
             logged: HashSet::new(),
@@ -1722,8 +1726,17 @@ impl PipelineController {
         );
     }
 
-    /// A snapshot job that ended, completed or failed.
+    /// A snapshot job that ended, completed or failed: counted, and recorded.
     fn job_ended(&self, job: &SnapshotJobDoc) {
+        let outcome = match job.status {
+            JobStatus::Queued | JobStatus::Running => None,
+            JobStatus::Completed => Some(JobOutcome::Completed),
+            JobStatus::Failed => Some(JobOutcome::Failed),
+            JobStatus::Cancelled => Some(JobOutcome::Cancelled),
+        };
+        if let Some(outcome) = outcome {
+            self.metrics.snapshot_job_ended(outcome);
+        }
         let Some((kind, severity, text)) = job_event(&self.pipeline.name, job) else {
             return;
         };
@@ -1769,6 +1782,10 @@ impl PipelineController {
             _ => None,
         });
         m.binlog_lag(st.source_behind);
+        m.binlog_expire_seconds(match &st.source {
+            Some(SourceDetail::Mysql(my)) => my.binlog_expire_seconds,
+            _ => None,
+        });
         pending.carry(&mut w.lag_session, &st);
         m.replication_lag(lag(pending.since(), now_micros()));
         m.transaction_buffer_bytes(st.buffer_bytes);
@@ -1794,12 +1811,9 @@ impl PipelineController {
             })
             .collect();
         m.snapshot_state(&states);
-        let sink = w.sink.stats();
         let read = st.rows_read;
         m.totals(Totals {
             source_reconnects: st.reconnects,
-            sink_merge_files_rewritten: sink.files_rewritten,
-            sink_merge_rows_copied: sink.rows_copied,
             rows_read: RowsRead {
                 insert: read.insert,
                 update: read.update,
@@ -2010,6 +2024,10 @@ mod tests {
             format!("data_avalanche_transaction_buffer_bytes{{{P}}} 0"),
             format!("data_avalanche_sink_soft_dropped_columns{{{P}}} 0"),
             format!(r#"data_avalanche_snapshot_state{{{P},state="running"}} 0"#),
+            // The reference sink measures no cost: the commits count none.
+            format!("data_avalanche_sink_merge_files_rewritten_total{{{P}}} 0"),
+            format!("data_avalanche_sink_merge_rows_copied_total{{{P}}} 0"),
+            format!(r#"data_avalanche_snapshot_jobs_total{{{P},outcome="failed"}} 0"#),
         ] {
             assert!(line(&text, &metric), "{metric}\n{text}");
         }
@@ -2024,10 +2042,81 @@ mod tests {
                 "{family}\n{text}"
             );
         }
-        assert!(
-            !text.contains("data_avalanche_binlog_lag_seconds{"),
-            "a PostgreSQL source has no binlog: {text}"
+        for binlog in [
+            "data_avalanche_binlog_lag_seconds{",
+            "data_avalanche_binlog_expire_seconds{",
+        ] {
+            assert!(
+                !text.contains(binlog),
+                "a PostgreSQL source has no binlog: {text}"
+            );
+        }
+    }
+
+    /// With `per_table`, a reload away, each table's writes are counted under its name.
+    #[tokio::test(start_paused = true)]
+    async fn per_table_counts_each_table_s_writes() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a", "b"]);
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        // Renamed as well: the new name says the reload was taken.
+        let mut per_table = pipeline();
+        per_table.name = "q".into();
+        per_table.sink.metrics.per_table = true;
+        n.updates
+            .send(Update::Reconfigure(Box::new(per_table)))
+            .unwrap();
+        eventually("the reload is taken", || {
+            n.metrics.encode().contains(r#"pipeline="q""#)
+        })
+        .await;
+        f.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1))
+                .insert(&t("a"), row(2))
+                .insert(&t("b"), row(1)),
         );
+        let q = P.replace(r#"pipeline="p""#, r#"pipeline="q""#);
+        let written = |table: &str, n: u64| {
+            format!(r#"data_avalanche_rows_written_total{{{q},table="public.{table}"}} {n}"#)
+        };
+
+        eventually("each table's rows", || {
+            let text = n.metrics.encode();
+            line(&text, &written("a", 2)) && line(&text, &written("b", 1))
+        })
+        .await;
+    }
+
+    /// A MySQL or MariaDB source's binlog expiry is exported beside its lag; a server that never
+    /// expires its binlogs, or one not read yet, has none.
+    #[tokio::test(start_paused = true)]
+    async fn the_binlog_s_expiry_is_exported_beside_its_lag() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        let detail = |expire: Option<u64>| {
+            SourceDetail::Mysql(data_avalanche_core::MySqlDetail {
+                head: f.source.wal_end(),
+                binlog_expire_seconds: expire,
+            })
+        };
+        f.source.set_detail(Some(detail(Some(604_800))));
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        let expire = format!("data_avalanche_binlog_expire_seconds{{{P}}} 604800");
+        eventually("the server's expiry", || line(&n.metrics.encode(), &expire)).await;
+        let gone = || {
+            !n.metrics
+                .encode()
+                .contains("data_avalanche_binlog_expire_seconds{")
+        };
+        f.source.set_detail(Some(detail(None)));
+        eventually("never expired, no series", gone).await;
+        f.source.set_detail(None);
+        eventually("unread, no series", gone).await;
     }
 
     /// A session that follows one which left a change pending keeps that start until its stream
@@ -2756,6 +2845,9 @@ mod tests {
         assert!(done.finished_at.is_some());
         assert_eq!(f.ids("a"), [1, 2, 3]);
         assert_eq!(f.builds(), 2, "the job's restart");
+        let completed =
+            format!(r#"data_avalanche_snapshot_jobs_total{{{P},outcome="completed"}} 1"#);
+        eventually("the job counted", || line(&n.metrics.encode(), &completed)).await;
     }
 
     /// The owner records its lease, its tables' halts and its jobs' ends, each about its object
@@ -2842,6 +2934,8 @@ mod tests {
             done.error.as_deref(),
             Some(format!("1 of 1 tables failed: public.a ({error})").as_str())
         );
+        let failed = format!(r#"data_avalanche_snapshot_jobs_total{{{P},outcome="failed"}} 1"#);
+        eventually("the job counted", || line(&n.metrics.encode(), &failed)).await;
     }
 
     /// A job left by an earlier owner is followed by the next: its term's first worker takes
