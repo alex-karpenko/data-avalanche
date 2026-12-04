@@ -141,7 +141,6 @@ A pipeline's commits failed more than 5 times in 15 minutes, retried attempts in
 transient failure (the store throttling, a commit that lost a race) is retried; a refusal halts
 the table. The pipeline's log says which, and why.
 
-
 ### DataAvalancheSlowCommits
 
 The slowest 1% of a pipeline's commits have taken over a minute for 15 minutes, retries and their

@@ -201,4 +201,3 @@ monitoring:
 
 With the API's TLS on, the ServiceMonitor scrapes over HTTPS: give it the CA in
 `monitoring.serviceMonitor.tlsConfig`.
-
