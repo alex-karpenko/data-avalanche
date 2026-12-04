@@ -12,15 +12,18 @@ exposes the pipelines it owns. Every pipeline series has the labels `pipeline`, 
 `source_db`; the node's own gauges (`data_avalanche_cluster_members`,
 `data_avalanche_owned_pipelines`, `data_avalanche_ring_generation`,
 `data_avalanche_config_generation`) and its event counters have none. `sink.metrics.per_table: true` adds a `table` label
-to the snapshot gauges.
+to the snapshot gauges, the rows written and the MERGE cost
+(`data_avalanche_rows_written_total`, `data_avalanche_sink_merge_files_rewritten_total`,
+`data_avalanche_sink_merge_rows_copied_total`: their sum over `table` is the pipeline's).
 
 | Family | Metrics |
 |---|---|
 | Replication | `data_avalanche_replication_lag_seconds`, `data_avalanche_rows_read_total{op}`, `data_avalanche_rows_written_total`, `data_avalanche_flush_duration_seconds`, `data_avalanche_flush_rows`, `data_avalanche_transaction_buffer_bytes` |
-| Source | `data_avalanche_wal_lag_bytes` (PostgreSQL), `data_avalanche_binlog_lag_seconds` (MySQL, MariaDB), `data_avalanche_source_reconnects_total` |
-| Snapshots | `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`, `data_avalanche_snapshot_chunk_duration_seconds`, `data_avalanche_reconcile_log_entries`, `data_avalanche_reconcile_log_keys` |
+| Source | `data_avalanche_wal_lag_bytes` (PostgreSQL), `data_avalanche_binlog_lag_seconds` and `data_avalanche_binlog_expire_seconds` (MySQL, MariaDB: the server's `binlog_expire_logs_seconds`, absent when it never expires its binlogs), `data_avalanche_source_reconnects_total` |
+| Snapshots | `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`, `data_avalanche_snapshot_chunk_duration_seconds`, `data_avalanche_snapshot_jobs_total{outcome}` (the jobs that ended: `completed`, `failed`, `cancelled`; counted by the node that runs the pipeline, from zero on a new owner), `data_avalanche_reconcile_log_entries`, `data_avalanche_reconcile_log_keys` |
 | Sink | `data_avalanche_sink_commit_duration_seconds{sink_type}`, `data_avalanche_sink_commit_failures_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_soft_dropped_columns` |
-| Cluster | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_owned_pipelines`, `data_avalanche_ring_generation` |
+| Cluster | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_owned_pipelines`, `data_avalanche_config_generation`, `data_avalanche_ring_generation` |
+
 | Status | `data_avalanche_pipeline_status` (running, paused, stopped, error), `data_avalanche_halted_tables` |
 | Events | `data_avalanche_events_written_total`, `data_avalanche_events_dropped_total`: the node's writes to the cluster's [timeline](/data-avalanche/deployment/events/) |
 | Process | `process_resident_memory_bytes`, `process_cpu_seconds_total` (Linux, the usual names), `data_avalanche_process_memory_limit_bytes`, `data_avalanche_process_cpu_limit_cores`: the container's limits, absent when there is none (a limit set on the pod alone, above its containers', isn't read: set it on the container) |
@@ -49,16 +52,65 @@ The ones to watch first:
 ## Alerts
 
 [`deploy/prometheus/alerts.yaml`](https://github.com/alex-karpenko/data-avalanche/blob/main/deploy/prometheus/alerts.yaml)
-is a starting set of Prometheus rules, with `promtool` tests beside it:
+holds the alert rules, with `promtool` tests beside it; the chart installs them as a
+PrometheusRule (`monitoring.prometheusRule.enabled`). The lag and the WAL are compared with each
+pipeline's own thresholds (`lag_target`, `globals.console.attention`), which the nodes export; the
+other bounds are in the rules, a starting point to tune. The rules select the scrape job
+`data-avalanche`, as the chart's ServiceMonitor names it. Each alert's `runbook_url` is its
+section of the [Alerts runbook](/data-avalanche/runbooks/alerts/).
 
-| Alert | When | Runbook |
+| Alert | Severity | When |
 |---|---|---|
-| `DataAvalancheReplicationLag` | lag above 60 s for 5 minutes | [Failover](/data-avalanche/runbooks/failover/), [Sink and flushing](/data-avalanche/configuration/sink/) |
-| `DataAvalancheLeaseDegraded` | a lease `degraded` (a renewal failed, it runs on its safety deadline) for 2 minutes | [Failover](/data-avalanche/runbooks/failover/) |
-| `DataAvalancheTablesHalted` | a halted table | [A halted table](/data-avalanche/runbooks/halted-table/) |
-| `DataAvalanchePipelineError` | a pipeline in `error` | [A halted table](/data-avalanche/runbooks/halted-table/#a-pipeline-in-error) |
-| `DataAvalancheWalLag` | a slot holds more than 10 GiB of WAL for 10 minutes | [A lost position](/data-avalanche/runbooks/position-lost/) |
-| `DataAvalancheEventsDropped` | a node dropped events from the cluster's timeline in the last 15 minutes | [Events](/data-avalanche/deployment/events/#when-the-timeline-has-gaps) |
+| `DataAvalancheNodeDown` | critical | a node unscraped for 2 minutes |
+| `DataAvalancheMembersMissing` | warning | a node sees fewer members than the nodes up, for 5 minutes |
+| `DataAvalancheConfigGenerationsDiffer` | warning | the nodes run different config generations for 10 minutes |
+| `DataAvalancheEventsDropped` | warning | a node dropped events from the cluster's timeline in the last 15 minutes |
+| `DataAvalancheMemoryNearLimit` | warning | a node above 90% of its memory limit for 10 minutes |
+| `DataAvalancheGossipSuspicions` | warning | a node suspected more than 3 times in 15 minutes |
+| `DataAvalancheLeaseDegraded` | warning | a lease `degraded` (a renewal failed, it runs on its safety deadline) for 2 minutes |
+| `DataAvalancheLeaseLost` | warning | a node lost a lease in the last 15 minutes |
+| `DataAvalancheReplicationLag` | warning, critical | lag above `lag_target` for 5 minutes; above ten times it for 15 |
+| `DataAvalanchePipelineError` | critical | a pipeline in `error` |
+| `DataAvalanchePipelineNotRunning` | info | a pipeline paused or stopped for an hour |
+| `DataAvalancheTablesHalted` | warning | a halted table |
+| `DataAvalancheSourceReconnects` | warning | more than 3 reconnects to the source in 15 minutes |
+| `DataAvalancheWalLag` | warning | a slot's WAL above its threshold for 10 minutes |
+| `DataAvalancheBinlogExpiring` | warning, critical | the binlog lag past half the server's binlog expiry for 5 minutes; past 80% |
+| `DataAvalancheCommitFailures` | warning | more than 5 failed commit attempts in 15 minutes |
+| `DataAvalancheSlowCommits` | warning | the p99 commit above a minute for 15 minutes |
+| `DataAvalancheMergeAmplification` | info | over 100 rows copied per row written, and over 10,000 a second, for 30 minutes |
+| `DataAvalancheSnapshotJobFailed` | warning | a snapshot job failed in the last 15 minutes |
+| `DataAvalancheSnapshotStalled` | warning | snapshots running 30 minutes without copying a row, for 15 more |
+| `DataAvalancheSnapshotWaiting` | info | snapshots waiting for an hour |
+
+`DataAvalancheReplicationLag` and `DataAvalancheBinlogExpiring` have a warning and a critical
+rule, and past the critical bound both fire. To be told once, let the critical one inhibit the
+warning in Alertmanager:
+
+```yaml
+inhibit_rules:
+  - source_matchers:
+      - severity = critical
+    target_matchers:
+      - severity = warning
+    equal: [alertname, pipeline, source_host, source_db]
+```
+
+## Dashboards
+
+[`deploy/grafana`](https://github.com/alex-karpenko/data-avalanche/tree/main/deploy/grafana)
+holds three Grafana dashboards (checked with Grafana 13.3), linked to each other:
+
+| Dashboard | Shows |
+|---|---|
+| data-avalanche / Cluster | the nodes up, the members each sees, the config and ring generations, the pipelines each owns, memory and CPU against the limits, gossip, leases and the timeline's events |
+| data-avalanche / Pipelines | every pipeline: its state, lag against its target, rows read and written, the WAL and the binlog against their bounds, commit time and failures, the MERGE cost; a line opens its pipeline |
+| data-avalanche / Pipeline | one pipeline: its state and the node that runs it, lag, reads by operation, writes, flushes, its source, its sink, its snapshots and its lease; by table with `sink.metrics.per_table` |
+
+Import them into Grafana (Dashboards → New → Import), picking the Prometheus data source; or let
+the chart install them as a ConfigMap for Grafana's dashboard sidecar
+(`monitoring.dashboards.enabled`). Each has a `job` variable, `data-avalanche` as the chart's
+ServiceMonitor names it.
 
 ## Chart history
 

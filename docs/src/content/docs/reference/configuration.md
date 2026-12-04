@@ -368,7 +368,7 @@ The pipeline's metrics.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `per_table` | boolean | `false` | applied |  | Add the `table` label to the per-table metrics; it multiplies the series. |
+| `per_table` | boolean | `false` | applied |  | Add the `table` label to the per-table metrics: snapshot progress and state, the rows written and the MERGE cost (files rewritten, rows copied); it multiplies the series. |
 
 ## `pipelines.<name>.sink.delta`
 

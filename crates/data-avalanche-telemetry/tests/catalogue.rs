@@ -393,6 +393,34 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
     assert_eq!(count, 23, "the rules alerts.test.yaml tests");
 }
 
+/// The site's Alerts runbook has a section for each alert, the one its `runbook_url` names, and
+/// none for an alert that isn't.
+#[test]
+fn every_alert_has_its_section_in_the_runbook() {
+    let rules: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.yaml"
+    )))
+    .expect("the rules parse");
+    let alerts: BTreeSet<&str> = rules["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .flat_map(|g| g["rules"].as_array().expect("a group's rules"))
+        .map(|r| r["alert"].as_str().expect("an alert"))
+        .collect();
+    let runbook = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/src/content/docs/runbooks/alerts.md"
+    ));
+    let sections: BTreeSet<&str> = runbook
+        .lines()
+        .filter_map(|l| l.strip_prefix("### "))
+        .filter(|h| h.starts_with("DataAvalanche"))
+        .collect();
+    assert_eq!(sections, alerts);
+}
+
 /// The Grafana dashboards (`deploy/grafana`, DA-OBS-10), by uid.
 const DASHBOARDS: &[(&str, &str)] = &[
     (
