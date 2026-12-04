@@ -68,6 +68,25 @@ service:
   nodePort: null
   annotations: {}
 
+# An Ingress to the API's Service, for the web console and the API: / exactly (redirected to /ui/
+# while the console is on), /ui and /v1 by prefix, at the root of each host (the console needs the
+# root: its paths are absolute). The health probes stay inside the cluster.
+ingress:
+  enabled: false
+  # The IngressClass, or empty for the cluster's default.
+  className: ""
+  # The controller's own settings. With the API's TLS on (apiTls), the controller must reach the
+  # pods over HTTPS: ingress-nginx's nginx.ingress.kubernetes.io/backend-protocol: HTTPS, or your
+  # controller's equivalent.
+  annotations: {}
+  # The host names, each served the same paths; empty for any host.
+  hosts: []
+  # Standard Ingress TLS: [{secretName: ..., hosts: [...]}].
+  tls: []
+  # Also route /metrics. It has no authentication, and each scrape through the Ingress lands on a
+  # random pod, so Prometheus sees one series jumping between pods' counters: scrape the pods.
+  metrics: false
+
 podAnnotations: {}
 podLabels: {}
 

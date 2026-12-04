@@ -1,0 +1,41 @@
+{{- if .Values.ingress.enabled }}
+{{- /* What the console needs at the root of its host: / (redirected to /ui/), /ui and /v1. */}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "data-avalanche.fullname" . }}
+  labels:
+    {{- include "data-avalanche.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- $service := include "data-avalanche.fullname" . }}
+    {{- $paths := list (list "/" "Exact") (list "/ui" "Prefix") (list "/v1" "Prefix") }}
+    {{- if .Values.ingress.metrics }}
+    {{- $paths = append $paths (list "/metrics" "Exact") }}
+    {{- end }}
+    {{- range $host := .Values.ingress.hosts | default (list "") }}
+    - {{ with $host }}host: {{ . | quote }}
+      {{ end }}http:
+        paths:
+          {{- range $path := $paths }}
+          - path: {{ index $path 0 }}
+            pathType: {{ index $path 1 }}
+            backend:
+              service:
+                name: {{ $service }}
+                port:
+                  name: api
+          {{- end }}
+    {{- end }}
+{{- end }}

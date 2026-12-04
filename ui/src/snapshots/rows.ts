@@ -190,8 +190,24 @@ export interface Bar {
 export interface Timeline {
   /** A pipeline's jobs of the day, the pipeline whose first began earliest first. */
   lanes: { pipeline: string; bars: Bar[] }[];
-  ticks: { x: number; label: string }[];
+  /** The edges' labels lean inwards, so neither is cut off. */
+  ticks: { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[];
 }
+
+/** The pipelines' names column, left of the lanes (CSS pixels). */
+export const TIMELINE_NAMES = 120;
+/** Before the panel is measured: the width the timeline had when it was drawn stretched. */
+const PLOT_UNMEASURED = 720;
+const PLOT_MIN = 240;
+/** A name's characters that fit the names column at 11 px. */
+const NAME_FITS = 18;
+
+/** The lanes' width in a panel `box` wide: what the names leave, at least 240. */
+export const plotWidth = (box: number): number => (box > 0 ? Math.max(PLOT_MIN, box - TIMELINE_NAMES) : PLOT_UNMEASURED);
+
+/** A pipeline's name as the names column shows it; one too long ends in "…" (its title says it all). */
+export const laneName = (pipeline: string): string =>
+  pipeline.length <= NAME_FITS ? pipeline : `${pipeline.slice(0, NAME_FITS - 1)}…`;
 
 /** The last 24 hours, `width` wide: each job a bar from its ask to its end (or now). */
 export function timeline(jobs: Job[], now: number, width: number): Timeline {
@@ -221,9 +237,9 @@ export function timeline(jobs: Job[], now: number, width: number): Timeline {
   const day = new Date(now).toDateString();
   const ticks = [0, 1, 2, 3].map((k) => {
     const t = from + k * 6 * 3_600_000;
-    return { x: x(t), label: `${new Date(t).toDateString() === day ? '' : 'yday '}${clock(t)}` };
+    return { x: x(t), label: `${new Date(t).toDateString() === day ? '' : 'yesterday '}${clock(t)}`, anchor: k === 0 ? ('start' as const) : ('middle' as const) };
   });
-  return { lanes, ticks: [...ticks, { x: width, label: 'now' }] };
+  return { lanes, ticks: [...ticks, { x: width, label: 'now', anchor: 'end' }] };
 }
 
 export type Show = 'all' | 'running' | 'queued' | 'failed' | 'cancelled' | 'completed';

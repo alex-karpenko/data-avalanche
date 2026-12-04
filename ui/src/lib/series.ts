@@ -14,9 +14,11 @@ export interface Mark {
   label: string;
 }
 
-/** A mark placed on the chart: `x` in the plot's CSS pixels, `row` its label's line from the top. */
+/** A mark placed on the chart: `x` its line in the plot's CSS pixels, `left` where its label
+ * starts (at the line, or ending at it near the right edge), `row` its label's line from the top. */
 export interface Placed extends Mark {
   x: number;
+  left: number;
   row: number;
 }
 
@@ -29,12 +31,14 @@ export const LABEL_PAD_PX = 10;
 export const HOVER_PX = 4;
 
 /** The marks between `since` and `until`, oldest first, each label on the first line where it
- * doesn't overlap the label before it; past `LABEL_ROWS` lines, on the last. */
+ * doesn't overlap the label before it; past `LABEL_ROWS` lines, on the last. A label that would
+ * run past the plot's right edge (`width` wide) ends at its line instead of starting there. */
 export function placeLabels(
   marks: Mark[],
   x: (at: number) => number,
   since: number,
   until: number,
+  width = Infinity,
 ): Placed[] {
   const ends: number[] = Array.from({ length: LABEL_ROWS }, () => -Infinity);
   return marks
@@ -42,10 +46,12 @@ export function placeLabels(
     .sort((a, b) => a.at - b.at)
     .map((m) => {
       const px = x(m.at);
-      const free = ends.findIndex((end) => end <= px);
+      const wide = m.label.length * CHAR_PX + LABEL_PAD_PX;
+      const left = px + wide > width ? Math.max(0, px - wide) : px;
+      const free = ends.findIndex((end) => end <= left);
       const row = free === -1 ? LABEL_ROWS - 1 : free;
-      ends[row] = px + m.label.length * CHAR_PX + LABEL_PAD_PX;
-      return { ...m, x: px, row };
+      ends[row] = left + wide;
+      return { ...m, x: px, left, row };
     });
 }
 
@@ -84,6 +90,52 @@ export function formatValue(unit: Unit, v: number): string {
     case 'cores':
       return v.toFixed(1);
   }
+}
+
+const DECADES = Array.from({ length: 13 }, (_, k) => 10 ** k);
+const steps = (from: number) => DECADES.flatMap((d) => [1, 2, 5].map((m) => +(m * d * from).toPrecision(12)));
+
+/** The steps the y axis may take in `unit`, `undefined` for uPlot's own. Counts and bytes step
+ * whole numbers and cores tenths: a finer step would write two ticks alike (0.5 rows/s is 1/s). */
+export function axisIncrs(unit: Unit): number[] | undefined {
+  switch (unit) {
+    case 'rows/s':
+    case 'changes/min':
+    case 'files':
+    case 'bytes':
+      return steps(1);
+    case 'cores':
+      return steps(0.1);
+    case 'seconds':
+      return undefined;
+  }
+}
+
+/** A y-axis tick: as `formatValue` writes it, but a second or more stepped by less than a second
+ * keeps a decimal, so 1.5 s doesn't read 2 s beside 2 s. */
+export function axisValue(unit: Unit, v: number, incr: number): string {
+  if (unit === 'seconds' && v >= 1 && v < 120 && incr < 1) return `${v.toFixed(1)} s`;
+  return formatValue(unit, v);
+}
+
+const DAY_S = 86_400;
+const two = (n: number) => String(n).padStart(2, '0');
+const monthDay = (d: Date) => `${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+
+/** The time axis's ticks (unix seconds, `incr` apart) as the console writes times: 24-hour clocks
+ * (`18:15`, with seconds under a minute apart), the date (`12-03`) under the first tick and the
+ * first after midnight; a day or more apart, the dates alone. */
+export function timeTicks(ticks: number[], incr: number): string[] {
+  let day = '';
+  return ticks.map((t) => {
+    const d = new Date(t * 1000);
+    const date = monthDay(d);
+    if (incr >= DAY_S) return date;
+    const time = clock(t * 1000, incr < 60);
+    const label = date === day ? time : `${time}\n${date}`;
+    day = date;
+    return label;
+  });
 }
 
 /** What the crosshair reads at a point: `13:41:05 · 4 s`. */

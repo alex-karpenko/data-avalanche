@@ -6,7 +6,7 @@ each other through a headless Service (`discovery: dns`); their state, the lease
 generations are in object storage, so the pods have no volumes.
 
 ```sh
-helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.0.1 \
+helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.1.0 \
   --set-file config=config.yaml -f values.yaml
 ```
 
@@ -48,10 +48,28 @@ would change.
 The console is in the config (`globals.console`), so the chart has no switch of its own: with
 `enabled: true` every pod serves it under `/ui/` on the API's port, through the chart's Service,
 and the install's notes give its address. Its session key (and an OAuth2 client secret) reach the
-config through `env` from a Secret; the key must be the same on every pod. The chart has no
-Ingress: put the Service behind yours, and set `public_url` to the address people's browsers use
-(required with `auth: oauth2`, where the provider sends them back to it).
-`ci/console-values.yaml` is a complete example, with sign-in through an OpenID provider.
+config through `env` from a Secret; the key must be the same on every pod. Set `public_url` to
+the address people's browsers use (required with `auth: oauth2`, where the provider sends them
+back to it). `ci/console-values.yaml` is a complete example, with sign-in through an OpenID
+provider and the chart's Ingress.
+
+### The Ingress
+
+`ingress.enabled: true` adds an Ingress to the API's Service, at the root of each of
+`ingress.hosts` (the console's paths are absolute):
+
+| Path | Type | |
+|---|---|---|
+| `/` | Exact | Redirected to `/ui/` while the console is on |
+| `/ui` | Prefix | The console, its sign-in and its OAuth2 callback |
+| `/v1` | Prefix | The API, its live streams included |
+| `/metrics` | Exact | Only with `ingress.metrics: true` |
+
+The probes stay inside the cluster. `/metrics` is off by default: it has no authentication, and
+each scrape through the Ingress lands on a random pod, so Prometheus would see one series jump
+between pods' counters; scrape the pods instead. With the API's TLS on, tell the controller to
+reach the pods over HTTPS through `ingress.annotations` (ingress-nginx:
+`nginx.ingress.kubernetes.io/backend-protocol: HTTPS`).
 
 ## Values
 
@@ -66,11 +84,34 @@ Ingress: put the Service behind yours, and set `public_url` to the address peopl
 | `env`, `envFrom` | `[]` | The secrets the config names |
 | `serviceAccount.create`, `.name`, `.annotations` | `true`, `""`, `{}` | |
 | `service.type`, `.nodePort`, `.annotations` | `ClusterIP`, `null`, `{}` | The API, `/metrics` and the probes |
+| `ingress.enabled`, `.className`, `.annotations`, `.hosts`, `.tls` | `false`, `""`, `{}`, `[]`, `[]` | `/`, `/ui` and `/v1` at the root of each host (empty: any host); see [The Ingress](#the-ingress) |
+| `ingress.metrics` | `false` | Also route `/metrics` |
 | `terminationGracePeriodSeconds` | `90` | Above `drain_timeout` (60 s): a deleted pod hands its pipelines off first; raise it with `globals.cluster.drain_timeout` |
 | `minReadySeconds` | `30` | Above `rebalance_stabilization` (15 s): a rolling update moves on once the replaced pod's pipelines are back |
 | `livenessProbe`, `readinessProbe`, `startupProbe` | `/health/live`, `/health/ready`, `/health/live` | HTTPS when the API's TLS is on |
-| `resources` | requests 500m, 1Gi; limit 2Gi | |
+| `resources` | requests 500m, 1Gi; limit 2Gi | Keep the limit at 2Gi or more: see [Memory](#memory) |
 | `podDisruptionBudget.enabled`, `.maxUnavailable` | `true`, `1` | |
 | `podSecurityContext`, `securityContext` | non-root (65532), read-only root, no capabilities | `/tmp` is an `emptyDir` |
 | `hostAliases` | `[]` | Names the pods resolve beside the cluster's DNS |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `extraVolumes`, `extraVolumeMounts`, `imagePullSecrets` | empty | |
+
+## Memory
+
+A pod's memory follows the size of the tables it writes more than the rate of changes. Each
+flush MERGEs every changed table: delta-rs reads the files the changes touch and writes them
+again, so changes spread over a whole table (random updates, say) rewrite about all of it, and
+the pod's memory rises with the size of those files. Size the limit for the largest tables a pod
+can own, and for more pipelines than its share: when a pod is lost, the others take its pipelines.
+
+Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
+limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
+about 1.6Gi it raises the budget to that floor anyway and logs `target file size is large for the
+memory available` on every commit.
+
+Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
+tables each, about 500 changes a second, 2026-12-03):
+
+| Tables | Limit | After an hour |
+|---|---|---|
+| Up to 20,000 rows | 2Gi | 250–370 MiB a pod, no restarts |
+| Up to 200,000 rows | 1Gi | Pods with three pipelines passed 1Gi in about 15 minutes and were OOMKilled. Each kill moved its pipelines onto the other pods, which then ran out in turn |

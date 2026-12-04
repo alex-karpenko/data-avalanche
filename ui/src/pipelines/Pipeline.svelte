@@ -166,15 +166,15 @@
       <h3>Tables · {tables.length}</h3>
       <table>
         <thead>
-          <tr><th>Table</th><th>State</th><th>Changes/min</th><th>Last commit</th><th>Delta v</th><th>Files / MERGE</th><th>Schema</th></tr>
+          <tr><th>Table</th><th>State</th><th class="tick w8">Changes/min</th><th class="tick w10">Last commit</th><th>Delta v</th><th>Files / MERGE</th><th>Schema</th></tr>
         </thead>
         <tbody>
           {#each tables as t (t.table)}
             <tr>
               <td><a href={t.href}>{t.table}</a></td>
               <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
-              <td>{t.changes ?? '—'}</td>
-              <td>{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
+              <td class="tick">{t.changes ?? '—'}</td>
+              <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
               <td>{t.files ?? '—'}</td>
               <td class="schema">{t.schema}</td>

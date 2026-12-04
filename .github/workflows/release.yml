@@ -199,7 +199,7 @@ jobs:
         run: |
           echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "dist/data-avalanche-$VERSION.tgz" "$CHARTS"
-      - uses: anchore/sbom-action@v0.24.3
+      - uses: anchore/sbom-action@v0.24.4
         with:
           image: ${{ env.IMAGE }}@${{ needs.manifest.outputs.digest }}
           format: spdx-json

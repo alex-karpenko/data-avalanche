@@ -51,6 +51,16 @@ describe('the Snapshots page', () => {
     expect(text(t.querySelector('.running .card .lake'))).toBe('public.entries is partly copied for lake readers until it ends.');
     expect(text(t.querySelector('.queued'))).toContain("billing-mysql · invoices, waiting for the pipeline's owner to take it");
     expect([...t.querySelectorAll('.timeline .lane-name')].map((n) => n.textContent)).toEqual(['customers', 'inventory', 'orders-pg', 'billing-mysql']);
+    // Drawn at its size, not stretched to the panel: its text stays the size of the other charts'.
+    const svg = t.querySelector('svg.timeline')!;
+    expect([svg.getAttribute('width'), svg.getAttribute('viewBox')]).toEqual(['840', '0 0 840 90']);
+    expect([...t.querySelectorAll('.timeline .lane-name')].map((n) => n.parentElement?.querySelector('title')?.textContent)).toEqual([
+      'customers',
+      'inventory',
+      'orders-pg',
+      'billing-mysql',
+    ]);
+    expect([...t.querySelectorAll('.timeline .tick')].map((k) => k.getAttribute('text-anchor'))).toEqual(['start', 'middle', 'middle', 'middle', 'end']);
     const bar = t.querySelector('.timeline a[href="/ui/snapshots/inventory~a41c2b107d5e7d5e8f0a1b2c8996abb4"]');
     expect(bar?.querySelector('rect')?.classList.contains('red')).toBe(true);
     expect(bar?.querySelector('title')?.textContent).toBe('8996abb4 failed · asked by Oleksii');
@@ -65,6 +75,20 @@ describe('the Snapshots page', () => {
       'Completed 1',
     ]);
     expect(text(t.querySelector('.foot'))).toContain('each pipeline keeps its 100 newest ended jobs');
+  });
+
+  it("keeps the width of a column whose value ticks: a job's state, rows and time (app.css .tick)", () => {
+    const { t } = render();
+    const fixed = [...t.querySelectorAll('thead th')]
+      .filter((h) => h.classList.contains('tick'))
+      .map((h) => [text(h), h.className.replace(/\s*svelte-\S+/, '')]);
+    expect(fixed).toEqual([
+      ['State', 'tick w14'],
+      ['Rows', 'tick w14'],
+      ['Took / ETA', 'tick w12'],
+    ]);
+    const first = t.querySelector('tbody tr');
+    expect([4, 7, 8].map((n) => first?.querySelector(`td:nth-child(${n})`)?.classList.contains('tick'))).toEqual([true, true, true]);
   });
 
   it('shows the view its address names, and changes the address in place', () => {

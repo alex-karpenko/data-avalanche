@@ -8,11 +8,22 @@ ignore = [
     # quadratic check of a start tag's duplicate attributes. Only deltalake's object_store 0.13
     # links it (roadmap R-13), to read the S3 and Azure list and error answers of the lake's own
     # store: a configured endpoint, not an attacker's. No 0.13 release takes quick-xml 0.41, and
-    # deltalake 1.1.4 still requires object_store ^0.13.2 (checked 2026-11-13).
+    # deltalake-core 1.1.5 still requires object_store ^0.13.2 (checked 2026-12-02).
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
     # proc-macro-error2 2.0.1, unmaintained: a build-time proc macro of validator_derive 0.19,
     # through deltalake-core. Nothing of it runs in the binary. Lifts when validator_derive drops
-    # it (checked 2026-11-13).
+    # it, and deltalake-core 1.1.5 still requires validator ^0.19 (checked 2026-12-02).
     "RUSTSEC-2026-0173",
+    # chrono 0.4.45, chrono-tz 0.10.4 and humantime 2.4.0, unmaintained (one notice, chrono's
+    # issue 1768; no patched version). The lake's stack links them whatever we use: arrow 59
+    # (arrow-array, -cast, -json, and chrono-tz), datafusion 55, deltalake-core 1.1.5 and
+    # object_store 0.13 and 0.14 (humantime). Our own uses (timestamps; the config's durations)
+    # move to jiff in 1.1.1 (DA-DEP-6), which won't drop any of them from the binary. No
+    # vulnerability is reported.
+    # Lifts when arrow and delta-rs move off chrono, or a maintained fork takes its name
+    # (checked 2026-12-02).
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]

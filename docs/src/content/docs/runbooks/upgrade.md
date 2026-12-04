@@ -79,3 +79,18 @@ These take effect at the first start on the new version:
 Roll the nodes back to the old version the same way. The state documents are strict: a version
 refuses a document with a field it doesn't know, so state that a newer version wrote may stop an
 older one. The release notes say when that happens.
+
+### From 1.1 back to 1.0
+
+Stop every node first, as for the upgrade: the two versions' gossip can't read each other. Then,
+before starting the nodes on 1.0:
+
+- **A table whose snapshot job was cancelled** is halted with `COPY_CANCELLED`, a halt 1.0 doesn't
+  know: a 1.0 node refuses that pipeline's halts and its start fails. Retry the job first (the
+  console's Retry, or `POST /v1/snapshots/{job_id}/retry`): the copy clears the halt. A 1.0 node also
+  skips every job a 1.1 node asked.
+- **A halted table** has `since` in its pipeline's `halts.json`, a field 1.0 refuses, so the
+  pipeline's start fails on 1.0. Remove `since` from each such pipeline's `halts.json`; the halts
+  stay.
+- **The chart history** stays under `history/` in `globals.state`. A 1.0 node neither reads nor
+  expires it: delete the folder, or leave it.

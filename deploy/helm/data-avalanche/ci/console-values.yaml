@@ -1,8 +1,16 @@
 # The cluster with the web console on (Admin_Console §11): people sign in through the company's
-# OpenID provider, and the console is served under /ui/ on the API's Service. The session key and
-# the client secret come from a Secret; the session key is the same on every pod. CI renders this
-# file and checks NOTES.txt gives the console's address; packaging.rs validates its config.
+# OpenID provider, and the console is served under /ui/ on the API's Service, through the chart's
+# Ingress at https://cdc.example.com. The session key and the client secret come from a Secret; the
+# session key is the same on every pod. CI renders this file and checks NOTES.txt gives the
+# console's address and the Ingress routes its paths; packaging.rs validates its config.
 replicaCount: 3
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [cdc.example.com]
+  tls:
+    - secretName: cdc-example-com-tls
+      hosts: [cdc.example.com]
 env:
   - name: ORDERS_DB_PASSWORD
     valueFrom:

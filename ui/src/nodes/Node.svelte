@@ -117,14 +117,14 @@
     <h3>Pipelines on this node · {held.length}</h3>
     <table>
       <thead>
-        <tr><th>Pipeline</th><th>State</th><th>Lag, 6 h</th><th>Lease</th></tr>
+        <tr><th>Pipeline</th><th>State</th><th class="tick ws8">Lag, 6 h</th><th>Lease</th></tr>
       </thead>
       <tbody>
         {#each held as p (p.id)}
           <tr>
             <td><a href={p.href}>{p.id}</a></td>
             <td><span class="chip {p.state.tone}">{p.state.label}</span></td>
-            <td class="lag">
+            <td class="lag tick">
               <Sparkline points={lag.lines[p.id] ?? []} target={LAG_TARGET_S} />
               {p.lag}
             </td>

@@ -197,6 +197,15 @@ export interface Histogram {
   ticks: { x: number; label: string }[];
 }
 
+/** A time label's width a character, at the histogram's 11 px text (digits and a colon). */
+export const HISTOGRAM_CHAR_PX = 6.5;
+
+/** The ticks whose label fits inside a histogram `width` pixels wide: a label starts at its
+ * bar, so one too near the right edge is left out rather than cut off. */
+export function ticksThatFit(ticks: Histogram['ticks'], width: number): Histogram['ticks'] {
+  return ticks.filter((k) => k.x * width + k.label.length * HISTOGRAM_CHAR_PX <= width);
+}
+
 /** A custom span's bucket: about 96 bars, on a whole minute, quarter hour, hour or day. */
 function bucketOf(span: number): number {
   const steps = [MIN, 5 * MIN, 15 * MIN, HOUR, 2 * HOUR, 6 * HOUR, DAY];

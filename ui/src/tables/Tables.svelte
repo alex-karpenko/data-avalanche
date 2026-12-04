@@ -46,12 +46,13 @@
 
   onMount(() => void lines.ensure());
 
-  const headings: { column: Column | null; label: string }[] = [
+  // `width`: a column whose value ticks keeps that width (app.css), so the table stays still.
+  const headings: { column: Column | null; label: string; width?: string }[] = [
     { column: 'table', label: 'Table' },
     { column: 'pipeline', label: 'Pipeline' },
     { column: null, label: 'State' },
-    { column: 'fresh', label: 'Fresh as of' },
-    { column: 'changes', label: 'Changes/min, 6 h' },
+    { column: 'fresh', label: 'Fresh as of', width: 'w20' },
+    { column: 'changes', label: 'Changes/min, 6 h', width: 'ws8' },
     { column: 'version', label: 'Delta version' },
     { column: null, label: 'Files rewritten / MERGE' },
     { column: null, label: 'Schema' },
@@ -101,7 +102,10 @@
   <thead>
     <tr>
       {#each headings as h (h.label)}
-        <th aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}>
+        <th
+          class={h.width === undefined ? undefined : `tick ${h.width}`}
+          aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}
+        >
           {#if h.column !== null}
             {@const column = h.column}
             <a href={at(sortBy(q, column))} onclick={(e) => (e.preventDefault(), set(sortBy(q, column)))}>{h.label}</a>
@@ -116,8 +120,8 @@
         <td><a class="open" href={r.href}>{r.table}</a></td>
         <td><a href={r.pipelineHref}>{r.pipeline}</a></td>
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
-        <td>{r.fresh}</td>
-        <td class="changes">
+        <td class="tick">{r.fresh}</td>
+        <td class="changes tick">
           {#if r.points.length > 1}<Sparkline points={r.points} />{/if}
           {r.changes ?? '—'}
         </td>

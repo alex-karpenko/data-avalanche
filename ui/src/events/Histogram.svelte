@@ -1,8 +1,9 @@
 <script lang="ts">
   // The range's events a bar a bucket (mockup 09), each bar red, orange, a person's blue, then the
   // rest; a drag across it narrows the list to its times. SVG attributes only: the console's
-  // Content-Security-Policy takes no `style` attribute.
-  import { TONES, timeAt, type Histogram } from './view';
+  // Content-Security-Policy takes no `style` attribute. Drawn at its panel's width in CSS pixels,
+  // measured, so its text is the other charts' size whatever the window's.
+  import { TONES, ticksThatFit, timeAt, type Histogram } from './view';
 
   interface Props {
     h: Histogram;
@@ -14,11 +15,15 @@
   }
   let { h, from, to, onPick }: Props = $props();
 
-  const WIDTH = 720;
+  /** Before the panel is measured: the width it was laid out at when it was stretched. */
+  const UNMEASURED = 720;
+  let box = $state(0);
+  const WIDTH = $derived(box > 0 ? box : UNMEASURED);
   const HEIGHT = 64;
   const AXIS = 14;
   const span = $derived((h.bars.at(-1)?.end ?? 0) - (h.bars[0]?.start ?? 0));
   const barWidth = $derived(h.bars.length === 0 ? 0 : WIDTH / h.bars.length);
+  const ticks = $derived(ticksThatFit(h.ticks, WIDTH));
   const xOf = (t: number) => (span === 0 ? 0 : ((t - (h.bars[0]?.start ?? 0)) / span) * WIDTH);
 
   /** Each bar's tones stacked from the bottom: `[tone, y, height]`. */
@@ -34,6 +39,15 @@
   );
 
   let svg: SVGSVGElement | undefined = $state();
+
+  /** The panel's width, followed as the window changes. */
+  function measure(el: HTMLElement) {
+    box = el.clientWidth;
+    if (typeof ResizeObserver === 'undefined') return;
+    const seen = new ResizeObserver(() => (box = el.clientWidth));
+    seen.observe(el);
+    return () => seen.disconnect();
+  }
   /** A drag under way: where it began and where it is, as shares of the width. */
   let drag = $state<{ a: number; b: number } | null>(null);
 
@@ -68,9 +82,12 @@
   );
 </script>
 
+<div {@attach measure}>
 <svg
   bind:this={svg}
   class="histogram"
+  width={WIDTH}
+  height={HEIGHT}
   viewBox="0 0 {WIDTH} {HEIGHT}"
   role="img"
   aria-label="Events a bar every {Math.round(h.bucket / 60_000)} min; drag across it to narrow the list"
@@ -89,15 +106,15 @@
   {#if picked !== null}
     <rect class="picked" x={picked.x} y="0" width={Math.max(1, picked.w)} height={HEIGHT - AXIS} />
   {/if}
-  {#each h.ticks as k (k.x)}
+  {#each ticks as k (k.x)}
     <text class="tick" x={k.x * WIDTH} y={HEIGHT - 2}>{k.label}</text>
   {/each}
 </svg>
+</div>
 
 <style>
   svg {
-    width: 100%;
-    height: auto;
+    display: block;
     cursor: crosshair;
     touch-action: none;
     user-select: none;
@@ -121,6 +138,6 @@
   }
   text {
     fill: var(--text-2);
-    font-size: 10px;
+    font-size: 11px;
   }
 </style>

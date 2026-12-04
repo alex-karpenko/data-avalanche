@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 exclude = ["prototypes"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -47,7 +47,7 @@ flate2 = "1"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
-serde-saphyr = { version = "=2.1.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
 humantime = "2.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "env-filter"] }
@@ -69,9 +69,9 @@ arrow-schema = "59"
 arrow-select = "59"
 arrow-cast = "59"
 # The Delta sink (roadmap §2.1). The direct `deltalake-core` pin keeps the engine the sink suite, the
-# E2E and the 1.0.1 bench ran on (1.1; the delta P1–P10 probes ran on 1.0, 2026-09-26).
+# E2E and the 1.1.0 bench ran on (1.1; the delta P1–P10 probes ran on 1.0, 2026-09-26).
 deltalake = { version = "=1.1.2", default-features = false, features = ["datafusion", "rustls", "s3", "gcs", "azure"] }
-deltalake-core = { version = "=1.1.4", default-features = false }
+deltalake-core = { version = "=1.1.5", default-features = false }
 url = "2"
 # The PostgreSQL source (roadmap §2.1): the replication transport (the pgoutput decoder is ours;
 # the S-PG probes chose it on 0.4.1, the 1.0.1 integration suite verified 0.5), and rustls for the

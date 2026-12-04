@@ -76,7 +76,7 @@
     <h3>Pipelines</h3>
     <table class:stale>
       <thead>
-        <tr><th>Pipeline</th><th>State</th><th>Node</th><th>Lag, last hour</th><th>Last commit</th></tr>
+        <tr><th>Pipeline</th><th>State</th><th>Node</th><th class="tick ws8">Lag, last hour</th><th class="tick w10">Last commit</th></tr>
       </thead>
       <tbody>
         {#each table as r (r.id)}
@@ -87,11 +87,11 @@
               {#if r.state.note !== null}<div class="muted note">{r.state.note}</div>{/if}
             </td>
             <td>{#if r.node !== null}<a href={nodeHref(r.node)}>{r.node}</a>{/if}</td>
-            <td>
+            <td class="tick">
               <Sparkline points={r.points} target={LAG_TARGET_S} />
               {r.lag === null ? '' : duration(r.lag)}
             </td>
-            <td>{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
+            <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
           </tr>
         {/each}
       </tbody>

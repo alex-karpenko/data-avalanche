@@ -63,7 +63,7 @@
     <thead>
       <tr>
         <th>Node</th><th>State</th><th>Address</th><th>Version</th><th>Config</th><th>Pipelines</th>
-        <th>Lease renewal, slowest 1 h</th><th>Up</th>
+        <th>Lease renewal, slowest 1 h</th><th class="tick w8">Up</th>
       </tr>
     </thead>
     <tbody>
@@ -76,7 +76,7 @@
           <td class={m.generation.tone}>{m.generation.value}</td>
           <td>{m.pipelines}</td>
           <td>{m.renewal}</td>
-          <td>{m.up}</td>
+          <td class="tick">{m.up}</td>
         </tr>
       {/each}
     </tbody>
@@ -118,7 +118,7 @@
   <h3>Leases · {leases.length}</h3>
   <table>
     <thead>
-      <tr><th>Pipeline</th><th>Holder</th><th>Ring owner</th><th>Epoch</th><th>Expires</th><th>State</th></tr>
+      <tr><th>Pipeline</th><th>Holder</th><th>Ring owner</th><th>Epoch</th><th class="tick w16">Expires</th><th>State</th></tr>
     </thead>
     <tbody>
       {#each leases as l (l.id)}
@@ -127,7 +127,7 @@
           <td>{l.holder ?? '—'}</td>
           <td>{l.owner ?? '—'}</td>
           <td>{l.epoch ?? '—'}</td>
-          <td>{l.expires}</td>
+          <td class="tick">{l.expires}</td>
           <td class={l.state.tone}>{l.state.label}</td>
         </tr>
       {/each}
@@ -140,14 +140,14 @@
     <h3>Pending removals · {removals.length}</h3>
     <table>
       <thead>
-        <tr><th>Pipeline</th><th>Removed by generation</th><th>Since</th></tr>
+        <tr><th>Pipeline</th><th>Removed by generation</th><th class="tick w10">Since</th></tr>
       </thead>
       <tbody>
         {#each removals as r (r.id)}
           <tr>
             <td>{r.id}</td>
             <td>{r.generation}</td>
-            <td class={r.tone}>{r.since}</td>
+            <td class="tick {r.tone}">{r.since}</td>
           </tr>
         {/each}
       </tbody>

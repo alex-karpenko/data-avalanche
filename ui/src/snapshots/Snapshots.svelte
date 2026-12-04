@@ -12,6 +12,7 @@
     JOBS_REREAD_MS,
     jobRows,
     parseQuery,
+    plotWidth,
     queryString,
     queuedLines,
     runningCards,
@@ -32,14 +33,23 @@
   }
   let { model, router, now, stale, last }: Props = $props();
 
-  const WIDTH = 720;
+  /** The timeline's panel, measured: the lanes take what the names leave. */
+  let span = $state(0);
+  const width = $derived(plotWidth(span));
+  const measure = (box: HTMLElement) => {
+    span = box.clientWidth;
+    if (typeof ResizeObserver === 'undefined') return;
+    const seen = new ResizeObserver(() => (span = box.clientWidth));
+    seen.observe(box);
+    return () => seen.disconnect();
+  };
   const q = $derived(parseQuery(router.query));
   const all = $derived(jobRows(model.facts, now));
   const shown = $derived(view(all, q));
   const n = $derived(counts(all));
   const cards = $derived(runningCards(model.facts, now));
   const queued = $derived(queuedLines(model.facts, now));
-  const day = $derived(timeline(model.facts.jobs, now, WIDTH));
+  const day = $derived(timeline(model.facts.jobs, now, width));
   const pipelines = $derived([...new Set([...model.facts.pipelines.map((p) => p.id), ...all.map((r) => r.pipeline)])].sort());
   const askers = $derived([...new Set(all.map((r) => r.requestedBy))].sort((a, b) => a.localeCompare(b)));
   const failing = $derived(failingNotice(failures([[PART_NAMES.jobs, model.read.jobs]], now)));
@@ -86,7 +96,7 @@
 
 <section class="panel" class:stale>
   <h3>Last 24 hours</h3>
-  <Timeline t={day} width={WIDTH} />
+  <div {@attach measure}><Timeline t={day} {width} /></div>
 </section>
 
 <section class="panel" class:stale>
@@ -121,7 +131,7 @@
   <table class="jobs" {@attach rowsNav((to) => router.go(to))}>
     <thead>
       <tr>
-        <th>Job</th><th>Pipeline</th><th>Tables</th><th>State</th><th>Started</th><th>By</th><th>Rows</th><th>Took / ETA</th><th>Options</th>
+        <th>Job</th><th>Pipeline</th><th>Tables</th><th class="tick w14">State</th><th>Started</th><th>By</th><th class="tick w14">Rows</th><th class="tick w12">Took / ETA</th><th>Options</th>
       </tr>
     </thead>
     <tbody>
@@ -130,11 +140,11 @@
           <td><a class="open" href={r.href}>{r.short}</a></td>
           <td><a href={r.pipelineHref}>{r.pipeline}</a></td>
           <td>{r.tables}</td>
-          <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
+          <td class="tick"><span class="chip {r.state.tone}">{r.state.label}</span></td>
           <td>{r.started}</td>
           <td class="by">{r.by}</td>
-          <td>{r.rows}</td>
-          <td>{r.took}</td>
+          <td class="tick">{r.rows}</td>
+          <td class="tick">{r.took}</td>
           <td class="muted">{r.options}</td>
         </tr>
       {:else}

@@ -61,6 +61,18 @@ pub(crate) fn routes(api: &Api) -> Router<Api> {
         .route("/ui/assets/{file}", get(asset))
         .route("/ui/app/{*file}", get(app_file))
         .layer(from_fn_with_state(api.clone(), guard))
+        // Added after the guard's layer, so the guard doesn't wrap it: `/` isn't the console's.
+        .route("/", get(root))
+}
+
+/// `/`: while the console is on, `308 Permanent Redirect` to `/ui/` (System-Overview, Web
+/// console), so the host's own address opens it; off, the plain 404 of a path nothing serves.
+async fn root(State(api): State<Api>) -> Response {
+    if api.auth.sign_in().is_some() {
+        (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, "/ui/")]).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 /// Serves `/ui/` while the console is enabled; every answer, the refusal too, has the security
@@ -800,6 +812,9 @@ mod tests {
             assert_eq!(code, 404, "{path}");
             assert!(body.contains("globals.console.enabled"), "{body}");
         }
+        // The root isn't the console's: off, it stays a plain 404.
+        let (code, head, _) = request(addr, "GET", "/", &[], "").await;
+        assert_eq!((code, header_of(&head, "location")), (404, vec![]));
         auth.set(&config().globals.api, &enabled());
         let (code, head, body) = request(addr, "GET", "/ui/", &[], "").await;
         assert_eq!(code, 200, "{body}");
@@ -815,6 +830,15 @@ mod tests {
         assert_eq!(header_of(&head, "cache-control"), ["no-store"]);
         let (code, head, _) = request(addr, "GET", "/ui", &[], "").await;
         assert_eq!((code, header_of(&head, "location")), (303, vec!["/ui/"]));
+        // System-Overview, Web console: on, the root sends a browser to the console for good.
+        for method in ["GET", "HEAD"] {
+            let (code, head, _) = request(addr, method, "/", &[], "").await;
+            assert_eq!(
+                (code, header_of(&head, "location")),
+                (308, vec!["/ui/"]),
+                "{method}"
+            );
+        }
     }
 
     /// Admin_Console §9, `basic`: a page asked for without a session goes to the sign-in form,

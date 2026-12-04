@@ -72,6 +72,18 @@ with the number of pipelines per pod.
 
 The chart's PodDisruptionBudget lets one pod go at a time.
 
+## Memory
+
+A pod's memory follows the size of the tables it writes more than the rate of changes: each flush
+MERGEs every changed table, and changes spread over a whole table rewrite about all of it. Size
+the limit for the largest tables a pod can own, with room for a lost pod's pipelines.
+
+Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
+uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
+available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
+OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
+in turn; with 20,000-row tables and 2Gi they held 250–370 MiB.
+
 ## Probes
 
 | Probe | Path | Settings |
@@ -142,7 +154,28 @@ config:
       public_url: https://cdc.example.com    # with auth: oauth2
 ```
 
-The chart has no Ingress: put the Service behind yours, at the root of one host
-([Behind a proxy](/data-avalanche/deployment/console/#behind-a-proxy)), and set `public_url` to the
-address people's browsers use. `ci/console-values.yaml` in the chart's directory is a complete
-example, with sign-in through an OpenID provider.
+Set `public_url` to the address people's browsers use. `ci/console-values.yaml` in the chart's
+directory is a complete example, with sign-in through an OpenID provider and the chart's Ingress.
+
+## Ingress
+
+The chart's Ingress is off by default. On, it routes `/` exactly (redirected to `/ui/` while the
+console is on), `/ui` and `/v1` by prefix to the API's Service, at the root of each host: the
+console needs the root of its host
+([Behind a proxy](/data-avalanche/deployment/console/#behind-a-proxy)).
+
+```yaml
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [cdc.example.com]
+  tls:
+    - secretName: cdc-example-com-tls
+      hosts: [cdc.example.com]
+```
+
+`ingress.metrics: true` also routes `/metrics`. It is off because `/metrics` has no
+authentication, and because each scrape through the Ingress lands on a random pod: Prometheus would
+see one series jump between pods' counters. Scrape the pods instead. With the API's TLS on, the
+controller must reach the pods over HTTPS: set its annotation in `ingress.annotations` (ingress-nginx:
+`nginx.ingress.kubernetes.io/backend-protocol: HTTPS`). The health probes aren't routed.
