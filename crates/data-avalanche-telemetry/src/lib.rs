@@ -254,6 +254,8 @@ struct Families {
     sink_merge_files_rewritten: Family<Labels, Counter>,
     sink_merge_rows_copied: Family<Labels, Counter>,
     replication_lag: Family<Labels, Seconds>,
+    lag_target: Family<Labels, Seconds>,
+    wal_lag_threshold: Family<Labels, Gauge>,
     rows_read: Family<Labels, Counter>,
     rows_written: Family<Labels, Counter>,
     flush_duration: HistogramFamily,
@@ -330,6 +332,8 @@ impl Metrics {
             sink_merge_files_rewritten: Family::default(),
             sink_merge_rows_copied: Family::default(),
             replication_lag: Family::default(),
+            lag_target: Family::default(),
+            wal_lag_threshold: Family::default(),
             rows_read: Family::default(),
             rows_written: Family::default(),
             flush_duration: Family::new_with_constructor(duration),
@@ -471,6 +475,16 @@ impl Metrics {
             "replication_lag_seconds",
             "Age of the oldest change read and not yet in the sink; 0 when none waits",
             f.replication_lag.clone(),
+        );
+        r.register(
+            "lag_target_seconds",
+            "The pipeline's lag_target: the lag it should stay under",
+            f.lag_target.clone(),
+        );
+        r.register(
+            "wal_lag_threshold_bytes",
+            "The WAL the pipeline's slot may hold before it needs attention (globals.console.attention)",
+            f.wal_lag_threshold.clone(),
         );
         r.register(
             "rows_read",
@@ -801,6 +815,29 @@ impl PipelineMetrics {
             .set(lag.as_secs_f64());
     }
 
+    /// The pipeline's `lag_target` (config §9.8).
+    pub fn lag_target(&self, target: Duration) {
+        self.families
+            .lag_target
+            .get_or_create(&self.base())
+            .set(target.as_secs_f64());
+    }
+
+    /// `None` drops the series: the source has no slot, or it hasn't been read yet.
+    pub fn wal_lag_threshold_bytes(&self, bytes: Option<u64>) {
+        match bytes {
+            Some(b) => {
+                self.families
+                    .wal_lag_threshold
+                    .get_or_create(&self.base())
+                    .set(gauge(b));
+            }
+            None => {
+                self.families.wal_lag_threshold.remove(&self.base());
+            }
+        }
+    }
+
     pub fn transaction_buffer_bytes(&self, bytes: u64) {
         self.families
             .transaction_buffer_bytes
@@ -967,6 +1004,7 @@ impl PipelineMetrics {
         f.sink_commit_duration.remove(&self.labels().sink());
         for family in [
             &f.wal_lag_bytes,
+            &f.wal_lag_threshold,
             &f.halted_tables,
             &f.reconcile_log_entries,
             &f.reconcile_log_keys,
@@ -976,7 +1014,7 @@ impl PipelineMetrics {
         ] {
             family.remove(&base);
         }
-        for family in [&f.replication_lag, &f.binlog_lag] {
+        for family in [&f.replication_lag, &f.binlog_lag, &f.lag_target] {
             family.remove(&base);
         }
         for family in [

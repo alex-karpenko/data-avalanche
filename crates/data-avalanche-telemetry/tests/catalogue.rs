@@ -65,6 +65,9 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     // Events (Admin_Console §6)
     ("data_avalanche_events_written_total", None),
     ("data_avalanche_events_dropped_total", None),
+    // Thresholds (1.1.1, DA-OPS-15)
+    ("data_avalanche_lag_target_seconds", Some(&[])),
+    ("data_avalanche_wal_lag_threshold_bytes", Some(&[])),
     // Gossip (D-M13b.8); `gossip_suspicions_total{direction}`, a node series with a label of
     // its own, is checked in `metrics.rs`.
     ("data_avalanche_gossip_probe_rtt_seconds_count", None),
@@ -118,6 +121,8 @@ fn everything(per_table: bool) -> Metrics {
     p.halted_tables(0);
     p.reconcile_log(0, 0);
     p.replication_lag(Duration::ZERO);
+    p.lag_target(Duration::from_secs(60));
+    p.wal_lag_threshold_bytes(Some(1));
     p.transaction_buffer_bytes(0);
     p.soft_dropped_columns(0);
     p.flushed(1, Duration::from_millis(1));

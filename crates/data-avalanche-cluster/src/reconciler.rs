@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use data_avalanche_config::{Cluster, Pipeline, StateLocation};
+use data_avalanche_config::{Attention, Cluster, Pipeline, StateLocation};
 use data_avalanche_state::{Holder, PipelineDocs, RemovalDoc, StateError};
 use data_avalanche_storage::{Location, colocated_state, explicit_state, join};
 use data_avalanche_telemetry::Metrics;
@@ -89,6 +89,8 @@ pub enum PipelineReload {
 pub struct Reload {
     pub pipelines: Vec<PipelineReload>,
     pub cluster: Cluster,
+    /// `globals.console.attention`: each controller's WAL threshold.
+    pub attention: Attention,
 }
 
 /// Hands a reload to a running reconciler, from a task that outlives a borrow of it (the
@@ -385,6 +387,12 @@ impl Loop {
                 let _ = controlled
                     .updates
                     .send(Update::DrainTimeout(c.drain_timeout));
+            }
+        }
+        if self.deps.settings.attention != reload.attention {
+            self.deps.settings.attention = reload.attention;
+            for controlled in self.controllers.values() {
+                let _ = controlled.updates.send(Update::Attention(reload.attention));
             }
         }
         for change in reload.pipelines {
@@ -1029,12 +1037,61 @@ mod tests {
         r.shutdown().await;
     }
 
+    /// `globals.console.attention` of the test config: its defaults.
+    fn attention() -> Attention {
+        config(&["p"]).globals.console.attention
+    }
+
     /// `globals.cluster` of the test config, with the drain timeout the tests' controllers
     /// start with (5 s).
     fn cluster() -> Cluster {
         let mut c = config(&["p"]).globals.cluster;
         c.drain_timeout = Duration::from_secs(5);
         c
+    }
+
+    /// DA-OPS-15: a reloaded `globals.console.attention` reaches every running controller: the
+    /// WAL threshold its pipeline exports follows the new share; an unchanged one sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_reloaded_attention_reaches_the_running_pipelines() {
+        let store = ScriptedStore::new();
+        let (fs, d) = factories(&store, &["p"]);
+        fs["p"]
+            .source
+            .set_detail(Some(data_avalanche_core::SourceDetail::Postgres(
+                data_avalanche_core::PgDetail {
+                    head: fs["p"].source.wal_end(),
+                    slot: None,
+                    max_slot_wal_keep_size: Some(1 << 30),
+                    publication: None,
+                },
+            )));
+        let (_, view) = watch::channel(alone("n1"));
+        let r = ClusterReconciler::start(pipelines(&["p"]), &d, view, reconciler_settings());
+        let mut st = r.statuses();
+        until(st.get_mut("p").unwrap(), "running", running).await;
+        let threshold = |b: u64| {
+            move |text: &str| {
+                text.lines().any(|l| {
+                    l.starts_with("data_avalanche_wal_lag_threshold_bytes{")
+                        && l.ends_with(&format!("}} {b}"))
+                })
+            }
+        };
+        eventually("half of 1 GiB", || threshold(1 << 29)(&d.metrics.encode())).await;
+        assert!(r.reloader().apply(Reload {
+            pipelines: vec![],
+            cluster: cluster(),
+            attention: Attention {
+                wal_share: 0.25,
+                ..attention()
+            },
+        }));
+        eventually("a quarter of 1 GiB", || {
+            threshold(1 << 28)(&d.metrics.encode())
+        })
+        .await;
+        r.shutdown().await;
     }
 
     /// A reload adds a pipeline, which runs here (the ring places everything on a lone node),
@@ -1056,6 +1113,7 @@ mod tests {
                 PipelineReload::Remove("q".into()),
             ],
             cluster: cluster(),
+            attention: attention(),
         }));
         eventually("r in, q out", || {
             let st = r.statuses();
@@ -1098,6 +1156,7 @@ mod tests {
             r.reloader().apply(Reload {
                 pipelines: vec![change],
                 cluster: cluster(),
+                attention: attention(),
             });
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1237,6 +1296,7 @@ mod tests {
                 PipelineReload::Remove("x".into()),
             ],
             cluster: c,
+            attention: attention(),
         }));
     }
 
@@ -1300,12 +1360,14 @@ mod tests {
         assert!(r.reloader().apply(Reload {
             pipelines: vec![PipelineReload::Remove("x".into())],
             cluster: c.clone(),
+            attention: attention(),
         }));
         let (mut y, docs) = pipelines(&["y"]).remove(0);
         y.source.postgres.as_mut().unwrap().slot = "x_slot".into();
         assert!(r.reloader().apply(Reload {
             pipelines: vec![PipelineReload::Add(y, docs)],
             cluster: c,
+            attention: attention(),
         }));
         eventually("y in", || r.statuses().contains_key("y")).await;
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1370,6 +1432,7 @@ mod tests {
         assert!(r.reloader().apply(Reload {
             pipelines: vec![PipelineReload::Add(p, docs)],
             cluster: cluster(),
+            attention: attention(),
         }));
         eventually("a new worker", || f.builds() >= 2).await;
         assert_eq!(f.source.teardowns(), 0, "nothing torn down");
@@ -1407,6 +1470,7 @@ mod tests {
                 PipelineReload::Restart(cfg.remove("q").unwrap(), q_docs),
             ],
             cluster: cluster(),
+            attention: attention(),
         });
         eventually("p reconfigured, q rebuilt", || {
             fp.source.reconfigures() == 1 && fq.builds() == 2
@@ -1437,6 +1501,7 @@ mod tests {
             r.reloader().apply(Reload {
                 pipelines: vec![],
                 cluster: c,
+                attention: attention(),
             });
             for (i, f) in (1..).zip(fs.values()) {
                 f.sink.hold_commits();
@@ -1479,6 +1544,7 @@ mod tests {
         r.reloader().apply(Reload {
             pipelines: vec![],
             cluster: c,
+            attention: attention(),
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let two = Ring::new(["n1", "n2"], 128);

@@ -648,6 +648,7 @@ impl Inner {
         d.reloader.apply(Reload {
             pipelines,
             cluster: new.globals.cluster.clone(),
+            attention: new.globals.console.attention,
         });
         (d.globals)(&new.globals);
         d.advertiser.set_config_generation(n);
