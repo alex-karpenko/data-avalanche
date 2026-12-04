@@ -7,7 +7,8 @@ sidebar:
 
 The web console is served by every node, on the API's listener, under `/ui/`. It is off until
 `globals.console.enabled: true`, and a reload turns it on or off. People sign in as the API's
-auth mode (`globals.api.auth`) says, and get the same role there as through the API.
+auth mode (`globals.api.auth`) says, and get the same role there as through the API. While it is
+on, the root `/` redirects to `/ui/` (`308`), so the host's own address opens it.
 
 ## Switching it on
 
@@ -353,7 +354,8 @@ ends with its session, with a `reset` message, and the page opens it again.
 - Serve the console and `/v1` at the root of one host, with no path prefix: the console's redirects
   and routes are absolute `/ui/…` paths, the `__Host-` cookies must be `Path=/`, and the provider
   returns to `public_url` + `/ui/oauth2/callback`. `globals.console.public_url` is that origin, with
-  no path.
+  no path. Route `/` (exactly), `/ui` and `/v1` to the nodes; on Kubernetes the chart's Ingress
+  does ([Kubernetes](/data-avalanche/deployment/kubernetes/#ingress)).
 - Terminate TLS in front or on the listener (see above), and pass `Host` through: when a browser
   doesn't say where a form came from (`Sec-Fetch-Site`), the console compares the form's `Origin`
   with `Host`, or with `public_url`'s origin when it is set, so a proxy that rewrites `Host` needs

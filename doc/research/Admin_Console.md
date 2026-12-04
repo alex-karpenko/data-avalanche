@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-02
+updated: 2026-12-04
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -528,8 +528,9 @@ All Claude's calls, "follow best practices" (Oleksii):
   (Node 26 is already in the repository for the docs site). Nothing is fetched from the internet
   at runtime.
 - **Served from the API listener** under the path prefix **`/ui/`** (Oleksii), every node serving
-  it. The console's own server routes (sign-in, sign-out, the OAuth2 callback) are under `/ui/`
-  too; the data it reads and the actions it takes go through the versioned API under `/v1/`, which
+  it. While the console is on, `/` answers `308 Permanent Redirect` to `/ui/` (Oleksii, 1.1.0), so
+  the host's own address opens it; off, `/` stays a 404. The console's own server routes (sign-in,
+  sign-out, the OAuth2 callback) are under `/ui/` too; the data it reads and the actions it takes go through the versioned API under `/v1/`, which
   `curl` can use as well. Node-targeted actions and another node's live detail are fetched by the serving node
   from the target node, each with its own time limit. The serving node passes the caller's own
   credentials through, so the target verifies the caller itself and records the same name; no
@@ -561,8 +562,10 @@ follow-up for `idp_name` and `session_key` in `basic` and `oauth2` only):
 chart already renders from `config`, so the chart gains no switch of its own. The session key and
 any OAuth2 client secret reach the pods through the chart's existing `env`/`envFrom`; `NOTES.txt`
 gives the console's address (`/ui/`) when the config map enables it; the values file's comments
-show the console block; the chart's `ci/` values gain a console-on case. The chart has
-no Ingress today and gains none (Claude's call): the console is served on the API's Service.
+show the console block; the chart's `ci/` values gain a console-on case. The console is
+served on the API's Service. The chart had no Ingress at first (Claude's call); 1.1.0 adds one, off
+by default (Oleksii): `/` exactly, `/ui` and `/v1` by prefix, and `/metrics` only on request (each
+scrape through it lands on a random pod, so Prometheus should scrape the pods).
 
 Docs touched besides the spec (Oleksii: don't forget the documentation site):
 `API_RBAC_and_Versioning.md` §2 (the new endpoints and their roles),
