@@ -252,6 +252,7 @@ impl DeltaSink {
             .map_err(|_| permanent(format!("owner epoch {}", marker.owner_epoch)))?;
         let mut table = h.table().clone();
         let mut rewritten = 0;
+        let mut copied = 0;
         if cs.truncate {
             // The clear carries the fence but no position: a crash before the MERGE replays both.
             table = match truncate(table, self.props(marker.owner_epoch, txn_version, None)).await {
@@ -288,6 +289,7 @@ impl DeltaSink {
             match merge(table, cs, &types, props, self.config.merge_memory_limit).await {
                 Ok((t, metrics)) => {
                     rewritten += metrics.num_target_files_removed as u64;
+                    copied += metrics.num_target_rows_copied as u64;
                     self.count(|s| s.add(&metrics));
                     table = t;
                 }
@@ -314,6 +316,7 @@ impl DeltaSink {
             version,
             cost: CommitCost {
                 files_rewritten: rewritten,
+                rows_copied: copied,
                 files,
             },
         }))
@@ -986,6 +989,7 @@ mod tests {
                 version: 1,
                 cost: CommitCost {
                     files_rewritten: 0,
+                    rows_copied: 0,
                     files: Some(1)
                 }
             }
@@ -1017,6 +1021,7 @@ mod tests {
             cost,
             CommitCost {
                 files_rewritten: 0,
+                rows_copied: 0,
                 files: Some(1)
             }
         );
@@ -1026,7 +1031,12 @@ mod tests {
         else {
             panic!("committed")
         };
-        assert_eq!(cost.files_rewritten, 1, "the MERGE rewrote the seed's file");
+        assert_eq!(
+            (cost.files_rewritten, cost.rows_copied),
+            (1, 1),
+            "the MERGE rewrote the seed's file, row 2 copied unchanged"
+        );
+
         let facts = s.facts(orders().table()).await.unwrap().expect("a table");
         let url = local(&dir).table_url(orders().table()).unwrap();
         assert_eq!(facts.location, Some(url.to_string()));

@@ -447,6 +447,7 @@ mod tests {
             version: secs as u64,
             cost: CommitCost {
                 files_rewritten: rows,
+                rows_copied: 0,
                 files: Some(10),
             },
             at: DateTime::from_timestamp(secs, 0).unwrap(),
@@ -470,6 +471,7 @@ mod tests {
             f.cost,
             Some(CommitCost {
                 files_rewritten: 3,
+                rows_copied: 0,
                 files: Some(10)
             })
         );
@@ -522,6 +524,7 @@ mod tests {
             f.cost,
             Some(CommitCost {
                 files_rewritten: 3,
+                rows_copied: 0,
                 files: Some(10)
             })
         );

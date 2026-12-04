@@ -486,6 +486,7 @@ mod tests {
                 version: 3,
                 cost: CommitCost {
                     files_rewritten: rows / 10,
+                    rows_copied: 0,
                     files: Some(12),
                 },
                 at: now - TimeDelta::seconds(secs),

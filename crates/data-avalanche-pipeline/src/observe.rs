@@ -5,7 +5,7 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
-use data_avalanche_core::{SchemaChange, TableRef};
+use data_avalanche_core::{CommitCost, SchemaChange, TableRef};
 
 /// The owner's ears; every method defaults to nothing, and none may block.
 pub trait Observer: Send + Sync + Debug {
@@ -15,11 +15,11 @@ pub trait Observer: Send + Sync + Debug {
         let _ = (rows, took);
     }
 
-    /// A table's change set was committed: the rows it wrote, and how long its commit took,
-    /// retries and their backoff included. A set the sink skipped as already covered wrote
-    /// nothing and isn't reported.
-    fn committed(&self, rows: u64, took: Duration) {
-        let _ = (rows, took);
+    /// `table`'s change set was committed: the rows it wrote, what the commit cost the sink, and
+    /// how long it took, retries and their backoff included. A set the sink skipped as already
+    /// covered wrote nothing and isn't reported.
+    fn committed(&self, table: &TableRef, rows: u64, cost: CommitCost, took: Duration) {
+        let _ = (table, rows, cost, took);
     }
 
     /// A commit attempt failed: a transient failure that is retried, or the sink's refusal.

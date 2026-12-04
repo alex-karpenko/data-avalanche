@@ -441,6 +441,7 @@ mod tests {
             version: 18,
             cost: CommitCost {
                 files_rewritten: 6,
+                rows_copied: 0,
                 files: Some(820),
             },
             at: now,

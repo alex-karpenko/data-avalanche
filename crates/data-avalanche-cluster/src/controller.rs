@@ -15,8 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use data_avalanche_config::{Attention, Pipeline};
 use data_avalanche_core::{
-    SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition, TableRef,
+    CommitCost, SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition,
+    TableRef,
 };
+
 use data_avalanche_pipeline::{
     Backoff, Command, CommitGuard, Exit, Hooks, Observer, Phase, PipelineWorker, Recovery, Tuning,
     WorkerDeps, WorkerError, WorkerHandle, WorkerStatus,
@@ -454,7 +456,7 @@ impl Observer for Observed {
         self.metrics.flushed(rows, took);
     }
 
-    fn committed(&self, rows: u64, took: Duration) {
+    fn committed(&self, _: &TableRef, rows: u64, _: CommitCost, took: Duration) {
         self.metrics.committed(rows, took);
     }
 

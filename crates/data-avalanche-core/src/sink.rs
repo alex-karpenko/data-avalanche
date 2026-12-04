@@ -258,6 +258,9 @@ pub struct SinkStats {
 pub struct CommitCost {
     /// Files the commit replaced or removed.
     pub files_rewritten: u64,
+    /// Rows the commit rewrote unchanged because they share a file with a changed row.
+    pub rows_copied: u64,
+
     /// The table's files after the commit; `None` when the sink doesn't count them.
     pub files: Option<u64>,
 }

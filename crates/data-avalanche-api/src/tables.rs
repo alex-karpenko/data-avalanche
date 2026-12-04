@@ -1118,6 +1118,7 @@ mod tests {
             version: 3,
             cost: CommitCost {
                 files_rewritten: rewritten,
+                rows_copied: 0,
                 files: Some(files),
             },
             at: Utc::now(),
