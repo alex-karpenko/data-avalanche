@@ -6187,3 +6187,16 @@ Pause for the whole-branch review (on request). Then push `feat/claude/m17b-aler
 and open its PR against `main`. When it merges: DA-OBS-10 and DA-OBS-11 ✅ in the gap tracker,
 M17b's index row merged, and 1.1.1's release notes say that `DataAvalancheReplicationLag` and
 `DataAvalancheWalLag` now compare with each pipeline's configured thresholds.
+
+## Deviations during execution
+
+- Task 3 (the task review's two Important findings, both in the plan's own blocks; ruled by
+  Oleksii 2026-12-04):
+  - The catalogue test checks the labels of a `{…}` selector only: a `by (…)` label and a series
+    outside `data_avalanche_*` (`up`, `process_*`) go unchecked. After Task 4's commit (whose
+    block of `catalogue.rs` takes Task 3's as context) a fix commit extends the check to the
+    `by`/`without` labels, so it covers the rules and the dashboards.
+  - `DataAvalancheReplicationLag` and `DataAvalancheBinlogExpiring` fire at `warning` and at
+    `critical` together once the critical threshold is crossed. The rules stay; Task 6's runbook
+    adds the Alertmanager `inhibit_rules` entry (a `critical` alert inhibits the `warning` of the
+    same `alertname`, `pipeline`, `source_host` and `source_db`).
