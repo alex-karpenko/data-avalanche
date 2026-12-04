@@ -6209,3 +6209,14 @@ M17b's index row merged, and 1.1.1's release notes say that `DataAvalancheReplic
   first; it also leaves a double blank line before `## Memory`, and two blank lines in CI's
   `Helm chart` script. A fix commit (`fix(chart): the README's monitoring install runs as one
   command; …`) removes the five.
+- Task 6:
+  - Step 1's block of `catalogue.rs` takes as context the `SCRAPED` lines the grouping-labels fix
+    moved above the rules' test: its test goes in by hand, after that test, unchanged.
+  - Oleksii's ruling on Task 3: `observability.md`'s Alerts section ends with the Alertmanager
+    `inhibit_rules` entry (`amtool check-config`: `SUCCESS`, one inhibit rule), and the runbook's
+    first paragraph links to it.
+  - The task review's Important finding: Step 3's block puts a blank line after the Cluster row
+    of `observability.md`'s table of series, which ends the table there; it also leaves a double
+    blank line in the Dashboards section and before `### DataAvalancheSlowCommits`, and one at
+    the end of `kubernetes.md`. The commit leaves out the one in Dashboards; a fix commit
+    (`fix(site): the observability page's series table in one piece; …`) removes the other three.
