@@ -335,6 +335,7 @@ pub(crate) async fn lone_with(file: PathBuf, text: &str, env: Arc<dyn Env + Send
             restart: Backoff::default(),
             start_jitter: Duration::ZERO,
             tuning: Tuning::default(),
+            attention: config.globals.console.attention,
         },
         starts: Arc::new(Semaphore::new(1)),
         handoffs: Arc::new(Semaphore::new(1)),

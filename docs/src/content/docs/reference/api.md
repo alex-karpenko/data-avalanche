@@ -26,7 +26,7 @@ Pipelines: their state, and the lifecycle commands.
 
 ### `GET /v1/pipelines`
 
-Every pipeline: its desired and actual states, its holder, and its source and sink
+Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink
 
 Least role: `viewer`.
 
@@ -464,7 +464,7 @@ Least role: `viewer`.
 
 | Status | When |
 |---|---|
-| `200` | the members and the holders, and the cluster's settings a console states (`settings`: its tokens, lock, lease and hand-off settings and the history's and the events' retention); a member's `file_hash` is its file's keyed fingerprint (first 16 hex), comparable across nodes of one cluster only |
+| `200` | the members and the holders, and the cluster's settings a console states (`settings`: its tokens, lock, lease and hand-off settings, the history's and the events' retention, and the console's attention thresholds); a member's `file_hash` is its file's keyed fingerprint (first 16 hex), comparable across nodes of one cluster only |
 | `429` | with `basic`: the caller's address failed too many basic sign-ins, and waits: `Retry-After` says how long |
 
 ## admin

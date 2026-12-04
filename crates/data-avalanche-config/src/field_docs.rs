@@ -393,6 +393,46 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         Note("5s"),
         "How long one query may take.",
     ),
+    f(
+        "globals.console.attention.lag_rising_over",
+        Value("5m"),
+        "A pipeline over its `lag_target` needs attention when its lag is higher now than this long ago; 1 minute to 1 hour (V-139).",
+    ),
+    f(
+        "globals.console.attention.wal_share",
+        Value("0.5"),
+        "A PostgreSQL slot needs attention when the WAL it holds passes this share of the server's `max_slot_wal_keep_size`; over 0, at most 1 (V-139). Exported as `data_avalanche_wal_lag_threshold_bytes`.",
+    ),
+    f(
+        "globals.console.attention.wal_without_limit",
+        Value("16GiB"),
+        "The same, for a server that sets no `max_slot_wal_keep_size`; at least `64MiB` (V-139).",
+    ),
+    f(
+        "globals.console.attention.paused_for",
+        Value("1h"),
+        "A pipeline a person paused or stopped this long ago needs attention; 1 minute to 7 days (V-139).",
+    ),
+    f(
+        "globals.console.attention.failed_jobs_within",
+        Value("24h"),
+        "A snapshot job that failed this recently needs attention; 1 hour to 30 days (V-139).",
+    ),
+    f(
+        "globals.console.attention.lease_losses_within",
+        Value("1h"),
+        "A lease lost or taken over this recently needs attention; 1 minute to 24 hours (V-139).",
+    ),
+    f(
+        "globals.console.attention.unheld_for",
+        Value("30s"),
+        "A lease with no holder, or one that stopped renewing, for this long needs attention; 5 seconds to 10 minutes (V-139).",
+    ),
+    f(
+        "globals.console.attention.removal_pending_for",
+        Value("2m"),
+        "A removed pipeline whose teardown is still pending this long needs attention; 30 seconds to 1 hour (V-139).",
+    ),
     // ---- a pipeline (config §9) ----
     f(
         "pipelines.*.id",
@@ -883,6 +923,11 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "pipelines.*.schema_evolution.rescan_interval",
         Value("60m"),
         "How often an idle table's schema is read again; `0` turns the rescan off.",
+    ),
+    f(
+        "pipelines.*.lag_target",
+        Value("60s"),
+        "The replication lag the pipeline should stay under: the console marks the pipeline against it and the node that runs it exports it as `data_avalanche_lag_target_seconds`, for an alert to compare the lag with. `defaults.lag_target` sets it for every pipeline; 1 second to 24 hours (V-140).",
     ),
 ];
 

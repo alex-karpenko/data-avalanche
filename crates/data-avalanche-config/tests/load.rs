@@ -141,8 +141,18 @@ fn applies_spec_defaults() {
                 retention: Duration::from_secs(30 * 24 * 3600)
             },
             prometheus: None,
+            attention: Attention {
+                lag_rising_over: Duration::from_secs(5 * 60),
+                wal_share: 0.5,
+                wal_without_limit: 16 << 30,
+                paused_for: Duration::from_secs(3600),
+                failed_jobs_within: Duration::from_secs(24 * 3600),
+                lease_losses_within: Duration::from_secs(3600),
+                unheld_for: Duration::from_secs(30),
+                removal_pending_for: Duration::from_secs(2 * 60),
+            },
         },
-        "config §6.8's defaults: the console off, its records kept 24 h and 30 days"
+        "config §6.8's defaults: the console off, its records kept 24 h and 30 days, the attention thresholds 1.1.0 fixed"
     );
     let p = &cfg.pipelines["orders"];
     assert_eq!(p.source.ssl_mode, SslMode::Require);
@@ -175,6 +185,42 @@ fn applies_spec_defaults() {
     assert_eq!(delta.timestamp_ntz_as, TimestampNtzAs::TimestampNtz);
     assert_eq!(delta.catalog_type, DeltaCatalogType::None);
     assert!(p.schema_evolution.enabled);
+    assert_eq!(p.lag_target, Duration::from_secs(60), "config §9.8");
+}
+
+#[test]
+fn a_lag_target_comes_from_the_pipeline_then_defaults() {
+    let two = MINIMAL.replace(
+        "pipelines:\n  orders:",
+        "defaults:\n  lag_target: 2m\npipelines:\n  orders:",
+    ) + "  refunds:\n    id: refunds\n    lag_target: 15s\n    source: { host: db.example.com, db: shop, user: cdc, password: \"${PW}\", postgres: { publication: refunds_pub, slot: refunds_slot } }\n    tables: { include: [public.refunds] }\n    sink: { type: delta, bucket: lake, delta: {} }\n";
+    let cfg = load_str(&two, &env(&[("PW", "pw")]), &fp_key())
+        .unwrap_or_else(|r| panic!("{r:#?}"))
+        .config;
+    assert_eq!(
+        (
+            cfg.pipelines["orders"].lag_target,
+            cfg.pipelines["refunds"].lag_target
+        ),
+        (Duration::from_secs(120), Duration::from_secs(15))
+    );
+}
+
+#[test]
+fn the_wal_threshold_is_a_share_of_the_server_s_limit_or_the_fixed_size() {
+    let a = load_str(MINIMAL, &env(&[("PW", "pw")]), &fp_key())
+        .unwrap()
+        .config
+        .globals
+        .console
+        .attention;
+    assert_eq!(a.wal_threshold(Some(10 << 30)), 5 << 30);
+    assert_eq!(a.wal_threshold(None), 16 << 30);
+    let tight = Attention {
+        wal_share: 1.0,
+        ..a
+    };
+    assert_eq!(tight.wal_threshold(Some(64 << 20)), 64 << 20);
 }
 
 #[test]

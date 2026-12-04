@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { ago, bytes, clock, duration, stamp } from './format';
+import { ago, bytes, clock, duration, span, stamp } from './format';
 
 describe('the console writes', () => {
+  it("a threshold's span in one unit", () => {
+    expect([30, 60, 90, 120, 125, 300, 3600, 5400, 86_400, 172_800, 604_800].map(span)).toEqual([
+      '30 s',
+      '60 s',
+      '90 s',
+      '2 min',
+      '2 min',
+      '5 min',
+      '1 h',
+      '1.5 h',
+      '24 h',
+      '48 h',
+      '7 d',
+    ]);
+  });
+
   it('a duration in its two largest units', () => {
     expect(duration(0)).toBe('0 s');
     expect(duration(21.4)).toBe('21 s');

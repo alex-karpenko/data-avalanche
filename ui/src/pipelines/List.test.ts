@@ -32,13 +32,23 @@ function api(fail: Record<string, HttpError> = {}): Client & { sent: unknown[][]
 const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
 
 function render(
-  over: { role?: Role; path?: string; client?: Client; offline?: boolean; read?: Partial<Model['read']>; stale?: boolean; last?: number | null } = {},
+  over: {
+    role?: Role;
+    path?: string;
+    client?: Client;
+    offline?: boolean;
+    read?: Partial<Model['read']>;
+    stale?: boolean;
+    last?: number | null;
+    prepare?: (m: Model) => void;
+  } = {},
 ) {
   history.replaceState(null, '', over.path ?? '/ui/pipelines');
   const router = new Router();
   const client = over.client ?? api();
   const model = new Model(client);
   model.facts = facts();
+  over.prepare?.(model);
   Object.assign(model.read, over.read ?? {});
   const target = document.createElement('div');
   document.body.replaceChildren(target);
@@ -86,6 +96,14 @@ describe('the pipeline list', () => {
     expect(first.textContent).toContain('21 s / 60 s');
     expect(first.textContent).toContain('1 of 2');
     expect(t.querySelector('.chips [aria-current="true"]')?.textContent).toContain('All 4');
+  });
+
+  it("states each pipeline's lag against its own target (lag_target, DA-OPS-15)", () => {
+    const { t } = render({
+      prepare: (m) => (m.facts.pipelines.find((p) => p.id === 'orders-pg')!.lag_target_seconds = 15),
+    });
+    const row = [...t.querySelectorAll('tbody tr')].find((r) => r.querySelector('a.open')?.textContent === 'orders-pg')!;
+    expect(row.textContent).toContain('21 s / 15 s');
   });
 
   it('shows the view its address names, and changes the address in place', () => {

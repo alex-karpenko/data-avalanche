@@ -42,22 +42,51 @@ with a way to retry at once. The connection comes back by itself.
 
 The **Overview** answers "is anything wrong?":
 
-- tiles: the pipelines by state, the worst lag against its target, the nodes up and their config
-  generation, the snapshots running (and failed today), and the WAL the PostgreSQL slots hold;
+- tiles: the pipelines by state, the worst lag (the pipeline furthest over its own target), the nodes
+  up and their config generation, the snapshots running (and those failed within
+  `failed_jobs_within`), and the WAL the PostgreSQL slots hold;
 - **Needs attention**: what is wrong now, red first, then orange, then yellow, the newest first,
   each with a link to where it's dealt with;
 - every pipeline, the worst first, with its state, node, lag over the last hour against the target,
   and last commit;
 - the newest events.
 
-What needs attention, and the thresholds (fixed in this release, and stated at the foot of the
-page; a later release makes them configurable):
+What needs attention, at the default thresholds (the foot of the page states the ones in force):
 
 | | |
 |---|---|
 | Red | A table halted; a pipeline stopped by an error; a pipeline no node has held for over 30 s; a node the others' probes get no answer from |
-| Orange | A pipeline's lag over 60 s and higher than 5 min ago; a slot holding WAL past 50% of `max_slot_wal_keep_size` (16 GB when the server sets none); a lease lost or taken over in the last hour; a snapshot job failed in the last 24 h; a node the console can't follow; a pipeline that can't commit |
+| Orange | A pipeline's lag over its target (60 s) and higher than 5 min ago; a slot holding WAL past 50% of `max_slot_wal_keep_size` (16 GB when the server sets none); a lease lost or taken over in the last hour; a snapshot job failed in the last 24 h; a node the console can't follow; a pipeline that can't commit |
 | Yellow | A node on another config generation; a restart-only change waiting on a node; a pipeline paused or stopped by a person over 1 h ago; a removed pipeline whose teardown hasn't finished after 2 min |
+
+### Thresholds
+
+Each pipeline's lag target is its `lag_target` (60 s by default; `defaults.lag_target` sets it for
+every pipeline). The others are the cluster's, in `globals.console.attention`:
+
+```yaml
+globals:
+  console:
+    attention:
+      lag_rising_over: 5m        # over its target and higher than this long ago
+      wal_share: 0.5             # of the server's max_slot_wal_keep_size…
+      wal_without_limit: 16GiB   # …or this, when the server sets none
+      paused_for: 1h
+      failed_jobs_within: 24h
+      lease_losses_within: 1h
+      unheld_for: 30s
+      removal_pending_for: 2m
+defaults:
+  lag_target: 60s
+```
+
+A reload applies them without a restart, and the console reads them again when a generation is
+published. The node that runs a pipeline exports its lag target and its slot's WAL threshold
+(`data_avalanche_lag_target_seconds`, `data_avalanche_wal_lag_threshold_bytes`), so an alert can
+compare with the same values ([Observability](/data-avalanche/deployment/observability/#metrics)).
+The bounds are in the [configuration reference](/data-avalanche/reference/configuration/)
+([V-139](/data-avalanche/reference/validation-rules/#v-139),
+[V-140](/data-avalanche/reference/validation-rules/#v-140)).
 
 A node the console can't follow shows its pipelines as last known, marked with how long it has been
 out of reach.
@@ -124,7 +153,7 @@ The user menu (a click on your name) shows the console's own state:
 
 **Pipelines** lists every pipeline, the worst first: its state, source and sink, the node that runs
 it (`away` when that isn't its owner on the ring, after a failover), its lag over 6 hours against
-the 60 s target, its changes a minute, its last commit, its tables (how many are halted), and its
+its target, its changes a minute, its last commit, its tables (how many are halted), and its
 snapshot (the running job's progress and ETA, else the last job's outcome). The filters (by state,
 node, source and name) and the sort (a column's heading) are kept in the page's address, so a link
 shows the same view and Back returns to it. A click anywhere on a row opens it; ↑ and ↓ move

@@ -1,7 +1,7 @@
 // The Overview's tiles and its pipelines' rows (mockup 01), from what it knows.
 
-import { ago, bytes, duration } from '../lib/format';
-import { FAILED_WITHIN_S, LAG_TARGET_S, walPast } from './attention';
+import { ago, bytes, duration, span } from '../lib/format';
+import { lagTarget, lagTargets, thresholds, walPast } from './attention';
 import { at, lagOf, tablesOf, type Facts } from '../model/facts';
 
 /** A state's colour; `blue` is a snapshot job's running. */
@@ -18,6 +18,7 @@ const ACTUALS = ['running', 'paused', 'stopped', 'retrying', 'starting', 'dumped
 
 /** The five headline tiles: pipelines, worst lag, nodes, snapshots, WAL held by slots. */
 export function tiles(f: Facts, now: number): Tile[] {
+  const th = thresholds(f);
   const halted = tablesOf(f).filter((t) => t.halt !== null).length;
   const actual = (id: string) =>
     f.figures[id]?.actual ?? f.pipelines.find((p) => p.id === id)?.actual_state;
@@ -32,16 +33,23 @@ export function tiles(f: Facts, now: number): Tile[] {
     tone: halted > 0 || f.pipelines.some((p) => actual(p.id) === 'error') ? 'red' : 'normal',
   };
 
-  let worst: { id: string; lag: number } | null = null;
+  // The pipeline furthest over its own target (lag ÷ target): a smaller lag over a tighter
+  // target is worse than a larger one well within its own.
+  let worst: { id: string; lag: number; ratio: number } | null = null;
   for (const p of f.pipelines) {
     const lag = lagOf(f, p.id);
-    if (lag !== null && (worst === null || lag > worst.lag)) worst = { id: p.id, lag };
+    if (lag === null) continue;
+    const ratio = lag / lagTarget(f, p.id);
+    if (worst === null || ratio > worst.ratio) worst = { id: p.id, lag, ratio };
   }
   const lag: Tile = {
     key: 'Worst lag',
     value: worst === null ? '—' : duration(worst.lag),
-    detail: `${worst === null ? 'no pipeline reports one' : worst.id} · target ${LAG_TARGET_S} s`,
-    tone: worst !== null && worst.lag > LAG_TARGET_S ? 'orange' : 'normal',
+    detail:
+      worst === null
+        ? `no pipeline reports one · target ${lagTargets(f)}`
+        : `${worst.id} · target ${span(lagTarget(f, worst.id))}`,
+    tone: worst !== null && worst.lag > lagTarget(f, worst.id) ? 'orange' : 'normal',
   };
 
   const members = f.cluster?.members ?? [];
@@ -63,12 +71,12 @@ export function tiles(f: Facts, now: number): Tile[] {
   const running = f.jobs.filter((j) => ['queued', 'running', 'cancelling'].includes(j.status)).length;
   const failed = f.jobs.filter((j) => {
     const ended = at(j.finished_at);
-    return j.status === 'failed' && ended !== null && now - ended <= FAILED_WITHIN_S * 1000;
+    return j.status === 'failed' && ended !== null && now - ended <= th.failedWithinS * 1000;
   }).length;
   const snapshots: Tile = {
     key: 'Snapshots',
     value: String(running),
-    detail: failed > 0 ? `running · ${failed} failed today` : 'running',
+    detail: failed > 0 ? `running · ${failed} failed within ${span(th.failedWithinS)}` : 'running',
     tone: failed > 0 ? 'orange' : 'normal',
   };
 
@@ -84,7 +92,7 @@ export function tiles(f: Facts, now: number): Tile[] {
     key: 'WAL held by slots',
     value: slots.length === 0 ? '—' : bytes(slots.reduce((n, s) => n + s.held, 0)),
     detail: largest === null ? 'no PostgreSQL slot reported' : `largest: ${largest.name} ${bytes(largest.held)}`,
-    tone: slots.some((s) => walPast(s.held, s.limit)) ? 'orange' : 'normal',
+    tone: slots.some((s) => walPast(s.held, s.limit, th)) ? 'orange' : 'normal',
   };
 
   return [pipelines, lag, nodes, snapshots, wal];
@@ -98,6 +106,8 @@ export interface Row {
   node: string | null;
   lag: number | null;
   points: [number, number][];
+  /** Its lag target (s): the line its sparkline draws. */
+  target: number;
   lastCommit: number | null;
 }
 
@@ -132,7 +142,7 @@ export function rows(f: Facts, now: number): Row[] {
     } else if (actual === 'error') {
       state = { label: 'error', tone: 'red', note: fig?.error ?? null };
       rank = 0;
-    } else if (lag !== null && lag > LAG_TARGET_S) {
+    } else if (lag !== null && lag > lagTarget(f, p.id)) {
       state = { label: 'lagging', tone: 'orange', note: null };
       rank = 1;
     } else if (job !== undefined) {
@@ -157,6 +167,7 @@ export function rows(f: Facts, now: number): Row[] {
       node,
       lag,
       points: f.lag[p.id] ?? [],
+      target: lagTarget(f, p.id),
       lastCommit: commits.length > 0 ? Math.max(...commits) : null,
       rank,
     };

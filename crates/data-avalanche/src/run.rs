@@ -78,6 +78,7 @@ pub(crate) fn settings(config: &ResolvedConfig) -> ControllerSettings {
         restart: Backoff::default(),
         start_jitter: Duration::from_millis(500),
         tuning: Tuning::default(),
+        attention: config.globals.console.attention,
     }
 }
 

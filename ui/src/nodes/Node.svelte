@@ -9,7 +9,7 @@
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
   import { CLUSTER_REREAD_MS, type Model } from '../model/model.svelte';
-  import { LAG_TARGET_S } from '../overview/attention';
+  import { lagTarget } from '../overview/attention';
   import Sparkline from '../overview/Sparkline.svelte';
   import { activity } from '../pipelines/detail';
   import type { LagHistory } from '../pipelines/lag.svelte';
@@ -125,7 +125,7 @@
             <td><a href={p.href}>{p.id}</a></td>
             <td><span class="chip {p.state.tone}">{p.state.label}</span></td>
             <td class="lag tick">
-              <Sparkline points={lag.lines[p.id] ?? []} target={LAG_TARGET_S} />
+              <Sparkline points={lag.lines[p.id] ?? []} target={lagTarget(model.facts, p.id)} />
               {p.lag}
             </td>
             <td>{p.lease}</td>

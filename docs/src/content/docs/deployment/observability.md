@@ -25,6 +25,7 @@ to the snapshot gauges.
 | Events | `data_avalanche_events_written_total`, `data_avalanche_events_dropped_total`: the node's writes to the cluster's [timeline](/data-avalanche/deployment/events/) |
 | Process | `process_resident_memory_bytes`, `process_cpu_seconds_total` (Linux, the usual names), `data_avalanche_process_memory_limit_bytes`, `data_avalanche_process_cpu_limit_cores`: the container's limits, absent when there is none (a limit set on the pod alone, above its containers', isn't read: set it on the container) |
 | Gossip | `data_avalanche_gossip_probe_rtt_seconds`: a probe's round trip; `data_avalanche_gossip_suspicions_total{direction}`: suspicions this node `raised` of another, and `received` of itself |
+| Thresholds | `data_avalanche_lag_target_seconds`: the pipeline's `lag_target`; `data_avalanche_wal_lag_threshold_bytes` (PostgreSQL): the WAL its slot may hold before the console lists it, `globals.console.attention.wal_share` of the server's `max_slot_wal_keep_size` or `wal_without_limit` without one, absent until the slot is first read. Beside the lag and the WAL, so an alert compares each with its configured value |
 
 The ones to watch first:
 
@@ -38,7 +39,8 @@ The ones to watch first:
   a second over four tables, on both PostgreSQL 18 and MySQL 8.4; and in a three-node cluster,
   the lag back under 60 s 52 to 54 s after the lease holder was killed. At steady state the lag follows the flush
   interval.
-- **`data_avalanche_wal_lag_bytes`**: the WAL a PostgreSQL slot holds on the server's disk.
+- **`data_avalanche_wal_lag_bytes`**: the WAL a PostgreSQL slot holds on the server's disk;
+  `data_avalanche_wal_lag_threshold_bytes` is what the console allows it.
 - **`data_avalanche_halted_tables`** and **`data_avalanche_pipeline_status`**: something waits for
   an operator.
 - **`data_avalanche_sink_merge_files_rewritten_total`**: what the flushes cost (see

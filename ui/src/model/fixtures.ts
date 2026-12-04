@@ -187,6 +187,16 @@ export function facts(): Facts {
         drain_timeout_seconds: 60,
         history_retention_seconds: 86_400,
         events_retention_seconds: 2_592_000,
+        attention: {
+          lag_rising_over_seconds: 300,
+          wal_share: 0.5,
+          wal_without_limit_bytes: 16 * 1024 ** 3,
+          paused_for_seconds: 3600,
+          failed_jobs_within_seconds: 86_400,
+          lease_losses_within_seconds: 3600,
+          unheld_for_seconds: 30,
+          removal_pending_for_seconds: 120,
+        },
       },
     },
     config: {

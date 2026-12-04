@@ -1156,6 +1156,22 @@ pub const RULES: &[RuleMeta] = &[
         r#"globals.api.advertise_url"#,
         r#"An absolute http/https URL with a host, without a path, query or fragment, at most 255 characters."#,
     ),
+    rule(
+        "V-139",
+        Error,
+        L::Config,
+        Config,
+        r#"globals.console.attention"#,
+        r#"lag_rising_over 1 min – 1 h; wal_share over 0, at most 1; wal_without_limit ≥ 64 MiB; paused_for 1 min – 7 days; failed_jobs_within 1 h – 30 days; lease_losses_within 1 min – 24 h; unheld_for 5 s – 10 min; removal_pending_for 30 s – 1 h."#,
+    ),
+    rule(
+        "V-140",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"lag_target"#,
+        r#"1 s – 24 h."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1169,7 +1185,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 132);
+        assert_eq!(RULES.len(), 134);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

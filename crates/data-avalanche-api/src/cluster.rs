@@ -136,6 +136,7 @@ pub(crate) async fn status(State(api): State<Api>) -> Response {
         "drain_timeout_seconds": secs(c.drain_timeout),
         "history_retention_seconds": secs(config.globals.console.history.retention),
         "events_retention_seconds": secs(config.globals.console.events.retention),
+        "attention": attention(&config.globals.console.attention),
     });
     body(
         StatusCode::OK,
@@ -223,6 +224,21 @@ pub(crate) async fn shutdown(
     }
 }
 
+/// `globals.console.attention` as the console reads it (DA-OPS-15): durations in seconds (a
+/// fraction where one is set), the WAL without a server limit in bytes.
+fn attention(a: &data_avalanche_config::Attention) -> Value {
+    json!({
+        "lag_rising_over_seconds": a.lag_rising_over.as_secs_f64(),
+        "wal_share": a.wal_share,
+        "wal_without_limit_bytes": a.wal_without_limit,
+        "paused_for_seconds": a.paused_for.as_secs_f64(),
+        "failed_jobs_within_seconds": a.failed_jobs_within.as_secs_f64(),
+        "lease_losses_within_seconds": a.lease_losses_within.as_secs_f64(),
+        "unheld_for_seconds": a.unheld_for.as_secs_f64(),
+        "removal_pending_for_seconds": a.removal_pending_for.as_secs_f64(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -285,8 +301,14 @@ mod tests {
                 "rebalance_stabilization_seconds": 15, "max_concurrent_handoffs": 2,
                 "drain_timeout_seconds": 45, "history_retention_seconds": 86_400,
                 "events_retention_seconds": 2_592_000,
+                "attention": {
+                    "lag_rising_over_seconds": 300.0, "wal_share": 0.5,
+                    "wal_without_limit_bytes": 17_179_869_184_u64, "paused_for_seconds": 3600.0,
+                    "failed_jobs_within_seconds": 86_400.0, "lease_losses_within_seconds": 3600.0,
+                    "unheld_for_seconds": 30.0, "removal_pending_for_seconds": 120.0,
+                },
             }),
-            "the cluster's settings the console states"
+            "the cluster's settings the console states, its attention thresholds among them"
         );
         let holder = Holder {
             node_id: "node-b".into(),

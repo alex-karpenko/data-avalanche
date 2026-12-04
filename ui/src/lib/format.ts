@@ -9,6 +9,15 @@ export function duration(seconds: number): string {
   return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
 }
 
+/** A threshold's span: `30 s`, `90 s`, `5 min`, `1 h`, `24 h`, `7 d`. */
+export function span(seconds: number): string {
+  const n = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+  if (seconds < 120) return `${n(seconds)} s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  if (seconds <= 48 * 3600) return `${n(seconds / 3600)} h`;
+  return `${n(seconds / 86_400)} d`;
+}
+
 /** How long before `now` (both in ms) `then` was: `8 s ago`, `3 min ago`, `2 h ago`. */
 export function ago(then: number, now: number): string {
   const s = Math.max(0, Math.floor((now - then) / 1000));

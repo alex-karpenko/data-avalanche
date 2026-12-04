@@ -160,6 +160,21 @@ pub(crate) struct RawConsole {
     pub history: Option<RawRetention>,
     pub events: Option<RawRetention>,
     pub prometheus: Option<RawPrometheus>,
+    pub attention: Option<RawAttention>,
+}
+
+/// `globals.console.attention` (§6.8): the Overview's attention thresholds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawAttention {
+    pub lag_rising_over: L<Duration>,
+    pub wal_share: L<f64>,
+    pub wal_without_limit: L<ByteSize>,
+    pub paused_for: L<Duration>,
+    pub failed_jobs_within: L<Duration>,
+    pub lease_losses_within: L<Duration>,
+    pub unheld_for: L<Duration>,
+    pub removal_pending_for: L<Duration>,
 }
 
 /// `globals.console.history` and `globals.console.events`.
@@ -205,6 +220,7 @@ pub(crate) struct RawPipeline {
     pub sink: Option<RawSink>,
     pub state: Option<RawPipelineState>,
     pub schema_evolution: Option<RawSchemaEvolution>,
+    pub lag_target: L<Duration>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

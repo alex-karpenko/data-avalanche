@@ -459,6 +459,7 @@ pub(crate) fn settings() -> crate::ControllerSettings {
             tick: Duration::from_millis(10),
             augment_attempts: 3,
         },
+        attention: config(&["p"]).globals.console.attention,
     }
 }
 

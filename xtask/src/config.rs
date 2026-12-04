@@ -68,6 +68,10 @@ const BLOCKS: &[(&str, &str)] = &[
     ),
     ("globals.console.prometheus.tls", "TLS to Prometheus."),
     (
+        "globals.console.attention",
+        "When the Overview lists something as needing attention. Each pipeline's lag target is its own `lag_target`.",
+    ),
+    (
         "pipelines.*",
         "One pipeline: a source database, its tables, and the sink they replicate to. The map's key is the pipeline's name.",
     ),

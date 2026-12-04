@@ -13,7 +13,7 @@
   import type { Session } from '../lib/session';
   import { at } from '../model/facts';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
-  import { LAG_TARGET_S } from '../overview/attention';
+  import { lagTarget, thresholds } from '../overview/attention';
   import { activity, header, marks, snapshotPanel, sourceLines, tableLines } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
@@ -35,7 +35,7 @@
   const lease = $derived(model.facts.cluster?.pipelines.find((l) => l.id === id));
   const head = $derived(header(page.detail, item, page.figures, lease, now, model.read.cluster));
   const tables = $derived(tableLines(id, page.figures, page.detail, page.events, now));
-  const source = $derived(sourceLines(page.figures));
+  const source = $derived(sourceLines(page.figures, thresholds(model.facts)));
   const snap = $derived(snapshotPanel(page.jobs, now));
   const lines = $derived(activity(page.events, now));
   const since = $derived(now / 1000 - SPAN_S);
@@ -154,7 +154,7 @@
       points={page.lag.lines[id] ?? []}
       {since}
       until={now / 1000}
-      target={LAG_TARGET_S}
+      target={lagTarget(model.facts, id)}
       marks={drawn}
       {hovered}
       onHover={(k) => (hovered = k)}

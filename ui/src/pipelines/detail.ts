@@ -6,7 +6,7 @@ import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
 import { at, route } from '../model/facts';
 import type { ClusterStatus, EventItem, Figures, Job, PipelineDetail, PipelineItem } from '../model/types';
-import { shortJob, walPast } from '../overview/attention';
+import { DEFAULT_THRESHOLDS, shortJob, walPast, type Thresholds } from '../overview/attention';
 import type { Tone } from '../overview/derive';
 import { jobHref } from '../snapshots/rows';
 
@@ -158,7 +158,7 @@ export interface SourceLine {
 }
 
 /** What the source keeps for the pipeline: its slot and publication, or its binlog position. */
-export function sourceLines(fig: Figures | null): SourceLine[] {
+export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS): SourceLine[] {
   const s = fig?.source;
   const d = s?.detail;
   if (s === null || s === undefined || d === null || d === undefined) return [];
@@ -174,7 +174,7 @@ export function sourceLines(fig: Figures | null): SourceLine[] {
       line(
         'WAL held',
         held === null ? '—' : max === null ? `${bytes(held)} · no max_slot_wal_keep_size` : `${bytes(held)} of max_slot_wal_keep_size ${bytes(max)}`,
-        held !== null && walPast(held, max) ? 'orange' : 'normal',
+        held !== null && walPast(held, max, t) ? 'orange' : 'normal',
       ),
       line('Confirmed LSN', position(slot?.confirmed_flush) ?? '—'),
       d.publication == null

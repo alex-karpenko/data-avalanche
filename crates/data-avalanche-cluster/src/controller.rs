@@ -13,9 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use data_avalanche_config::Pipeline;
+use data_avalanche_config::{Attention, Pipeline};
 use data_avalanche_core::{
-    SchemaChange, Sink, SourceConnector, SourceError, SourcePosition, TableRef,
+    SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition, TableRef,
 };
 use data_avalanche_pipeline::{
     Backoff, Command, CommitGuard, Exit, Hooks, Observer, Phase, PipelineWorker, Recovery, Tuning,
@@ -74,6 +74,8 @@ pub enum Update {
     Remove,
     /// `globals.cluster.drain_timeout`, reloaded.
     DrainTimeout(Duration),
+    /// `globals.console.attention`, reloaded: the WAL threshold the pipeline exports.
+    Attention(Attention),
 }
 
 /// What the reconciler wants of a controller.
@@ -169,6 +171,8 @@ pub struct ControllerSettings {
     /// together don't reconnect together (Clustering §20.2).
     pub start_jitter: Duration,
     pub tuning: Tuning,
+    /// `globals.console.attention`: the WAL threshold each pipeline exports (DA-OPS-15).
+    pub attention: Attention,
 }
 
 /// The runs in a row that may find another server than the one before without a durable
@@ -869,6 +873,7 @@ impl PipelineController {
                 return true;
             }
             Update::DrainTimeout(d) => self.settings.drain_timeout = d,
+            Update::Attention(a) => self.settings.attention = a,
         }
         false
     }
@@ -1255,6 +1260,7 @@ impl PipelineController {
                     return Left::Removed;
                 }
                 Event::Update(Update::DrainTimeout(d)) => self.settings.drain_timeout = d,
+                Event::Update(Update::Attention(a)) => self.settings.attention = a,
             }
         }
     }
@@ -1750,6 +1756,16 @@ impl PipelineController {
         }
         let m = &self.metrics;
         m.wal_lag_bytes(st.retained_bytes);
+        m.lag_target(self.pipeline.lag_target);
+        m.wal_lag_threshold_bytes(match &st.source {
+            // Absent until the slot is first read: no slot, nothing for the threshold to bound.
+            Some(SourceDetail::Postgres(pg)) if pg.slot.is_some() => Some(
+                self.settings
+                    .attention
+                    .wal_threshold(pg.max_slot_wal_keep_size),
+            ),
+            _ => None,
+        });
         m.binlog_lag(st.source_behind);
         pending.carry(&mut w.lag_session, &st);
         m.replication_lag(lag(pending.since(), now_micros()));
@@ -3298,6 +3314,73 @@ mod tests {
             text.contains(r#"data_avalanche_pipeline_status{pipeline="renamed","#),
             "{text}"
         );
+    }
+
+    /// DA-OPS-15: the node that runs a pipeline exports its lag target and, for a PostgreSQL slot,
+    /// the WAL it may hold (`wal_share` of the server's `max_slot_wal_keep_size`), beside the lag
+    /// and the WAL they bound; a reloaded threshold or target is the next one exported.
+    #[tokio::test(start_paused = true)]
+    async fn the_thresholds_are_exported_and_follow_a_reload() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        let detail = |slot: bool| {
+            SourceDetail::Postgres(data_avalanche_core::PgDetail {
+                head: f.source.wal_end(),
+                slot: slot.then(|| data_avalanche_core::SlotDetail {
+                    name: "slot".into(),
+                    active: true,
+                    confirmed_flush: None,
+                    restart_lsn: None,
+                    wal_held_bytes: None,
+                    wal_status: None,
+                }),
+                max_slot_wal_keep_size: Some(10 << 30),
+                publication: None,
+            })
+        };
+        f.source.set_detail(Some(detail(true)));
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        let target = |s: &str| format!("data_avalanche_lag_target_seconds{{{P}}} {s}");
+        let wal = |b: u64| format!("data_avalanche_wal_lag_threshold_bytes{{{P}}} {b}");
+        eventually("the defaults: 60 s, half of 10 GiB", || {
+            let text = n.metrics.encode();
+            line(&text, &target("60.0")) && line(&text, &wal(5 << 30))
+        })
+        .await;
+        let attention = crate::test_support::config(&["p"])
+            .globals
+            .console
+            .attention;
+        n.updates
+            .send(Update::Attention(Attention {
+                wal_share: 0.8,
+                ..attention
+            }))
+            .unwrap();
+        let mut slower = pipeline();
+        slower.lag_target = Duration::from_secs(90);
+        n.updates
+            .send(Update::Reconfigure(Box::new(slower)))
+            .unwrap();
+        eventually("the reloaded share and target", || {
+            let text = n.metrics.encode();
+            line(&text, &target("90.0")) && line(&text, &wal(8 << 30))
+        })
+        .await;
+        let gone = || {
+            !n.metrics
+                .encode()
+                .contains("data_avalanche_wal_lag_threshold_bytes{")
+        };
+        // The server has no slot by its name: nothing to bound, so no threshold.
+        f.source.set_detail(Some(detail(false)));
+        eventually("no slot, no threshold", gone).await;
+        f.source.set_detail(Some(detail(true)));
+        eventually("the slot is back", || !gone()).await;
+        f.source.set_detail(None);
+        eventually("no slot read, no threshold", gone).await;
     }
 
     /// A restart-only change discards the worker and runs a new one from the checkpoint, under

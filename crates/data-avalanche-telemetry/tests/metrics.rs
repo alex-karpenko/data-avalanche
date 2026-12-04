@@ -273,6 +273,31 @@ fn the_lag_gauges_are_seconds_and_a_binlog_lag_unknown_has_no_series() {
     assert!(!m.encode().contains("data_avalanche_binlog_lag_seconds{"));
 }
 
+/// The thresholds an alert compares the lag and the WAL with (DA-OPS-15): the lag target in
+/// seconds; the WAL threshold in bytes, gone while the slot's limit is unknown; both gone with the
+/// pipeline.
+#[test]
+fn the_thresholds_sit_beside_what_they_bound() {
+    let m = Metrics::new();
+    let p = m.pipeline(labels(), false);
+    p.lag_target(Duration::from_secs(90));
+    p.wal_lag_threshold_bytes(Some(8 << 30));
+    let text = m.encode();
+    for line in [
+        format!("data_avalanche_lag_target_seconds{{{L}}} 90.0"),
+        format!("data_avalanche_wal_lag_threshold_bytes{{{L}}} 8589934592"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+    p.wal_lag_threshold_bytes(None);
+    assert!(
+        !m.encode()
+            .contains("data_avalanche_wal_lag_threshold_bytes{")
+    );
+    p.forget();
+    assert!(!m.encode().contains("data_avalanche_lag_target_seconds{"));
+}
+
 /// A flush and a commit are observed when they happen: the histograms count each one, the
 /// commit's series carry the sink type, and a failed attempt counts once.
 #[test]

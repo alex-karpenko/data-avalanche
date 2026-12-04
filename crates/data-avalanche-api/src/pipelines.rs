@@ -139,6 +139,7 @@ fn summary(p: &Pipeline, r: &Read, members: &Members) -> Value {
         "name": p.name,
         "desired_state": desired_name(r.desired),
         "actual_state": actual,
+        "lag_target_seconds": p.lag_target.as_secs_f64(),
         "holder": held.map(|l| l.holder_node_id.clone()),
         "holder_stale": held.map(|l| liveness(members, l) == Liveness::Stale),
         "source": {
@@ -674,7 +675,7 @@ mod tests {
             v,
             json!({ "pipelines": [{
                 "id": "orders", "name": "orders", "desired_state": "running",
-                "actual_state": "paused", "holder": "node-b", "holder_stale": true,
+                "actual_state": "paused", "lag_target_seconds": 60.0, "holder": "node-b", "holder_stale": true,
                 "source": { "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop" },
                 "sink": { "type": "delta", "bucket": "lake", "prefix": "shop" },
             }] })
