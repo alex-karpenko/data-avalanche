@@ -1758,7 +1758,8 @@ impl PipelineController {
         m.wal_lag_bytes(st.retained_bytes);
         m.lag_target(self.pipeline.lag_target);
         m.wal_lag_threshold_bytes(match &st.source {
-            Some(SourceDetail::Postgres(pg)) => Some(
+            // Absent until the slot is first read: no slot, nothing for the threshold to bound.
+            Some(SourceDetail::Postgres(pg)) if pg.slot.is_some() => Some(
                 self.settings
                     .attention
                     .wal_threshold(pg.max_slot_wal_keep_size),
@@ -3323,14 +3324,22 @@ mod tests {
         let store = ScriptedStore::new();
         let docs = pipeline_docs();
         let f = TestFactory::new(&["a"]);
-        f.source.set_detail(Some(SourceDetail::Postgres(
-            data_avalanche_core::PgDetail {
+        let detail = |slot: bool| {
+            SourceDetail::Postgres(data_avalanche_core::PgDetail {
                 head: f.source.wal_end(),
-                slot: None,
+                slot: slot.then(|| data_avalanche_core::SlotDetail {
+                    name: "slot".into(),
+                    active: true,
+                    confirmed_flush: None,
+                    restart_lsn: None,
+                    wal_held_bytes: None,
+                    wal_status: None,
+                }),
                 max_slot_wal_keep_size: Some(10 << 30),
                 publication: None,
-            },
-        )));
+            })
+        };
+        f.source.set_detail(Some(detail(true)));
         let mut n = node("n1", &store, &docs, &f);
         until(&mut n.status, "running", is(Actual::Running)).await;
         let target = |s: &str| format!("data_avalanche_lag_target_seconds{{{P}}} {s}");
@@ -3360,13 +3369,18 @@ mod tests {
             line(&text, &target("90.0")) && line(&text, &wal(8 << 30))
         })
         .await;
-        f.source.set_detail(None);
-        eventually("no slot read, no threshold", || {
+        let gone = || {
             !n.metrics
                 .encode()
                 .contains("data_avalanche_wal_lag_threshold_bytes{")
-        })
-        .await;
+        };
+        // The server has no slot by its name: nothing to bound, so no threshold.
+        f.source.set_detail(Some(detail(false)));
+        eventually("no slot, no threshold", gone).await;
+        f.source.set_detail(Some(detail(true)));
+        eventually("the slot is back", || !gone()).await;
+        f.source.set_detail(None);
+        eventually("no slot read, no threshold", gone).await;
     }
 
     /// A restart-only change discards the worker and runs a new one from the checkpoint, under

@@ -18,7 +18,7 @@ const ACTUALS = ['running', 'paused', 'stopped', 'retrying', 'starting', 'dumped
 
 /** The five headline tiles: pipelines, worst lag, nodes, snapshots, WAL held by slots. */
 export function tiles(f: Facts, now: number): Tile[] {
-  const t = thresholds(f);
+  const th = thresholds(f);
   const halted = tablesOf(f).filter((t) => t.halt !== null).length;
   const actual = (id: string) =>
     f.figures[id]?.actual ?? f.pipelines.find((p) => p.id === id)?.actual_state;
@@ -33,10 +33,14 @@ export function tiles(f: Facts, now: number): Tile[] {
     tone: halted > 0 || f.pipelines.some((p) => actual(p.id) === 'error') ? 'red' : 'normal',
   };
 
-  let worst: { id: string; lag: number } | null = null;
+  // The pipeline furthest over its own target (lag ÷ target): a smaller lag over a tighter
+  // target is worse than a larger one well within its own.
+  let worst: { id: string; lag: number; ratio: number } | null = null;
   for (const p of f.pipelines) {
     const lag = lagOf(f, p.id);
-    if (lag !== null && (worst === null || lag > worst.lag)) worst = { id: p.id, lag };
+    if (lag === null) continue;
+    const ratio = lag / lagTarget(f, p.id);
+    if (worst === null || ratio > worst.ratio) worst = { id: p.id, lag, ratio };
   }
   const lag: Tile = {
     key: 'Worst lag',
@@ -67,12 +71,12 @@ export function tiles(f: Facts, now: number): Tile[] {
   const running = f.jobs.filter((j) => ['queued', 'running', 'cancelling'].includes(j.status)).length;
   const failed = f.jobs.filter((j) => {
     const ended = at(j.finished_at);
-    return j.status === 'failed' && ended !== null && now - ended <= t.failedWithinS * 1000;
+    return j.status === 'failed' && ended !== null && now - ended <= th.failedWithinS * 1000;
   }).length;
   const snapshots: Tile = {
     key: 'Snapshots',
     value: String(running),
-    detail: failed > 0 ? `running · ${failed} failed today` : 'running',
+    detail: failed > 0 ? `running · ${failed} failed within ${span(th.failedWithinS)}` : 'running',
     tone: failed > 0 ? 'orange' : 'normal',
   };
 
@@ -88,7 +92,7 @@ export function tiles(f: Facts, now: number): Tile[] {
     key: 'WAL held by slots',
     value: slots.length === 0 ? '—' : bytes(slots.reduce((n, s) => n + s.held, 0)),
     detail: largest === null ? 'no PostgreSQL slot reported' : `largest: ${largest.name} ${bytes(largest.held)}`,
-    tone: slots.some((s) => walPast(s.held, s.limit, t)) ? 'orange' : 'normal',
+    tone: slots.some((s) => walPast(s.held, s.limit, th)) ? 'orange' : 'normal',
   };
 
   return [pipelines, lag, nodes, snapshots, wal];

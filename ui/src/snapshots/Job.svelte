@@ -6,13 +6,13 @@
   import { mayAct, noteBody } from '../lib/actions';
   import Chart from '../lib/Chart.svelte';
   import Dialog from '../lib/Dialog.svelte';
+  import { span } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
   import type { Session } from '../lib/session';
   import { at } from '../model/facts';
   import type { Model } from '../model/model.svelte';
   import { lagTarget, shortJob } from '../overview/attention';
-  import { span } from '../lib/format';
   import { activity, marks } from '../pipelines/detail';
   import { cancelLines, canCancel, canRetry, retried, retryLines, retryTables, type JobVerb, type Which } from './actions';
   import { EFFECT_LEAD_S, JOB_PART_NAMES, JOB_PARTS, type JobPage } from './page.svelte';

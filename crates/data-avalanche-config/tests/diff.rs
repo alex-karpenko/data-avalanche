@@ -70,6 +70,15 @@ fn a_threshold_change_applies_in_place() {
         .replace("    id: orders\n", "    id: orders\n    lag_target: 2m\n");
     let d = diff(&load(MINIMAL), &load(&new), &unknown);
     assert!(!d.is_rejected());
+    let globals: Vec<(&str, Mutability)> = d
+        .globals
+        .iter()
+        .map(|g| (g.path.as_str(), g.class))
+        .collect();
+    assert_eq!(
+        globals,
+        [("globals.console.attention.wal_share", Mutability::R)]
+    );
     let (restart, fields, _) = modified(&d);
     assert!(!restart);
     assert_eq!(

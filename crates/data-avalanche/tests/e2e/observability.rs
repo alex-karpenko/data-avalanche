@@ -429,13 +429,15 @@ async fn the_thresholds_are_exported_and_a_reload_moves_them() {
         "data_avalanche_lag_target_seconds{{{labels}}} 45.0"
     ))
     .await;
-    if let Some(b) = before {
-        // The server's `max_slot_wal_keep_size` decides which: none ⇒ 16 GiB, then 1 GiB; one ⇒
-        // half of it, then a quarter.
-        let after = if b == (16u64 << 30) as f64 {
-            1u64 << 30
-        } else {
-            (b / 2.0) as u64
+    if before.is_some() {
+        // What the server sets, as the pipeline's live figures read it: none ⇒ `wal_without_limit`
+        // (1 GiB now), some ⇒ its `wal_share` (a quarter now), as `Attention::wal_threshold`.
+        let live = format!("/v1/pipelines/{}/live", e.test);
+        let (code, v) = p.call("GET", &live).await;
+        assert_eq!(code, 200, "{v}");
+        let after = match v["source"]["detail"]["max_slot_wal_keep_size"].as_u64() {
+            None => 1u64 << 30,
+            Some(limit) => (limit as f64 * 0.25) as u64,
         };
         p.metric(&format!("{wal}{{{labels}}} {after}")).await;
     }

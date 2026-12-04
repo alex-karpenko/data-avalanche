@@ -45,7 +45,7 @@ describe('the Overview', () => {
       'Pipelines 4 3 running · 1 paused · 1 halted table',
       'Worst lag 4m 12s billing-mysql · target 60 s',
       'Nodes 3 / 3 1 on an older config generation',
-      'Snapshots 1 running · 1 failed today',
+      'Snapshots 1 running · 1 failed within 24 h',
       'WAL held by slots 3.4 GB largest: da_inventory 3.2 GB',
     ]);
     expect(text(page.querySelector('h3'))).toBe('Needs attention · 7');

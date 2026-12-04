@@ -1051,7 +1051,8 @@ mod tests {
     }
 
     /// DA-OPS-15: a reloaded `globals.console.attention` reaches every running controller: the
-    /// WAL threshold its pipeline exports follows the new share; an unchanged one sends nothing.
+    /// WAL threshold its pipeline exports follows the new share (`an_unchanged_attention_sends_nothing`
+    /// pins that an unchanged one sends nothing).
     #[tokio::test(start_paused = true)]
     async fn a_reloaded_attention_reaches_the_running_pipelines() {
         let store = ScriptedStore::new();
@@ -1061,7 +1062,14 @@ mod tests {
             .set_detail(Some(data_avalanche_core::SourceDetail::Postgres(
                 data_avalanche_core::PgDetail {
                     head: fs["p"].source.wal_end(),
-                    slot: None,
+                    slot: Some(data_avalanche_core::SlotDetail {
+                        name: "slot".into(),
+                        active: true,
+                        confirmed_flush: None,
+                        restart_lsn: None,
+                        wal_held_bytes: None,
+                        wal_status: None,
+                    }),
                     max_slot_wal_keep_size: Some(1 << 30),
                     publication: None,
                 },
@@ -1092,6 +1100,54 @@ mod tests {
         })
         .await;
         r.shutdown().await;
+    }
+
+    /// DA-OPS-15: a reload that leaves `globals.console.attention` as it is sends no controller
+    /// an update; one that changes it sends each the new one.
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_attention_sends_nothing() {
+        let store = ScriptedStore::new();
+        let (_, d) = factories(&store, &["p"]);
+        let (updates, mut seen) = mpsc::unbounded_channel();
+        let (statuses, _) = watch::channel(BTreeMap::new());
+        let mut l = Loop {
+            controllers: BTreeMap::from([(
+                "p".to_owned(),
+                Controlled {
+                    pipeline: pipelines(&["p"]).remove(0).0,
+                    docs: pipelines(&["p"]).remove(0).1,
+                    target: watch::channel(Target::DontOwn).0,
+                    status: watch::channel(ControllerStatus::default()).0,
+                    task: tokio::spawn(async {}),
+                    updates,
+                },
+            )]),
+            deps: d.clone(),
+            takeovers: Cap::new(&d.starts),
+            handoffs: Cap::new(&d.handoffs),
+            statuses,
+            removing: JoinSet::new(),
+            returning: BTreeMap::new(),
+            sweeping: JoinSet::new(),
+            orphans: JoinSet::new(),
+            orphaned: std::collections::BTreeSet::new(),
+        };
+        let mut placement = Placement::new(128, Duration::from_secs(1));
+        let reload = |attention| Reload {
+            pipelines: vec![],
+            cluster: cluster(),
+            attention,
+        };
+        l.reload(reload(l.deps.settings.attention), &mut placement);
+        assert!(seen.try_recv().is_err(), "the same attention sends nothing");
+        let changed = Attention {
+            wal_share: 0.25,
+            ..l.deps.settings.attention
+        };
+        l.reload(reload(changed), &mut placement);
+        assert!(matches!(seen.try_recv(), Ok(Update::Attention(a)) if a == changed));
+        l.reload(reload(changed), &mut placement);
+        assert!(seen.try_recv().is_err(), "nor does the same one again");
     }
 
     /// A reload adds a pipeline, which runs here (the ring places everything on a lone node),

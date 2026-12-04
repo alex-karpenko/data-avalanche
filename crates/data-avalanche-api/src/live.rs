@@ -3,7 +3,6 @@
 //! worker asks the lease holder, with the caller's own credentials.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -21,10 +20,6 @@ use crate::peers::{Asked, DETAIL_LIMIT, FORWARDED_BY};
 use crate::pipelines::{find, unavailable};
 use crate::snapshots::table_name;
 use crate::{Api, Node, body, starting};
-
-/// A table is stale when what lake readers see of it is older than this while its pipeline should
-/// be replicating: the replication-lag target (System-Overview Scope, p99 ≤ 60 s).
-pub const FRESH_WITHIN: Duration = Duration::from_secs(60);
 
 fn phase_name(p: &Phase) -> &'static str {
     match p {
@@ -143,8 +138,8 @@ pub(crate) fn stored(p: &Pipeline, halts: &HaltsDoc, now: DateTime<Utc>) -> Vec<
 
 /// Each table the worker tracks, halts, copies or has committed to: its state, its figures, and
 /// how fresh it is. A halted table is as fresh as its halt (`halts`' times; none when unread). A
-/// streaming table is stale when that is older than [`FRESH_WITHIN`] while the pipeline should
-/// be replicating.
+/// streaming table is stale when that is older than the pipeline's `lag_target` while the
+/// pipeline should be replicating.
 fn tables(
     p: &Pipeline,
     s: &ControllerStatus,
@@ -154,7 +149,7 @@ fn tables(
 ) -> Vec<Value> {
     let replicating = replicating(s, w);
     let fresh = s.fresh_as_of(now);
-    let window = chrono::Duration::from_std(FRESH_WITHIN).expect("a minute");
+    let window = chrono::Duration::from_std(p.lag_target).unwrap_or(chrono::Duration::MAX);
     // A copy outside the config is listed while it copies: once it ends, or halts, its job
     // tells (its figures stay in `tables` until the worker ends).
     let all: BTreeSet<&TableRef> = w
@@ -393,6 +388,7 @@ pub(crate) async fn get(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
@@ -541,7 +537,7 @@ mod tests {
             ),
             (&json!(18), &json!(6), &json!(820))
         );
-        assert_eq!(orders["stale"], true, "90 s behind, past {FRESH_WITHIN:?}");
+        assert_eq!(orders["stale"], true, "90 s behind, past the target");
         let items = by_table(&v, "public.items");
         assert_eq!(
             (&items["state"], &items["halt"]["code"]),
@@ -618,6 +614,29 @@ mod tests {
         );
     }
 
+    /// A table is stale against its own pipeline's `lag_target`: 45 s behind is stale at 30 s,
+    /// and not at the default 60 s.
+    #[test]
+    fn a_table_is_stale_against_its_pipelines_lag_target() {
+        let behind = worker(chrono::Duration::seconds(45));
+        let status = ControllerStatus {
+            actual: Some(Actual::Running),
+            pending_since_micros: behind.pending_since_micros(),
+            caught_up_at: behind.caught_up_at,
+            worker: Some(behind.clone()),
+            ..ControllerStatus::default()
+        };
+        let stale = |target: Duration| {
+            let mut p = crate::test_support::config().pipelines["orders"].clone();
+            p.lag_target = target;
+            let rows = tables(&p, &status, &behind, None, Utc::now());
+            let orders = rows.iter().find(|r| r["table"] == "public.orders").unwrap();
+            orders["stale"].clone()
+        };
+        assert_eq!(stale(Duration::from_secs(30)), json!(true), "past 30 s");
+        assert_eq!(stale(Duration::from_secs(60)), json!(false), "within 60 s");
+    }
+
     /// A paused pipeline is behind by design: nothing is stale.
     #[tokio::test]
     async fn nothing_is_stale_while_paused() {
@@ -673,7 +692,7 @@ mod tests {
             assert_eq!(orders["fresh_as_of"], json!(caught_up), "{what}");
             assert_eq!(
                 orders["stale"], true,
-                "{what}: 90 s behind, past {FRESH_WITHIN:?}"
+                "{what}: 90 s behind, past the target"
             );
         }
         // Never caught up, nothing known pending: nothing to say, and not stale.

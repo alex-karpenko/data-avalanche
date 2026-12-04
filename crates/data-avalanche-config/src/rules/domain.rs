@@ -713,8 +713,6 @@ fn has_path(text: &str) -> bool {
     rest.find('/').is_some_and(|i| &rest[i..] != "/")
 }
 
-/// §6.8: V-128…V-132, and V-126 on the Prometheus headers. URLs aren't echoed: they may come
-/// from a variable.
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
@@ -792,6 +790,8 @@ fn attention(a: &RawAttention, at: &At, ctx: &mut Ctx) {
     );
 }
 
+/// §6.8: V-128…V-132, and V-126 on the Prometheus headers. URLs aren't echoed: they may come
+/// from a variable.
 fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
     // V-128
     if let Some(l) = &c.session_key

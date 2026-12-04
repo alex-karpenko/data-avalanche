@@ -8,9 +8,19 @@ describe("the Overview's", () => {
       ['Pipelines', '4', '3 running · 1 paused · 1 halted table', 'red'],
       ['Worst lag', '4m 12s', 'billing-mysql · target 60 s', 'orange'],
       ['Nodes', '3 / 3', '1 on an older config generation', 'normal'],
-      ['Snapshots', '1', 'running · 1 failed today', 'orange'],
+      ['Snapshots', '1', 'running · 1 failed within 24 h', 'orange'],
       ['WAL held by slots', '3.4 GB', 'largest: da_inventory 3.2 GB', 'orange'],
     ]);
+  });
+
+  it('worst lag is the pipeline furthest over its own target, not the largest lag', () => {
+    const f = facts();
+    f.pipelines.find((p) => p.id === 'orders-pg')!.lag_target_seconds = 300;
+    f.pipelines.find((p) => p.id === 'billing-mysql')!.lag_target_seconds = 30;
+    f.figures['orders-pg'].worker!.lag_seconds = 90;
+    f.figures['billing-mysql'].worker!.lag_seconds = 40;
+    const lag = tiles(f, NOW).find((t) => t.key === 'Worst lag')!;
+    expect([lag.value, lag.detail, lag.tone]).toEqual(['40 s', 'billing-mysql · target 30 s', 'orange']);
   });
 
   it('pipelines are listed the worst first, each with its state, node, lag and last commit', () => {

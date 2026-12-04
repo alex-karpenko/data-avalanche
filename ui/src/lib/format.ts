@@ -13,7 +13,7 @@ export function duration(seconds: number): string {
 export function span(seconds: number): string {
   const n = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
   if (seconds < 120) return `${n(seconds)} s`;
-  if (seconds < 3600) return `${n(seconds / 60)} min`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
   if (seconds <= 48 * 3600) return `${n(seconds / 3600)} h`;
   return `${n(seconds / 86_400)} d`;
 }

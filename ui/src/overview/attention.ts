@@ -104,7 +104,7 @@ export function walPast(held: number, limit: number | null | undefined, t: Thres
 
 /** Everything that needs attention at `now` (ms), the worst first, then the newest. */
 export function attention(f: Facts, now: number): Attention[] {
-  const t = thresholds(f);
+  const th = thresholds(f);
   const out: Attention[] = [];
   const add = (a: Attention) => out.push(a);
 
@@ -135,7 +135,7 @@ export function attention(f: Facts, now: number): Attention[] {
   }
   for (const l of f.cluster?.pipelines ?? []) {
     const since = f.unheld[l.id];
-    if ((l.holder === null || l.holder_stale) && since !== undefined && now - since >= t.unheldForS * 1000) {
+    if ((l.holder === null || l.holder_stale) && since !== undefined && now - since >= th.unheldForS * 1000) {
       add({
         severity: 'red',
         what: `${l.id} has no node running it`,
@@ -166,7 +166,7 @@ export function attention(f: Facts, now: number): Attention[] {
     const target = lagTarget(f, p.id);
     const points = f.lag[p.id] ?? [];
     if (lag === null || lag <= target || points.length === 0) continue;
-    const before = points.find(([when]) => when >= now / 1000 - t.risingOverS);
+    const before = points.find(([when]) => when >= now / 1000 - th.risingOverS);
     if (before === undefined || lag <= before[1]) continue;
     let since = points[points.length - 1][0];
     for (let i = points.length - 1; i >= 0 && points[i][1] > target; i--) since = points[i][0];
@@ -182,7 +182,7 @@ export function attention(f: Facts, now: number): Attention[] {
   for (const fig of Object.values(f.figures)) {
     const d = fig.source?.detail;
     const held = d?.slot?.wal_held_bytes;
-    if (d?.slot && held !== null && held !== undefined && walPast(held, d.max_slot_wal_keep_size, t)) {
+    if (d?.slot && held !== null && held !== undefined && walPast(held, d.max_slot_wal_keep_size, th)) {
       const limit = d.max_slot_wal_keep_size;
       add({
         severity: 'orange',
@@ -215,7 +215,7 @@ export function attention(f: Facts, now: number): Attention[] {
       (e.kind === 'lease.lost' || e.kind === 'lease.takeover') &&
       e.pipeline !== undefined &&
       when !== null &&
-      now - when <= t.leaseLossWithinS * 1000
+      now - when <= th.leaseLossWithinS * 1000
     ) {
       const seen = lost.get(e.pipeline);
       if (seen === undefined) lost.set(e.pipeline, { e, when, n: 1 });
@@ -229,7 +229,7 @@ export function attention(f: Facts, now: number): Attention[] {
     add({
       severity: 'orange',
       what: e.kind === 'lease.lost' ? `${pipeline} lost its lease` : `${pipeline} failed over`,
-      why: n > 1 ? `${e.text} · ${n} within ${span(t.leaseLossWithinS)}` : e.text,
+      why: n > 1 ? `${e.text} · ${n} within ${span(th.leaseLossWithinS)}` : e.text,
       since: when,
       href: pipelineHref(pipeline),
       link: 'Open',
@@ -237,7 +237,7 @@ export function attention(f: Facts, now: number): Attention[] {
   }
   for (const j of f.jobs) {
     const ended = at(j.finished_at);
-    if (j.status === 'failed' && ended !== null && now - ended <= t.failedWithinS * 1000) {
+    if (j.status === 'failed' && ended !== null && now - ended <= th.failedWithinS * 1000) {
       add({
         severity: 'orange',
         what: `Snapshot ${shortJob(j.job_id)} of ${j.pipeline} failed`,
@@ -286,7 +286,7 @@ export function attention(f: Facts, now: number): Attention[] {
   }
   for (const r of f.removals) {
     const since = at(r.removed_at);
-    if (since !== null && now - since > t.removalPendingS * 1000) {
+    if (since !== null && now - since > th.removalPendingS * 1000) {
       add({
         severity: 'yellow',
         what: `Removal of ${r.id} pending`,
@@ -305,7 +305,7 @@ export function attention(f: Facts, now: number): Attention[] {
       a !== undefined &&
       a.actor !== undefined &&
       when !== null &&
-      now - when > t.pausedForS * 1000
+      now - when > th.pausedForS * 1000
     ) {
       add({
         severity: 'yellow',

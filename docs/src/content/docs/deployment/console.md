@@ -42,8 +42,9 @@ with a way to retry at once. The connection comes back by itself.
 
 The **Overview** answers "is anything wrong?":
 
-- tiles: the pipelines by state, the worst lag against its target, the nodes up and their config
-  generation, the snapshots running (and failed today), and the WAL the PostgreSQL slots hold;
+- tiles: the pipelines by state, the worst lag (the pipeline furthest over its own target), the nodes
+  up and their config generation, the snapshots running (and those failed within
+  `failed_jobs_within`), and the WAL the PostgreSQL slots hold;
 - **Needs attention**: what is wrong now, red first, then orange, then yellow, the newest first,
   each with a link to where it's dealt with;
 - every pipeline, the worst first, with its state, node, lag over the last hour against the target,
@@ -83,8 +84,9 @@ A reload applies them without a restart, and the console reads them again when a
 published. The node that runs a pipeline exports its lag target and its slot's WAL threshold
 (`data_avalanche_lag_target_seconds`, `data_avalanche_wal_lag_threshold_bytes`), so an alert can
 compare with the same values ([Observability](/data-avalanche/deployment/observability/#metrics)).
-The bounds are in the [configuration reference](/data-avalanche/reference/configuration/) (V-139,
-V-140).
+The bounds are in the [configuration reference](/data-avalanche/reference/configuration/)
+([V-139](/data-avalanche/reference/validation-rules/#v-139),
+[V-140](/data-avalanche/reference/validation-rules/#v-140)).
 
 A node the console can't follow shows its pipelines as last known, marked with how long it has been
 out of reach.
