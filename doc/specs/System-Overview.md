@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-02
+updated: 2026-12-04
 domain: Architecture
 tags: [architecture, design, system, multi-sink, iceberg, delta-lake, v1-scope]
 sources: []
@@ -104,7 +104,7 @@ Decisions: `research/V1_Scope_Decisions.md`.
 	- TLS is optional (upstream termination is common); authentication without TLS is a config warning
 	- every mutating call is recorded in the cluster's event log with the caller's name and role (from the server's own verification) and an optional `note` the request carries; the `note` is a string field of the call's JSON body, at most 500 characters (`422` otherwise); a call refused for its role (`403`) is recorded too
 - Web console:
-	- an embedded web console for operators and viewers, served on the management API's listener under the path prefix `/ui/`, with the same authentication and roles
+	- an embedded web console for operators and viewers, served on the management API's listener under the path prefix `/ui/`, with the same authentication and roles; while it is on, a request to `/` is redirected to `/ui/` (`308`)
 	- off by default; `globals.console.enabled` in the config switches it on, and a reload can turn it on or off
 	- people sign in as `globals.api.auth` says: a form (`basic`) or the identity provider's sign-in (`oauth2`, authorization code with PKCE), each starting a session in an encrypted cookie every node reads, which lasts `globals.console.session_ttl` from sign-in; `jwt` takes a bearer token on every request, from a proxy in front; `none` lets everyone in as `admin`, with a banner
 	- the management API takes the console's session as it takes credentials; a request the session authenticates that changes something carries the session's anti-forgery token (`X-CSRF-Token`)
