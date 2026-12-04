@@ -77,7 +77,7 @@ jobs:
           ingress() { helm template ci "$chart" -f "$chart/ci/console-values.yaml" "$@" -s templates/ingress.yaml | sed -n 's/^ *- path: //p' | tr '\n' ' '; }
           [ "$(ingress)" = "/ /ui /v1 " ]
           [ "$(ingress --set ingress.metrics=true)" = "/ /ui /v1 /metrics " ]
-          [ -z "$(helm template ci "$chart" -f "$chart/ci/example-values.yaml" | grep 'kind: Ingress')" ]
+          if helm template ci "$chart" -f "$chart/ci/example-values.yaml" | grep -q 'kind: Ingress'; then exit 1; fi
       - name: Workflows
         run: docker run --rm -v "$PWD:/repo:ro" --workdir /repo rhysd/actionlint:1.7.12 -no-color
       # RustSec advisory audit of Cargo.lock. Non-blocking by design: a vulnerable dependency is
