@@ -263,10 +263,95 @@ fn carried(name: &str) -> Vec<&'static str> {
     labels.to_vec()
 }
 
+/// The labels Prometheus adds to every series it scrapes.
+const SCRAPED: &[&str] = &["job", "instance"];
+
+/// The labels listed in the expression's grouping and matching clauses (`by`, `without`, `on`,
+/// `ignoring`, `group_left`, `group_right`), in order of appearance.
+fn grouped(text: &str) -> Vec<String> {
+    const CLAUSES: [&str; 6] = [
+        "by",
+        "without",
+        "on",
+        "ignoring",
+        "group_left",
+        "group_right",
+    ];
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    for (at, _) in text.char_indices() {
+        if text[..at].chars().next_back().is_some_and(word) {
+            continue;
+        }
+        let rest = &text[at..];
+        for clause in CLAUSES {
+            let Some(after) = rest.strip_prefix(clause) else {
+                continue;
+            };
+            let Some(list) = after.trim_start().strip_prefix('(') else {
+                continue;
+            };
+            let close = list.find(')').expect("a closed label list");
+            found.extend(
+                list[..close]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    found
+}
+
+/// The labels an expression may group or match on: those a series it names carries, the `table`
+/// (and `state`) of a per-table series, which a sum over `table` leaves off, and a scrape's.
+fn groupable(name: &str) -> Vec<&'static str> {
+    let mut labels = carried(name);
+    if let Some((_, extra)) = PER_TABLE.iter().find(|(n, _)| *n == name) {
+        labels.extend(*extra);
+    }
+    labels
+}
+
+/// Panics unless every grouping label of the expression is groupable on a series it names, or
+/// is one a scrape adds.
+fn check_grouped(at: &str, expr: &str) {
+    let series = selectors(expr);
+    for label in grouped(expr) {
+        assert!(
+            SCRAPED.contains(&label.as_str())
+                || series
+                    .iter()
+                    .any(|(name, _)| groupable(name).contains(&label.as_str())),
+            "{at}: no series has {label} to group on"
+        );
+    }
+}
+
+#[test]
+fn the_grouping_labels_are_found_in_every_clause() {
+    assert_eq!(
+        grouped("sum by (pipeline, le) (rate(x[5m])) / on (pipeline) group_left (table) y"),
+        ["pipeline", "le", "pipeline", "table"]
+    );
+    assert_eq!(grouped("max without(instance) (x)"), ["instance"]);
+    for none in [
+        r#"label_replace(x, "table", "all tables", "table", "")"#,
+        "vector(0)",
+        r#"x{job="a"}"#,
+        "data_avalanche_cluster_members",
+        "bytes_on_disk(x)",
+        "sum by () (x) / on () y",
+    ] {
+        assert!(grouped(none).is_empty(), "{none}");
+    }
+}
+
 const RUNBOOKS: &str = "https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/";
 
 /// The alert rules (`deploy/prometheus/alerts.yaml`, DA-OBS-11) name only series of the
-/// catalogue and match only on the labels those carry; each has a severity, a summary and a
+/// catalogue and match and group only on the labels those carry; each has a severity, a summary and a
 /// description, and a runbook: the section of the site's Alerts runbook named after it. promtool
 /// runs them in CI.
 #[test]
@@ -295,19 +380,18 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
             for key in ["summary", "description"] {
                 assert!(rule["annotations"][key].is_string(), "{alert}: {key}");
             }
-            for (name, labels) in selectors(rule["expr"].as_str().expect("an expr")) {
+            let expr = rule["expr"].as_str().expect("an expr");
+            for (name, labels) in selectors(expr) {
                 let carried = carried(&name);
                 for label in labels {
                     assert!(carried.contains(&label.as_str()), "{name} has no {label}");
                 }
             }
+            check_grouped(alert, expr);
         }
     }
     assert_eq!(count, 23, "the rules alerts.test.yaml tests");
 }
-
-/// The labels Prometheus adds to every series it scrapes.
-const SCRAPED: &[&str] = &["job", "instance"];
 
 /// The Grafana dashboards (`deploy/grafana`, DA-OBS-10), by uid.
 const DASHBOARDS: &[(&str, &str)] = &[
@@ -355,6 +439,7 @@ fn the_dashboards_show_every_catalogued_series_and_only_those() {
                 .map_or(name.clone(), |h| format!("{h}_count"));
             shown.insert(name);
         }
+        check_grouped(at, expr);
     };
     for (uid, text) in DASHBOARDS {
         let d: serde_json::Value =
