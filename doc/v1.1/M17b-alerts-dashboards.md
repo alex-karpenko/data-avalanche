@@ -6200,3 +6200,12 @@ M17b's index row merged, and 1.1.1's release notes say that `DataAvalancheReplic
     `critical` together once the critical threshold is crossed. The rules stay; Task 6's runbook
     adds the Alertmanager `inhibit_rules` entry (a `critical` alert inhibits the `warning` of the
     same `alertname`, `pipeline`, `source_host` and `source_db`).
+- After Task 4: the fix commit `test(telemetry): the catalogue checks the rules' and the dashboards'
+  grouping labels` adds `grouped` (the labels of `by`, `without`, `on`, `ignoring`, `group_left`
+  and `group_right`): each must be one a series of the same expression carries (`table` and
+  `state` of the per-table series included) or one a scrape adds.
+- Task 5 (the task review's Important finding): Step 3's block of the chart's README puts blank
+  lines inside the `helm install` example, after its `\` continuations, so pasted it ends at the
+  first; it also leaves a double blank line before `## Memory`, and two blank lines in CI's
+  `Helm chart` script. A fix commit (`fix(chart): the README's monitoring install runs as one
+  command; …`) removes the five.
