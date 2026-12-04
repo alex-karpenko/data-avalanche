@@ -509,6 +509,54 @@ pub fn cases() -> Vec<Case> {
         case("V-132", Error, "events kept 12 hours", || {
             pg_delta().set("/globals/console/events", json!({"retention": "12h"}))
         }),
+        case("V-139", Error, "lag rising over 30 seconds", || {
+            pg_delta().set(
+                "/globals/console/attention",
+                json!({"lag_rising_over": "30s"}),
+            )
+        }),
+        case("V-139", Error, "a WAL share of 0", || {
+            pg_delta().set("/globals/console/attention", json!({"wal_share": 0}))
+        }),
+        case("V-139", Error, "a WAL share over 1", || {
+            pg_delta().set("/globals/console/attention", json!({"wal_share": 1.5}))
+        }),
+        case("V-139", Error, "16 MiB without a limit", || {
+            pg_delta().set(
+                "/globals/console/attention",
+                json!({"wal_without_limit": "16MiB"}),
+            )
+        }),
+        case("V-139", Error, "a lease unheld for a second", || {
+            pg_delta().set("/globals/console/attention", json!({"unheld_for": "1s"}))
+        }),
+        case("V-139", Error, "lease losses over two days", || {
+            pg_delta().set(
+                "/globals/console/attention",
+                json!({"lease_losses_within": "2d"}),
+            )
+        }),
+        case("V-139", Silent, "the low bounds", || {
+            pg_delta().set("/globals/console/attention", json!({"lag_rising_over": "1m", "wal_share": 0.01, "wal_without_limit": "64MiB", "paused_for": "1m", "failed_jobs_within": "1h", "lease_losses_within": "1m", "unheld_for": "5s", "removal_pending_for": "30s"}))
+        }),
+        case("V-139", Silent, "the high bounds", || {
+            pg_delta().set("/globals/console/attention", json!({"lag_rising_over": "1h", "wal_share": 1, "paused_for": "7d", "failed_jobs_within": "30d", "lease_losses_within": "24h", "unheld_for": "10m", "removal_pending_for": "1h"}))
+        }),
+        case("V-140", Error, "a lag target of 0s", || {
+            pg_delta().set("/pipelines/p/lag_target", json!("0s"))
+        }),
+        case("V-140", Error, "a lag target of 25 hours", || {
+            pg_delta().set("/pipelines/p/lag_target", json!("25h"))
+        }),
+        case("V-140", Error, "defaults lag target 500ms", || {
+            pg_delta().set("/defaults/lag_target", json!("500ms"))
+        }),
+        case("V-140", Silent, "a lag target of 1s", || {
+            pg_delta().set("/pipelines/p/lag_target", json!("1s"))
+        }),
+        case("V-140", Silent, "a lag target of 24 hours", || {
+            pg_delta().set("/defaults/lag_target", json!("24h"))
+        }),
         case("V-132", Silent, "the bounds", || {
             pg_delta().set("/globals/console", json!({"session_ttl": "7d", "history": {"retention": "1h"}, "events": {"retention": "400d"}}))
         }),

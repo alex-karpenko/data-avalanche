@@ -277,6 +277,15 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) {
 /// (`cross_field: false`, which skips V-107 — a partition's `n`/`width` against its `transform` —
 /// and V-112's backoff-order half — `base_backoff` against `max_backoff`).
 fn pipeline_fields(at: &At, p: &RawPipeline, ctx: &mut Ctx, cross_field: bool) {
+    // V-140
+    duration_within(
+        ctx,
+        "V-140",
+        &p.lag_target,
+        &at.key("lag_target"),
+        (1, DAY),
+        "lag_target",
+    );
     // V-118
     if let Some(t) = p.source.as_ref().and_then(|s| s.timeouts.as_ref()) {
         let snap_at = at.key("source").key("timeouts").key("snapshot");
@@ -706,6 +715,83 @@ fn has_path(text: &str) -> bool {
 
 /// §6.8: V-128…V-132, and V-126 on the Prometheus headers. URLs aren't echoed: they may come
 /// from a variable.
+const MINUTE: u64 = 60;
+const HOUR: u64 = 3600;
+const DAY: u64 = 24 * HOUR;
+
+/// `rule` when `leaf` is outside `low..=high` seconds; `what` names it in the message. A templated
+/// value is shown as written, not resolved.
+fn duration_within(
+    ctx: &mut Ctx,
+    rule: &str,
+    leaf: &Option<Leaf<Duration>>,
+    at: &At,
+    (low, high): (u64, u64),
+    what: &str,
+) {
+    if let Some((d, loc)) = val(ctx, leaf, at)
+        && !(Duration::from_secs(low)..=Duration::from_secs(high)).contains(&d)
+    {
+        let l = leaf.as_ref().expect("val returned Some");
+        let shown = if is_templated(l) {
+            format!("{:?} (resolved value hidden)", l.text())
+        } else {
+            crate::units::format_duration(d)
+        };
+        ctx.error(
+            rule,
+            at,
+            loc,
+            format!(
+                "{what} must be {} to {}, got {shown}",
+                crate::units::format_duration(Duration::from_secs(low)),
+                crate::units::format_duration(Duration::from_secs(high)),
+            ),
+        );
+    }
+}
+
+/// V-139: `globals.console.attention`'s bounds.
+fn attention(a: &RawAttention, at: &At, ctx: &mut Ctx) {
+    for (leaf, key, bounds) in [
+        (&a.lag_rising_over, "lag_rising_over", (MINUTE, HOUR)),
+        (&a.paused_for, "paused_for", (MINUTE, 7 * DAY)),
+        (
+            &a.failed_jobs_within,
+            "failed_jobs_within",
+            (HOUR, 30 * DAY),
+        ),
+        (&a.lease_losses_within, "lease_losses_within", (MINUTE, DAY)),
+        (&a.unheld_for, "unheld_for", (5, 10 * MINUTE)),
+        (&a.removal_pending_for, "removal_pending_for", (30, HOUR)),
+    ] {
+        duration_within(ctx, "V-139", leaf, &at.key(key), bounds, key);
+    }
+    let share_at = at.key("wal_share");
+    if let Some((v, loc)) = val(ctx, &a.wal_share, &share_at)
+        && !(v > 0.0 && v <= 1.0)
+    {
+        let l = a.wal_share.as_ref().expect("val returned Some");
+        ctx.error(
+            "V-139",
+            &share_at,
+            loc,
+            format!(
+                "wal_share must be over 0 and at most 1, got {}",
+                shown_value(l, &v)
+            ),
+        );
+    }
+    at_least(
+        ctx,
+        "V-139",
+        &a.wal_without_limit,
+        &at.key("wal_without_limit"),
+        ByteSize(64 * ByteSize::MIB),
+        "wal_without_limit",
+    );
+}
+
 fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
     // V-128
     if let Some(l) = &c.session_key
@@ -738,26 +824,9 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
         );
     }
     // V-132
-    let range =
-        |ctx: &mut Ctx, leaf: &Option<Leaf<Duration>>, at: &At, low: u64, high: u64, what: &str| {
-            if let Some((d, loc)) = val(ctx, leaf, at)
-                && !(Duration::from_secs(low)..=Duration::from_secs(high)).contains(&d)
-            {
-                ctx.error(
-                    "V-132",
-                    at,
-                    loc,
-                    format!(
-                        "{what} must be {} to {}, got {}",
-                        crate::units::format_duration(Duration::from_secs(low)),
-                        crate::units::format_duration(Duration::from_secs(high)),
-                        crate::units::format_duration(d)
-                    ),
-                );
-            }
-        };
-    const HOUR: u64 = 3600;
-    const DAY: u64 = 24 * HOUR;
+    let range = |ctx: &mut Ctx, leaf: &Option<Leaf<Duration>>, at: &At, low, high, what: &str| {
+        duration_within(ctx, "V-132", leaf, at, (low, high), what);
+    };
     range(
         ctx,
         &c.session_ttl,
@@ -785,6 +854,9 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
             400 * DAY,
             "events.retention",
         );
+    }
+    if let Some(a) = &c.attention {
+        attention(a, &at.key("attention"), ctx);
     }
     let Some(p) = &c.prometheus else {
         return;

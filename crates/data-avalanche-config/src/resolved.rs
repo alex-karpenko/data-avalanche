@@ -194,9 +194,9 @@ pub struct Azure {
     pub account_name: Option<String>,
 }
 
-/// `globals.console` (§6.8): the web console under `/ui/`, and the retention of the events and
-/// the chart history it reads (recorded whether it is on or off).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `globals.console` (§6.8): the web console under `/ui/`, the retention of the events and the
+/// chart history it reads (recorded whether it is on or off), and its attention thresholds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Console {
     pub enabled: bool,
     /// Encrypts and signs the session cookie (`basic`, `oauth2`).
@@ -209,6 +209,41 @@ pub struct Console {
     pub events: Retention,
     /// `None`: the built-in history only.
     pub prometheus: Option<Prometheus>,
+    pub attention: Attention,
+}
+
+/// `globals.console.attention` (§6.8): when the Overview lists a pipeline, a slot, a lease, a
+/// job or a removal as needing attention. Each pipeline's lag target is its own `lag_target`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Attention {
+    #[serde(serialize_with = "ser_duration")]
+    pub lag_rising_over: Duration,
+    /// Of the server's `max_slot_wal_keep_size`: over 0, at most 1.
+    pub wal_share: f64,
+    /// Bytes, for a server that sets no `max_slot_wal_keep_size`.
+    pub wal_without_limit: u64,
+    #[serde(serialize_with = "ser_duration")]
+    pub paused_for: Duration,
+    #[serde(serialize_with = "ser_duration")]
+    pub failed_jobs_within: Duration,
+    #[serde(serialize_with = "ser_duration")]
+    pub lease_losses_within: Duration,
+    #[serde(serialize_with = "ser_duration")]
+    pub unheld_for: Duration,
+    #[serde(serialize_with = "ser_duration")]
+    pub removal_pending_for: Duration,
+}
+
+impl Attention {
+    /// The WAL a PostgreSQL slot may hold before it needs attention: `wal_share` of the server's
+    /// `max_slot_wal_keep_size`, or `wal_without_limit` when the server sets none.
+    pub fn wal_threshold(&self, max_slot_wal_keep_size: Option<u64>) -> u64 {
+        match max_slot_wal_keep_size {
+            // Exact below 2^53 bytes (8 PiB); the product is at most the limit.
+            Some(limit) => (limit as f64 * self.wal_share) as u64,
+            None => self.wal_without_limit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -251,6 +286,10 @@ pub struct Pipeline {
     pub sink: Sink,
     pub state: StateLocation,
     pub schema_evolution: SchemaEvolution,
+    /// The lag the pipeline should stay under (§9.8): the console marks it against it and the
+    /// node that runs it exports it.
+    #[serde(serialize_with = "ser_duration")]
+    pub lag_target: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

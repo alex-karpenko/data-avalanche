@@ -402,9 +402,20 @@ walk_fields!(RawConsole {
     username_claim,
     history,
     events,
-    prometheus
+    prometheus,
+    attention
 });
 walk_fields!(RawRetention { retention });
+walk_fields!(RawAttention {
+    lag_rising_over,
+    wal_share,
+    wal_without_limit,
+    paused_for,
+    failed_jobs_within,
+    lease_losses_within,
+    unheld_for,
+    removal_pending_for
+});
 walk_fields!(RawPrometheus {
     url,
     basic,

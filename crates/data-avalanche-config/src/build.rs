@@ -326,6 +326,11 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) -> Option<Console> {
         None => Some(None),
         Some(p) => prometheus(p, &at.key("prometheus"), ctx).map(Some),
     };
+    let attention = attention(
+        &c.attention.clone().unwrap_or_default(),
+        &at.key("attention"),
+        ctx,
+    );
     Some(Console {
         enabled: enabled?,
         session_key: session_key?,
@@ -335,6 +340,60 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) -> Option<Console> {
         history: history?,
         events: events?,
         prometheus: prometheus?,
+        attention: attention?,
+    })
+}
+
+/// `globals.console.attention` (§6.8); the defaults are the thresholds 1.1.0 fixed.
+fn attention(a: &RawAttention, at: &At, ctx: &mut Ctx) -> Option<Attention> {
+    let mins = |m: u64| Duration::from_secs(m * 60);
+    let lag_rising_over = or(ctx, &a.lag_rising_over, at, "lag_rising_over", mins(5));
+    let wal_share = or(ctx, &a.wal_share, at, "wal_share", 0.5);
+    let wal_without_limit = or(
+        ctx,
+        &a.wal_without_limit,
+        at,
+        "wal_without_limit",
+        ByteSize(16 * ByteSize::GIB),
+    );
+    let paused_for = or(ctx, &a.paused_for, at, "paused_for", mins(60));
+    let failed_jobs_within = or(
+        ctx,
+        &a.failed_jobs_within,
+        at,
+        "failed_jobs_within",
+        mins(24 * 60),
+    );
+    let lease_losses_within = or(
+        ctx,
+        &a.lease_losses_within,
+        at,
+        "lease_losses_within",
+        mins(60),
+    );
+    let unheld_for = or(
+        ctx,
+        &a.unheld_for,
+        at,
+        "unheld_for",
+        Duration::from_secs(30),
+    );
+    let removal_pending_for = or(
+        ctx,
+        &a.removal_pending_for,
+        at,
+        "removal_pending_for",
+        mins(2),
+    );
+    Some(Attention {
+        lag_rising_over: lag_rising_over?,
+        wal_share: wal_share?,
+        wal_without_limit: wal_without_limit?.bytes(),
+        paused_for: paused_for?,
+        failed_jobs_within: failed_jobs_within?,
+        lease_losses_within: lease_losses_within?,
+        unheld_for: unheld_for?,
+        removal_pending_for: removal_pending_for?,
     })
 }
 
@@ -750,6 +809,13 @@ fn pipeline(
         "rescan_interval",
         Duration::from_secs(3600),
     );
+    let lag_target = or(
+        ctx,
+        &p.lag_target,
+        &at,
+        "lag_target",
+        Duration::from_secs(60),
+    );
     let id = id?;
     let state = match state_bucket? {
         None => StateLocation::CoLocated,
@@ -770,6 +836,7 @@ fn pipeline(
             enabled: enabled?,
             rescan_interval: rescan_interval?,
         },
+        lag_target: lag_target?,
     })
 }
 

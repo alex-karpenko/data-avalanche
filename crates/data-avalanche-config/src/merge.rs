@@ -81,7 +81,8 @@ merge_struct!(RawPipeline {
     tables,
     sink,
     state,
-    schema_evolution
+    schema_evolution,
+    lag_target
 });
 merge_struct!(RawTimeouts {
     connect,

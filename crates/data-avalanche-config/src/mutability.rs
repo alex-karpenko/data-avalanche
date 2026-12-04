@@ -74,6 +74,7 @@ pub(crate) const CLASSES: &[(&str, Mutability)] = &[
     ("pipelines.*.sink.iceberg.catalog.rest.sigv4", R),
     ("pipelines.*.state", Pr),
     ("pipelines.*.schema_evolution", R),
+    ("pipelines.*.lag_target", R),
 ];
 
 fn matches(pattern: &str, path: &[&str]) -> Option<usize> {

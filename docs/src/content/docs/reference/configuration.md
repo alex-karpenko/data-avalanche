@@ -213,6 +213,23 @@ TLS to Prometheus.
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | applied |  | The CA certificates the Prometheus server's certificate is checked against. |
 
+## `globals.console.attention`
+
+When the Overview lists something as needing attention. Each pipeline's lag target is its own `lag_target`.
+
+Rules for the whole block: [V-139](/data-avalanche/reference/validation-rules/#v-139).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `lag_rising_over` | duration | `5m` | applied |  | A pipeline over its `lag_target` needs attention when its lag is higher now than this long ago; 1 minute to 1 hour (V-139). |
+| `wal_share` | number | `0.5` | applied |  | A PostgreSQL slot needs attention when the WAL it holds passes this share of the server's `max_slot_wal_keep_size`; over 0, at most 1 (V-139). Exported as `data_avalanche_wal_lag_threshold_bytes`. |
+| `wal_without_limit` | byte size | `16GiB` | applied |  | The same, for a server that sets no `max_slot_wal_keep_size`; at least `64MiB` (V-139). |
+| `paused_for` | duration | `1h` | applied |  | A pipeline a person paused or stopped this long ago needs attention; 1 minute to 7 days (V-139). |
+| `failed_jobs_within` | duration | `24h` | applied |  | A snapshot job that failed this recently needs attention; 1 hour to 30 days (V-139). |
+| `lease_losses_within` | duration | `1h` | applied |  | A lease lost or taken over this recently needs attention; 1 minute to 24 hours (V-139). |
+| `unheld_for` | duration | `30s` | applied |  | A lease with no holder, or one that stopped renewing, for this long needs attention; 5 seconds to 10 minutes (V-139). |
+| `removal_pending_for` | duration | `2m` | applied |  | A removed pipeline whose teardown is still pending this long needs attention; 30 seconds to 1 hour (V-139). |
+
 ## `pipelines.<name>`
 
 One pipeline: a source database, its tables, and the sink they replicate to. The map's key is the pipeline's name.
@@ -220,6 +237,7 @@ One pipeline: a source database, its tables, and the sink they replicate to. The
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `id` | string | — | pipeline restart | [V-055](/data-avalanche/reference/validation-rules/#v-055) [V-056](/data-avalanche/reference/validation-rules/#v-056) | The pipeline's immutable identity: its state, its default prefixes and its lease are keyed by it. Changing it removes the pipeline and adds a new one. Lowercase letters, digits, `_` and `-`, at most 63. |
+| `lag_target` | duration | `60s` | applied | [V-140](/data-avalanche/reference/validation-rules/#v-140) | The replication lag the pipeline should stay under: the console marks the pipeline against it and the node that runs it exports it as `data_avalanche_lag_target_seconds`, for an alert to compare the lag with. `defaults.lag_target` sets it for every pipeline; 1 second to 24 hours (V-140). |
 
 ## `pipelines.<name>.source`
 
