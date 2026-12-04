@@ -91,6 +91,8 @@ pub enum Suspicion {
 }
 
 impl Suspicion {
+    const ALL: [Self; 2] = [Self::Raised, Self::Received];
+
     fn label(self) -> &'static str {
         match self {
             Self::Raised => "raised",
@@ -581,10 +583,19 @@ impl Metrics {
             "Sink columns the source no longer has: kept, written NULL",
             f.sink_soft_dropped_columns.clone(),
         );
-        Self {
+        let metrics = Self {
             registry: Arc::new(root),
             families: Arc::new(families),
+        };
+        // The suspicions start at zero: the first one is then an increase.
+        for d in Suspicion::ALL {
+            metrics
+                .families
+                .gossip_suspicions
+                .get_or_create(&vec![("direction", d.label().to_owned())])
+                .inc_by(0);
         }
+        metrics
     }
 
     /// The OpenMetrics text `/metrics` serves ([`CONTENT_TYPE`]).
@@ -758,8 +769,9 @@ impl PipelineMetrics {
         }
     }
 
-    /// The pipeline's state, set while this node holds it. The snapshot jobs' outcomes start
-    /// here, at zero: the first job that fails is then an increase.
+    /// The pipeline's state, set while this node holds it. The failure counters (renewals,
+    /// commits) and the snapshot jobs' outcomes start here, at zero: the first failure is then an
+    /// increase.
     pub fn status(&self, status: PipelineStatus) {
         for s in PipelineStatus::ALL {
             let labels = self.labels().with(&[("status", s.label())]);
@@ -774,6 +786,16 @@ impl PipelineMetrics {
                 .get_or_create(&self.labels().with(&[("outcome", o.label())]))
                 .inc_by(0);
         }
+        for c in RenewFailure::ALL {
+            self.families
+                .lease_renew_failures
+                .get_or_create(&self.labels().with(&[("class", c.label())]))
+                .inc_by(0);
+        }
+        self.families
+            .sink_commit_failures
+            .get_or_create(&self.labels().sink())
+            .inc_by(0);
     }
 
     /// A snapshot job of the pipeline ended.
@@ -1140,7 +1162,6 @@ impl PipelineMetrics {
                 family.remove(&labels);
             }
         }
-
         for table in std::mem::take(&mut seen.tables) {
             f.snapshot_rows_done
                 .remove(&self.labels().with(&[("table", &table)]));

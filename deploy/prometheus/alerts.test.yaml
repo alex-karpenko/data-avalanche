@@ -16,6 +16,8 @@ tests:
     values: 500 950x15
   - series: 'data_avalanche_process_memory_limit_bytes{instance="node-a:8080",job="data-avalanche"}'
     values: 1000x16
+  # The exporter creates the failure counters (suspicions, renew and commit failures) at 0 --
+  # Metrics::new() and PipelineMetrics::status() -- so each series below has its 0 before the event.
   - series: 'data_avalanche_gossip_suspicions_total{direction="received",instance="node-a:8080",job="data-avalanche"}'
     values: 0x5 10x20
   - series: 'data_avalanche_gossip_suspicions_total{direction="raised",instance="node-a:8080",job="data-avalanche"}'
@@ -126,6 +128,37 @@ tests:
         summary: The nodes run different config generations
         description: For 10 minutes, a node hasn't applied the newest config generation (the newest is 5).
         runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheconfiggenerationsdiffer'
+# Two releases under one Prometheus (the ServiceMonitor's jobLabel gives both the job
+# data-avalanche): each is compared within its own namespace and Service, and neither alert fires.
+- interval: 1m
+  input_series:
+  - series: 'up{instance="a-0:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 1x20
+  - series: 'up{instance="a-1:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 1x20
+  - series: 'up{instance="b-0:8080",job="data-avalanche",namespace="staging",service="da-staging"}'
+    values: 1x20
+  - series: 'data_avalanche_cluster_members{instance="a-0:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 2x20
+  - series: 'data_avalanche_cluster_members{instance="a-1:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 2x20
+  - series: 'data_avalanche_cluster_members{instance="b-0:8080",job="data-avalanche",namespace="staging",service="da-staging"}'
+    values: 1x20
+  - series: 'data_avalanche_config_generation{instance="a-0:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 7x20
+  - series: 'data_avalanche_config_generation{instance="a-1:8080",job="data-avalanche",namespace="prod",service="da-prod"}'
+    values: 7x20
+  - series: 'data_avalanche_config_generation{instance="b-0:8080",job="data-avalanche",namespace="staging",service="da-staging"}'
+    values: 9x20
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: DataAvalancheMembersMissing
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: DataAvalancheConfigGenerationsDiffer
+    exp_alerts: []
+# The exporter creates the failure counters at 0 (PipelineMetrics::status()), so the counters
+# below have their 0 before the first failure.
 - interval: 1m
   input_series:
   - series: 'data_avalanche_lease_state{pipeline="orders",source_host="db1",source_db="shop",state="degraded"}'
@@ -346,6 +379,7 @@ tests:
         summary: audit reads 1h 40m 0s behind, past 80% of its binlogs' expiry
         description: The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds.
         runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring'
+# sink_commit_failures_total starts at 0 too (PipelineMetrics::status()).
 - interval: 1m
   input_series:
   - series: 'data_avalanche_sink_commit_failures_total{pipeline="orders",source_host="db1",source_db="shop",sink_type="delta"}'
@@ -475,3 +509,25 @@ tests:
         summary: audit has 2 table snapshots waiting for an hour
         description: They read nothing until the transactions or the schema change they wait on end.
         runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotwaiting'
+# A per-table snapshot's table has no snapshot_rows_done series before its first chunk: a running
+# snapshot with none still counts as no change.
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_snapshot_state{pipeline="ledger",source_host="db1",source_db="shop",table="public.a",state="running"}'
+    values: '0x10 1x70'
+  alert_rule_test:
+  - eval_time: 53m
+    alertname: DataAvalancheSnapshotStalled
+    exp_alerts: []
+  - eval_time: 56m
+    alertname: DataAvalancheSnapshotStalled
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        pipeline: ledger
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: ledger's snapshots copied nothing for 30 minutes
+        description: Its running table snapshots read no rows; the source may hold them, or a chunk keeps failing.
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotstalled'

@@ -263,8 +263,10 @@ fn carried(name: &str) -> Vec<&'static str> {
     labels.to_vec()
 }
 
-/// The labels Prometheus adds to every series it scrapes.
-const SCRAPED: &[&str] = &["job", "instance"];
+/// The labels Prometheus adds to every series it scrapes: `job` and `instance`, and the Prometheus
+/// Operator's `namespace` and `service` (the ServiceMonitor's target labels; absent outside
+/// Kubernetes, where grouping on them changes nothing).
+const SCRAPED: &[&str] = &["job", "instance", "namespace", "service"];
 
 /// The labels listed in the expression's grouping and matching clauses (`by`, `without`, `on`,
 /// `ignoring`, `group_left`, `group_right`), in order of appearance.
@@ -413,12 +415,43 @@ fn every_alert_has_its_section_in_the_runbook() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/src/content/docs/runbooks/alerts.md"
     ));
-    let sections: BTreeSet<&str> = runbook
+    // An alert may have several rules (two thresholds): one section each name, no more.
+    let headings: Vec<&str> = runbook
         .lines()
         .filter_map(|l| l.strip_prefix("### "))
         .filter(|h| h.starts_with("DataAvalanche"))
         .collect();
+    let sections: BTreeSet<&str> = headings.iter().copied().collect();
     assert_eq!(sections, alerts);
+    assert_eq!(headings.len(), sections.len(), "a section is duplicated");
+}
+
+/// Every alert has a case in `alerts.test.yaml` (an `alertname:` entry).
+#[test]
+fn every_alert_is_tested() {
+    let rules: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.yaml"
+    )))
+    .expect("the rules parse");
+    let tests = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.test.yaml"
+    ));
+    let tested: BTreeSet<&str> = tests
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("alertname:"))
+        .map(str::trim)
+        .collect();
+    for group in rules["groups"].as_array().expect("groups") {
+        for rule in group["rules"].as_array().expect("a group's rules") {
+            let alert = rule["alert"].as_str().expect("an alert");
+            assert!(
+                tested.contains(alert),
+                "{alert} has no case in alerts.test.yaml"
+            );
+        }
+    }
 }
 
 /// The Grafana dashboards (`deploy/grafana`, DA-OBS-10), by uid.
@@ -504,5 +537,52 @@ fn the_dashboards_show_every_catalogued_series_and_only_those() {
         .chain(NODE_LABELLED.iter().map(|(n, _)| *n));
     for name in catalogued {
         assert!(shown.contains(name), "no panel shows {name}");
+    }
+}
+
+/// Every `url` string under the value.
+fn urls<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match v.as_str() {
+                    Some(url) if k == "url" => out.push(url),
+                    _ => urls(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| urls(v, out)),
+        _ => {}
+    }
+}
+
+/// A panel's id is its own within a dashboard (Grafana keys the layout on it), and the Pipelines
+/// dashboard's data links open the Pipeline dashboard, whose uid is the one in `DASHBOARDS`.
+#[test]
+fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashboard() {
+    let (pipeline_uid, _) = DASHBOARDS
+        .iter()
+        .find(|(uid, _)| uid.ends_with("-pipeline"))
+        .expect("the Pipeline dashboard");
+    for (uid, text) in DASHBOARDS {
+        let d: serde_json::Value = serde_json::from_str(text).expect("a dashboard");
+        let panels = d["panels"].as_array().expect("panels");
+        let ids: Vec<i64> = panels
+            .iter()
+            .map(|p| p["id"].as_i64().expect("a panel id"))
+            .collect();
+        let unique: BTreeSet<i64> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "{uid}: a panel id is repeated");
+        if *uid == "data-avalanche-pipelines" {
+            let mut links = Vec::new();
+            urls(&d["panels"], &mut links);
+            assert!(!links.is_empty(), "{uid}: no data links");
+            for url in links {
+                assert!(
+                    url.starts_with(&format!("/d/{pipeline_uid}/")),
+                    "{uid}: {url}"
+                );
+            }
+        }
     }
 }

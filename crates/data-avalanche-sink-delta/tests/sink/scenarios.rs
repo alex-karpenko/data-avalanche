@@ -144,7 +144,6 @@ pub async fn truncate_then_rows(location: DeltaLocation) {
         ),
         (1, 2, 1)
     );
-
     let mut clear = cs(30, vec![], vec![]);
     clear.truncate = true;
     commit(&s, clear, 1).await;

@@ -261,7 +261,6 @@ impl Writer {
                         took: at.elapsed(),
                     }));
                     observer.committed(&cs.table, rows, cost, at.elapsed());
-
                     span.record("outcome", "committed");
                     self.degraded(None);
                     return Ok(None);

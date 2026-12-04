@@ -22,7 +22,7 @@ groups:
       # A node that sees fewer members than the nodes up: the cluster split, or gossip can't
       # reach it.
       - alert: DataAvalancheMembersMissing
-        expr: data_avalanche_cluster_members < scalar(count(up{job="data-avalanche"} == 1))
+        expr: data_avalanche_cluster_members < on (job, namespace, service) group_left count by (job, namespace, service) (up{job="data-avalanche"} == 1)
         for: 5m
         labels:
           severity: warning
@@ -33,7 +33,7 @@ groups:
 
       # Nodes running different config generations: a reload that didn't reach every node.
       - alert: DataAvalancheConfigGenerationsDiffer
-        expr: max by (job) (data_avalanche_config_generation) != min by (job) (data_avalanche_config_generation)
+        expr: max by (job, namespace, service) (data_avalanche_config_generation) != min by (job, namespace, service) (data_avalanche_config_generation)
         for: 10m
         labels:
           severity: warning
@@ -230,7 +230,6 @@ groups:
         annotations:
           summary: "{{ $labels.pipeline }}'s MERGEs copy {{ $value | humanize }} rows for each row they write"
           description: "Each flush rewrites much more of its tables than it changes: over 10,000 rows copied a second."
-
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergeamplification
 
   - name: data-avalanche-snapshots
@@ -245,12 +244,12 @@ groups:
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotjobfailed
 
       # Snapshots running throughout the last 30 minutes, and no row copied meanwhile. The wait
-      # covers a table's first chunk with sink.metrics.per_table, whose series start with it.
+      # covers a table's first chunk with sink.metrics.per_table, whose series start with it: a running
+      # snapshot with no rows-done series yet counts as no change.
       - alert: DataAvalancheSnapshotStalled
-        expr: sum by (pipeline, source_host, source_db) (min_over_time(data_avalanche_snapshot_state{state="running"}[30m])) > 0 and sum by (pipeline, source_host, source_db) (changes(data_avalanche_snapshot_rows_done[30m])) == 0
+        expr: sum by (pipeline, source_host, source_db) (min_over_time(data_avalanche_snapshot_state{state="running"}[30m])) > 0 and (sum by (pipeline, source_host, source_db) (changes(data_avalanche_snapshot_rows_done[30m])) or 0 * sum by (pipeline, source_host, source_db) (data_avalanche_snapshot_state{state="running"})) == 0
         for: 15m
         labels:
-
           severity: warning
         annotations:
           summary: "{{ $labels.pipeline }}'s snapshots copied nothing for 30 minutes"

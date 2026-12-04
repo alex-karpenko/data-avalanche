@@ -33,12 +33,13 @@ A node has seen fewer members than the nodes Prometheus scrapes, for 5 minutes: 
 reach every node, and the cluster may be split into groups
 ([The nodes split into groups](/data-avalanche/runbooks/failover/#the-nodes-split-into-groups)).
 Check that the gossip port (UDP, `memberlist.bind_port`) is open between the pods, and compare
-`GET /v1/cluster/status` on the nodes. The rule counts the nodes up in one scrape job: scrape one
-cluster per job.
+`GET /v1/cluster/status` on the nodes. The rule compares a release's nodes, those of one job,
+namespace and Service: two releases under one Prometheus don't mix.
 
 ### DataAvalancheConfigGenerationsDiffer
 
-For 10 minutes, a node hasn't run the newest config generation. A reload reaches every node
+For 10 minutes, a node hasn't run the newest config generation of its release (the nodes of one
+job, namespace and Service are compared). A reload reaches every node
 through the cluster's state and gossip; a node that stays behind logs why (a config it can't
 apply, a state location it can't read). See
 [Change the config](/data-avalanche/runbooks/config-changes/#change-the-config).
@@ -131,7 +132,10 @@ long the server keeps its binlogs (`binlog_expire_logs_seconds`). Once the lag r
 server purges binlogs the stream still needs, and the pipeline must copy its tables again
 ([The binlog was purged](/data-avalanche/runbooks/position-lost/#the-binlog-was-purged)). Find why
 it is behind ([DataAvalancheReplicationLag](#dataavalanchereplicationlag)); to buy time, raise
-`binlog_expire_logs_seconds` on the server.
+`binlog_expire_logs_seconds` on the server. The bound is that setting: a MySQL that sets only the
+deprecated `expire_logs_days`, or a managed service that keeps binlog retention elsewhere (RDS's
+`binlog retention hours`), may export no expiry or the wrong one, and the alert is then silent or
+compares with that value.
 
 ## The sink
 
@@ -162,7 +166,9 @@ table's page shows which table costs most
 ### DataAvalancheSnapshotJobFailed
 
 A snapshot job of a pipeline failed in the last 15 minutes. Its failed tables say why; retry it
-once the cause is fixed ([Retry a job](/data-avalanche/runbooks/snapshot-jobs/#retry-a-job)).
+once the cause is fixed ([Retry a job](/data-avalanche/runbooks/snapshot-jobs/#retry-a-job)). A job
+that failed while its pipeline moved to another node may be counted before the new node's first
+scrape, and then doesn't alert; the pipeline's events show it.
 
 ### DataAvalancheSnapshotStalled
 

@@ -18,7 +18,6 @@ use data_avalanche_core::{
     CommitCost, SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition,
     TableRef,
 };
-
 use data_avalanche_pipeline::{
     Backoff, Command, CommitGuard, Exit, Hooks, Observer, Phase, PipelineWorker, Recovery, Tuning,
     WorkerDeps, WorkerError, WorkerHandle, WorkerStatus,
@@ -3379,7 +3378,15 @@ mod tests {
         let lease = leases(&store).observe("p").await.unwrap().unwrap();
         assert!(lease.doc.released);
         let text = n.metrics.encode();
-        assert!(!text.contains(P), "{text}");
+        // The renew failures stay (counters of the node's whole run, from zero since the first
+        // status); every other series of the pipeline goes.
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.contains(P)
+                    && !l.starts_with("data_avalanche_lease_renew_failures_total")),
+            "{text}"
+        );
         assert!(line(&text, "data_avalanche_owned_pipelines 0"), "{text}");
         n.target.send_replace(Target::Own);
         until(&mut n.status, "running", is(Actual::Running)).await;

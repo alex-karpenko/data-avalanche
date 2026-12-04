@@ -87,6 +87,11 @@ job so. Give each object the labels your Prometheus and Grafana select by
 (`monitoring.*.labels`, e.g. `release: kube-prometheus-stack`). With the API's TLS on, the
 ServiceMonitor scrapes over HTTPS: give it the CA in `monitoring.serviceMonitor.tlsConfig`.
 
+Grafana's dashboard sidecar searches only its own namespace for the ConfigMap unless told
+otherwise (kube-prometheus-stack: `grafana.sidecar.dashboards.searchNamespace: ALL`). The
+dashboards' `job` variable selects every release scraped under the job, so with several releases
+in one Prometheus the Cluster dashboard shows them together.
+
 ```sh
 helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.1.1 \
   --set-file config=config.yaml -f values.yaml \

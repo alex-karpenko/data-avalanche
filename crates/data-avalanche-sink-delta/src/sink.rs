@@ -1028,7 +1028,6 @@ mod tests {
             (1, 1),
             "the MERGE rewrote the seed's file, row 2 copied unchanged"
         );
-
         let facts = s.facts(orders().table()).await.unwrap().expect("a table");
         let url = local(&dir).table_url(orders().table()).unwrap();
         assert_eq!(facts.location, Some(url.to_string()));

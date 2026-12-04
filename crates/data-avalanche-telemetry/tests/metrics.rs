@@ -200,6 +200,7 @@ fn a_pipeline_the_node_no_longer_owns_loses_its_series_but_its_renew_failures() 
         [
             format!(r#"{failures}{{{L},class="conflict"}} 1"#),
             format!(r#"{failures}{{{L},class="lost"}} 1"#),
+            format!(r#"{failures}{{{L},class="transient"}} 0"#),
         ]
     );
     assert!(
@@ -365,9 +366,11 @@ fn a_relabelled_pipeline_drops_its_old_series() {
     p.relabel(labels(), false);
     assert_eq!(
         samples(&m.encode(), "data_avalanche_lease_renew_failures_total"),
-        [format!(
-            r#"data_avalanche_lease_renew_failures_total{{{L},class="lost"}} 1"#
-        )],
+        [
+            format!(r#"data_avalanche_lease_renew_failures_total{{{L},class="conflict"}} 0"#),
+            format!(r#"data_avalanche_lease_renew_failures_total{{{L},class="lost"}} 1"#),
+            format!(r#"data_avalanche_lease_renew_failures_total{{{L},class="transient"}} 0"#),
+        ],
         "the same labels: nothing changed"
     );
     let renamed = PipelineLabels {
@@ -596,4 +599,46 @@ fn snapshot_jobs_count_by_outcome_from_zero() {
     );
     p.remove();
     assert!(samples(&m.encode(), jobs).is_empty());
+}
+
+/// A counter that first appears at 1 gives `increase()` nothing to count (no `_created`): the
+/// failure counters exist at zero before their first failure.
+#[test]
+fn the_failure_counters_start_at_zero() {
+    let m = Metrics::new();
+    let suspicions = "data_avalanche_gossip_suspicions_total";
+    assert_eq!(
+        samples(&m.encode(), suspicions),
+        [
+            format!(r#"{suspicions}{{direction="raised"}} 0"#),
+            format!(r#"{suspicions}{{direction="received"}} 0"#),
+        ]
+    );
+    let p = m.pipeline(labels(), false);
+    p.status(PipelineStatus::Running);
+    let text = m.encode();
+    let renews = "data_avalanche_lease_renew_failures_total";
+    assert_eq!(
+        samples(&text, renews),
+        [
+            format!(r#"{renews}{{{L},class="conflict"}} 0"#),
+            format!(r#"{renews}{{{L},class="lost"}} 0"#),
+            format!(r#"{renews}{{{L},class="transient"}} 0"#),
+        ]
+    );
+    assert_eq!(
+        samples(&text, "data_avalanche_sink_commit_failures_total"),
+        [format!(
+            r#"data_avalanche_sink_commit_failures_total{{{L},sink_type="delta"}} 0"#
+        )]
+    );
+    p.renew_failed(RenewFailure::Lost);
+    p.status(PipelineStatus::Running);
+    assert!(
+        samples(&m.encode(), renews).contains(&format!(r#"{renews}{{{L},class="lost"}} 1"#)),
+        "a status turn doesn't reset a count"
+    );
+    p.forget();
+    assert!(samples(&m.encode(), renews).is_empty());
+    assert!(samples(&m.encode(), "data_avalanche_sink_commit_failures_total").is_empty());
 }

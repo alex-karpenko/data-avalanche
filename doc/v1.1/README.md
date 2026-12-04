@@ -38,8 +38,6 @@ merges (Admin_Console §14).
 | [`M17a-thresholds.md`](M17a-thresholds.md) | 1.1.1: the console's attention thresholds as config (DA-OPS-15): each pipeline's `lag_target` and `globals.console.attention` (V-139, V-140, spec patch S-M17a), class R; the node that runs a pipeline exports its lag target and its slot's WAL threshold (`data_avalanche_lag_target_seconds`, `data_avalanche_wal_lag_threshold_bytes`) beside the lag and the WAL; the API sends them, the console reads them | **Approved 2026-12-04**, with spec patch S-M17a (applied); **Done**: five tasks, the whole-branch review and its fixes (a table's `stale` against its pipeline's `lag_target`); deviations in the plan. **Merged (#46)** |
 | [`M17b-alerts-dashboards.md`](M17b-alerts-dashboards.md) | 1.1.1: the alerts and the dashboards (DA-OBS-11, DA-OBS-10), with the metrics they need (spec patch S-M17b): the server's binlog expiry, the snapshot jobs by outcome, the config generation catalogued, the rows written and the MERGE cost counted at each commit and per table with `per_table`; 21 alerts (23 rules) with `promtool` tests and a runbook section each; Grafana dashboards of the cluster, the pipelines and a pipeline; the chart's ServiceMonitor, PrometheusRule and dashboards' ConfigMap, off by default | **Approved 2026-12-04**, with spec patch S-M17b (applied) |
 
-
-
 ## For the 1.1.0 release notes
 
 Collected as the milestones land, for the release's notes, which the upgrade runbook's "Rolling
@@ -83,3 +81,18 @@ adds a sink key for the target file size (a spec change) and the day-long run.
   24 h, lease losses in 1 h, an unheld lease's 30 s grace) move into `globals.console`, with a
   per-pipeline lag target. A spec change (new fields and V-rules, approved before the plan runs);
   the alerts above are written against the same thresholds.
+
+## For the 1.1.1 release notes
+
+Collected as the milestones land, for the release's notes.
+
+- **The alerts compare with each pipeline's thresholds** (M17b): `DataAvalancheReplicationLag` and
+  `DataAvalancheWalLag` use the pipeline's configured `lag_target` and `globals.console.attention`;
+  the single rule group of the starting set became five, with 21 alerts.
+- **Per-table series carry `table` with `sink.metrics.per_table: true`** (M17b):
+  `data_avalanche_rows_written_total` and the two MERGE counters have a `table` label, so a query
+  that doesn't sum over `table` returns one series per table.
+- **The MERGE counters count each commit that landed** (M17b): a commit that lost its race no
+  longer counts its truncate.
+- **Rolling back to 1.1.0** (M17a): remove `lag_target` and `globals.console.attention` from the
+  config first; 1.1.0 refuses them.

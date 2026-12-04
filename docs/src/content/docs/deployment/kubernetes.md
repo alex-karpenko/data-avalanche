@@ -199,5 +199,10 @@ monitoring:
     enabled: true
 ```
 
+Grafana's dashboard sidecar searches only its own namespace for the ConfigMap unless told
+otherwise (kube-prometheus-stack: `grafana.sidecar.dashboards.searchNamespace: ALL`). The
+dashboards' `job` variable selects every release scraped under the job: with several releases in
+one Prometheus the Cluster dashboard shows them together.
+
 With the API's TLS on, the ServiceMonitor scrapes over HTTPS: give it the CA in
 `monitoring.serviceMonitor.tlsConfig`.

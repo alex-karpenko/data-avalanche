@@ -106,10 +106,12 @@ holds three Grafana dashboards (checked with Grafana 13.3), linked to each other
 | data-avalanche / Pipelines | every pipeline: its state, lag against its target, rows read and written, the WAL and the binlog against their bounds, commit time and failures, the MERGE cost; a line opens its pipeline |
 | data-avalanche / Pipeline | one pipeline: its state and the node that runs it, lag, reads by operation, writes, flushes, its source, its sink, its snapshots and its lease; by table with `sink.metrics.per_table` |
 
-Import them into Grafana (Dashboards → New → Import), picking the Prometheus data source; or let
-the chart install them as a ConfigMap for Grafana's dashboard sidecar
-(`monitoring.dashboards.enabled`). Each has a `job` variable, `data-avalanche` as the chart's
-ServiceMonitor names it.
+Import them into Grafana (Dashboards → New → Import). The import doesn't ask for a data source:
+each dashboard's `datasource` variable picks it afterwards. Or let the chart install them as a
+ConfigMap for Grafana's dashboard sidecar (`monitoring.dashboards.enabled`). Each has a `job`
+variable, `data-avalanche` as the chart's ServiceMonitor names it; it selects every release
+scraped under that job, so with several releases in one Prometheus the Cluster dashboard shows
+them together (keep one release per Prometheus, or filter by namespace in Explore).
 
 ## Chart history
 
