@@ -2858,3 +2858,39 @@ git commit -m "test(e2e): the thresholds exported and reloaded in place; the sit
 Pause for the whole-branch review (on request). Then push `feat/claude/m17a-thresholds` and open
 its PR against `main`. When it merges: DA-OPS-15 ✅ in the gap tracker, M17a's index row merged,
 and M17b (the alerts and the dashboards) is planned on M17a's metrics.
+
+## Deviations during execution
+
+- **Tasks 1–5** ran as written: each task's review approved it with no Critical or Important
+  finding. Task 1's first RED run was hidden by a stale build and was taken again from a forced
+  rebuild; later tasks touched the changed source before their RED runs. After Task 5: 1 865
+  workspace tests, 379 UI tests, the E2E on PostgreSQL (11.0 s) and MySQL (8.9 s), the console's
+  9 flows.
+- **The whole-branch review** (Opus) found no Critical issue and one Important one, fixed in one
+  wave (`8630ae1`) and re-reviewed:
+  - a table's `stale` mark (`GET /v1/pipelines/{id}/live`, `GET /v1/tables`) still used a fixed
+    60 s (`FRESH_WITHIN`), not its pipeline's `lag_target` as System-Overview, the Tables page and
+    the site say: `tables()` takes the pipeline's `lag_target`, and `FRESH_WITHIN` is gone.
+
+  And from the review's minors and the tasks' deferred ones:
+  - the WAL threshold is exported only once the slot has been read (`pg.slot` present), as the
+    spec's "absent until the slot is first read" says;
+  - the Overview's Worst-lag tile takes the pipeline furthest over its own target (lag ÷ target),
+    orange when it is over (a ruling during Task 4's review: with per-pipeline targets the
+    highest lag is the wrong "worst");
+  - the Snapshots tile says "failed within" its `failed_jobs_within` instead of "today";
+  - `span()` gives whole minutes (125 s is "2 min");
+  - the E2E test reads the server's `max_slot_wal_keep_size` from the live figures instead of
+    inferring it from the threshold it saw;
+  - the site links V-139 and V-140 to the rules' reference;
+  - tests: the attention change asserted class R in `tests/diff.rs`, a reload with the same
+    attention asserted to send nothing; a doc comment back on `fn console`; a shadowed name and an
+    import tidied in the console.
+
+  Left as ruled: the lag target gauge is set when the worker's status is read, like every gauge
+  beside it (settled in M17b, whose alerts read it); the console reads the thresholds once after a
+  generation is published; the rollback to 1.1.0 (remove `lag_target` and
+  `globals.console.attention` first) goes in the 1.1.1 release notes. After the wave: 1 867
+  workspace tests, 380 UI tests, the E2E on PostgreSQL (11.2 s) and MySQL (8.6 s; its first run
+  failed once without a captured cause, then passed three times), the console's 9 flows (one
+  flake in "the Overview is live", then two clean runs).
