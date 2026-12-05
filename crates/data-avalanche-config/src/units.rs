@@ -17,8 +17,37 @@ pub struct ByteSizeError(String);
 #[error("{0}")]
 pub struct HostPortError(String);
 
-/// Parses a `humantime` duration (`200ms`, `5s`, `1h30m`, `30d`). A bare integer is not a duration
-/// (§4.1), except `0`, which `schema_evolution.rescan_interval` uses to mean "disabled".
+/// A duration's units (config §4.1), each with its spellings and its length in nanoseconds. A month
+/// is 30.44 days and a year 365.25 days, as `humantime` reads them, which the grammar keeps.
+const DURATION_UNITS: [(&[&str], u128); 10] = [
+    (&["ns", "nsec", "nanos"], 1),
+    (&["us", "µs", "usec"], 1_000),
+    (&["ms", "msec", "millis"], 1_000_000),
+    (&["s", "sec", "secs", "second", "seconds"], NANOS_PER_SEC),
+    (
+        &["m", "min", "mins", "minute", "minutes"],
+        60 * NANOS_PER_SEC,
+    ),
+    (&["h", "hr", "hrs", "hour", "hours"], 3_600 * NANOS_PER_SEC),
+    (&["d", "day", "days"], 86_400 * NANOS_PER_SEC),
+    (
+        &["w", "wk", "wks", "week", "weeks"],
+        604_800 * NANOS_PER_SEC,
+    ),
+    (&["M", "month", "months"], 2_630_016 * NANOS_PER_SEC),
+    (
+        &["y", "yr", "yrs", "year", "years"],
+        31_557_600 * NANOS_PER_SEC,
+    ),
+];
+
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// Parses a duration (config §4.1): one or more terms, each a number and its unit (`200ms`, `5s`,
+/// `1h30m`, `1h 30m`, `2.5s`, `30d`), which add up. A number may have a fraction, which must come
+/// to a whole number of nanoseconds; spaces may separate the terms, and a number from its unit. A
+/// bare integer is not a duration, except `0`, which `schema_evolution.rescan_interval` uses to
+/// mean "disabled".
 pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
     if text == "0" {
         return Ok(Duration::ZERO);
@@ -26,12 +55,95 @@ pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{text:?} has no unit; write e.g. \"{text}s\""));
     }
-    humantime::parse_duration(text).map_err(|e| format!("{text:?} is not a duration: {e}"))
+    let not = |why: &str| format!("{text:?} is not a duration: {why}");
+    let mut rest = text.trim_start();
+    if rest.is_empty() {
+        return Err(not("it is empty"));
+    }
+    let mut total: u128 = 0;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err(not("expected a number"));
+        }
+        let (whole, after) = rest.split_at(digits);
+        let (fraction, after) = match after.strip_prefix('.') {
+            Some(f) => {
+                let n = f.bytes().take_while(u8::is_ascii_digit).count();
+                if n == 0 {
+                    return Err(not("expected digits after the point"));
+                }
+                f.split_at(n)
+            }
+            None => ("", after),
+        };
+        let after = after.trim_start();
+        let letters = after
+            .char_indices()
+            .find(|(_, c)| !(c.is_ascii_alphabetic() || *c == 'µ'))
+            .map_or(after.len(), |(i, _)| i);
+        let (unit, after) = after.split_at(letters);
+        let Some((_, nanos)) = DURATION_UNITS
+            .iter()
+            .find(|(names, _)| names.contains(&unit))
+        else {
+            return Err(if unit.is_empty() {
+                not("a number needs a unit, e.g. 10s or 200ms")
+            } else {
+                not(&format!(
+                    "unknown unit {unit:?}; use ns, us, ms, s, m, h, d, w, M or y"
+                ))
+            });
+        };
+        let too_large = || not("it is too large");
+        let whole: u128 = whole.parse().map_err(|_| too_large())?;
+        let mut term = whole.checked_mul(*nanos).ok_or_else(too_large)?;
+        if !fraction.is_empty() {
+            let scale = 10u128
+                .checked_pow(fraction.len() as u32)
+                .ok_or_else(too_large)?;
+            let part: u128 = fraction.parse().map_err(|_| too_large())?;
+            let scaled = part.checked_mul(*nanos).ok_or_else(too_large)?;
+            if scaled % scale != 0 {
+                return Err(not("its fraction is finer than a nanosecond"));
+            }
+            term = term.checked_add(scaled / scale).ok_or_else(too_large)?;
+        }
+        total = total.checked_add(term).ok_or_else(too_large)?;
+        rest = after.trim_start();
+    }
+    let secs = u64::try_from(total / NANOS_PER_SEC).map_err(|_| not("it is too large"))?;
+    Ok(Duration::new(secs, (total % NANOS_PER_SEC) as u32))
 }
 
-/// `humantime` text form of a duration (`15s`, `1h 30m`), for messages and the reload diff.
+/// The text form of a duration (`15s`, `1h 30m`, `2days 3h`, `1s 500ms`), for messages, the reload
+/// diff and the resolved config; [`parse_duration`] reads it back to the same value.
 pub(crate) fn format_duration(d: Duration) -> String {
-    humantime::format_duration(d).to_string()
+    if d.is_zero() {
+        return "0s".to_owned();
+    }
+    let secs = d.as_secs();
+    let nanos = d.subsec_nanos();
+    let days = secs / 86_400;
+    let mut parts = Vec::new();
+    match days {
+        0 => {}
+        1 => parts.push("1day".to_owned()),
+        n => parts.push(format!("{n}days")),
+    }
+    for (value, unit) in [
+        (secs / 3_600 % 24, "h"),
+        (secs / 60 % 60, "m"),
+        (secs % 60, "s"),
+        (u64::from(nanos / 1_000_000), "ms"),
+        (u64::from(nanos / 1_000 % 1_000), "us"),
+        (u64::from(nanos % 1_000), "ns"),
+    ] {
+        if value > 0 {
+            parts.push(format!("{value}{unit}"));
+        }
+    }
+    parts.join(" ")
 }
 
 /// `#[serde(serialize_with = "crate::units::ser_duration")]`: a duration serializes as its text form.
@@ -188,6 +300,111 @@ mod tests {
         assert!(parse_duration("5 parsecs").is_err());
         assert!(parse_duration("").is_err());
         assert_eq!(format_duration(Duration::from_secs(15)), "15s");
+    }
+
+    /// The grammar of config §4.1, which `humantime` 2.4 read before: every spelling of every
+    /// unit, terms with and without spaces, fractions.
+    #[test]
+    fn durations_read_every_unit_and_its_spellings() {
+        let ns = |n: u64| Duration::from_nanos(n);
+        let s = Duration::from_secs;
+        for (text, want) in [
+            ("1ns", ns(1)),
+            ("1nsec", ns(1)),
+            ("1nanos", ns(1)),
+            ("1us", ns(1_000)),
+            ("1µs", ns(1_000)),
+            ("1usec", ns(1_000)),
+            ("1ms", ns(1_000_000)),
+            ("1msec", ns(1_000_000)),
+            ("1millis", ns(1_000_000)),
+            ("1s", s(1)),
+            ("1sec", s(1)),
+            ("2secs", s(2)),
+            ("1second", s(1)),
+            ("2seconds", s(2)),
+            ("1m", s(60)),
+            ("1min", s(60)),
+            ("3mins", s(180)),
+            ("1minute", s(60)),
+            ("2minutes", s(120)),
+            ("1h", s(3_600)),
+            ("1hr", s(3_600)),
+            ("2hrs", s(7_200)),
+            ("1hour", s(3_600)),
+            ("2hours", s(7_200)),
+            ("1d", s(86_400)),
+            ("1day", s(86_400)),
+            ("2days", s(172_800)),
+            ("1w", s(604_800)),
+            ("1wk", s(604_800)),
+            ("2wks", s(1_209_600)),
+            ("1week", s(604_800)),
+            ("2weeks", s(1_209_600)),
+            ("1M", s(2_630_016)),
+            ("1month", s(2_630_016)),
+            ("2months", s(5_260_032)),
+            ("1y", s(31_557_600)),
+            ("1yr", s(31_557_600)),
+            ("2yrs", s(63_115_200)),
+            ("1year", s(31_557_600)),
+            ("2years", s(63_115_200)),
+            ("1h 30m", s(5_400)),
+            ("1m30s", s(90)),
+            ("5 s", s(5)),
+            (" 1h  30m ", s(5_400)),
+            ("1.5s", ns(1_500_000_000)),
+            ("0.5h", s(1_800)),
+            ("2.25ms", ns(2_250_000)),
+            ("0s", Duration::ZERO),
+        ] {
+            assert_eq!(parse_duration(text), Ok(want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn durations_refuse_what_is_not_one() {
+        for (text, why) in [
+            ("", "empty"),
+            ("   ", "empty"),
+            ("30", "no unit"),
+            ("1h30", "needs a unit"),
+            ("5S", "unknown unit \"S\""),
+            ("1micros", "unknown unit \"micros\""),
+            ("+5s", "expected a number"),
+            ("-5s", "expected a number"),
+            ("5s,", "expected a number"),
+            ("1.s", "digits after the point"),
+            ("1.5ns", "finer than a nanosecond"),
+            ("0.0000000001s", "finer than a nanosecond"),
+            ("99999999999999999999999y", "too large"),
+            ("600000000000y", "too large"),
+        ] {
+            let err = parse_duration(text).unwrap_err();
+            assert!(err.contains(why), "{text:?}: {err}");
+        }
+    }
+
+    /// The text form names days, hours, minutes, seconds and their fractions, as `humantime` did
+    /// below a month; [`parse_duration`] reads each back to the same value.
+    #[test]
+    fn durations_format_and_read_back() {
+        for (d, text) in [
+            (Duration::ZERO, "0s"),
+            (Duration::from_secs(15), "15s"),
+            (Duration::from_secs(90), "1m 30s"),
+            (Duration::from_secs(3_600), "1h"),
+            (Duration::from_secs(5_400), "1h 30m"),
+            (Duration::from_secs(86_400), "1day"),
+            (Duration::from_secs(30 * 86_400), "30days"),
+            (Duration::from_secs(90 * 86_400 + 3_600), "90days 1h"),
+            (Duration::from_millis(200), "200ms"),
+            (Duration::from_millis(1_500), "1s 500ms"),
+            (Duration::new(1, 2_003_004), "1s 2ms 3us 4ns"),
+        ] {
+            assert_eq!(format_duration(d), text);
+            assert_eq!(parse_duration(text), Ok(d), "{text:?}");
+        }
     }
 
     #[test]
