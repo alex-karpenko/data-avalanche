@@ -940,6 +940,7 @@ mod tests {
     use serde_json::Value as Json;
 
     use super::*;
+    use crate::units::parse_duration;
     use crate::{ByteSize, FingerprintKey, config_keys, key_mutability, load_str};
 
     #[test]
@@ -1015,7 +1016,7 @@ pipelines:
         match (expects, resolved) {
             (_, Json::Null) => written == "null",
             ("a duration", Json::String(s)) => {
-                humantime::parse_duration(written).ok() == humantime::parse_duration(s).ok()
+                parse_duration(written).ok() == parse_duration(s).ok()
             }
             ("a byte size", Json::Number(n)) => {
                 ByteSize::from_str(written).ok().map(|b| b.bytes()) == n.as_u64()
@@ -1087,7 +1088,7 @@ pipelines:
         assert!(same("a duration", "60s", &Json::String("1m".into())));
         assert!(!same("a duration", "60s", &Json::String("30s".into())));
         assert_eq!(
-            humantime::parse_duration("30d").unwrap(),
+            parse_duration("30d").unwrap(),
             Duration::from_secs(30 * 86_400)
         );
     }

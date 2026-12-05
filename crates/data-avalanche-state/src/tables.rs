@@ -10,9 +10,9 @@
 //! after it are dropped, so resuming it from a later checkpoint would skip them. A recorded halt
 //! keeps the table halted at every start until a re-snapshot clears it.
 
-use chrono::{DateTime, Utc};
 use data_avalanche_core::{HaltReason, SourcePosition, TableRef, TableSchema};
 use data_avalanche_storage::escape_segment;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{Document, StateError, Versioned};
@@ -61,7 +61,7 @@ pub struct TableHalt {
 #[serde(deny_unknown_fields)]
 pub struct HaltSince {
     pub table: TableRef,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// `halts.json`: the tracked tables that halted, in table order.
@@ -78,7 +78,7 @@ pub struct HaltsDoc {
 impl HaltsDoc {
     /// When the table's halt began, when it was recorded with its time.
     #[must_use]
-    pub fn since(&self, table: &TableRef) -> Option<DateTime<Utc>> {
+    pub fn since(&self, table: &TableRef) -> Option<Timestamp> {
         self.since.iter().find(|s| &s.table == table).map(|s| s.at)
     }
 }
@@ -164,7 +164,7 @@ impl PipelineDocs {
     /// # Errors
     /// A storage or decode failure.
     pub async fn record_halt(&self, halt: &TableHalt) -> Result<Versioned<HaltsDoc>, StateError> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.docs
             .modify(HALTS_KEY, |cur: Option<HaltsDoc>| {
                 let mut doc = cur.unwrap_or_default();
@@ -395,12 +395,15 @@ mod tests {
     async fn a_halt_records_when_it_began() {
         let p = pipeline();
         let orders = TableRef::new("public", "orders");
-        let before = chrono::Utc::now();
+        let before = jiff::Timestamp::now();
         p.record_halt(&halt("orders", HaltReason::TableDropped))
             .await
             .unwrap();
         let first = p.halts().await.unwrap().since(&orders).unwrap();
-        assert!(first >= before && first <= chrono::Utc::now(), "{first}");
+        assert!(
+            first >= before && first <= jiff::Timestamp::now(),
+            "{first}"
+        );
         p.record_halt(&halt("orders", HaltReason::TableDropped))
             .await
             .unwrap();
@@ -440,7 +443,7 @@ mod tests {
         let other = HaltReason::UnsafeDdl {
             detail: "narrowed".into(),
         };
-        let before = chrono::Utc::now();
+        let before = jiff::Timestamp::now();
         p.record_halt(&halt("orders", other)).await.unwrap();
         let since = p.halts().await.unwrap().since(&orders);
         assert!(since.is_some_and(|s| s >= before), "{since:?}");
@@ -458,7 +461,7 @@ mod tests {
 
     #[test]
     fn halts_json_shape() {
-        let at: chrono::DateTime<chrono::Utc> = "2026-11-18T09:30:00Z".parse().unwrap();
+        let at: jiff::Timestamp = "2026-11-18T09:30:00Z".parse().unwrap();
         let doc = HaltsDoc {
             tables: vec![halt(
                 "orders",

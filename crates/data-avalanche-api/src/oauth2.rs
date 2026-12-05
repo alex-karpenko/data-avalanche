@@ -17,8 +17,8 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::Utc;
 use data_avalanche_config::{ApiAuth, ApiOauth2};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -658,7 +658,7 @@ pub(crate) async fn start(State(api): State<Api>, RawQuery(raw): RawQuery) -> Re
         state: random_token(),
         verifier: random_token(),
         next,
-        at: Utc::now().timestamp(),
+        at: Timestamp::now().as_second(),
     };
     let mut to = match url::Url::parse(&endpoints.authorization) {
         Ok(u) => u,
@@ -721,7 +721,7 @@ pub(crate) async fn callback(
         .and_then(|v| c.sessions.sealer.open("oauth2", v).ok())
         .and_then(|plain| serde_json::from_slice(&plain).ok())
         .filter(|s: &Started| {
-            Utc::now().timestamp() - s.at
+            Timestamp::now().as_second() - s.at
                 < i64::try_from(SIGN_IN_WITHIN.as_secs()).unwrap_or(i64::MAX)
         });
     let Some(started) = started else {
@@ -805,7 +805,7 @@ pub(crate) async fn callback(
             access: tokens.access,
             refresh: tokens.refresh,
         },
-        Utc::now().timestamp(),
+        Timestamp::now().as_second(),
     );
     let cookies = match session_cookies(&session, c.sessions) {
         Ok(cookies) => cookies,
@@ -882,11 +882,11 @@ pub(crate) async fn due(
     else {
         return None;
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     if now >= c.sessions.ends(session.signed_in) {
         return None;
     }
-    let left = expires_in(access, now.timestamp())?;
+    let left = expires_in(access, now.as_second())?;
     if left > i64::try_from(REFRESH_AHEAD.as_secs()).unwrap_or(i64::MAX) {
         return None;
     }
@@ -926,10 +926,10 @@ pub(crate) async fn refresh(
         return over("the cluster's sign-in changed since the session began".into());
     }
     let ends = c.sessions.ends(session.signed_in);
-    if Utc::now() >= ends {
+    if Timestamp::now() >= ends {
         return over(format!(
             "the session expired at {} ({} after sign-in)",
-            ends.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ends.strftime("%Y-%m-%dT%H:%M:%SZ"),
             crate::auth::span(c.sessions.ttl)
         ));
     }
@@ -1321,13 +1321,13 @@ mod tests {
         let idp = Issuer::start().await;
         let addr = node(&idp, |_| {}).await;
         let mut claims = idp.claims(json!(["operator"]));
-        claims["exp"] = json!(Utc::now().timestamp() + 30);
+        claims["exp"] = json!(Timestamp::now().as_second() + 30);
         let old = Session::new(
             By::Oauth2 {
                 access: idp.sign("k1", &claims),
                 refresh: Some("refresh-0".into()),
             },
-            Utc::now().timestamp() - 600,
+            Timestamp::now().as_second() - 600,
         );
         let cookie = crate::test_support::session_cookie(&old);
         let page = |cookie: String| async move {
@@ -1354,13 +1354,13 @@ mod tests {
         idp.sign_ins.refusing.store(true, Ordering::SeqCst);
         let addr = node(&idp, |_| {}).await;
         let mut claims = idp.claims(json!(["operator"]));
-        claims["exp"] = json!(Utc::now().timestamp() - 120);
+        claims["exp"] = json!(Timestamp::now().as_second() - 120);
         let old = Session::new(
             By::Oauth2 {
                 access: idp.sign("k1", &claims),
                 refresh: Some("refresh-0".into()),
             },
-            Utc::now().timestamp() - 600,
+            Timestamp::now().as_second() - 600,
         );
         let cookie = crate::test_support::session_cookie(&old);
         let (code, _, page) =
@@ -1372,7 +1372,7 @@ mod tests {
             "{page}"
         );
         // The app's refresh too: a refusal (`invalid_grant`) is a 401, the cookies kept.
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let session = oauth2_session(&idp, "refresh-app", now - 600, now + 30);
         let (code, head, text) = refresh_of(addr, &session).await;
         assert_eq!(code, 401, "{text}");
@@ -1390,7 +1390,7 @@ mod tests {
         *idp.sign_ins.discovery.lock().unwrap() =
             json!({ "token_endpoint": "http://127.0.0.1:1/token" });
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let expired = oauth2_session(&idp, "refresh-page", now - 600, now - 120);
         let cookie = crate::test_support::session_cookie(&expired);
         let (code, head, page) =
@@ -1428,7 +1428,7 @@ mod tests {
         let idp = Issuer::start().await;
         idp.sign_ins.failing.store(503, Ordering::SeqCst);
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let session = oauth2_session(&idp, "refresh-0", now - 600, now + 30);
         let (code, head, text) = refresh_of(addr, &session).await;
         assert_eq!(code, 503, "{text}");
@@ -1448,7 +1448,7 @@ mod tests {
         let idp = Issuer::start().await;
         idp.sign_ins.failing.store(503, Ordering::SeqCst);
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let session = oauth2_session(&idp, "refresh-0", now - 600, now + 30);
         let (a, b) = tokio::join!(refresh_of(addr, &session), refresh_of(addr, &session));
         assert_eq!((a.0, b.0), (503, 503), "{} {}", a.2, b.2);
@@ -1463,7 +1463,7 @@ mod tests {
             let idp = Issuer::start().await;
             idp.sign_ins.failing.store(status, Ordering::SeqCst);
             let addr = node(&idp, |_| {}).await;
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             let session = oauth2_session(&idp, "refresh-0", now - 600, now + 30);
             let (code, head, text) = refresh_of(addr, &session).await;
             assert_eq!(code, 503, "{status}: {text}");
@@ -1559,7 +1559,7 @@ mod tests {
                 access: idp.token(json!(["operator"])),
                 refresh: None,
             },
-            Utc::now().timestamp(),
+            Timestamp::now().as_second(),
         );
         let cookie = crate::test_support::session_cookie(&none);
         let with = [
@@ -1658,7 +1658,7 @@ mod tests {
     async fn an_ended_session_isn_t_refreshed() {
         let idp = Issuer::start().await;
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let ended = oauth2_session(&idp, "refresh-0", now - 9 * 3600, now - 60);
         let (code, head, text) = refresh_of(addr, &ended).await;
         assert_eq!(code, 401, "{text}");
@@ -1691,7 +1691,7 @@ mod tests {
         assert!(page.contains("can&#39;t be checked now"), "{page}");
         assert!(!page.contains("data-seconds"), "{page}");
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let session = oauth2_session(&idp, "refresh-0", now, now + 30);
         let (code, _, text) = refresh_of(addr, &session).await;
         assert_eq!(code, 503, "{text}");
@@ -1710,7 +1710,7 @@ mod tests {
         let roles: Vec<String> = (0..2000).map(|i| format!("role-{i:05}")).collect();
         *idp.sign_ins.roles.lock().unwrap() = json!(roles);
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let old = oauth2_session(&idp, "refresh-page", now - 600, now + 30);
         let cookie = crate::test_support::session_cookie(&old);
         let (code, _, page) =
@@ -1772,7 +1772,7 @@ mod tests {
         let idp = Issuer::start().await;
         *idp.sign_ins.held.lock().unwrap() = Some("refresh-a".into());
         let addr = node(&idp, |_| {}).await;
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let page = |session: Session| {
             let cookie = crate::test_support::session_cookie(&session);
             async move { request(addr, "GET", "/ui/", &[("Cookie", cookie.as_str())], "").await }

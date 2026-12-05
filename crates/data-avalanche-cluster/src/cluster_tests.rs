@@ -272,7 +272,7 @@ async fn undone_removal(c: &TestCluster, id: &str) {
             pipeline_id: id.into(),
             generation: 1,
             hash: first.doc.hash,
-            removed_at: chrono::Utc::now(),
+            removed_at: jiff::Timestamp::now(),
             done_at: None,
             records: 0,
         })

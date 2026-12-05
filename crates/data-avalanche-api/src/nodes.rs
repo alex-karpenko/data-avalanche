@@ -7,9 +7,9 @@ use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use data_avalanche_cluster::{GossipFigures, Members, Phase, Ring};
 use data_avalanche_telemetry::ProcessFigures;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::peers::{ACTION_LIMIT, Asked, DETAIL_LIMIT, FORWARDED_BY, MAX_ANSWER, STATUS_LIMIT};
@@ -43,7 +43,7 @@ pub(crate) fn process_json(p: &ProcessFigures) -> Value {
 
 /// What the gossip saw of the node's peers and its probes, as of `now`: a suspicion a day old
 /// goes though no newer one came to prune it.
-pub(crate) fn gossip_json(members: &Members, mut g: GossipFigures, now: DateTime<Utc>) -> Value {
+pub(crate) fn gossip_json(members: &Members, mut g: GossipFigures, now: Timestamp) -> Value {
     g.forget_before(now);
     let (raised_more, received_more) = (g.raised_more(), g.received_more());
     let peers: Vec<Value> = members
@@ -139,7 +139,7 @@ async fn detail(node: &Node) -> Value {
     let started = me.and_then(|m| {
         i64::try_from(m.incarnation)
             .ok()
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     });
     json!({
         "node": members.me,
@@ -160,7 +160,7 @@ async fn detail(node: &Node) -> Value {
         },
         "restart_pending": node.coordinator.restart_pending().await,
         "process": process_json(&p),
-        "gossip": gossip_json(&members, g, Utc::now()),
+        "gossip": gossip_json(&members, g, Timestamp::now()),
         "pipelines": held,
     })
 }
@@ -458,6 +458,7 @@ mod tests {
         served,
     };
     use crate::{Auth, Stop};
+    use jiff::SignedDuration;
 
     fn json(text: &str) -> Value {
         serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
@@ -628,7 +629,12 @@ mod tests {
         for id in want.iter().chain([&"p05".to_owned()]) {
             let by = if id == "p05" { "node-b" } else { "node-a" };
             lone.leases
-                .acquire(id, &holder(by), Duration::from_secs(30), chrono::Utc::now())
+                .acquire(
+                    id,
+                    &holder(by),
+                    Duration::from_secs(30),
+                    jiff::Timestamp::now(),
+                )
                 .await
                 .unwrap();
         }
@@ -674,8 +680,8 @@ mod tests {
     async fn the_detail_shows_only_a_day_s_suspicions() {
         let (b, _log) = fake(Duration::ZERO).await;
         let (_, lone, _dir) = served(&b, open()).await;
-        let now = chrono::Utc::now();
-        let old = now - chrono::Duration::hours(25);
+        let now = jiff::Timestamp::now();
+        let old = now - SignedDuration::from_hours(25);
         let mut figures = data_avalanche_cluster::GossipFigures::default();
         figures.raised = vec![("node-b".into(), old), ("node-b".into(), now)];
         figures.received = vec![old];

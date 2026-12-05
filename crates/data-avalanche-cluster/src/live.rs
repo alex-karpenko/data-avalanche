@@ -127,8 +127,8 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use data_avalanche_state::EventSeverity;
+    use jiff::Timestamp;
 
     use super::*;
 
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn an_event_is_sent_as_the_events_list_it() {
         let mut e = EventDoc::new(
-            Utc::now(),
+            Timestamp::now(),
             "node-a",
             "action.pipeline.pause",
             EventSeverity::Info,

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_config::{
     Cloud, ClusterAnchor, FingerprintKey, Globals, LockBackend, Pipeline, ResolvedConfig,
     StateLocation, check_cluster_anchor, load_str,
@@ -18,6 +17,7 @@ use data_avalanche_storage::{
     Backend, BucketSpec, Location, ObjectStoreVersioned, Timeouts, colocated_state, explicit_state,
     globals_state, open_bucket,
 };
+use jiff::Timestamp;
 use object_store::ObjectStore;
 
 use crate::run::Fatal;
@@ -197,7 +197,7 @@ pub(crate) async fn join(
         hash_algo: HashAlgo::Xxh3,
         fingerprint_key: *FingerprintKey::random().as_bytes(),
         established_by: node.to_owned(),
-        established_at: Utc::now(),
+        established_at: Timestamp::now(),
     };
     let anchor = establish_anchor(&globals, &proposal)
         .await
@@ -216,7 +216,7 @@ pub(crate) async fn join(
         return Err(Fatal::Config(crate::run::render(&report)));
     }
     let (generation, created) = ConfigGenerations::new(globals.clone())
-        .bootstrap_or_adopt(text, node, Utc::now())
+        .bootstrap_or_adopt(text, node, Timestamp::now())
         .await
         .map_err(|e| Fatal::Startup(format!("the config generation: {e}")))?;
     if !created && generation.text != text {

@@ -12,8 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use data_avalanche_cluster::{Actual, ControllerStatus, Live};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 
@@ -39,7 +39,7 @@ impl Publisher {
     /// when a stream opened on the node since), and a `standby` for each that stopped running
     /// here. Read from memory alone, without waiting on anything: a reload holding the config
     /// never holds them.
-    pub(crate) fn states(&mut self, node: &Node, now: DateTime<Utc>) -> Vec<Live> {
+    pub(crate) fn states(&mut self, node: &Node, now: Timestamp) -> Vec<Live> {
         let opened = node.feed.opened();
         if opened != self.opened {
             self.sent.clear();
@@ -87,7 +87,7 @@ fn running(node: &Node) -> BTreeMap<String, ControllerStatus> {
 
 /// At `now`, each pipeline the node runs's live figures, then the node's own. It reads the
 /// config the coordinator holds, which a reload may hold a while: the states are sent first.
-pub(crate) async fn figures(node: &Node, now: DateTime<Utc>) -> Vec<Live> {
+pub(crate) async fn figures(node: &Node, now: Timestamp) -> Vec<Live> {
     let me = node.members.borrow().me.clone();
     let config = node.coordinator.config().await;
     let running = running(node);
@@ -106,7 +106,7 @@ pub(crate) async fn figures(node: &Node, now: DateTime<Utc>) -> Vec<Live> {
 }
 
 /// A pipeline's state message.
-fn state_of(me: &str, id: &str, now: DateTime<Utc>, state: &Value) -> Live {
+fn state_of(me: &str, id: &str, now: Timestamp, state: &Value) -> Live {
     let mut data = json!({ "node": me, "pipeline": id, "at": now });
     for (k, v) in state.as_object().into_iter().flatten() {
         data[k] = v.clone();
@@ -119,7 +119,7 @@ fn state_of(me: &str, id: &str, now: DateTime<Utc>, state: &Value) -> Live {
 }
 
 /// The node's own figures: its phase, process and gossip, and the pipelines it runs.
-fn node_of(node: &Node, me: &str, running: BTreeSet<String>, now: DateTime<Utc>) -> Live {
+fn node_of(node: &Node, me: &str, running: BTreeSet<String>, now: Timestamp) -> Live {
     let members = node.members.borrow().clone();
     let process = *node.process.borrow();
     let gossip = node.gossip.borrow().clone();
@@ -150,7 +150,7 @@ pub async fn publish(node: Node) {
             publisher = Publisher::default();
             continue;
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         // The states first: the figures wait on the config, which a reload may hold.
         for live in publisher.states(&node, now) {
             node.feed.publish(live);
@@ -208,7 +208,7 @@ mod tests {
     async fn a_pipeline_s_state_is_sent_when_it_changes() {
         let (node, tx, _dir) = node(Actual::Running).await;
         let mut p = Publisher::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let sent = p.states(&node, now);
         assert_eq!(kinds(&sent), ["pipeline"]);
         let d = &sent[0].data;
@@ -255,7 +255,7 @@ mod tests {
     async fn a_stream_that_opens_gets_every_state_again() {
         let (node, _tx, _dir) = node(Actual::Paused).await;
         let mut p = Publisher::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first = node.feed.subscribe();
         assert_eq!(p.states(&node, now).len(), 1);
         assert!(p.states(&node, now).is_empty());
@@ -273,7 +273,7 @@ mod tests {
     async fn a_stream_that_opens_as_another_closes_gets_every_state_again() {
         let (node, _tx, _dir) = node(Actual::Paused).await;
         let mut p = Publisher::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first = node.feed.subscribe();
         assert_eq!(p.states(&node, now).len(), 1);
         assert!(p.states(&node, now).is_empty());
@@ -288,7 +288,7 @@ mod tests {
     async fn figures_are_the_live_answer_and_the_node_s_own() {
         let (node, _tx, _dir) = node(Actual::Running).await;
         let mut p = Publisher::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(kinds(&p.states(&node, now)), ["pipeline"]);
         let sent = figures(&node, now).await;
         assert_eq!(kinds(&sent), ["figures", "node"]);

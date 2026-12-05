@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, TimeDelta, Timelike, Utc};
 use data_avalanche_storage::escape_segment;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use jiff::civil::{Date, Time};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{DocStore, Document, StateError};
@@ -142,20 +144,18 @@ impl ChartScope {
 }
 
 /// The start of the hour `at` falls in.
-pub fn hour_of(at: DateTime<Utc>) -> DateTime<Utc> {
-    at.with_nanosecond(0)
-        .and_then(|t| t.with_second(0))
-        .and_then(|t| t.with_minute(0))
+pub fn hour_of(at: Timestamp) -> Timestamp {
+    Timestamp::from_second(at.as_second().div_euclid(3_600) * 3_600)
         .expect("an hour's start exists")
 }
 
 /// The object of `scope`'s hour `hour` as `writer` writes it.
-pub fn chart_key(scope: &ChartScope, hour: DateTime<Utc>, writer: &str) -> String {
+pub fn chart_key(scope: &ChartScope, hour: Timestamp, writer: &str) -> String {
     format!(
         "{CHARTS_PREFIX}/{}/{}/{}-{}.json",
-        hour.format("%Y-%m-%d"),
+        hour.strftime("%Y-%m-%d"),
         scope.path(),
-        hour.format("%H"),
+        hour.strftime("%H"),
         escape_segment(writer)
     )
 }
@@ -191,7 +191,7 @@ impl Points {
 pub struct ChartChunk {
     pub scope: ChartScope,
     /// The hour's start.
-    pub hour: DateTime<Utc>,
+    pub hour: Timestamp,
     /// The lease term (`e<epoch>`) or the process (`i<incarnation>`) that sampled it.
     pub writer: String,
     /// The scope's own series, by name.
@@ -208,7 +208,7 @@ impl Document for ChartChunk {
 }
 
 impl ChartChunk {
-    pub fn new(scope: ChartScope, hour: DateTime<Utc>, writer: &str) -> Self {
+    pub fn new(scope: ChartScope, hour: Timestamp, writer: &str) -> Self {
         Self {
             scope,
             hour,
@@ -267,9 +267,9 @@ impl Charts {
     pub async fn read(
         &self,
         scope: &ChartScope,
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        since: Timestamp,
+        until: Timestamp,
+        now: Timestamp,
     ) -> Result<Vec<Arc<ChartChunk>>, StateError> {
         if since >= until {
             return Ok(Vec::new());
@@ -277,31 +277,33 @@ impl Charts {
         let store = self.docs.store();
         let path = scope.path();
         let mut keys = Vec::new();
-        let mut day = hour_of(since).date_naive();
-        let last = (until - TimeDelta::microseconds(1)).date_naive();
+        let mut day = Offset::UTC.to_datetime(hour_of(since)).date();
+        let last = Offset::UTC
+            .to_datetime(until - SignedDuration::from_micros(1))
+            .date();
         while day <= last {
-            let folder = format!("{CHARTS_PREFIX}/{}/{path}", day.format("%Y-%m-%d"));
+            let folder = format!("{CHARTS_PREFIX}/{}/{path}", day.strftime("%Y-%m-%d"));
             for key in store.list(&folder).await? {
                 let hour = key
                     .strip_prefix(&format!("{folder}/"))
                     .and_then(|name| name.get(..2))
-                    .and_then(|h| h.parse::<u32>().ok())
-                    .and_then(|h| day.and_hms_opt(h, 0, 0))
-                    .map(|t| t.and_utc());
+                    .and_then(|h| h.parse::<i8>().ok())
+                    .and_then(|h| Time::new(h, 0, 0, 0).ok())
+                    .and_then(|t| Offset::UTC.to_timestamp(day.to_datetime(t)).ok());
                 if let Some(hour) = hour
                     && key.ends_with(".json")
                     && hour < until
-                    && hour + TimeDelta::hours(1) > since
+                    && hour + SignedDuration::from_hours(1) > since
                 {
                     keys.push((hour, key));
                 }
             }
-            day = day.succ_opt().expect("a next day");
+            day = day.tomorrow().expect("a next day");
         }
-        let closed_before = now - TimeDelta::from_std(CLOSED_AFTER).expect("minutes");
+        let closed_before = now - SignedDuration::try_from(CLOSED_AFTER).expect("minutes");
         let read: Vec<Option<Arc<ChartChunk>>> = stream::iter(keys)
             .map(|(hour, key)| async move {
-                let kept = hour + TimeDelta::hours(1) <= closed_before;
+                let kept = hour + SignedDuration::from_hours(1) <= closed_before;
                 if kept && let Some(c) = self.closed.lock().expect("unpoisoned").get(&key) {
                     return Ok(Some(Arc::clone(c)));
                 }
@@ -338,22 +340,18 @@ impl Charts {
     ///
     /// # Errors
     /// A storage failure; what was deleted before it stays deleted.
-    pub async fn prune(
-        &self,
-        retention: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<usize, StateError> {
-        let Some(cutoff) = TimeDelta::from_std(retention)
+    pub async fn prune(&self, retention: Duration, now: Timestamp) -> Result<usize, StateError> {
+        let Some(cutoff) = SignedDuration::try_from(retention)
             .ok()
-            .and_then(|r| now.checked_sub_signed(r))
+            .and_then(|r| now.checked_sub(r).ok())
         else {
             return Ok(0);
         };
-        let keep_from = cutoff.format("%Y-%m-%d").to_string();
+        let keep_from = cutoff.strftime("%Y-%m-%d").to_string();
         let store = self.docs.store();
         let mut deleted = 0;
         for day in store.folders(CHARTS_PREFIX).await? {
-            if day.parse::<NaiveDate>().is_err() || day >= keep_from {
+            if day.parse::<Date>().is_err() || day >= keep_from {
                 continue;
             }
             let keys = store.list(&format!("{CHARTS_PREFIX}/{day}")).await?;
@@ -366,7 +364,6 @@ impl Charts {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
     use data_avalanche_storage::{ObjectStoreVersioned, VersionedStore};
     use object_store::memory::InMemory;
 
@@ -378,11 +375,13 @@ mod tests {
         (Charts::new(DocStore::new(Arc::clone(&store))), store)
     }
 
-    fn at(d: u32, h: u32, m: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap()
+    fn at(d: i8, h: i8, m: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, d, h, m, 0, 0))
+            .unwrap()
     }
 
-    fn chunk(scope: &ChartScope, hour: DateTime<Utc>, writer: &str, v: f64) -> ChartChunk {
+    fn chunk(scope: &ChartScope, hour: Timestamp, writer: &str, v: f64) -> ChartChunk {
         let mut c = ChartChunk::new(scope.clone(), hour, writer);
         c.series
             .entry("lag_seconds".into())
@@ -425,7 +424,7 @@ mod tests {
             .read(&p, at(17, 23, 30), at(18, 1, 0), at(18, 3, 0))
             .await
             .unwrap();
-        let got: Vec<(DateTime<Utc>, &str)> =
+        let got: Vec<(Timestamp, &str)> =
             read.iter().map(|c| (c.hour, c.writer.as_str())).collect();
         assert_eq!(
             got,

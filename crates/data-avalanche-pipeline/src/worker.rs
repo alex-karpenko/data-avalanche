@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use chrono::Utc;
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, PositionRange, SchemaHint,
@@ -18,6 +17,7 @@ use data_avalanche_core::{
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
+use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 
 use crate::decide::{Decision, Facts, Plan, decide};
@@ -1180,7 +1180,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     }
     core.may_write()?;
     let noting: BTreeSet<TableRef> = to_empty.iter().map(|s| s.table().clone()).collect();
-    jobs.note_truncating(&core.docs, &noting, Utc::now())
+    jobs.note_truncating(&core.docs, &noting, Timestamp::now())
         .await?;
     for schema in to_empty {
         // Under the key the sink table records (`commit_empty`), which is the session's here; for
@@ -1216,7 +1216,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     taken.started = started;
     taken.failed = failed;
     core.may_write()?;
-    jobs.record(&core.docs, &taken, Utc::now()).await?;
+    jobs.record(&core.docs, &taken, Timestamp::now()).await?;
     // A copy's halt goes once its job carries it: the pipeline doesn't replicate the table, and
     // no job can clear the halt of a table gone. It is the halt of a table neither configured
     // nor cached (a table taken out of the config keeps its schema) nor read now.
@@ -2361,7 +2361,7 @@ mod tests {
         }
         .build();
         let end = run_with(&p, deps(&w), async |h| {
-            let before = Utc::now();
+            let before = Timestamp::now();
             w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
             wait_until("the change durable, nothing pending", || {
                 let st = h.status.borrow();

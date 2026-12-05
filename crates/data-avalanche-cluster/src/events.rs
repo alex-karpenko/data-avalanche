@@ -10,11 +10,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_core::{HaltReason, TableRef};
 use data_avalanche_pipeline::Phase;
 use data_avalanche_state::{ActualState, EventDoc, EventSeverity, Events, HaltsDoc, StatusDoc};
 use data_avalanche_telemetry::Metrics;
+use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -99,7 +99,7 @@ impl Recorder {
 
     /// An event of this node, now.
     pub fn event(&self, kind: &str, severity: EventSeverity, text: impl Into<String>) -> EventDoc {
-        EventDoc::new(Utc::now(), &self.node, kind, severity, text)
+        EventDoc::new(Timestamp::now(), &self.node, kind, severity, text)
     }
 
     /// An event of pipeline `id` (the console links it), now.
@@ -174,7 +174,7 @@ pub async fn expire_events(events: Arc<Events>, retention: watch::Receiver<Durat
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
         let keep = *retention.borrow();
-        match events.prune(keep, Utc::now()).await {
+        match events.prune(keep, Timestamp::now()).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(deleted = n, "expired events deleted"),
             Err(e) => tracing::warn!("expired events undeleted, tried again later: {e}"),
@@ -478,6 +478,8 @@ mod tests {
     use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
     use object_store::memory::InMemory;
 
+    use jiff::SignedDuration;
+
     use super::*;
 
     /// A store whose first `fail` creates fail; with `hang`, every create waits forever.
@@ -648,7 +650,7 @@ mod tests {
             error: error.map(str::to_owned),
             code: None,
             degraded: degraded.map(str::to_owned),
-            written_at: Utc::now(),
+            written_at: Timestamp::now(),
         }
     }
 
@@ -861,7 +863,7 @@ mod tests {
 
     /// Writes an event dated `days` ago straight to the store.
     async fn aged(events: &Events, days: i64, text: &str) {
-        let at = Utc::now() - chrono::Duration::days(days);
+        let at = Timestamp::now() - SignedDuration::from_hours(24 * days);
         let event = EventDoc::new(at, "node-a", "member.joined", EventSeverity::Info, text);
         events.record(&event).await.unwrap();
     }

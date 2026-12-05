@@ -8,8 +8,9 @@
 
 use std::net::Ipv4Addr;
 
-use chrono::{DateTime, NaiveDate};
 use data_avalanche_core::{ColumnValue, ColumnValueType, Decimal, DecimalError, HaltReason};
+use jiff::SignedDuration;
+use jiff::civil::{self, Date};
 use mysql_async::Value;
 use mysql_async::binlog::value::BinlogValue;
 
@@ -308,8 +309,8 @@ fn epoch(text: &str) -> Result<Raw, ValueError> {
         return Err(invalid());
     }
     let us: u32 = format!("{frac:0<6}").parse().map_err(|_| invalid())?;
-    let t = DateTime::from_timestamp(secs, us * 1000).ok_or_else(invalid)?;
-    use chrono::{Datelike, Timelike};
+    let ns = i32::try_from(us * 1000).map_err(|_| invalid())?;
+    let t = after_epoch(SignedDuration::new(secs, ns)).ok_or_else(invalid)?;
     Ok(Raw::Clock {
         y: t.year() as u16,
         mo: t.month() as u8,
@@ -319,6 +320,15 @@ fn epoch(text: &str) -> Result<Raw, ValueError> {
         s: t.second() as u8,
         us,
     })
+}
+
+/// 1970-01-01 00:00, where MySQL's epoch counts and our dates' day count starts.
+const EPOCH: civil::DateTime = civil::datetime(1970, 1, 1, 0, 0, 0, 0);
+
+/// The date and time `d` after [`EPOCH`], by the calendar's own arithmetic: a
+/// `jiff::Timestamp` ends at 9999-12-30T22:00Z, short of MySQL's last DATETIME.
+pub(crate) fn after_epoch(d: SignedDuration) -> Option<civil::DateTime> {
+    EPOCH.checked_add(d).ok()
 }
 
 /// The value of `input` as `d` reads it, before it becomes a `ColumnValue` or text.
@@ -541,11 +551,13 @@ fn instant(d: &Decode, raw: &Raw) -> Result<Option<(i32, i64)>, ValueError> {
         return Ok(None);
     }
     let invalid = || ValueError::InvalidDate { raw: text(d, raw) };
-    let date =
-        NaiveDate::from_ymd_opt(i32::from(y), u32::from(mo), u32::from(day)).ok_or_else(invalid)?;
-    let days = date
-        .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).expect("the epoch"))
-        .num_days() as i32;
+    let date = Date::new(
+        i16::try_from(y).map_err(|_| invalid())?,
+        i8::try_from(mo).map_err(|_| invalid())?,
+        i8::try_from(day).map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
+    let days = (date.duration_since(EPOCH.date()).as_hours() / 24) as i32;
     let micros = i64::from(days) * 86_400_000_000
         + (i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s)) * 1_000_000
         + i64::from(us);
@@ -995,6 +1007,28 @@ mod tests {
             b(b"1900"),
             Value::Int(0),
             ColumnValue::Int32(0),
+        );
+    }
+
+    /// MySQL's dates run from 1000-01-01 to 9999-12-31, past the last `jiff::Timestamp`
+    /// (9999-12-30T22:00Z): the calendar's own arithmetic reads both ends.
+    #[test]
+    fn dates_at_the_ends_of_the_calendar() {
+        for (v, want) in [
+            (Value::Date(9999, 12, 31, 0, 0, 0, 0), 2_932_896),
+            (Value::Date(1000, 1, 1, 0, 0, 0, 0), -354_285),
+        ] {
+            both(&Decode::Date, v.clone(), v, ColumnValue::Date(want));
+        }
+        let last = Value::Date(9999, 12, 31, 23, 59, 59, 999_999);
+        both(
+            &Decode::DateTime { fsp: 6 },
+            last.clone(),
+            last,
+            ColumnValue::Timestamp {
+                micros: 253_402_300_799_999_999,
+                with_tz: false,
+            },
         );
     }
 

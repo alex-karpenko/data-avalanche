@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use data_avalanche_telemetry::{Metrics, Suspicion};
 use foca::{
     AccumulatingRuntime, Foca, Incarnation, Message, NoCustomBroadcast, OwnedNotification,
     PeriodicParams, PostcardCodec, ProbeNumber, State,
 };
+use jiff::{SignedDuration, Timestamp};
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -58,22 +58,22 @@ pub struct NodeMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GossipFigures {
     /// The member the last probe pinged, and when.
-    pub last_probe: Option<(String, DateTime<Utc>)>,
+    pub last_probe: Option<(String, Timestamp)>,
     /// That probe's round trip, once its ack came.
     pub probe_rtt: Option<Duration>,
     /// The members this node suspected (its probe of them failed), and when, in the last
     /// [`SUSPICIONS_KEPT`]: the last [`SUSPICIONS_LISTED`], the others counted
     /// ([`Self::raised_more`]).
-    pub raised: Vec<(String, DateTime<Utc>)>,
+    pub raised: Vec<(String, Timestamp)>,
     /// When the others suspected this node, in the last [`SUSPICIONS_KEPT`]: it refuted (foca
     /// raises its own incarnation, which its packets carry), or it was declared down and
     /// rejoined. The last [`SUSPICIONS_LISTED`], the others counted
     /// ([`Self::received_more`]).
-    pub received: Vec<DateTime<Utc>>,
+    pub received: Vec<Timestamp>,
     /// The suspicions raised beyond those listed, by the hour they were raised in.
-    raised_unlisted: BTreeMap<DateTime<Utc>, u64>,
+    raised_unlisted: BTreeMap<Timestamp, u64>,
     /// The suspicions received beyond those listed, by the hour.
-    received_unlisted: BTreeMap<DateTime<Utc>, u64>,
+    received_unlisted: BTreeMap<Timestamp, u64>,
 }
 
 /// How long the figures keep a suspicion.
@@ -83,29 +83,29 @@ pub const SUSPICIONS_KEPT: Duration = Duration::from_secs(24 * 3600);
 pub const SUSPICIONS_LISTED: usize = 100;
 
 /// The hour `at` falls in.
-fn hour_of(at: DateTime<Utc>) -> DateTime<Utc> {
-    let s = at.timestamp();
-    DateTime::from_timestamp(s - s.rem_euclid(3600), 0).unwrap_or(at)
+fn hour_of(at: Timestamp) -> Timestamp {
+    let s = at.as_second();
+    Timestamp::from_second(s - s.rem_euclid(3600))
+        .ok()
+        .unwrap_or(at)
 }
 
 impl GossipFigures {
     /// Forgets the suspicions older than [`SUSPICIONS_KEPT`] before `now`; a counted one with
     /// its hour, once all of that hour is.
-    pub fn forget_before(&mut self, now: DateTime<Utc>) {
-        let kept = chrono::Duration::from_std(SUSPICIONS_KEPT).unwrap_or(chrono::Duration::MAX);
-        let since = now
-            .checked_sub_signed(kept)
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    pub fn forget_before(&mut self, now: Timestamp) {
+        let kept = SignedDuration::try_from(SUSPICIONS_KEPT).unwrap_or(SignedDuration::MAX);
+        let since = now.checked_sub(kept).ok().unwrap_or(Timestamp::MIN);
         self.raised.retain(|(_, at)| *at >= since);
         self.received.retain(|at| *at >= since);
         let in_window =
-            |hour: &DateTime<Utc>, _: &mut u64| *hour + chrono::Duration::hours(1) > since;
+            |hour: &Timestamp, _: &mut u64| *hour + SignedDuration::from_hours(1) > since;
         self.raised_unlisted.retain(in_window);
         self.received_unlisted.retain(in_window);
     }
 
     /// A suspicion this node raised of `node` at `at`.
-    pub(crate) fn raise(&mut self, node: String, at: DateTime<Utc>) {
+    pub(crate) fn raise(&mut self, node: String, at: Timestamp) {
         self.raised.push((node, at));
         if self.raised.len() > SUSPICIONS_LISTED {
             let (_, oldest) = self.raised.remove(0);
@@ -115,7 +115,7 @@ impl GossipFigures {
     }
 
     /// A suspicion of this node received at `at`.
-    pub(crate) fn receive(&mut self, at: DateTime<Utc>) {
+    pub(crate) fn receive(&mut self, at: Timestamp) {
         self.received.push(at);
         if self.received.len() > SUSPICIONS_LISTED {
             let oldest = self.received.remove(0);
@@ -603,7 +603,7 @@ impl Actor {
     /// failed probe is a suspicion raised; a packet carrying a higher incarnation of this node
     /// is a suspicion of it refuted, and a rejoin one that ended in its being declared down.
     fn notified(&mut self, n: OwnedNotification<NodeIdentity>) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         match n {
             OwnedNotification::DataSent(h) => {
                 if let Message::Ping(probe) = h.message {
@@ -646,7 +646,7 @@ impl Actor {
     }
 
     /// The others suspected this node.
-    fn suspected(&mut self, now: DateTime<Utc>) {
+    fn suspected(&mut self, now: Timestamp) {
         self.figures.send_modify(|f| f.receive(now));
         if let Some(m) = &self.metrics {
             m.gossip_suspicion(Suspicion::Received);
@@ -967,8 +967,8 @@ mod tests {
 
     #[test]
     fn suspicions_older_than_a_day_are_forgotten() {
-        let now = Utc::now();
-        let old = now - chrono::Duration::hours(25);
+        let now = Timestamp::now();
+        let old = now - SignedDuration::from_hours(25);
         let mut f = GossipFigures {
             raised: vec![("b".into(), old), ("c".into(), now)],
             received: vec![old, now],
@@ -983,11 +983,11 @@ mod tests {
     /// rest, by the hour, until they too are a day old.
     #[test]
     fn the_figures_list_the_last_suspicions_and_count_the_others() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut f = GossipFigures::default();
         let n = SUSPICIONS_LISTED + 50;
         for i in 0..n {
-            let at = now + chrono::Duration::seconds(i as i64);
+            let at = now + SignedDuration::from_secs(i as i64);
             f.raise(format!("m{i}"), at);
             f.receive(at);
         }
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(f.raised[0].0, "m50", "the newest kept");
         assert_eq!(f.received.len(), SUSPICIONS_LISTED);
         assert_eq!((f.raised_more(), f.received_more()), (50, 50));
-        f.forget_before(now + chrono::Duration::hours(26));
+        f.forget_before(now + SignedDuration::from_hours(26));
         assert_eq!(f, GossipFigures::default(), "a day later, nothing is left");
     }
 

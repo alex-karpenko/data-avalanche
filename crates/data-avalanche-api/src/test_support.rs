@@ -127,7 +127,7 @@ pub(crate) fn basic_session(password: &str, ago: Duration) -> crate::session::Se
             user: "ops".into(),
             fingerprint: sealer.fingerprint(password),
         },
-        chrono::Utc::now().timestamp() - i64::try_from(ago.as_secs()).unwrap(),
+        jiff::Timestamp::now().as_second() - i64::try_from(ago.as_secs()).unwrap(),
     )
 }
 
@@ -282,7 +282,7 @@ pub(crate) async fn lone_with(file: PathBuf, text: &str, env: Arc<dyn Env + Send
     let leases = Leases::new(docs.clone());
     let generations = ConfigGenerations::new(docs.clone());
     let (first, _) = generations
-        .bootstrap_or_adopt(text, "node-a", chrono::Utc::now())
+        .bootstrap_or_adopt(text, "node-a", jiff::Timestamp::now())
         .await
         .unwrap();
     let key = FingerprintKey::from_bytes([1; 32]);

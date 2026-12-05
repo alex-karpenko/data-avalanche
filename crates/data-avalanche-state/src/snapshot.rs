@@ -2,9 +2,9 @@
 //! Snapshot_Resumability §2): one per table, `snapshots/<schema>.<table>.json`, and one per
 //! on-demand job, `snapshots/jobs/<job_id>.json`.
 
-use chrono::{DateTime, Utc};
 use data_avalanche_core::{SourcePosition, TableRef};
 use data_avalanche_storage::escape_segment;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{Document, StateError, Versioned};
@@ -56,7 +56,7 @@ pub struct TableSnapshotDoc {
     /// `None` before the first chunk and after completion.
     pub cursor: Option<SnapshotCursor>,
     pub row_count: Option<u64>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 impl Document for TableSnapshotDoc {
@@ -113,10 +113,10 @@ pub struct JobTable {
     /// When a start took the table and its copy began. The fields below are written only when
     /// set, as the job's `truncate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     /// When it completed, failed or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     /// The source's estimate of the table's rows when its copy began, for a progress and an ETA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<u64>,
@@ -141,7 +141,7 @@ impl JobTable {
     }
 
     /// Ends the table's part of the job as `status`, at `now`, with `error` when it failed.
-    pub fn end(&mut self, status: JobTableStatus, error: Option<String>, now: DateTime<Utc>) {
+    pub fn end(&mut self, status: JobTableStatus, error: Option<String>, now: Timestamp) {
         debug_assert!(status.is_ended(), "{status:?} doesn't end a table");
         self.status = status;
         self.error = error;
@@ -156,7 +156,7 @@ impl JobTable {
 pub struct JobCancel {
     pub by: String,
     pub role: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -168,9 +168,9 @@ pub struct SnapshotJobDoc {
     pub job_id: String,
     pub status: JobStatus,
     pub tables: Vec<JobTable>,
-    pub requested_at: DateTime<Utc>,
+    pub requested_at: Timestamp,
     pub requested_by: String,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     /// Which tables failed, once the job ended.
     pub error: Option<String>,
     /// Each table's sink table is emptied before its first chunk (DA-SNAP-15, Q-M12-7). Written
@@ -202,7 +202,7 @@ impl SnapshotJobDoc {
         job_id: String,
         tables: Vec<TableRef>,
         requested_by: String,
-        requested_at: DateTime<Utc>,
+        requested_at: Timestamp,
     ) -> Self {
         Self {
             job_id,
@@ -238,7 +238,7 @@ impl SnapshotJobDoc {
     /// Sets the job's status from its tables': queued while every table is, running while one
     /// is queued or running, then cancelled when a table was, else completed or failed, at
     /// `now`. A finished job stays as it ended. True when it changed.
-    pub fn settle(&mut self, now: DateTime<Utc>) -> bool {
+    pub fn settle(&mut self, now: Timestamp) -> bool {
         if self.is_finished() {
             return false;
         }
@@ -503,7 +503,6 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
     use serde_json::json;
@@ -516,8 +515,10 @@ mod tests {
         PipelineDocs::new(DocStore::new(Arc::new(store)))
     }
 
-    fn t(s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, s).unwrap()
+    fn t(s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 9, 28, 10, 0, s, 0))
+            .unwrap()
     }
 
     fn in_progress(table: TableRef) -> TableSnapshotDoc {
@@ -661,7 +662,7 @@ mod tests {
         ));
     }
 
-    fn job(id: &str, at: u32) -> SnapshotJobDoc {
+    fn job(id: &str, at: i8) -> SnapshotJobDoc {
         SnapshotJobDoc::new(
             id.into(),
             vec![TableRef::new("public", "orders")],
@@ -967,7 +968,7 @@ mod tests {
         assert_eq!(ids, ["a", "c"]);
     }
 
-    fn ended(id: &str, at: u32, finished: u32) -> SnapshotJobDoc {
+    fn ended(id: &str, at: i8, finished: i8) -> SnapshotJobDoc {
         let mut j = job(id, at);
         j.status = JobStatus::Completed;
         j.finished_at = Some(t(finished));

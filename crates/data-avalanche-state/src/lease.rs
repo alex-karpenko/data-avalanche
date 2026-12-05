@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use data_avalanche_storage::escape_segment;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{CREATE_ATTEMPTS, DocStore, Document, StateError, Versioned};
@@ -21,8 +21,8 @@ pub struct LeaseDoc {
     pub holder_incarnation: u64,
     /// +1 on every acquisition, including over a released tombstone (the app-layer fence, §5.5).
     pub owner_epoch: u64,
-    pub acquired_at: DateTime<Utc>,
-    pub renewed_at: DateTime<Utc>,
+    pub acquired_at: Timestamp,
+    pub renewed_at: Timestamp,
     pub lease_duration_ms: u64,
     pub released: bool,
 }
@@ -101,7 +101,7 @@ impl Leases {
         holder: &Holder,
         epoch: u64,
         lease_duration: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> LeaseDoc {
         LeaseDoc {
             pipeline_id: pipeline_id.to_owned(),
@@ -128,7 +128,7 @@ impl Leases {
         pipeline_id: &str,
         holder: &Holder,
         lease_duration: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Acquired, StateError> {
         let key = lease_key(pipeline_id);
         let mut attempts = 0;
@@ -195,7 +195,7 @@ impl Leases {
     pub async fn renew(
         &self,
         lease: &Versioned<LeaseDoc>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Versioned<LeaseDoc>, StateError> {
         let doc = LeaseDoc {
             renewed_at: now,
@@ -233,7 +233,7 @@ impl Leases {
         observed: &Versioned<LeaseDoc>,
         holder: &Holder,
         lease_duration: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Versioned<LeaseDoc>, StateError> {
         self.take_over_at(observed, holder, lease_duration, now, 0)
             .await
@@ -250,7 +250,7 @@ impl Leases {
         observed: &Versioned<LeaseDoc>,
         holder: &Holder,
         lease_duration: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
         at_least: u64,
     ) -> Result<Versioned<LeaseDoc>, StateError> {
         let Some(epoch) = observed.doc.owner_epoch.checked_add(1) else {
@@ -283,7 +283,7 @@ impl Leases {
     pub async fn release(
         &self,
         lease: &Versioned<LeaseDoc>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Versioned<LeaseDoc>, StateError> {
         let doc = LeaseDoc {
             renewed_at: now,
@@ -306,11 +306,10 @@ impl Leases {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
+    use jiff::SignedDuration;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     use super::*;
     use crate::test_support::WriteThenLoseResponse;
@@ -329,8 +328,10 @@ mod tests {
         }
     }
 
-    fn t(s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, s).unwrap()
+    fn t(s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 9, 28, 10, 0, s, 0))
+            .unwrap()
     }
 
     async fn mine(l: &Leases, id: &str, who: &str) -> Versioned<LeaseDoc> {
@@ -338,6 +339,22 @@ mod tests {
             Acquired::Mine(lease) => lease,
             other => panic!("expected to acquire, got {other:?}"),
         }
+    }
+
+    /// A lease's times are RFC 3339 in UTC: a document 1.1.0 wrote (its fractions in groups of
+    /// three digits, or an offset of `+00:00`) reads back; one written now carries only the digits
+    /// it needs, which 1.1.0 reads too (an upgrade, a rollback).
+    #[test]
+    fn lease_times_read_and_write_as_rfc_3339() {
+        let written = r#"{"pipeline_id":"p","holder_node_id":"n","holder_incarnation":1,
+            "owner_epoch":2,"acquired_at":"2026-09-28T10:00:00.120Z",
+            "renewed_at":"2026-09-28T10:00:05+00:00","lease_duration_ms":30000,"released":false}"#;
+        let doc: LeaseDoc = serde_json::from_str(written).unwrap();
+        assert_eq!(doc.acquired_at, t(0) + SignedDuration::from_millis(120));
+        assert_eq!(doc.renewed_at, t(5));
+        let out = serde_json::to_value(&doc).unwrap();
+        assert_eq!(out["acquired_at"], "2026-09-28T10:00:00.12Z");
+        assert_eq!(out["renewed_at"], "2026-09-28T10:00:05Z");
     }
 
     #[tokio::test]

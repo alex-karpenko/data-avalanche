@@ -5,8 +5,8 @@
 //! that takes the removed one's place waits until it is done. The store has no delete, so a done
 //! tombstone stays, and a later removal of the same id records it again.
 
-use chrono::{DateTime, Utc};
 use data_avalanche_storage::escape_segment;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{DocStore, Document, StateError, Versioned};
@@ -27,9 +27,9 @@ pub struct RemovalDoc {
     /// The last generation that had the pipeline, and its text's hash.
     pub generation: u64,
     pub hash: String,
-    pub removed_at: DateTime<Utc>,
+    pub removed_at: Timestamp,
     /// Set once the source's resources are torn down (`auto_cleanup`) and the lease let go.
-    pub done_at: Option<DateTime<Utc>>,
+    pub done_at: Option<Timestamp>,
     /// How many times the removal was recorded: every [`Removals::record`] raises it, one that
     /// keeps a removal under way too, so that every record changes the document's bytes, and so
     /// its version on every backend (S3's ETag is the body's MD5). A conditional write against a
@@ -136,7 +136,7 @@ impl Removals {
     ///
     /// # Errors
     /// A storage or decode failure.
-    pub async fn done(&self, pipeline_id: &str, now: DateTime<Utc>) -> Result<(), StateError> {
+    pub async fn done(&self, pipeline_id: &str, now: Timestamp) -> Result<(), StateError> {
         let key = removal_key(pipeline_id);
         if self.pending(pipeline_id).await?.is_none() {
             return Ok(());
@@ -164,7 +164,7 @@ impl Removals {
     pub async fn done_if(
         &self,
         read: &Versioned<RemovalDoc>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<bool, StateError> {
         let doc = RemovalDoc {
             done_at: Some(now),
@@ -184,11 +184,9 @@ impl Removals {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -197,8 +195,10 @@ mod tests {
         Removals::new(DocStore::new(Arc::new(store)))
     }
 
-    fn t(s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 4, 10, 0, s).unwrap()
+    fn t(s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, 4, 10, 0, s, 0))
+            .unwrap()
     }
 
     fn removed(id: &str, generation: u64) -> RemovalDoc {

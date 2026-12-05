@@ -19,8 +19,8 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use chrono::{SecondsFormat, Utc};
 use data_avalanche_config::ApiAuth;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::auth::{BEARER, Denied, SESSION, Sessions, SignIn, Verified};
@@ -500,7 +500,7 @@ async fn sign_in(
             user: field("user").to_owned(),
             fingerprint: sessions.sealer.fingerprint(field("password")),
         },
-        Utc::now().timestamp(),
+        Timestamp::now().as_second(),
     );
     match session_cookies(&session, sessions) {
         Ok(cookies) => with_cookies(see_other(&next), cookies),
@@ -520,7 +520,7 @@ pub(crate) fn session_cookies(
     sessions: &Sessions,
 ) -> Result<Vec<String>, TooLong> {
     // In whole seconds: a session starts on one.
-    let left = sessions.ends(session.signed_in).timestamp() - Utc::now().timestamp();
+    let left = sessions.ends(session.signed_in).as_second() - Timestamp::now().as_second();
     let left = u64::try_from(left).unwrap_or_default();
     session.cookies(&sessions.sealer, left + KEPT_AFTER.as_secs())
 }
@@ -581,7 +581,7 @@ async fn session(
 
 /// The caller as `GET /ui/session` describes them.
 pub(crate) fn session_json(sign_in: &SignIn, v: Verified) -> Value {
-    let at = |t: chrono::DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let at = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     json!({
         "name": v.principal.name,
         "role": v.principal.role,
@@ -590,7 +590,7 @@ pub(crate) fn session_json(sign_in: &SignIn, v: Verified) -> Value {
         "signed_in": v
             .session
             .as_ref()
-            .and_then(|s| chrono::DateTime::from_timestamp(s.signed_in, 0))
+            .and_then(|s| Timestamp::from_second(s.signed_in).ok())
             .map(at),
         "csrf": v.session.map(|s| s.csrf),
     })

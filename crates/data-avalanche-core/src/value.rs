@@ -50,7 +50,8 @@ pub enum ColumnValue {
         with_tz: bool,
     },
     /// Days since the Unix epoch — exactly Arrow `Date32`, so PG `±infinity` can clamp to `i32::MIN` /
-    /// `i32::MAX` (Q-M5-1). chrono's `NaiveDate` is too narrow for that.
+    /// `i32::MAX` (Q-M5-1). A calendar date (jiff's `civil::Date`, chrono's `NaiveDate`) is too
+    /// narrow for that.
     Date(i32),
     /// Signed microseconds of elapsed time (Q-M3-3): PG `time` is `0..=86_400_000_000`
     /// (`24:00:00` included), MySQL/MariaDB `TIME` is an interval of `-838:59:59..=838:59:59`.

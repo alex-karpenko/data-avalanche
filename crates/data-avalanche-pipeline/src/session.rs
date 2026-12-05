@@ -1169,7 +1169,7 @@ impl<'c> Session<'c> {
         match read {
             Ok(Ok(detail)) => self.core.update(|st| {
                 st.source = detail;
-                st.source_read_at = Some(chrono::Utc::now());
+                st.source_read_at = Some(jiff::Timestamp::now());
             }),
             Ok(Err(e)) => tracing::debug!(error = %e, "the source's detail can't be read"),
             Err(e) => tracing::debug!(error = %e, "the source's detail read ended"),
@@ -1207,7 +1207,7 @@ impl<'c> Session<'c> {
         };
         let rows_read = self.core.rows_read;
         let bytes = self.acc.buffered_bytes() as u64;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         self.core.status.send_if_modified(|st| {
             let before = (st.caught_up_at, st.left_pending.is_some());
             let changed = read.is_some()
@@ -1595,7 +1595,7 @@ mod tests {
     async fn each_table_s_commits_show_in_its_figures() {
         let w = World::new(&["a", "b"]);
         w.started(&["a", "b"]).await;
-        let before = chrono::Utc::now();
+        let before = jiff::Timestamp::now();
         let (end, st) = session(&w, &flush_each(), &["a", "b"], async |status| {
             w.source.commit(
                 FakeTxn::new()
@@ -1609,7 +1609,7 @@ mod tests {
         end.unwrap();
         let a = &st.tables[&t("a")];
         assert_eq!((a.changes, a.version), (2, w.sink.version(&t("a"))));
-        assert_eq!(a.changes_per_minute(chrono::Utc::now()), 2);
+        assert_eq!(a.changes_per_minute(jiff::Timestamp::now()), 2);
         assert!(a.last_commit.is_some_and(|at| at >= before), "{a:?}");
         assert_eq!(a.cost, Some(data_avalanche_core::CommitCost::default()));
         assert_eq!(st.tables[&t("b")].changes, 1);

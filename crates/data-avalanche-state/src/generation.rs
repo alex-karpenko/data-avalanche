@@ -3,8 +3,8 @@
 //! the text itself (its own environment and files), so a snapshot holds the raw text, never a
 //! resolved config.
 
-use chrono::{DateTime, Utc};
 use data_avalanche_storage::StoreError;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{CREATE_ATTEMPTS, DocStore, Document, StateError, Versioned};
@@ -21,7 +21,7 @@ pub struct GenerationDoc {
     /// `blake3:<64 hex>` of the snapshot text.
     pub hash: String,
     pub written_by: String,
-    pub written_at: DateTime<Utc>,
+    pub written_at: Timestamp,
 }
 
 impl Document for GenerationDoc {
@@ -112,7 +112,7 @@ impl ConfigGenerations {
         &self,
         text: &str,
         node_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(ConfigGeneration, bool), StateError> {
         let mut attempts = 0;
         // The pointer doc this call last tried to create, set when that create returned a race
@@ -168,7 +168,7 @@ impl ConfigGenerations {
         base: &Versioned<GenerationDoc>,
         text: &str,
         node_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ConfigGeneration, StateError> {
         let doc = self
             .write_snapshot(base.doc.generation + 1, text, node_id, now)
@@ -195,7 +195,7 @@ impl ConfigGenerations {
         generation: u64,
         text: &str,
         node_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<GenerationDoc, StateError> {
         let hash = config_hash(text);
         let key = config_snapshot_key(generation, &hash);
@@ -244,7 +244,6 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
 
@@ -256,8 +255,10 @@ mod tests {
         ConfigGenerations::new(DocStore::new(Arc::new(store)))
     }
 
-    fn t(s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, s).unwrap()
+    fn t(s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 9, 28, 10, 0, s, 0))
+            .unwrap()
     }
 
     const V1: &str = "globals:\n  state:\n    bucket: ops\n";

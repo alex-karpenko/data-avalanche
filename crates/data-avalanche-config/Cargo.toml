@@ -15,7 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true
-humantime.workspace = true
 tracing-subscriber.workspace = true
 rustls-pki-types.workspace = true
 blake3.workspace = true

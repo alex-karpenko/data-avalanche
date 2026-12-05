@@ -8,12 +8,12 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use data_avalanche_cluster::{Actual, ControllerStatus};
 use data_avalanche_config::Pipeline;
 use data_avalanche_core::{HaltReason, TableRef};
 use data_avalanche_pipeline::{Phase, SnapshotProgress, TableFigures, WorkerStatus};
 use data_avalanche_state::{HaltsDoc, PipelineDocs, TableHalt};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 use crate::peers::{Asked, DETAIL_LIMIT, FORWARDED_BY};
@@ -73,12 +73,12 @@ struct Row<'a> {
     snapshot: Option<&'a SnapshotProgress>,
     figures: Option<&'a TableFigures>,
     soft_dropped: usize,
-    fresh_as_of: Option<DateTime<Utc>>,
+    fresh_as_of: Option<Timestamp>,
     stale: bool,
 }
 
 impl Row<'_> {
-    fn json(&self, now: DateTime<Utc>) -> Value {
+    fn json(&self, now: Timestamp) -> Value {
         let figures = self.figures;
         json!({
             "table": self.table,
@@ -103,7 +103,7 @@ impl Row<'_> {
 
 /// A halt as a table's row shows it: why, where the sink's content of the table ends (`at`, when
 /// recorded), and since when (none for a halt recorded before 1.1.0).
-fn halt_json(reason: &HaltReason, at: Option<&TableHalt>, since: Option<DateTime<Utc>>) -> Value {
+fn halt_json(reason: &HaltReason, at: Option<&TableHalt>, since: Option<Timestamp>) -> Value {
     json!({
         "code": reason.code(),
         "detail": reason.to_string(),
@@ -114,7 +114,7 @@ fn halt_json(reason: &HaltReason, at: Option<&TableHalt>, since: Option<DateTime
 
 /// A pipeline's tables when no worker shows them: its recorded halts (a job's copy's left out),
 /// each as fresh as its halt began, none stale.
-pub(crate) fn stored(p: &Pipeline, halts: &HaltsDoc, now: DateTime<Utc>) -> Vec<Value> {
+pub(crate) fn stored(p: &Pipeline, halts: &HaltsDoc, now: Timestamp) -> Vec<Value> {
     halts
         .tables
         .iter()
@@ -145,11 +145,11 @@ fn tables(
     s: &ControllerStatus,
     w: &WorkerStatus,
     halts: Option<&HaltsDoc>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<Value> {
     let replicating = replicating(s, w);
     let fresh = s.fresh_as_of(now);
-    let window = chrono::Duration::from_std(p.lag_target).unwrap_or(chrono::Duration::MAX);
+    let window = SignedDuration::try_from(p.lag_target).unwrap_or(SignedDuration::MAX);
     // A copy outside the config is listed while it copies: once it ends, or halts, its job
     // tells (its figures stay in `tables` until the worker ends).
     let all: BTreeSet<&TableRef> = w
@@ -201,7 +201,7 @@ pub(crate) fn answer(
     p: &Pipeline,
     s: &ControllerStatus,
     halts: Option<&HaltsDoc>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Value {
     let (actual, error) = s.actual.as_ref().map_or(("starting", None), actual_of);
     let w = s.worker.as_ref();
@@ -215,7 +215,7 @@ pub(crate) fn answer(
             },
             "read": w.read.as_ref().map(ToString::to_string),
             "checkpoint": w.checkpoint.as_ref().map(ToString::to_string),
-            "lag_seconds": fresh.map(|f| (now - f).as_seconds_f64()),
+            "lag_seconds": fresh.map(|f| (now - f).as_secs_f64()),
             "fresh_as_of": fresh,
             "degraded": w.degraded,
             "reconnects": w.reconnects,
@@ -275,7 +275,7 @@ async fn here(node: &Node, p: &Pipeline, docs: &PipelineDocs) -> Option<Result<V
             None
         }
     };
-    Some(Ok(answer(&me, p, &s, halts.as_ref(), Utc::now())))
+    Some(Ok(answer(&me, p, &s, halts.as_ref(), Timestamp::now())))
 }
 
 /// The lease holder's answer to the caller's request, sent on: `409` when no node holds the
@@ -408,11 +408,11 @@ mod tests {
 
     /// A worker that streams `orders`, committed 5 changes to it, has `items` halted and copies
     /// `audit`; its oldest change waiting is `lag` old.
-    fn worker(lag: chrono::Duration) -> WorkerStatus {
-        let now = Utc::now();
+    fn worker(lag: SignedDuration) -> WorkerStatus {
+        let now = Timestamp::now();
         let mut w = WorkerStatus {
             phase: Phase::Streaming,
-            unsynced_since_micros: Some((now - lag).timestamp_micros()),
+            unsynced_since_micros: Some((now - lag).as_microsecond()),
             tracked: [t("orders"), t("items")].into(),
             copied: [t("dumped")].into(),
             halted: [(t("items"), HaltReason::TableDropped)].into(),
@@ -499,7 +499,7 @@ mod tests {
     /// `copied`, and a copy that ended isn't listed.
     #[tokio::test]
     async fn the_node_that_runs_the_worker_answers_from_its_memory() {
-        let lagging = statuses(Actual::Running, Some(worker(chrono::Duration::seconds(90))));
+        let lagging = statuses(Actual::Running, Some(worker(SignedDuration::from_secs(90))));
         let (addr, lone, _dir) =
             served_with("http://127.0.0.1:1", open(), |n| n.statuses = lagging).await;
         let p = crate::test_support::config().pipelines["orders"].clone();
@@ -588,7 +588,7 @@ mod tests {
             tables: vec![halt],
             since: vec![],
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         let status = ControllerStatus {
             actual: Some(Actual::Running),
             ..ControllerStatus::default()
@@ -601,7 +601,7 @@ mod tests {
         let live = tables(
             &p,
             &status,
-            &worker(chrono::Duration::zero()),
+            &worker(SignedDuration::ZERO),
             Some(&halts),
             now,
         );
@@ -619,7 +619,7 @@ mod tests {
     /// and not at the default 60 s.
     #[test]
     fn a_table_is_stale_against_its_pipelines_lag_target() {
-        let behind = worker(chrono::Duration::seconds(45));
+        let behind = worker(SignedDuration::from_secs(45));
         let status = ControllerStatus {
             actual: Some(Actual::Running),
             pending_since_micros: behind.pending_since_micros(),
@@ -630,7 +630,7 @@ mod tests {
         let stale = |target: Duration| {
             let mut p = crate::test_support::config().pipelines["orders"].clone();
             p.lag_target = target;
-            let rows = tables(&p, &status, &behind, None, Utc::now());
+            let rows = tables(&p, &status, &behind, None, Timestamp::now());
             let orders = rows.iter().find(|r| r["table"] == "public.orders").unwrap();
             orders["stale"].clone()
         };
@@ -641,7 +641,7 @@ mod tests {
     /// A paused pipeline is behind by design: nothing is stale.
     #[tokio::test]
     async fn nothing_is_stale_while_paused() {
-        let mut w = worker(chrono::Duration::seconds(300));
+        let mut w = worker(SignedDuration::from_secs(300));
         w.phase = Phase::Paused;
         let paused = statuses(Actual::Paused, Some(w));
         let (addr, _lone, _dir) =
@@ -656,9 +656,9 @@ mod tests {
     /// replicating: reconnecting, retrying or in error.
     #[tokio::test]
     async fn through_an_outage_a_table_goes_stale() {
-        let caught_up = Utc::now() - chrono::Duration::seconds(90);
+        let caught_up = Timestamp::now() - SignedDuration::from_secs(90);
         let outage = || {
-            let mut w = worker(chrono::Duration::zero());
+            let mut w = worker(SignedDuration::ZERO);
             w.phase = Phase::Reconnecting {
                 error: "refused".into(),
             };
@@ -715,8 +715,8 @@ mod tests {
     /// the term's caught-up time still says what readers see, stale past the target.
     #[tokio::test]
     async fn a_retry_s_new_worker_keeps_the_term_s_freshness() {
-        let caught_up = Utc::now() - chrono::Duration::seconds(90);
-        let mut fresh = worker(chrono::Duration::zero());
+        let caught_up = Timestamp::now() - SignedDuration::from_secs(90);
+        let mut fresh = worker(SignedDuration::ZERO);
         fresh.phase = Phase::Starting;
         fresh.unsynced_since_micros = None;
         assert_eq!(fresh.caught_up_at, None);
@@ -804,7 +804,7 @@ mod tests {
             incarnation: 1_731_600_000_000,
         };
         lone.leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap();
     }

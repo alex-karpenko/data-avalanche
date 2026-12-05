@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{JobTable, JobTableStatus, PipelineDocs, SnapshotJobDoc, StateError};
+use jiff::Timestamp;
 
 /// The unfinished jobs, as a start read them.
 #[derive(Debug, Default)]
@@ -170,7 +170,7 @@ impl Jobs {
         &self,
         docs: &PipelineDocs,
         tables: &BTreeSet<TableRef>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StateError> {
         let unnoted = |job: &SnapshotJobDoc| {
             job.truncate
@@ -211,7 +211,7 @@ impl Jobs {
         &self,
         docs: &PipelineDocs,
         taken: &Taken,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StateError> {
         let decided = |cancelled: bool, t: &JobTable| match t.status {
             _ if cancelled => !t.status.is_ended(),
@@ -272,7 +272,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use chrono::Utc;
     use data_avalanche_config::Pipeline;
     use data_avalanche_core::{
         ColumnSchema, ColumnValue, ColumnValueType as V, HaltReason, Row, SourceError, TableSchema,
@@ -282,6 +281,7 @@ mod tests {
         SnapshotStatus, TableHalt, TableSnapshotDoc,
     };
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
+    use jiff::Timestamp;
     use tokio::sync::watch;
 
     use super::Jobs;
@@ -307,7 +307,7 @@ mod tests {
             id.into(),
             tables.iter().map(|n| t(n)).collect(),
             "ops".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         w.docs.create_snapshot_job(&doc).await.unwrap();
     }
@@ -317,7 +317,7 @@ mod tests {
             id.into(),
             tables.iter().map(|n| t(n)).collect(),
             "ops".into(),
-            Utc::now(),
+            Timestamp::now(),
         )
         .truncating();
         w.docs.create_snapshot_job(&doc).await.unwrap();
@@ -908,7 +908,7 @@ mod tests {
         w.docs
             .update_snapshot_job("p~1", |j| {
                 j.tables[0].status = JobTableStatus::Running;
-                j.settle(Utc::now());
+                j.settle(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1013,7 +1013,7 @@ mod tests {
         w.docs
             .update_snapshot_job("p~1", |j| {
                 j.tables[0].status = JobTableStatus::Running;
-                j.settle(Utc::now());
+                j.settle(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
         w.docs
             .update_snapshot_job("p~2", |j| {
                 j.tables[0].status = JobTableStatus::Running;
-                j.settle(Utc::now());
+                j.settle(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1214,7 +1214,7 @@ mod tests {
         w.docs
             .update_snapshot_job("p~1", |j| {
                 j.tables[0].status = JobTableStatus::Running;
-                j.settle(Utc::now());
+                j.settle(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1256,7 +1256,7 @@ mod tests {
                 let jt = j.tables.iter_mut().find(|jt| jt.table == t(table)).unwrap();
                 jt.status = JobTableStatus::Running;
                 jt.from_halt = from_halt.map(Into::into);
-                j.settle(Utc::now());
+                j.settle(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
                 j.cancel = Some(JobCancel {
                     by: "ops".into(),
                     role: "operator".into(),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                     note: None,
                 });
             })
@@ -1401,7 +1401,7 @@ mod tests {
                 start_position: None,
                 cursor: None,
                 row_count: Some(4),
-                completed_at: Some(Utc::now()),
+                completed_at: Some(Timestamp::now()),
             })
             .await
             .unwrap();
@@ -1458,7 +1458,7 @@ mod tests {
         w.source
             .set_row_estimates(std::collections::BTreeMap::from([(t("a"), 1234)]));
         ask(&w, "p~1", &["a", "b"]).await;
-        let before = Utc::now();
+        let before = Timestamp::now();
         let (mut core, _control, _status) = w.core(&never(2), &[]);
         crate::worker::start(&mut core, None).await.unwrap();
         let j = job(&w, "p~1").await;
@@ -1715,7 +1715,7 @@ mod tests {
         w.docs
             .update_snapshot_job(id, |j| {
                 let jt = j.tables.iter_mut().find(|jt| jt.table == t(table)).unwrap();
-                jt.started_at = Some(Utc::now());
+                jt.started_at = Some(Timestamp::now());
             })
             .await
             .unwrap();
@@ -1755,7 +1755,7 @@ mod tests {
         Jobs::load(&w.docs)
             .await
             .unwrap()
-            .note_truncating(&w.docs, &tables, Utc::now())
+            .note_truncating(&w.docs, &tables, Timestamp::now())
             .await
             .unwrap();
         let noted = w.docs.snapshot_job("p~1").await.unwrap().unwrap();
@@ -1768,7 +1768,7 @@ mod tests {
         Jobs::load(&w.docs)
             .await
             .unwrap()
-            .note_truncating(&w.docs, &tables, Utc::now())
+            .note_truncating(&w.docs, &tables, Timestamp::now())
             .await
             .unwrap();
         let again = w.docs.snapshot_job("p~1").await.unwrap().unwrap();

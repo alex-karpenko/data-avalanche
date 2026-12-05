@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use data_avalanche_config::Pipeline;
 use data_avalanche_core::{CommitCost, HaltReason, Op, SourceDetail, SourcePosition, TableRef};
+use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
 use crate::Backoff;
@@ -148,7 +148,7 @@ pub struct WorkerStatus {
     /// (streaming or draining), as of the last stream boundary, durable flush or heartbeat; a
     /// reconnect, a pause or the worker's end keeps it. What readers see when the stream isn't
     /// read (S-M13d.3).
-    pub caught_up_at: Option<DateTime<Utc>>,
+    pub caught_up_at: Option<Timestamp>,
     pub rows_read: RowsRead,
     /// Bytes the accumulator buffers and hasn't handed to the writer yet, the open transaction's
     /// included (`data_avalanche_transaction_buffer_bytes`). As of the last stream boundary or
@@ -168,7 +168,7 @@ pub struct WorkerStatus {
     /// What the source keeps for the pipeline, as of `source_read_at`: read every heartbeat. A
     /// failed read keeps the last one.
     pub source: Option<SourceDetail>,
-    pub source_read_at: Option<DateTime<Utc>>,
+    pub source_read_at: Option<Timestamp>,
 }
 
 /// What a stream session left pending when a reconnect ended it (DA-OBS-8).
@@ -191,7 +191,7 @@ pub struct TableCommit {
     pub snapshot: bool,
     pub version: u64,
     pub cost: CommitCost,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// How long it took, its retries included.
     pub took: Duration,
 }
@@ -207,7 +207,7 @@ pub struct TableFigures {
     pub changes: u64,
     /// The commits of the last [`CHANGES_WINDOW`].
     recent: VecDeque<Recent>,
-    pub last_commit: Option<DateTime<Utc>>,
+    pub last_commit: Option<Timestamp>,
     /// The table's version after the last commit.
     pub version: Option<u64>,
     /// The cost of the stream's last commit that wrote rows (a snapshot's don't count): a MERGE's
@@ -218,7 +218,7 @@ pub struct TableFigures {
 /// One commit of a table's last [`CHANGES_WINDOW`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Recent {
-    at: DateTime<Utc>,
+    at: Timestamp,
     /// The stream's changes it wrote; none for a snapshot chunk.
     changes: u64,
     took: Duration,
@@ -244,7 +244,7 @@ impl TableFigures {
             took: c.took,
             rewritten: stream.then_some(c.cost.files_rewritten),
         });
-        let window = chrono::Duration::from_std(CHANGES_WINDOW).expect("a minute");
+        let window = SignedDuration::try_from(CHANGES_WINDOW).expect("a minute");
         while self.recent.front().is_some_and(|r| r.at <= c.at - window) {
             self.recent.pop_front();
         }
@@ -252,25 +252,25 @@ impl TableFigures {
 
     /// The changes committed in the [`CHANGES_WINDOW`] before `now`.
     #[must_use]
-    pub fn changes_per_minute(&self, now: DateTime<Utc>) -> u64 {
+    pub fn changes_per_minute(&self, now: Timestamp) -> u64 {
         self.window(now).map(|r| r.changes).sum()
     }
 
     /// The longest commit of the [`CHANGES_WINDOW`] before `now`; `None` without one.
     #[must_use]
-    pub fn slowest_commit(&self, now: DateTime<Utc>) -> Option<Duration> {
+    pub fn slowest_commit(&self, now: Timestamp) -> Option<Duration> {
         self.window(now).map(|r| r.took).max()
     }
 
     /// The most files a stream commit of the [`CHANGES_WINDOW`] before `now` rewrote; `None`
     /// when none wrote rows.
     #[must_use]
-    pub fn most_rewritten(&self, now: DateTime<Utc>) -> Option<u64> {
+    pub fn most_rewritten(&self, now: Timestamp) -> Option<u64> {
         self.window(now).filter_map(|r| r.rewritten).max()
     }
 
-    fn window(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Recent> {
-        let window = chrono::Duration::from_std(CHANGES_WINDOW).expect("a minute");
+    fn window(&self, now: Timestamp) -> impl Iterator<Item = &Recent> {
+        let window = SignedDuration::try_from(CHANGES_WINDOW).expect("a minute");
         self.recent.iter().filter(move |r| r.at > now - window)
     }
 }
@@ -322,7 +322,7 @@ impl WorkerStatus {
     /// The stream's frontier and pending start were updated at `at`: what an earlier session
     /// left goes once this one has read as far, and a running stream with nothing pending is
     /// caught up as of `at`. Positions that don't compare say the earlier changes are gone.
-    pub(crate) fn progressed(&mut self, at: DateTime<Utc>) {
+    pub(crate) fn progressed(&mut self, at: Timestamp) {
         let past = self
             .left_pending
             .as_ref()
@@ -450,7 +450,7 @@ mod tests {
                 rows_copied: 0,
                 files: Some(10),
             },
-            at: DateTime::from_timestamp(secs, 0).unwrap(),
+            at: Timestamp::from_second(secs).unwrap(),
             took: Duration::from_millis(rows * 10),
         }
     }
@@ -466,7 +466,7 @@ mod tests {
         let f = &st.tables[&TableRef::new("public", "t")];
         assert_eq!(f.changes, 8, "a snapshot's rows aren't changes");
         assert_eq!(f.version, Some(1_055));
-        assert_eq!(f.last_commit, DateTime::from_timestamp(1_055, 0));
+        assert_eq!(f.last_commit, Timestamp::from_second(1_055).ok());
         assert_eq!(
             f.cost,
             Some(CommitCost {
@@ -475,7 +475,7 @@ mod tests {
                 files: Some(10)
             })
         );
-        let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        let at = |secs| Timestamp::from_second(secs).unwrap();
         assert_eq!(f.changes_per_minute(at(1_055)), 8);
         assert_eq!(
             f.changes_per_minute(at(1_060)),
@@ -494,7 +494,7 @@ mod tests {
         st.committed(&commit(500, true, 1_030));
         st.committed(&commit(3, false, 1_050));
         let f = &st.tables[&TableRef::new("public", "t")];
-        let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        let at = |secs| Timestamp::from_second(secs).unwrap();
         assert_eq!(f.slowest_commit(at(1_055)), Some(Duration::from_secs(5)));
         assert_eq!(f.most_rewritten(at(1_055)), Some(7));
         assert_eq!(
@@ -518,7 +518,7 @@ mod tests {
         let f = &st.tables[&TableRef::new("public", "t")];
         assert_eq!(
             (f.version, f.last_commit),
-            (Some(1_010), DateTime::from_timestamp(1_010, 0))
+            (Some(1_010), Timestamp::from_second(1_010).ok())
         );
         assert_eq!(
             f.cost,
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn a_reconnect_keeps_what_readers_lack_until_read_again() {
         use data_avalanche_core::position::Lsn;
-        let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        let at = |secs| Timestamp::from_second(secs).unwrap();
         let mut st = WorkerStatus {
             phase: Phase::Streaming,
             ..WorkerStatus::default()

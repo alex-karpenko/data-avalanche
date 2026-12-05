@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use data_avalanche_cluster::{Phase, Ring};
+use jiff::SignedDuration;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -84,7 +85,7 @@ pub(crate) async fn status(State(api): State<Api>) -> Response {
                 // A member's incarnation is when its process started (ms since the epoch).
                 "started_at": i64::try_from(m.incarnation)
                     .ok()
-                    .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis),
+                    .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()),
             })
         })
         .collect();
@@ -118,7 +119,7 @@ pub(crate) async fn status(State(api): State<Api>) -> Response {
                 .as_ref()
                 .map(|l| liveness(&members, l) == Liveness::Stale),
             "expires_at": lease.as_ref().map(|l| {
-                l.renewed_at + chrono::Duration::milliseconds(
+                l.renewed_at + SignedDuration::from_millis(
                     i64::try_from(l.lease_duration_ms).unwrap_or(i64::MAX),
                 )
             }),
@@ -243,8 +244,8 @@ fn attention(a: &data_avalanche_config::Attention) -> Value {
 mod tests {
     use std::time::Duration;
 
-    use chrono::Utc;
     use data_avalanche_state::Holder;
+    use jiff::Timestamp;
 
     use super::*;
     use crate::test_support::{CONFIG, api, json_of, lone, open, serve};
@@ -315,7 +316,7 @@ mod tests {
             incarnation: 1,
         };
         lone.leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap();
         let v = json_of(addr, "GET", "/v1/cluster/status").await.1;
@@ -330,10 +331,10 @@ mod tests {
             (&json!("node-b"), &json!(1), &json!(true), &json!("node-a")),
             "held away from its owner: {p}"
         );
-        let expires: chrono::DateTime<Utc> = p["expires_at"].as_str().unwrap().parse().unwrap();
-        let left = expires - Utc::now();
+        let expires: Timestamp = p["expires_at"].as_str().unwrap().parse().unwrap();
+        let left = expires - Timestamp::now();
         assert!(
-            left > chrono::Duration::seconds(25) && left <= chrono::Duration::seconds(30),
+            left > SignedDuration::from_secs(25) && left <= SignedDuration::from_secs(30),
             "{left}"
         );
     }
@@ -353,7 +354,7 @@ mod tests {
             (200, json!({ "removals": [] }))
         );
 
-        let at = |s: &str| s.parse::<chrono::DateTime<Utc>>().unwrap();
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
         for (id, removed_at) in [
             ("payments", "2026-11-26T10:05:00Z"),
             ("billing", "2026-11-26T10:00:00Z"),

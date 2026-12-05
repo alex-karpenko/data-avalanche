@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     CLOSED_AFTER, ChartChunk, ChartScope, Charts, SAMPLE_EVERY, TABLE_SAMPLE_EVERY, chart_key,
@@ -19,6 +18,7 @@ use data_avalanche_state::{
 };
 use data_avalanche_telemetry::{Metrics, ProcessFigures};
 use futures_util::{StreamExt, stream};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -53,7 +53,7 @@ struct Open {
     /// A series it didn't have at the last write: written at the next call.
     fresh: bool,
     /// The last write; `None` before the first.
-    written_at: Option<DateTime<Utc>>,
+    written_at: Option<Timestamp>,
     /// Its hour or its lease term ended: written once more, then dropped.
     ended: bool,
 }
@@ -67,7 +67,7 @@ pub struct Sampler {
     /// By chunk key.
     open: BTreeMap<String, Open>,
     /// Per pipeline, its snapshots' rows done at the last sample, and its term's writer.
-    copied: BTreeMap<String, (String, DateTime<Utc>, u64)>,
+    copied: BTreeMap<String, (String, Timestamp, u64)>,
     /// Whether a stream is open: the samples are sent as taken only then.
     live: bool,
 }
@@ -97,7 +97,7 @@ impl Sampler {
     /// term ends. Returns each scope's sample as a live message (`samples`, M13f): a chart's tail.
     pub fn sample(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         statuses: &BTreeMap<String, ControllerStatus>,
         process: &ProcessFigures,
         slowest_renewal: Option<Duration>,
@@ -105,7 +105,7 @@ impl Sampler {
     ) -> Vec<Live> {
         let mut sent = Vec::new();
         let hour = hour_of(now);
-        let t = u16::try_from((now - hour).num_seconds()).unwrap_or(u16::MAX);
+        let t = u16::try_from((now - hour).as_secs()).unwrap_or(u16::MAX);
         let mut current = Vec::new();
         for (id, s) in statuses {
             let (Some(epoch), Some(actual)) = (s.owner_epoch, s.actual.as_ref()) else {
@@ -158,12 +158,7 @@ impl Sampler {
 
     /// A scope's sample at `now` as a live message: its series, and its tables' (none when it
     /// has no value).
-    fn sampled(
-        &self,
-        scope: &ChartScope,
-        now: DateTime<Utc>,
-        (own, tables): &Values,
-    ) -> Option<Live> {
+    fn sampled(&self, scope: &ChartScope, now: Timestamp, (own, tables): &Values) -> Option<Live> {
         if own.is_empty() && tables.iter().all(|(_, v)| v.is_empty()) {
             return None;
         }
@@ -188,7 +183,7 @@ impl Sampler {
                 "node": self.node,
                 "scope": kind,
                 "pipeline": pipeline,
-                "at": now.timestamp(),
+                "at": now.as_second(),
                 "series": values(own),
                 "tables": tables,
             }),
@@ -201,7 +196,7 @@ impl Sampler {
         id: &str,
         writer: &str,
         s: &ControllerStatus,
-        now: DateTime<Utc>,
+        now: Timestamp,
         tables: bool,
         known: &BTreeSet<String>,
     ) -> Values {
@@ -210,7 +205,7 @@ impl Sampler {
         };
         let mut own = Vec::new();
         if let Some(fresh) = s.fresh_as_of(now) {
-            own.push(("lag_seconds", (now - fresh).as_seconds_f64().max(0.0)));
+            own.push(("lag_seconds", (now - fresh).as_secs_f64().max(0.0)));
         }
         let changes: u64 = w.tables.values().map(|f| f.changes_per_minute(now)).sum();
         own.push(("changes_per_minute", changes as f64));
@@ -229,7 +224,7 @@ impl Sampler {
                 && rows >= *was
                 && now > *at
             {
-                let secs = (now - *at).as_seconds_f64();
+                let secs = (now - *at).as_secs_f64();
                 own.push(("snapshot_rows_per_second", (rows - was) as f64 / secs));
             }
             self.copied
@@ -263,7 +258,7 @@ impl Sampler {
     fn add(
         &mut self,
         scope: ChartScope,
-        hour: DateTime<Utc>,
+        hour: Timestamp,
         writer: &str,
         t: u16,
         (own, tables): Values,
@@ -300,8 +295,8 @@ impl Sampler {
     /// [`WRITE_EVERY`] or more after its last write, and one that ended. A written chunk that
     /// ended is dropped; one that can't be written stays for the next call, until
     /// [`UNWRITTEN_KEPT`] after its hour. Returns how many writes failed.
-    pub async fn write(&mut self, now: DateTime<Utc>) -> usize {
-        let every = TimeDelta::from_std(WRITE_EVERY).expect("a minute");
+    pub async fn write(&mut self, now: Timestamp) -> usize {
+        let every = SignedDuration::try_from(WRITE_EVERY).expect("a minute");
         let due: Vec<(String, ChartChunk)> = self
             .open
             .iter()
@@ -339,7 +334,8 @@ impl Sampler {
                 }
             }
         }
-        let kept = TimeDelta::hours(1) + TimeDelta::from_std(UNWRITTEN_KEPT).expect("an hour");
+        let kept = SignedDuration::from_hours(1)
+            + SignedDuration::try_from(UNWRITTEN_KEPT).expect("an hour");
         self.open.retain(|key, o| {
             if !o.ended {
                 true
@@ -360,7 +356,7 @@ impl Sampler {
 
     /// Ends every chunk held and writes each one not yet written, at `now`: what a node that stops
     /// does last. Returns how many writes failed; those chunks stay held.
-    pub async fn finish(&mut self, now: DateTime<Utc>) -> usize {
+    pub async fn finish(&mut self, now: Timestamp) -> usize {
         for open in self.open.values_mut() {
             open.ended = true;
         }
@@ -390,7 +386,7 @@ pub async fn sample_history(
     every.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ticks: u64 = 0;
     let sample = |sampler: &mut Sampler, tables: bool| {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let current: BTreeMap<String, ControllerStatus> = statuses
             .borrow()
             .iter()
@@ -434,7 +430,7 @@ pub async fn expire_history(charts: Arc<Charts>, retention: watch::Receiver<Dura
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
         let keep = *retention.borrow();
-        match charts.prune(keep, Utc::now()).await {
+        match charts.prune(keep, Timestamp::now()).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(deleted = n, "expired chart history deleted"),
             Err(e) => tracing::warn!("expired chart history undeleted, tried again later: {e}"),
@@ -445,7 +441,6 @@ pub async fn expire_history(charts: Arc<Charts>, retention: watch::Receiver<Dura
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
     use data_avalanche_core::{CommitCost, TableRef};
     use data_avalanche_pipeline::{Phase, SnapshotProgress, TableCommit, WorkerStatus};
     use data_avalanche_state::DocStore;
@@ -455,8 +450,10 @@ mod tests {
     use super::*;
     use crate::test_support::{Fault, Kind, ScriptedStore};
 
-    fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 18, h, m, s).unwrap()
+    fn at(h: i8, m: i8, s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, 18, h, m, s, 0))
+            .unwrap()
     }
 
     fn sampler() -> (Sampler, Arc<Charts>, Arc<ScriptedStore>) {
@@ -472,7 +469,7 @@ mod tests {
 
     /// A running pipeline's status at `now`: 30 s behind, one table with two commits, the slot
     /// holding 4 KiB.
-    fn running(epoch: u64, now: DateTime<Utc>) -> ControllerStatus {
+    fn running(epoch: u64, now: Timestamp) -> ControllerStatus {
         let mut w = WorkerStatus {
             phase: Phase::Streaming,
             retained_bytes: Some(4096),
@@ -489,7 +486,7 @@ mod tests {
                     rows_copied: 0,
                     files: Some(12),
                 },
-                at: now - TimeDelta::seconds(secs),
+                at: now - SignedDuration::from_secs(secs),
                 took: Duration::from_millis(millis),
             });
         }
@@ -497,7 +494,7 @@ mod tests {
             actual: Some(Actual::Running),
             owner_epoch: Some(epoch),
             worker: Some(w),
-            pending_since_micros: Some((now - TimeDelta::seconds(30)).timestamp_micros()),
+            pending_since_micros: Some((now - SignedDuration::from_secs(30)).as_microsecond()),
             ..ControllerStatus::default()
         }
     }
@@ -518,12 +515,12 @@ mod tests {
         }
     }
 
-    async fn stored(charts: &Charts, scope: &ChartScope, now: DateTime<Utc>) -> Vec<ChartChunk> {
+    async fn stored(charts: &Charts, scope: &ChartScope, now: Timestamp) -> Vec<ChartChunk> {
         charts
             .read(
                 scope,
-                now - TimeDelta::hours(2),
-                now + TimeDelta::hours(1),
+                now - SignedDuration::from_hours(2),
+                now + SignedDuration::from_hours(1),
                 now,
             )
             .await
@@ -598,7 +595,7 @@ mod tests {
         assert_eq!((p.kind, p.pipeline.as_deref()), ("samples", Some("orders")));
         assert_eq!(p.data["node"], "node-a");
         assert_eq!(p.data["scope"], "pipeline");
-        assert_eq!(p.data["at"], now.timestamp());
+        assert_eq!(p.data["at"], now.as_second());
         assert_eq!(p.data["series"]["lag_seconds"], 30.0);
         assert_eq!(p.data["tables"]["public.orders"]["files_rewritten"], 4.0);
         let n = &sent[1];
@@ -640,7 +637,7 @@ mod tests {
             s.write(now).await;
             let p = stored(&charts, &ChartScope::Pipeline("orders".into()), now).await;
             writes.push(p[0].series["lag_seconds"].t.len());
-            now += TimeDelta::seconds(15);
+            now += SignedDuration::from_secs(15);
         }
         // Written with the first sample, then a minute later, and a minute after that.
         assert_eq!(writes, [1, 1, 1, 1, 5, 5, 5, 5]);
@@ -726,7 +723,7 @@ mod tests {
         );
         s.write(t4).await;
         let p = stored(&charts, &ChartScope::Pipeline("orders".into()), t4).await;
-        let got: Vec<(DateTime<Utc>, &str, Vec<u16>)> = p
+        let got: Vec<(Timestamp, &str, Vec<u16>)> = p
             .iter()
             .map(|c| (c.hour, c.writer.as_str(), c.series["lag_seconds"].t.clone()))
             .collect();

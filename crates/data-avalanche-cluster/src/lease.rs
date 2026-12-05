@@ -6,12 +6,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_config::Cluster;
 use data_avalanche_pipeline::{Backoff, CommitGuard};
 use data_avalanche_state::{Holder, LeaseDoc, Leases, StateError, Versioned};
 use data_avalanche_storage::StoreError;
 use data_avalanche_telemetry::{LeaseState, PipelineMetrics, RenewFailure};
+use jiff::Timestamp;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -217,7 +217,7 @@ impl Renewer {
             let attempt = tokio::time::timeout_at(deadline, async {
                 self.observe_if(unknown).await?;
                 self.leases
-                    .renew(&self.lease, Utc::now())
+                    .renew(&self.lease, Timestamp::now())
                     .await
                     .map_err(Failure::from)
             })
@@ -365,7 +365,10 @@ mod tests {
         let stored = leases(&store).observe("p").await.unwrap().unwrap();
         assert_ne!(stored.version, first);
         assert_eq!(stored, last, "the stop hands back the lease as stored");
-        leases(&store).release(&last, Utc::now()).await.unwrap();
+        leases(&store)
+            .release(&last, Timestamp::now())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -432,7 +435,7 @@ mod tests {
         let lease = acquired(&ls, "a").await;
         let (run, _m) = start(&store, lease);
         let seen = ls.observe("p").await.unwrap().unwrap();
-        ls.take_over(&seen, &holder("b"), timing().duration, Utc::now())
+        ls.take_over(&seen, &holder("b"), timing().duration, Timestamp::now())
             .await
             .unwrap();
         advance(5_010).await;
@@ -486,7 +489,7 @@ mod tests {
         advance(5_010).await;
         assert_eq!(run.guard.state(), RenewState::Degraded);
         let seen = ls.observe("p").await.unwrap().unwrap();
-        ls.take_over(&seen, &holder("b"), timing().duration, Utc::now())
+        ls.take_over(&seen, &holder("b"), timing().duration, Timestamp::now())
             .await
             .unwrap();
         advance(1_000).await;

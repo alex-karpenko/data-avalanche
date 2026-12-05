@@ -1175,7 +1175,7 @@ mod tests {
                 access: idp.token(serde_json::json!(["viewer"])),
                 refresh: None,
             },
-            chrono::Utc::now().timestamp() - 60,
+            jiff::Timestamp::now().as_second() - 60,
         );
         let cookie = session_cookie(&session);
         let sent = [

@@ -92,7 +92,9 @@ reload or start brought it (see
 
 ## Values
 
-- **Durations** are `humantime` strings: `200ms`, `30s`, `1h30m`, `30d`.
+- **Durations** are a number and a unit, or several added up: `200ms`, `30s`, `1h30m`, `1h 30m`,
+  `1.5h`, `30d`. The units are `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, `w`, `M` (30.44 days) and `y`
+  (365.25 days), or their names (`sec`, `minutes`, `hours`, `days`, …).
 - **Byte sizes** take units, `512MiB` (binary) or `512MB` (decimal), or a bare number of bytes.
 - **`${VAR}`** in any string is replaced by the environment variable, whole or in part
   (`bucket: ${ACCOUNT}-lake`). An unset variable is an error (V-063); `${VAR:-text}` gives a
