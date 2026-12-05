@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-04
+updated: 2026-12-05
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -151,9 +151,17 @@ These conventions apply to **every** field of the corresponding type.
 
 ### 4.1 Duration
 
-Human-readable duration strings parsed by the `humantime` grammar: `200ms`, `5s`, `60s`,
-`6h`, `1h30m`. Bare integers are **not** durations except where a field is explicitly an
-integer count (e.g., `flush.seconds`, `flush.rows`). All `*_interval`, `*_timeout`,
+Human-readable duration strings: one or more terms, each a non-negative number and its unit,
+which add up: `200ms`, `5s`, `60s`, `6h`, `1h30m`, `1h 30m`, `1.5h`. A number may have a
+decimal fraction, which must come to a whole number of nanoseconds; spaces may separate the
+terms, and a number from its unit. The units, each with the names it also takes: `ns` (`nsec`,
+`nanos`), `us` (`µs`, `usec`), `ms` (`msec`, `millis`), `s` (`sec`, `secs`, `second`,
+`seconds`), `m` (`min`, `mins`, `minute`, `minutes`), `h` (`hr`, `hrs`, `hour`, `hours`), `d`
+(`day`, `days`), `w` (`wk`, `wks`, `week`, `weeks`), `M` (`month`, `months`: 30.44 days) and
+`y` (`yr`, `yrs`, `year`, `years`: 365.25 days). This is the grammar `humantime` 2.4 read,
+but for a number split by a space (`1 0s`, which it read as `10s`).
+Bare integers are **not** durations, but `0`, which is zero, and except where a field is
+explicitly an integer count (e.g., `flush.seconds`, `flush.rows`). All `*_interval`, `*_timeout`,
 `heartbeat`, and `timeouts.*` fields are Durations.
 
 ### 4.2 Byte size

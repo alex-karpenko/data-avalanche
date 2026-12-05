@@ -43,7 +43,7 @@ matches them).
 - `doc/research/Type_Mapping.md` (the representation of dates and timestamps: days and
   microseconds since the epoch, which no calendar type replaces).
 
-### Spec patch S-M17c (proposed)
+### Spec patch S-M17c (approved 2026-12-05, applied)
 
 §4.1 Duration names `humantime`, which 1.1.1 no longer uses. Its first two sentences:
 

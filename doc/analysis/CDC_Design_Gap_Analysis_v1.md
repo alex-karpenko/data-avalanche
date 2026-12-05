@@ -1194,8 +1194,8 @@ calendar; the rest. Found while planning, in the scratch workspace:
   chrono in groups of three (`.120Z`); each reads the other's, so an upgrade and a rollback read
   the state documents. The events' and charts' object keys come out byte for byte the same.
 
-Spec patch S-M17c (proposed with the plan, not applied): Configuration_Specification §4.1 names
-the duration grammar instead of `humantime`. DA-DEP-6 stays 🟥 until M17c merges. No gap opened.
+Spec patch S-M17c, approved with the plan (2026-12-05) and applied: Configuration_Specification
+§4.1 names the duration grammar instead of `humantime`, and the bare `0` it always read. DA-DEP-6 stays 🟥 until M17c merges. No gap opened.
 
 ---
 
@@ -1594,7 +1594,7 @@ pinning is the remaining cross-cutting concern.
 | DA-DEP-3 | `sqlparser-rs` (MySqlDialect) pin | 🟢 | ✅ | `MySQL_DDL_Classifier.md` §5 — now on a fail-soft path, so a coverage gap degrades rather than halts; de-risked. | G-19a |
 | DA-DEP-4 | `memberlist` crate (Lifeguard, TLS/QUIC transport) | 🟢 | ✅ | Sources_Index; Clustering §2 — features confirmed available. | G-23 |
 | DA-DEP-5 | Two rustls crypto providers in one process (`ring` via pgwire-replication, `aws-lc-rs` via mysql_async) | 🟢 | 🆕 ✅(rule) | Found 2026-09-26 (S-MY8 with both features built): rustls cannot pick a provider and **panics at the first TLS handshake**. Rule: install one process-wide `CryptoProvider` at startup, before any TLS client (sources, deltalake/object_store). | — |
-| DA-DEP-6 | 🆕 Our own code uses chrono and humantime, both unmaintained | 🟢 | 🟥 | §75.1. Planned for 1.1.1: our times move to `jiff`, the config's durations to a grammar of our own. §79: planned in M17c (`doc/v1.1/M17c-jiff.md`, three tasks; spec patch S-M17c proposed); no conversion at arrow's or delta-rs's edge is needed | — |
+| DA-DEP-6 | 🆕 Our own code uses chrono and humantime, both unmaintained | 🟢 | 🟥 | §75.1. Planned for 1.1.1: our times move to `jiff`, the config's durations to a grammar of our own. §79: planned in M17c (`doc/v1.1/M17c-jiff.md`, three tasks; spec patch S-M17c, approved and applied); no conversion at arrow's or delta-rs's edge is needed | — |
 
 ---
 
