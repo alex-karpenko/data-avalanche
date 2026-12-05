@@ -44,14 +44,14 @@ deltalake 1.1 / deltalake-core 1.1.5, as pinned.
 
 **Spec:**
 - `doc/specs/Configuration_Specification.md` §6, §6.9 (new), §9.4.3, §13.3, §14: **spec patch
-  S-M17d.1**, proposed below.
-- `doc/specs/System-Overview.md` §Observability catalogue: **spec patch S-M17d.2**, proposed below.
+  S-M17d.1**, below (applied).
+- `doc/specs/System-Overview.md` §Observability catalogue: **spec patch S-M17d.2**, below (applied).
 - `doc/analysis/CDC_Design_Gap_Analysis_v1.md` DA-SINK-13, DA-SINK-14 (§80.1).
 - `doc/research/Multi_Sink_Architecture_and_Delta_Lake.md` D-MS.15 (a MERGE's cost follows the
   files it touches; random-key churn rewrites about the whole table).
 - `doc/v1.1/v1.1.0-release.md` §2 (the memory finding: 1Gi pods OOMKilled at 200,000-row tables).
 
-### Spec patch S-M17d.1 (proposed): `globals.sink`
+### Spec patch S-M17d.1 (approved 2026-12-05, applied `a8f9d5c`): `globals.sink`
 
 **§6**, the skeleton gains a line after `console`, and the opening sentence names it:
 
@@ -104,7 +104,7 @@ become:
     merge_concurrency: auto                    # off (default) | 1–1024 | auto: half the node's memory (§6.9)
 ```
 
-### Spec patch S-M17d.2 (proposed): the MERGE wait
+### Spec patch S-M17d.2 (approved 2026-12-05, applied `a8f9d5c`): the MERGE wait
 
 `System-Overview.md` §Observability catalogue, the **Sink** row:
 

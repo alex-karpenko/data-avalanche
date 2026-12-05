@@ -1222,7 +1222,8 @@ MERGEs at once, off by default, a number or `auto` (a byte budget of half the no
 MERGE weighed at three times its table's bytes on storage, first come first served, one larger
 than the budget alone); then the day-long run, on k3s at 20,000 rows under a 1Gi limit, with
 `auto`. Spec patches S-M17d.1 (config §6.9 `globals.sink`, V-141, §9.4.3's note) and S-M17d.2
-(System-Overview: `data_avalanche_sink_merge_wait_seconds_total`) are proposed with the plan.
+(System-Overview: `data_avalanche_sink_merge_wait_seconds_total`) were approved with the plan
+(2026-12-05) and applied (`a8f9d5c`). DA-SINK-13 and DA-SINK-14 stay 🟥 until M17d merges.
 
 DA-X-13's flake was seen again in the plan's verification: one PostgreSQL E2E run failed
 `streaming::a_large_transaction_lands_at_once` with two commits for the 50,000 rows, never seen in
