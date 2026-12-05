@@ -11,13 +11,13 @@ use axum::Extension;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use data_avalanche_config::{Pipeline, SourceType, key_table};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     Action, DesiredState, JobCancel, JobStatus, JobTable, JobTableStatus, PipelineDocs, Request,
     SnapshotJobDoc, StateError,
 };
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -137,12 +137,12 @@ pub(crate) fn lake(truncate: bool, t: &JobTable) -> &'static str {
 }
 
 /// The least a job runs before its rate is shown: a shorter run's rate says little.
-const RATE_AFTER: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+const RATE_AFTER: SignedDuration = SignedDuration::from_secs(60);
 
 /// A running job's copy rate, rows a second, since its first table began, and the seconds left
 /// at that rate from the source's estimates of its unended tables. No rate before
 /// [`RATE_AFTER`], once it ended or is cancelled; no ETA without a rate or an estimate of every unended table.
-fn pace(j: &SnapshotJobDoc, now: DateTime<Utc>) -> (Option<u64>, Option<u64>) {
+fn pace(j: &SnapshotJobDoc, now: Timestamp) -> (Option<u64>, Option<u64>) {
     if j.is_finished() || j.cancel.is_some() {
         return (None, None);
     }
@@ -154,10 +154,7 @@ fn pace(j: &SnapshotJobDoc, now: DateTime<Utc>) -> (Option<u64>, Option<u64>) {
         return (None, None);
     }
     let done: u64 = j.tables.iter().map(|t| t.rows_done).sum();
-    let rate = done * 1000
-        / u64::try_from(ran.num_milliseconds())
-            .unwrap_or(u64::MAX)
-            .max(1);
+    let rate = done * 1000 / u64::try_from(ran.as_millis()).unwrap_or(u64::MAX).max(1);
     if rate == 0 {
         return (Some(0), None);
     }
@@ -180,7 +177,7 @@ pub(crate) fn table_status(s: JobTableStatus) -> &'static str {
     }
 }
 
-fn job_json(p: &Pipeline, j: &SnapshotJobDoc, now: DateTime<Utc>) -> Value {
+fn job_json(p: &Pipeline, j: &SnapshotJobDoc, now: Timestamp) -> Value {
     let (rate, eta) = pace(j, now);
     json!({
         "job_id": j.job_id,
@@ -319,7 +316,7 @@ async fn start_job(
             ));
         }
     }
-    let mut job = SnapshotJobDoc::new(new_job_id(&p.id), tables, by.name.clone(), Utc::now());
+    let mut job = SnapshotJobDoc::new(new_job_id(&p.id), tables, by.name.clone(), Timestamp::now());
     job.truncate = truncate;
     job.note = note;
     job.requested_role = Some(by.role.to_string());
@@ -341,7 +338,7 @@ async fn start_job(
         );
     }
     tracing::info!(pipeline = %p.name, by = %by.name, job = %job.job_id, tables = job.tables.len(), truncate, retry_of = ?job.retry_of, "snapshot job asked through the API");
-    let v = job_json(p, &job, Utc::now());
+    let v = job_json(p, &job, Timestamp::now());
     let mut answer = json!({
         "job_id": v["job_id"],
         "status": v["status"],
@@ -445,7 +442,7 @@ pub(crate) async fn cancel(
     let cancel = JobCancel {
         by: by.name.clone(),
         role: by.role.to_string(),
-        at: Utc::now(),
+        at: Timestamp::now(),
         note,
     };
     let updated = docs
@@ -608,7 +605,7 @@ pub(crate) async fn list(State(api): State<Api>, Path(id): Path<String>) -> Resp
         Ok(found) => found,
         Err(f) => return f.into(),
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     match docs.snapshot_jobs().await {
         Ok(jobs) => body(
             StatusCode::OK,
@@ -624,7 +621,7 @@ pub(crate) async fn get(State(api): State<Api>, Path(job_id): Path<String>) -> R
         return starting();
     };
     match job_of(node, &job_id).await {
-        Ok((p, _, job)) => body(StatusCode::OK, &job_json(&p, &job, Utc::now())),
+        Ok((p, _, job)) => body(StatusCode::OK, &job_json(&p, &job, Timestamp::now())),
         Err(f) => f.into(),
     }
 }
@@ -790,7 +787,7 @@ pub(crate) async fn all(State(api): State<Api>, RawQuery(raw): RawQuery) -> Resp
         .buffered(READ_AT_ONCE)
         .collect::<Vec<_>>()
         .await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut jobs = vec![];
     let mut unreadable = vec![];
     for (p, got) in pipelines.into_iter().zip(read) {
@@ -818,13 +815,13 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use chrono::Utc;
     use data_avalanche_core::TableRef;
     use data_avalanche_state::{
         Acquired, DesiredState, Holder, JobCancel, JobStatus, JobTable, JobTableStatus,
         PipelineDocs, SnapshotJobDoc,
     };
     use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
+    use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -850,7 +847,7 @@ mod tests {
         };
         let got = lone
             .leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap();
         assert!(matches!(got, Acquired::Mine(_)));
@@ -981,7 +978,7 @@ mod tests {
         // DA-SNAP-21: a job whose restart was lost gets it again when its table is asked.
         let other = data_avalanche_state::Request {
             id: "someone-else".into(),
-            at: Utc::now(),
+            at: Timestamp::now(),
         };
         docs.request(data_avalanche_state::Action::Restart, other)
             .await
@@ -991,7 +988,7 @@ mod tests {
         assert_eq!(docs.requests().await.unwrap().restart.unwrap().id, first);
         docs.update_snapshot_job(&first, |j| {
             j.tables[0].status = JobTableStatus::Running;
-            j.settle(Utc::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -1003,7 +1000,7 @@ mod tests {
         );
         docs.update_snapshot_job(&first, |j| {
             j.tables[0].status = JobTableStatus::Completed;
-            j.settle(Utc::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -1061,11 +1058,11 @@ mod tests {
             "orders~0190".into(),
             vec![TableRef::new("public", "orders")],
             "ops".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         job.tables[0].status = JobTableStatus::Failed;
         job.tables[0].error = Some("no such table".into());
-        job.settle(Utc::now());
+        job.settle(Timestamp::now());
         docs.create_snapshot_job(&job).await.unwrap();
         let (code, v) = json_of(addr, "GET", "/v1/snapshots/orders~0190").await;
         assert_eq!(code, 200, "{v}");
@@ -1114,12 +1111,12 @@ mod tests {
                 .map(|(n, _)| TableRef::new("public", *n))
                 .collect(),
             "ops".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         for (t, (_, s)) in job.tables.iter_mut().zip(tables) {
             t.status = *s;
         }
-        job.settle(Utc::now());
+        job.settle(Timestamp::now());
         docs.create_snapshot_job(&job).await.unwrap();
     }
 
@@ -1162,8 +1159,8 @@ mod tests {
         assert_eq!(v["unchanged"], true);
 
         docs.update_snapshot_job("orders~01", |j| {
-            j.tables[0].end(JobTableStatus::Cancelled, None, Utc::now());
-            j.settle(Utc::now());
+            j.tables[0].end(JobTableStatus::Cancelled, None, Timestamp::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -1253,8 +1250,8 @@ mod tests {
         .await;
         assert_eq!(code, 409, "{v}");
         docs.update_snapshot_job(&id, |j| {
-            j.tables[0].end(JobTableStatus::Completed, None, Utc::now());
-            j.settle(Utc::now());
+            j.tables[0].end(JobTableStatus::Completed, None, Timestamp::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -1294,7 +1291,7 @@ mod tests {
         let mut t = JobTable::queued(TableRef::new("public", "a"));
         t.status = status;
         t.rows_done = rows_done;
-        t.started_at = started.then(Utc::now);
+        t.started_at = started.then(Timestamp::now);
         t
     }
 
@@ -1327,7 +1324,7 @@ mod tests {
 
     #[test]
     fn a_job_s_pace_is_its_rate_and_the_time_its_estimates_leave() {
-        let t0 = Utc::now();
+        let t0 = Timestamp::now();
         let mut job = SnapshotJobDoc::new(
             "orders~01".into(),
             vec![
@@ -1349,7 +1346,7 @@ mod tests {
             t.started_at = Some(t0);
         }
         job.settle(t0);
-        let at = |s: i64| t0 + chrono::TimeDelta::seconds(s);
+        let at = |s: i64| t0 + SignedDuration::from_secs(s);
         assert_eq!(super::pace(&job, at(59)), (None, None), "under a minute");
         // 1000 rows in 100 s; (1000 - 400) + 500 left.
         assert_eq!(super::pace(&job, at(100)), (Some(10), Some(110)));
@@ -1473,7 +1470,7 @@ mod tests {
                 j.cancel = Some(JobCancel {
                     by: "ops".into(),
                     role: "operator".into(),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                     note: None,
                 });
             })
@@ -1546,10 +1543,10 @@ mod tests {
             "orders~01".into(),
             vec![TableRef::new("public", "a")],
             "ops".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         job.tables[0].status = JobTableStatus::Completed;
-        job.settle(Utc::now());
+        job.settle(Timestamp::now());
         let listed = [("orders~01".to_owned(), job)];
         ended.keep("orders", &listed);
         ended.keep("gone", &listed);
@@ -1594,7 +1591,7 @@ mod tests {
     /// A cancelled job shows no rate and no ETA: its copies are stopping.
     #[test]
     fn a_cancelling_job_shows_no_pace() {
-        let t0 = Utc::now();
+        let t0 = Timestamp::now();
         let mut job = SnapshotJobDoc::new(
             "orders~01".into(),
             vec![TableRef::new("public", "a")],
@@ -1605,7 +1602,7 @@ mod tests {
         job.tables[0].rows_done = 1000;
         job.tables[0].estimate = Some(2000);
         job.tables[0].started_at = Some(t0);
-        let later = t0 + chrono::TimeDelta::seconds(100);
+        let later = t0 + SignedDuration::from_secs(100);
         assert_eq!(super::pace(&job, later), (Some(10), Some(100)));
         job.cancel = Some(JobCancel {
             by: "ops".into(),
@@ -1776,7 +1773,7 @@ mod tests {
         let theirs = JobCancel {
             by: "first".into(),
             role: "operator".into(),
-            at: Utc::now(),
+            at: Timestamp::now(),
             note: Some("theirs".into()),
         };
         *store.rival.lock().unwrap() = Some(("orders~01".into(), json!({ "cancel": theirs })));

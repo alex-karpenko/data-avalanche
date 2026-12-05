@@ -22,9 +22,9 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use data_avalanche_cluster::{Live, MAX_STREAMS, Members, Opened};
 use data_avalanche_config::{ResolvedConfig, Role};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -253,7 +253,7 @@ async fn deliver(tx: &mpsc::Sender<Event>, opened: &mut Opened, e: Event) -> boo
 struct Recheck {
     auth: Arc<Auth>,
     presented: Presented,
-    expires: Option<DateTime<Utc>>,
+    expires: Option<Timestamp>,
 }
 
 /// What a stream follows its peers with: the node's members and client, the stream's own path
@@ -282,7 +282,7 @@ impl Recheck {
     fn next_check(&self) -> Instant {
         let every = Instant::now() + CREDENTIALS_EVERY;
         self.expires
-            .and_then(|at| (at - Utc::now()).to_std().ok())
+            .and_then(|at| Duration::try_from(at - Timestamp::now()).ok())
             .map_or(every, |left| {
                 every.min(Instant::now() + left + Duration::from_secs(1))
             })
@@ -440,7 +440,7 @@ async fn pump(
         .as_ref()
         .map(|v| peers_of(v).into_keys().collect())
         .unwrap_or_default();
-    let hello = json!({ "node": me, "at": Utc::now(), "follows": follows });
+    let hello = json!({ "node": me, "at": Timestamp::now(), "follows": follows });
     if !deliver(&tx, &mut opened, event("hello", &hello)).await {
         return;
     }

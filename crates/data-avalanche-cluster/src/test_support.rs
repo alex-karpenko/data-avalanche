@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
 use data_avalanche_state::{Acquired, DocStore, Holder, LeaseDoc, Leases, Removals, Versioned};
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
 use data_avalanche_telemetry::{Metrics, PipelineLabels, PipelineMetrics};
+use jiff::Timestamp;
 use object_store::memory::InMemory;
 
 use crate::LeaseTiming;
@@ -243,7 +243,7 @@ pub(crate) fn tombstone(id: &str) -> data_avalanche_state::RemovalDoc {
         pipeline_id: id.into(),
         generation: 1,
         hash: "blake3:00".into(),
-        removed_at: Utc::now(),
+        removed_at: Timestamp::now(),
         done_at: None,
         records: 0,
     }
@@ -295,7 +295,7 @@ pub(crate) fn removed_with(
 
 pub(crate) async fn acquired(leases: &Leases, node: &str) -> Versioned<LeaseDoc> {
     match leases
-        .acquire("p", &holder(node), timing().duration, Utc::now())
+        .acquire("p", &holder(node), timing().duration, Timestamp::now())
         .await
         .expect("acquired")
     {
@@ -874,7 +874,7 @@ impl TestCluster {
         let ids: Vec<&str> = self.ids.iter().map(String::as_str).collect();
         let (first, _) = self
             .generations
-            .bootstrap_or_adopt(&config_text(&ids), name, Utc::now())
+            .bootstrap_or_adopt(&config_text(&ids), name, Timestamp::now())
             .await
             .expect("a config generation");
         let key = data_avalanche_config::FingerprintKey::from_bytes([1; 32]);

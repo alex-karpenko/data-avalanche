@@ -17,13 +17,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, Chunk, HaltReason, KeysetCursor, Op, SourceConnector, SourceError, SourcePosition,
     SourceSeq, TableRef, TableSchema, TransactionBoundary,
 };
 use data_avalanche_state::{SnapshotStatus, TableSnapshotDoc};
+use jiff::Timestamp;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use tracing::field::Empty;
@@ -577,7 +577,7 @@ impl Session<'_> {
                 snap.doc.status = SnapshotStatus::Completed;
                 snap.doc.cursor = None;
                 snap.doc.row_count = Some(rows_done);
-                snap.doc.completed_at = Some(DateTime::<Utc>::from(SystemTime::now()));
+                snap.doc.completed_at = Some(Timestamp::now());
             }
         }
         self.snaps.docs.insert(table.clone(), snap.doc.clone());

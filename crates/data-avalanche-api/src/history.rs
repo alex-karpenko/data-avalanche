@@ -6,13 +6,13 @@
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use chrono::{DateTime, TimeDelta, Utc};
 use data_avalanche_config::{Pipeline, Prometheus, ResolvedConfig};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     ChartChunk, ChartScope, Fold, SERIES, Series, SeriesScope, StateError, series_of,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -51,7 +51,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
 pub const MAX_POINTS: i64 = 1440;
 
 /// The longest range a query asks.
-pub const MAX_SPAN: TimeDelta = TimeDelta::days(31);
+pub const MAX_SPAN: SignedDuration = SignedDuration::from_hours(24 * 31);
 
 /// What a query asks the series of.
 #[derive(Debug)]
@@ -68,8 +68,8 @@ enum Asked {
 struct Query {
     asked: Asked,
     series: Vec<&'static Series>,
-    since: DateTime<Utc>,
-    until: DateTime<Utc>,
+    since: Timestamp,
+    until: Timestamp,
     /// Seconds between points.
     step: i64,
 }
@@ -82,7 +82,7 @@ fn bad(error: impl Into<String>) -> Failure {
 fn query(
     params: &[(String, String)],
     config: &ResolvedConfig,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Query, Failure> {
     let mut given = std::collections::BTreeMap::new();
     for (name, value) in params {
@@ -201,7 +201,7 @@ fn query(
     };
     let since = match given.get("since") {
         Some(v) => time("since", v)?,
-        None => until - TimeDelta::hours(1),
+        None => until - SignedDuration::from_hours(1),
     };
     if since >= until {
         return Err(bad("since is before until, and until isn't past now"));
@@ -209,10 +209,10 @@ fn query(
     if until - since > MAX_SPAN {
         return Err(bad(format!(
             "the range is at most {} days",
-            MAX_SPAN.num_days()
+            MAX_SPAN.as_hours() / 24
         )));
     }
-    let span = (until - since).num_seconds().max(1);
+    let span = (until - since).as_secs().max(1);
     let native = series
         .iter()
         .map(|s| i64::try_from(s.every.as_secs()).unwrap_or(i64::MAX))
@@ -246,11 +246,11 @@ fn points(
     chunks: &[Arc<ChartChunk>],
     table: Option<&str>,
     s: &Series,
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
+    from: Timestamp,
+    until: Timestamp,
     step: i64,
 ) -> Vec<(i64, f64)> {
-    let (from, until) = (from.timestamp(), until.timestamp());
+    let (from, until) = (from.as_second(), until.as_second());
     let mut samples: Vec<(i64, f64)> = chunks
         .iter()
         .filter_map(|c| {
@@ -258,7 +258,7 @@ fn points(
                 None => c.series.get(s.name),
                 Some(t) => c.tables.get(t).and_then(|t| t.get(s.name)),
             };
-            series.map(|p| (c.hour.timestamp(), p))
+            series.map(|p| (c.hour.as_second(), p))
         })
         .flat_map(|(hour, p)| p.iter().map(move |(t, v)| (hour + i64::from(t), v)))
         .filter(|(t, v)| (from..until).contains(t) && v.is_finite())
@@ -304,9 +304,9 @@ fn series_json(who: Value, s: &Series, points: &[(i64, f64)]) -> Value {
 async fn chunks(
     node: &Node,
     scope: ChartScope,
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    from: Timestamp,
+    until: Timestamp,
+    now: Timestamp,
 ) -> Result<Vec<Arc<ChartChunk>>, StateError> {
     if from >= until {
         return Ok(Vec::new());
@@ -318,8 +318,8 @@ async fn chunks(
 async fn answer(
     node: &Node,
     q: &Query,
-    kept_since: DateTime<Utc>,
-    now: DateTime<Utc>,
+    kept_since: Timestamp,
+    now: Timestamp,
 ) -> Result<Vec<Value>, StateError> {
     let from = q.since.max(kept_since);
     let fold = |who: Value, chunks: &[Arc<ChartChunk>], table: Option<&str>| {
@@ -370,9 +370,9 @@ async fn answer(
 async fn pipelines_chunks(
     node: &Node,
     ps: &[Pipeline],
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    from: Timestamp,
+    until: Timestamp,
+    now: Timestamp,
 ) -> Result<Vec<Vec<Arc<ChartChunk>>>, StateError> {
     let scopes: Vec<ChartScope> = ps
         .iter()
@@ -403,13 +403,13 @@ pub(crate) async fn read(State(api): State<Api>, RawQuery(raw): RawQuery) -> Res
             .into_owned()
             .collect();
     let config = node.coordinator.config().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let q = match query(&params, &config, now) {
         Ok(q) => q,
         Err(f) => return f.into(),
     };
     let retention = config.globals.console.history.retention;
-    let kept_since = now - TimeDelta::from_std(retention).unwrap_or(MAX_SPAN);
+    let kept_since = now - SignedDuration::try_from(retention).unwrap_or(MAX_SPAN);
     let mut series = match answer(node, &q, kept_since, now).await {
         Ok(series) => series,
         Err(e) => {
@@ -452,7 +452,7 @@ async fn older(
     node: &Node,
     prometheus: &Prometheus,
     q: &Query,
-    kept_since: DateTime<Utc>,
+    kept_since: Timestamp,
     series: &mut [Value],
 ) {
     let Asked::Pipelines(ps) = &q.asked else {
@@ -465,12 +465,12 @@ async fn older(
         return;
     }
     let names: Vec<String> = ps.iter().map(|p| p.name.clone()).collect();
-    let start = q.since.timestamp().div_euclid(q.step) * q.step;
+    let start = q.since.as_second().div_euclid(q.step) * q.step;
     // A point's step must end by `kept_since`: the step it begins is the history's.
-    let last = kept_since.timestamp().div_euclid(q.step) * q.step - q.step;
+    let last = kept_since.as_second().div_euclid(q.step) * q.step - q.step;
     let (Some(start_at), Some(end_at)) = (
-        DateTime::from_timestamp(start, 0),
-        DateTime::from_timestamp(last.min(q.until.timestamp()), 0),
+        Timestamp::from_second(start).ok(),
+        Timestamp::from_second(last.min(q.until.as_second())).ok(),
     ) else {
         return;
     };
@@ -482,9 +482,9 @@ async fn older(
     // step later and stands at its step's start, as the history's points do. Asked to the step
     // `until` falls in, though only the steps up to `last` are kept: a pipeline younger than the
     // retention has series only there, and is one the labels match.
-    let step = TimeDelta::seconds(q.step);
+    let step = SignedDuration::from_secs(q.step);
     let Some(until_at) =
-        DateTime::from_timestamp(q.until.timestamp().div_euclid(q.step) * q.step, 0)
+        Timestamp::from_second(q.until.as_second().div_euclid(q.step) * q.step).ok()
     else {
         return;
     };
@@ -529,7 +529,7 @@ async fn older(
         }
     };
     node.prometheus.record(Outcome {
-        at: Utc::now(),
+        at: Timestamp::now(),
         error: read.as_ref().err().cloned(),
     });
     let Ok(read) = read else {
@@ -564,7 +564,6 @@ async fn older(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DurationRound, TimeZone};
     use data_avalanche_state::{Charts, DocStore, Points};
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
@@ -585,8 +584,10 @@ mod tests {
             .collect()
     }
 
-    fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 18, h, m, s).unwrap()
+    fn at(h: i8, m: i8, s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, 18, h, m, s, 0))
+            .unwrap()
     }
 
     #[test]
@@ -684,7 +685,7 @@ mod tests {
         }
     }
 
-    fn chunk(scope: ChartScope, hour: DateTime<Utc>, writer: &str) -> ChartChunk {
+    fn chunk(scope: ChartScope, hour: Timestamp, writer: &str) -> ChartChunk {
         ChartChunk::new(scope, hour, writer)
     }
 
@@ -711,7 +712,7 @@ mod tests {
             .insert("lag_seconds".into(), pts(&[(45, 1.0), (60, 7.0)]));
         let chunks = [Arc::new(a), Arc::new(b)];
         let lag = series_of(SeriesScope::Pipeline, "lag_seconds").unwrap();
-        let base = at(9, 0, 0).timestamp();
+        let base = at(9, 0, 0).as_second();
         assert_eq!(
             points(&chunks, None, lag, at(9, 0, 0), at(10, 0, 0), 15),
             [
@@ -749,13 +750,16 @@ mod tests {
         let charts = Arc::new(Charts::new(DocStore::new(Arc::new(
             ObjectStoreVersioned::new(Arc::new(InMemory::new()), "g").unwrap(),
         ))));
-        let now = Utc::now();
-        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
-        let offset = |t: DateTime<Utc>| u16::try_from((t - hour).num_seconds()).unwrap();
+        let now = Timestamp::now();
+        let hour = data_avalanche_state::hour_of(now);
+        let offset = |t: Timestamp| u16::try_from((t - hour).as_secs()).unwrap();
         // Two samples within the last minute of the current hour, or of the hour before.
-        let (t1, t2) = (now - TimeDelta::seconds(40), now - TimeDelta::seconds(25));
+        let (t1, t2) = (
+            now - SignedDuration::from_secs(40),
+            now - SignedDuration::from_secs(25),
+        );
         let hour = if t1 < hour {
-            hour - TimeDelta::hours(1)
+            hour - SignedDuration::from_hours(1)
         } else {
             hour
         };
@@ -820,15 +824,15 @@ mod tests {
     #[tokio::test]
     async fn every_table_s_series_are_read_at_once() {
         let (addr, lone, _dir) = served("http://127.0.0.1:1", open()).await;
-        let now = Utc::now();
-        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
-        let t = now - TimeDelta::seconds(30);
+        let now = Timestamp::now();
+        let hour = data_avalanche_state::hour_of(now);
+        let t = now - SignedDuration::from_secs(30);
         let hour = if t < hour {
-            hour - TimeDelta::hours(1)
+            hour - SignedDuration::from_hours(1)
         } else {
             hour
         };
-        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let offset = u16::try_from((t - hour).as_secs()).unwrap();
         let mut p = chunk(ChartScope::Pipeline("orders".into()), hour, "e1");
         p.series.insert("lag_seconds".into(), pts(&[(offset, 3.0)]));
         for (table, n) in [("public.orders", 120.0), ("public.items", 7.0)] {
@@ -876,15 +880,15 @@ mod tests {
         let a = api(open());
         a.node.set(lone.node.clone()).unwrap();
         let addr = serve(a).await;
-        let now = Utc::now();
-        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap();
-        let t = now - TimeDelta::seconds(30);
+        let now = Timestamp::now();
+        let hour = data_avalanche_state::hour_of(now);
+        let t = now - SignedDuration::from_secs(30);
         let hour = if t < hour {
-            hour - TimeDelta::hours(1)
+            hour - SignedDuration::from_hours(1)
         } else {
             hour
         };
-        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let offset = u16::try_from((t - hour).as_secs()).unwrap();
         let mut chunks = Vec::new();
         for (pipeline, table, n) in [
             ("orders", "public.orders", 120.0),
@@ -920,13 +924,15 @@ mod tests {
     #[tokio::test]
     async fn nothing_older_than_the_retention_is_shown() {
         let (addr, lone, _dir) = served("http://127.0.0.1:1", open()).await;
-        let now = Utc::now();
-        let old = now - TimeDelta::hours(30);
-        let hour = old.duration_trunc(TimeDelta::hours(1)).unwrap();
+        let now = Timestamp::now();
+        let old = now - SignedDuration::from_hours(30);
+        let hour = data_avalanche_state::hour_of(old);
         let mut p = chunk(ChartScope::Pipeline("orders".into()), hour, "e1");
         p.series.insert("lag_seconds".into(), pts(&[(0, 1.0)]));
         written(&lone.node.charts, vec![p]).await;
-        let since = (now - TimeDelta::hours(31)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let since = (now - SignedDuration::from_hours(31))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         let (code, v) = json_of(
             addr,
             "GET",
@@ -935,12 +941,13 @@ mod tests {
         .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["series"][0]["points"], json!([]));
-        let kept = DateTime::parse_from_rfc3339(v["kept_since"].as_str().unwrap()).unwrap();
-        let expected = now - TimeDelta::hours(24);
-        assert!(
-            (kept.with_timezone(&Utc) - expected).num_seconds().abs() < 5,
-            "{v}"
-        );
+        let kept = v["kept_since"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .unwrap();
+        let expected = now - SignedDuration::from_hours(24);
+        assert!((kept - expected).as_secs().abs() < 5, "{v}");
     }
 
     /// Every range query a fake Prometheus was asked: its form, and its `Authorization`.
@@ -1040,17 +1047,19 @@ mod tests {
 
     /// A lag sample 30 s ago, in the history kept.
     async fn recent(charts: &Charts) -> i64 {
-        let t = Utc::now() - TimeDelta::seconds(30);
-        let hour = t.duration_trunc(TimeDelta::hours(1)).unwrap();
+        let t = Timestamp::now() - SignedDuration::from_secs(30);
+        let hour = data_avalanche_state::hour_of(t);
         let mut p = chunk(ChartScope::Pipeline("orders".into()), hour, "e1");
-        let offset = u16::try_from((t - hour).num_seconds()).unwrap();
+        let offset = u16::try_from((t - hour).as_secs()).unwrap();
         p.series.insert("lag_seconds".into(), pts(&[(offset, 2.0)]));
         written(charts, vec![p]).await;
-        t.timestamp()
+        t.as_second()
     }
 
     fn since(hours: i64) -> String {
-        (Utc::now() - TimeDelta::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (Timestamp::now() - SignedDuration::from_hours(hours))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
     }
 
     #[tokio::test]
@@ -1068,9 +1077,12 @@ mod tests {
         let step = v["step"].as_i64().unwrap();
         assert_eq!(step, 75, "30 h at 1440 points, a multiple of 15 s");
         let timestamp = |name: &str| {
-            DateTime::parse_from_rfc3339(v[name].as_str().unwrap())
+            v[name]
+                .as_str()
                 .unwrap()
-                .timestamp()
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_second()
         };
         // The step `since` falls in, and the last step that ends by `kept_since`.
         let first = timestamp("since").div_euclid(step) * step;
@@ -1112,7 +1124,7 @@ mod tests {
     #[tokio::test]
     async fn a_pipeline_younger_than_the_retention_has_nothing_older() {
         // Created an hour after `kept_since`.
-        let born = (Utc::now() - TimeDelta::hours(23)).timestamp();
+        let born = (Timestamp::now() - SignedDuration::from_hours(23)).as_second();
         let (url, _) = fake_prometheus(200, Has::After(born)).await;
         let (addr, lone, _dir) = served_prometheus(&url).await;
         recent(&lone.node.charts).await;

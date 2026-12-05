@@ -29,7 +29,7 @@ pub fn record(run: &str, metric: &str, value: f64, unit: &str, target: Option<(&
         "unit": unit,
         "target": target.map(|(t, _)| t),
         "met": target.map(|(_, m)| m),
-        "at": chrono::Utc::now().to_rfc3339(),
+        "at": jiff::Timestamp::now().to_string(),
         "source": std::env::var("DATA_AVALANCHE_E2E_SOURCE").unwrap_or_else(|_| "postgres".into()),
     });
     println!("acceptance: {line}");

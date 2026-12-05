@@ -5,12 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     HaltsDoc, JobTableStatus, KEPT_ENDED_JOBS, PipelineDocs, SnapshotJobDoc, SnapshotStatus,
     StateError, TableSnapshotDoc, Versioned,
 };
+use jiff::Timestamp;
 
 /// What a running job table's documents say of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub(crate) fn progress(
     }
 }
 
-fn apply(job: &mut SnapshotJobDoc, seen: &BTreeMap<TableRef, Progress>, now: DateTime<Utc>) {
+fn apply(job: &mut SnapshotJobDoc, seen: &BTreeMap<TableRef, Progress>, now: Timestamp) {
     // A cancelled job's copies stop at the next start, which ends them: an abandoned document
     // or a `COPY_CANCELLED` halt is then the cancel's, not a failure (D-M13c.2).
     let cancelled = job.cancel.is_some();
@@ -181,7 +181,7 @@ async fn follow(
         let doc = docs.table_snapshot(&t.table).await?.map(|v| v.doc);
         seen.insert(t.table.clone(), progress(&t.table, halts, doc.as_ref()));
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut next = v.doc.clone();
     apply(&mut next, &seen, now);
     next.settle(now);
@@ -210,6 +210,8 @@ mod tests {
     use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
     use object_store::memory::InMemory;
 
+    use jiff::SignedDuration;
+
     use super::*;
 
     /// A store that, once armed, does the worker's start right after its next `halts.json`
@@ -237,7 +239,7 @@ mod tests {
                         for t in &mut j.tables {
                             t.status = JobTableStatus::Running;
                         }
-                        j.settle(Utc::now());
+                        j.settle(Timestamp::now());
                     })
                     .await
                     .unwrap();
@@ -292,7 +294,7 @@ mod tests {
         let mut running = doc(SnapshotStatus::InProgress);
         running.start_position = Some("pg:0/20".parse().unwrap());
         docs.save_table_snapshot(&running).await.unwrap();
-        let job = SnapshotJobDoc::new("j1".into(), vec![a.clone()], "api".into(), Utc::now());
+        let job = SnapshotJobDoc::new("j1".into(), vec![a.clone()], "api".into(), Timestamp::now());
         docs.create_snapshot_job(&job).await.unwrap();
         let mut jobs = Jobs::default();
         jobs.list(&docs, "p").await;
@@ -326,7 +328,7 @@ mod tests {
             id.into(),
             vec![TableRef::new("public", "a")],
             "api".into(),
-            Utc::now(),
+            Timestamp::now(),
         );
         job.status = JobStatus::Running;
         job.tables[0].status = JobTableStatus::Running;
@@ -341,7 +343,7 @@ mod tests {
         let mut done = doc(SnapshotStatus::Completed);
         done.row_count = Some(3);
         docs.save_table_snapshot(&done).await.unwrap();
-        let before = Utc::now();
+        let before = Timestamp::now();
         let mut jobs = Jobs::default();
         jobs.list(&docs, "p").await;
         let ended = jobs.poll(&docs, "p").await;
@@ -364,7 +366,7 @@ mod tests {
         job.cancel = Some(JobCancel {
             by: "ops".into(),
             role: "operator".into(),
-            at: Utc::now(),
+            at: Timestamp::now(),
             note: None,
         });
         docs.create_snapshot_job(&job).await.unwrap();
@@ -386,8 +388,8 @@ mod tests {
         assert_eq!(j.tables[0].status, JobTableStatus::Running, "{j:?}");
         // The start ends it.
         docs.update_snapshot_job("j1", |j| {
-            j.tables[0].end(JobTableStatus::Cancelled, None, Utc::now());
-            j.settle(Utc::now());
+            j.tables[0].end(JobTableStatus::Cancelled, None, Timestamp::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -405,8 +407,8 @@ mod tests {
         let mut jobs = Jobs::default();
         jobs.list(&docs, "p").await;
         docs.update_snapshot_job("j1", |j| {
-            j.tables[0].end(JobTableStatus::Cancelled, None, Utc::now());
-            j.settle(Utc::now());
+            j.tables[0].end(JobTableStatus::Cancelled, None, Timestamp::now());
+            j.settle(Timestamp::now());
         })
         .await
         .unwrap();
@@ -423,15 +425,16 @@ mod tests {
     async fn a_job_that_ends_prunes_the_oldest_ended_jobs() {
         let (_, docs) = starting();
         let a = TableRef::new("public", "a");
-        let t0 = Utc::now() - chrono::Duration::days(1);
+        let t0 = Timestamp::now() - SignedDuration::from_hours(24);
         for i in 0..KEPT_ENDED_JOBS {
             let mut old =
                 SnapshotJobDoc::new(format!("old-{i:03}"), vec![a.clone()], "api".into(), t0);
             old.status = JobStatus::Completed;
-            old.finished_at = Some(t0 + chrono::Duration::seconds(i as i64));
+            old.finished_at = Some(t0 + SignedDuration::from_secs(i as i64));
             docs.create_snapshot_job(&old).await.unwrap();
         }
-        let mut job = SnapshotJobDoc::new("j1".into(), vec![a.clone()], "api".into(), Utc::now());
+        let mut job =
+            SnapshotJobDoc::new("j1".into(), vec![a.clone()], "api".into(), Timestamp::now());
         job.status = JobStatus::Running;
         job.tables[0].status = JobTableStatus::Running;
         docs.create_snapshot_job(&job).await.unwrap();

@@ -257,7 +257,7 @@ impl Writer {
                         snapshot: cs.snapshot,
                         version,
                         cost,
-                        at: chrono::Utc::now(),
+                        at: jiff::Timestamp::now(),
                         took: at.elapsed(),
                     }));
                     observer.committed(&cs.table, rows, cost, at.elapsed());

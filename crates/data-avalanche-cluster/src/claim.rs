@@ -5,9 +5,9 @@
 //! earlier term, taken over at once under the next epoch. A patient claim waits for its own
 //! holder's lease too.
 
-use chrono::Utc;
 use data_avalanche_state::{Acquired, Holder, LeaseDoc, Leases, StateError, Versioned};
 use data_avalanche_storage::ObjectVersion;
+use jiff::Timestamp;
 use tokio::time::Instant;
 
 use crate::LeaseTiming;
@@ -90,7 +90,7 @@ impl Claim {
                 &self.pipeline_id,
                 &self.holder,
                 self.timing.duration,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await?
         {
@@ -139,7 +139,13 @@ impl Claim {
         let sent = Instant::now();
         match self
             .leases
-            .take_over_at(&seen, &self.holder, self.timing.duration, Utc::now(), floor)
+            .take_over_at(
+                &seen,
+                &self.holder,
+                self.timing.duration,
+                Timestamp::now(),
+                floor,
+            )
             .await
         {
             Ok(lease) => {
@@ -201,7 +207,7 @@ pub async fn release(leases: &Leases, lease: &Versioned<LeaseDoc>) -> Result<(),
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let Err(e) = leases.release(&from, Utc::now()).await else {
+        let Err(e) = leases.release(&from, Timestamp::now()).await else {
             return Ok(());
         };
         match leases.observe(&lease.doc.pipeline_id).await? {
@@ -533,9 +539,14 @@ mod tests {
         let ls = leases(&store);
         let lease = acquired(&ls, "a").await;
         let seen = ls.observe("p").await.unwrap().unwrap();
-        ls.take_over(&seen, &holder("b"), timing().duration, chrono::Utc::now())
-            .await
-            .unwrap();
+        ls.take_over(
+            &seen,
+            &holder("b"),
+            timing().duration,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
         release(&ls, &lease).await.unwrap();
         let stored = ls.observe("p").await.unwrap().unwrap();
         assert!(stored.doc.is_held_by(&holder("b")), "{stored:?}");

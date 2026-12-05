@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use data_avalanche_config::{Attention, Pipeline};
 use data_avalanche_core::{
     CommitCost, SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition,
@@ -30,6 +29,7 @@ use data_avalanche_telemetry::{
     JobOutcome, Metrics, PipelineLabels, PipelineMetrics, PipelineStatus, RowsRead, SnapshotState,
     Totals, Written,
 };
+use jiff::Timestamp;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -136,7 +136,7 @@ pub struct ControllerStatus {
     /// latest `caught_up_at` a worker reported while nothing of the term was pending. Kept while
     /// no worker runs and across the term's workers; a new term (a failover, or this node's
     /// restart) starts without one (S-M13d.3).
-    pub caught_up_at: Option<DateTime<Utc>>,
+    pub caught_up_at: Option<Timestamp>,
 }
 
 impl ControllerStatus {
@@ -146,11 +146,11 @@ impl ControllerStatus {
     /// all of them when none waits. Otherwise (a source outage, a retry, an error, a pause, a
     /// stop) as of when the term was last caught up; `None` when that isn't known either, or no
     /// worker runs. The pipeline's live figures and its history's `lag_seconds` read it.
-    pub fn fresh_as_of(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn fresh_as_of(&self, now: Timestamp) -> Option<Timestamp> {
         let w = self.worker.as_ref()?;
         let pending = self
             .pending_since_micros
-            .and_then(DateTime::from_timestamp_micros)
+            .and_then(|us| Timestamp::from_microsecond(us).ok())
             .map(|at| at.min(now));
         let streams = matches!(self.actual, Some(Actual::Running)) && w.phase == Phase::Streaming;
         if streams {
@@ -410,7 +410,7 @@ fn status_doc(node_id: &str, s: &ControllerStatus) -> Option<StatusDoc> {
         error,
         code,
         degraded: s.worker.as_ref().and_then(|w| w.degraded.clone()),
-        written_at: chrono::Utc::now(),
+        written_at: jiff::Timestamp::now(),
     })
 }
 
@@ -525,7 +525,7 @@ struct Lag {
     kept: Option<Pending>,
     own: Option<Pending>,
     /// The term's last caught-up time ([`ControllerStatus::caught_up_at`]).
-    caught_up_at: Option<DateTime<Utc>>,
+    caught_up_at: Option<Timestamp>,
 }
 
 impl Lag {
@@ -1498,7 +1498,7 @@ impl PipelineController {
     async fn removal_done(&self) {
         if let Err(e) = self
             .removals
-            .done(&self.pipeline.id, chrono::Utc::now())
+            .done(&self.pipeline.id, jiff::Timestamp::now())
             .await
         {
             tracing::warn!(
@@ -1596,7 +1596,7 @@ impl PipelineController {
             .as_ref()
             .is_some_and(|p| undoes(&self.pipeline, p))
         {
-            match self.removals.done_if(&read, chrono::Utc::now()).await {
+            match self.removals.done_if(&read, jiff::Timestamp::now()).await {
                 Ok(true) => tracing::info!(
                     pipeline = %self.pipeline.name,
                     generation = current.generation,
@@ -2195,7 +2195,7 @@ mod tests {
     #[test]
     fn the_term_s_caught_up_time_waits_for_the_next_worker_to_read_as_far() {
         let at = |lsn| Some(SourcePosition::Pg(data_avalanche_core::position::Lsn(lsn)));
-        let time = |secs| chrono::DateTime::from_timestamp(secs, 0);
+        let time = |secs| Timestamp::from_second(secs).ok();
         let status = |read, unsynced, caught_up_at| WorkerStatus {
             read,
             checkpoint: at(40),
@@ -2537,7 +2537,7 @@ mod tests {
     fn asked(id: &str) -> data_avalanche_state::Request {
         data_avalanche_state::Request {
             id: id.into(),
-            at: chrono::Utc::now(),
+            at: jiff::Timestamp::now(),
         }
     }
 
@@ -2769,7 +2769,7 @@ mod tests {
             "orders~0192f0c47d5e7d5e8f0a1b2c3d4e5f60".into(),
             vec![t("a"), t("b")],
             "ops".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         for status in [JobStatus::Queued, JobStatus::Running] {
             job.status = status;
@@ -2800,7 +2800,7 @@ mod tests {
         job.cancel = Some(JobCancel {
             by: "Oleksii".into(),
             role: "operator".into(),
-            at: chrono::Utc::now(),
+            at: jiff::Timestamp::now(),
             note: None,
         });
         assert_eq!(
@@ -2819,7 +2819,7 @@ mod tests {
             id.into(),
             tables.iter().map(|n| t(n)).collect(),
             "ops".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         docs.create_snapshot_job(&doc).await.unwrap();
     }
@@ -3659,7 +3659,7 @@ mod tests {
         assert!(leases(&store).observe("p").await.unwrap().is_none());
         assert_eq!(f.builds(), 0);
         removals(&store)
-            .done("p", chrono::Utc::now())
+            .done("p", jiff::Timestamp::now())
             .await
             .unwrap();
         let start = Instant::now();
@@ -3728,7 +3728,7 @@ mod tests {
         assert!(leases(&store).observe("p").await.unwrap().is_none());
         assert_eq!(f.builds(), 0);
         removals(&store)
-            .done("old", chrono::Utc::now())
+            .done("old", jiff::Timestamp::now())
             .await
             .unwrap();
         let start = Instant::now();
@@ -3835,7 +3835,7 @@ mod tests {
         assert!(!live.doc.released);
         assert_eq!(f.source.teardowns(), 0, "nothing is torn down under it");
         removals(&store)
-            .done("p", chrono::Utc::now())
+            .done("p", jiff::Timestamp::now())
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(60), orphan)

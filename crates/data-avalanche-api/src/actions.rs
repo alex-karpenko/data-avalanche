@@ -452,7 +452,7 @@ mod tests {
                     incarnation: 1,
                 },
                 Duration::from_secs(30),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
             .unwrap();
@@ -490,10 +490,10 @@ mod tests {
             "orders~0123456789".into(),
             vec![data_avalanche_core::TableRef::new("public", "orders")],
             "ops".into(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         job.tables[0].status = data_avalanche_state::JobTableStatus::Failed;
-        job.settle(chrono::Utc::now());
+        job.settle(jiff::Timestamp::now());
         docs.create_snapshot_job(&job).await.unwrap();
         lone.leases
             .acquire(
@@ -503,7 +503,7 @@ mod tests {
                     incarnation: 1,
                 },
                 Duration::from_secs(30),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
             .unwrap();

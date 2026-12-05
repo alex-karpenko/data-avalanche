@@ -21,10 +21,10 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, SecondsFormat, Utc};
 use data_avalanche_config::{
     Api as ApiConfig, ApiAuth, ApiOauth2, Console, Credentials, Role, Secret,
 };
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{AlgorithmFamily, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
@@ -71,7 +71,7 @@ pub struct Principal {
     pub role: Role,
     /// When its credentials stop verifying: a token's `exp`, a session's end (the earlier of
     /// the two for an `oauth2` session). `None`: they don't expire (basic credentials, `none`).
-    pub expires: Option<DateTime<Utc>>,
+    pub expires: Option<Timestamp>,
 }
 
 /// A caller verified, with the session that verified them, if one did.
@@ -205,9 +205,9 @@ impl Sessions {
     }
 
     /// When a session signed in at `signed_in` (Unix seconds) ends.
-    pub(crate) fn ends(&self, signed_in: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(signed_in, 0).unwrap_or_default()
-            + chrono::Duration::from_std(self.ttl).unwrap_or_default()
+    pub(crate) fn ends(&self, signed_in: i64) -> Timestamp {
+        Timestamp::from_second(signed_in).ok().unwrap_or_default()
+            + SignedDuration::try_from(self.ttl).unwrap_or_default()
     }
 }
 
@@ -410,7 +410,7 @@ impl Auth {
             && let Some(sessions) = &sessions
             && let Some(opened) = Session::of(headers, &sessions.sealer)
         {
-            return session(&mode, sessions, opened, Utc::now()).await;
+            return session(&mode, sessions, opened, Timestamp::now()).await;
         }
         let principal = match &*mode {
             Mode::Open => Ok(Principal {
@@ -499,7 +499,7 @@ async fn session(
     mode: &Mode,
     sessions: &Sessions,
     opened: Result<Session, Unsealed>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Verified, Denied> {
     let challenge = match mode {
         Mode::Basic(_) => BASIC,
@@ -512,7 +512,7 @@ async fn session(
             challenge,
             format!(
                 "the session expired at {} ({} after sign-in)",
-                ends.to_rfc3339_opts(SecondsFormat::Secs, true),
+                ends.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 span(sessions.ttl)
             ),
         ));
@@ -688,7 +688,7 @@ impl Verifier {
         let expires = claims
             .get("exp")
             .and_then(Value::as_i64)
-            .and_then(|exp| DateTime::from_timestamp(exp, 0));
+            .and_then(|exp| Timestamp::from_second(exp).ok());
         let carried = roles(&claims, &self.roles_claim);
         let Some(role) = carried.iter().filter_map(|r| map(&self.mapping, r)).max() else {
             let carried = if carried.is_empty() {
@@ -1560,7 +1560,7 @@ mod tests {
     #[tokio::test]
     async fn a_basic_session_verifies_on_every_node_with_the_key() {
         let session = basic_session("s3cret", Duration::from_secs(60));
-        let ends = DateTime::from_timestamp(session.signed_in, 0).unwrap() + HOUR;
+        let ends = Timestamp::from_second(session.signed_in).unwrap() + HOUR;
         let cookie = with_cookie(&format!("theme=dark; {}", session_cookie(&session)));
         for _node in 0..2 {
             let auth = Auth::new(&basic_api("s3cret"), &sessions(HOUR));
@@ -1594,12 +1594,12 @@ mod tests {
         let auth = Auth::new(&basic_api("s3cret"), &sessions(8 * HOUR));
         let old = basic_session("s3cret", 8 * HOUR + Duration::from_secs(1));
         let why = denied_401(auth.verify(&with_cookie(&session_cookie(&old))).await);
-        let ends = DateTime::from_timestamp(old.signed_in, 0).unwrap() + 8 * HOUR;
+        let ends = Timestamp::from_second(old.signed_in).unwrap() + 8 * HOUR;
         assert_eq!(
             why,
             format!(
                 "the session expired at {} (8 h after sign-in)",
-                ends.to_rfc3339_opts(SecondsFormat::Secs, true)
+                ends.strftime("%Y-%m-%dT%H:%M:%SZ")
             )
         );
         // A shorter `session_ttl`, reloaded, ends older sessions at once.
@@ -1673,7 +1673,7 @@ mod tests {
                     access: idp.sign("k1", claims),
                     refresh: None,
                 },
-                Utc::now().timestamp() - 60,
+                Timestamp::now().as_second() - 60,
             )
         };
         let mut claims = idp.claims(json!(["operator"]));
@@ -1686,7 +1686,7 @@ mod tests {
             (
                 "alice.smith",
                 Role::Operator,
-                DateTime::from_timestamp(exp, 0)
+                Timestamp::from_second(exp).ok()
             ),
             "the token's expiry, before the session's"
         );
@@ -1696,12 +1696,12 @@ mod tests {
             &sessions(Duration::from_secs(300)),
         );
         let s = session_of(&claims);
-        let ends = DateTime::from_timestamp(s.signed_in + 300, 0);
+        let ends = Timestamp::from_second(s.signed_in + 300).ok();
         let p = short.verify(&with_cookie(&session_cookie(&s))).await;
         assert_eq!(p.unwrap().expires, ends);
         // A token expired (past the verifier's minute of leeway) or with no role mapped.
         let mut expired = claims.clone();
-        expired["exp"] = json!(Utc::now().timestamp() - 120);
+        expired["exp"] = json!(Timestamp::now().as_second() - 120);
         let why = denied_401(
             auth.verify(&with_cookie(&session_cookie(&session_of(&expired))))
                 .await,

@@ -7,7 +7,6 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use chrono::Utc;
 use data_avalanche_cluster::Members;
 use data_avalanche_config::Pipeline;
 use data_avalanche_core::SourcePosition;
@@ -15,6 +14,7 @@ use data_avalanche_state::{
     Action, ActualState, DesiredState, LeaseDoc, PipelineDocs, Request, StateError, StatusDoc,
     Transition,
 };
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::{Api, Failure, Node, Principal, READ_AT_ONCE, body, starting};
@@ -374,7 +374,7 @@ async fn ask(api: &Api, id: &str, action: Action, by: &Principal) -> Response {
     }
     let request = Request {
         id: uuid::Uuid::new_v4().to_string(),
-        at: Utc::now(),
+        at: Timestamp::now(),
     };
     match docs.request(action, request.clone()).await {
         Ok(()) => {
@@ -441,7 +441,7 @@ mod tests {
         };
         match lone
             .leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap()
         {
@@ -458,7 +458,7 @@ mod tests {
             error: None,
             code: None,
             degraded: None,
-            written_at: Utc::now(),
+            written_at: Timestamp::now(),
         }
     }
 
@@ -567,7 +567,7 @@ mod tests {
             assert_eq!(v["actual_state"], "starting", "{node} at epoch {epoch}");
         }
 
-        lone.leases.release(&lease, Utc::now()).await.unwrap();
+        lone.leases.release(&lease, Timestamp::now()).await.unwrap();
         let v = json_of(addr, "GET", "/v1/pipelines/orders").await.1;
         assert_eq!(v["actual_state"], "unowned");
         assert_eq!(v["holder"]["released"], true);
@@ -593,12 +593,12 @@ mod tests {
         };
         let lease = held_by_process(&lone, "node-b", 1).await;
         assert_eq!(stale().await, true, "a node that isn't a member");
-        lone.leases.release(&lease, Utc::now()).await.unwrap();
+        lone.leases.release(&lease, Timestamp::now()).await.unwrap();
         let v = json_of(addr, "GET", "/v1/pipelines").await.1;
         assert_eq!(v["pipelines"][0]["holder_stale"], Value::Null, "{v}");
         let lease = held_by_process(&lone, "node-a", 2).await;
         assert_eq!(stale().await, true, "another process of this node");
-        lone.leases.release(&lease, Utc::now()).await.unwrap();
+        lone.leases.release(&lease, Timestamp::now()).await.unwrap();
         held_by_process(&lone, "node-a", 1).await;
         assert_eq!(stale().await, false, "this node's own process");
     }
@@ -626,8 +626,8 @@ mod tests {
             holder_node_id: "node-b".into(),
             holder_incarnation: 7,
             owner_epoch: 1,
-            acquired_at: Utc::now(),
-            renewed_at: Utc::now(),
+            acquired_at: Timestamp::now(),
+            renewed_at: Timestamp::now(),
             lease_duration_ms: 15_000,
             released: false,
         };
@@ -647,7 +647,7 @@ mod tests {
         let (addr, lone, docs, _dir) = served().await;
         // `held_by` first gives epoch 1: release and take the lease again for epoch 2.
         let first = held_by(&lone, "node-b").await;
-        lone.leases.release(&first, Utc::now()).await.unwrap();
+        lone.leases.release(&first, Timestamp::now()).await.unwrap();
         held_by(&lone, "node-b").await;
         let v = json_of(addr, "GET", "/v1/pipelines/orders").await.1;
         assert_eq!(v["holder"]["owner_epoch"], 2, "{v}");

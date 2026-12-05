@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::doc::{CREATE_ATTEMPTS, DocStore, Document, StateError};
@@ -31,7 +31,7 @@ pub struct AnchorDoc {
     #[serde(serialize_with = "hex_out", deserialize_with = "hex_in")]
     pub fingerprint_key: [u8; 32],
     pub established_by: String,
-    pub established_at: DateTime<Utc>,
+    pub established_at: Timestamp,
 }
 
 impl Document for AnchorDoc {
@@ -120,7 +120,6 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
 
@@ -140,7 +139,9 @@ mod tests {
             hash_algo: HashAlgo::Xxh3,
             fingerprint_key: [key_byte; 32],
             established_by: node.into(),
-            established_at: Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, 0).unwrap(),
+            established_at: jiff::tz::Offset::UTC
+                .to_timestamp(jiff::civil::datetime(2026, 9, 28, 10, 0, 0, 0))
+                .unwrap(),
         }
     }
 

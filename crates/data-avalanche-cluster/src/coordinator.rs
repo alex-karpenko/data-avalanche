@@ -9,7 +9,6 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_config::{
     ConfigDiff, Env, FingerprintKey, Fingerprints, Globals, MaskError, Mutability, Pipeline,
     PipelineChange, Report, ResolvedConfig, WrittenDiff, diff, diff_with, diff_written,
@@ -21,6 +20,7 @@ use data_avalanche_state::{
     GenerationRecord, PipelineDocs, RemovalDoc, Removals, StateError, Versioned, config_hash,
 };
 use data_avalanche_telemetry::Metrics;
+use jiff::Timestamp;
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -432,7 +432,7 @@ impl ConfigCoordinator {
             }
             match d
                 .generations
-                .publish(&current.pointer, text, &d.node_id, Utc::now())
+                .publish(&current.pointer, text, &d.node_id, Timestamp::now())
                 .await
             {
                 Ok(published) => {
@@ -636,7 +636,7 @@ impl Inner {
                     pipeline_id: id.clone(),
                     generation: running.generation.doc.generation,
                     hash: running.generation.doc.hash.clone(),
-                    removed_at: Utc::now(),
+                    removed_at: Timestamp::now(),
                     done_at: None,
                     records: 0,
                 };
@@ -996,7 +996,7 @@ mod tests {
                 let other = ConfigGenerations::new(DocStore::new(Arc::clone(&self.inner)));
                 let current = other.current().await.unwrap().unwrap();
                 other
-                    .publish(&current.pointer, &text, "n2", Utc::now())
+                    .publish(&current.pointer, &text, "n2", Timestamp::now())
                     .await
                     .unwrap();
             }
@@ -1067,7 +1067,7 @@ mod tests {
         let generations = ConfigGenerations::new(DocStore::new(Arc::clone(&store)));
         let removals = Removals::new(DocStore::new(store));
         let (first, created) = generations
-            .bootstrap_or_adopt(text, "n1", Utc::now())
+            .bootstrap_or_adopt(text, "n1", Timestamp::now())
             .await
             .unwrap();
         assert!(created);
@@ -1151,7 +1151,7 @@ mod tests {
         async fn publish_elsewhere(&self, text: &str) -> u64 {
             let current = self.generations.current().await.unwrap().unwrap();
             self.generations
-                .publish(&current.pointer, text, "n2", Utc::now())
+                .publish(&current.pointer, text, "n2", Timestamp::now())
                 .await
                 .unwrap()
                 .pointer

@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
 use data_avalanche_config::{Prometheus, PrometheusAuth};
 use data_avalanche_state::Series;
+use jiff::Timestamp;
 use serde::Deserialize;
 
 /// The largest answer read from Prometheus.
@@ -167,8 +167,8 @@ impl PrometheusClient {
     pub async fn range(
         &self,
         query: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         step: i64,
     ) -> Result<BTreeMap<String, Vec<(i64, f64)>>, PrometheusError> {
         let url = format!(
@@ -177,8 +177,8 @@ impl PrometheusClient {
         );
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("query", query)
-            .append_pair("start", &start.timestamp().to_string())
-            .append_pair("end", &end.timestamp().to_string())
+            .append_pair("start", &start.as_second().to_string())
+            .append_pair("end", &end.as_second().to_string())
             .append_pair("step", &format!("{step}s"))
             .finish();
         let mut req = self
@@ -271,7 +271,7 @@ impl PrometheusClient {
 /// How the node's last read of Prometheus went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// The error; `None` when it answered.
     pub error: Option<String>,
 }
@@ -315,6 +315,8 @@ impl PrometheusReader {
 #[cfg(test)]
 mod tests {
     use data_avalanche_state::{SeriesScope, series_of};
+
+    use jiff::SignedDuration;
 
     use super::*;
 
@@ -364,7 +366,7 @@ mod tests {
         let r = PrometheusReader::default();
         let a = r.client(&config).unwrap();
         let failing = Outcome {
-            at: Utc::now(),
+            at: Timestamp::now(),
             error: Some("unreachable".into()),
         };
         r.record(failing.clone());
@@ -426,8 +428,8 @@ mod tests {
     async fn ask(
         c: &PrometheusClient,
     ) -> Result<BTreeMap<String, Vec<(i64, f64)>>, PrometheusError> {
-        let end = Utc::now();
-        c.range("up", end - chrono::TimeDelta::hours(1), end, 60)
+        let end = Timestamp::now();
+        c.range("up", end - SignedDuration::from_hours(1), end, 60)
             .await
     }
 

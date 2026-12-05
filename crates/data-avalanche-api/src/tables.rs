@@ -12,7 +12,6 @@ use arrow_schema::{Schema, SchemaRef};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use data_avalanche_cluster::WorkerFactory;
 use data_avalanche_config::{Pipeline, SourceType};
 use data_avalanche_core::{
@@ -20,6 +19,7 @@ use data_avalanche_core::{
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::live::live;
@@ -42,7 +42,7 @@ pub const FACTS_WITHIN: Duration = Duration::from_secs(10);
 struct Read {
     facts: Option<TableFacts>,
     schema: Option<SchemaRef>,
-    at: DateTime<Utc>,
+    at: Timestamp,
     /// The config generation it was read under: a reload may move the table.
     generation: u64,
     kept: Instant,
@@ -188,7 +188,7 @@ async fn read_sink(
     generation: u64,
 ) -> Result<Read, String> {
     let sink = factory.build(p)?.sink;
-    let at = Utc::now();
+    let at = Timestamp::now();
     let (facts, state) = tokio::join!(sink.facts(table), sink.table_state(table));
     Ok(Read {
         facts: facts.map_err(|e| e.to_string())?,
@@ -387,7 +387,7 @@ pub(crate) async fn get(
         &json!({
             "pipeline": p.id,
             "table": name,
-            "as_of": Utc::now(),
+            "as_of": Timestamp::now(),
             "node": holder,
             "live": live_table,
             "live_error": live_error,
@@ -484,7 +484,7 @@ fn listed_state(t: &Value) -> &'static str {
 async fn stored(node: &Node, p: &Pipeline) -> Result<Vec<Value>, String> {
     let docs = (node.docs)(p).map_err(|e| format!("the state location: {e}"))?;
     let halts = docs.halts().await.map_err(|e| e.to_string())?;
-    Ok(crate::live::stored(p, &halts, Utc::now()))
+    Ok(crate::live::stored(p, &halts, Timestamp::now()))
 }
 
 /// One pipeline's tables, each with its pipeline and node, and why the holder couldn't be asked:
@@ -625,7 +625,7 @@ pub(crate) async fn all(
     body(
         StatusCode::OK,
         &json!({
-            "as_of": Utc::now(),
+            "as_of": Timestamp::now(),
             "counts": counts,
             "tables": tables,
             "unreachable": unreachable,
@@ -650,6 +650,7 @@ mod tests {
     use data_avalanche_pipeline::{Phase, SnapshotProgress, TableCommit, WorkerStatus};
     use data_avalanche_state::{Holder, SnapshotJobDoc, TableHalt};
     use data_avalanche_testkit::{FakeSource, MemorySink, SinkOp};
+    use jiff::SignedDuration;
     use tokio::sync::watch;
 
     use super::*;
@@ -716,12 +717,12 @@ mod tests {
         })
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         for (i, tables) in [vec![t("orders")], vec![t("items")], vec![t("orders")]]
             .into_iter()
             .enumerate()
         {
-            let at = now + chrono::Duration::seconds(i as i64);
+            let at = now + SignedDuration::from_secs(i as i64);
             let job = SnapshotJobDoc::new(format!("orders~000{i}"), tables, "ops".into(), at);
             docs.create_snapshot_job(&job).await.unwrap();
         }
@@ -775,7 +776,7 @@ mod tests {
         let read = |kept| Read {
             facts: None,
             schema: None,
-            at: Utc::now(),
+            at: Timestamp::now(),
             generation: 1,
             kept,
         };
@@ -1121,7 +1122,7 @@ mod tests {
                 rows_copied: 0,
                 files: Some(files),
             },
-            at: Utc::now(),
+            at: Timestamp::now(),
             took: std::time::Duration::ZERO,
         }
     }
@@ -1135,7 +1136,7 @@ mod tests {
         let mut w = WorkerStatus {
             phase: Phase::Streaming,
             unsynced_since_micros: Some(
-                (Utc::now() - chrono::Duration::seconds(behind)).timestamp_micros(),
+                (Timestamp::now() - SignedDuration::from_secs(behind)).as_microsecond(),
             ),
             tracked: [t("orders"), t("items"), t("events"), t("quiet")].into(),
             copied: [t("dumped")].into(),
@@ -1277,7 +1278,7 @@ mod tests {
             incarnation: 1,
         };
         lone.leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap();
         let (_, _, text) = request(addr, "GET", "/v1/tables", &[], "").await;
@@ -1395,7 +1396,7 @@ mod tests {
             incarnation: 1,
         };
         lone.leases
-            .acquire("orders", &holder, Duration::from_secs(30), Utc::now())
+            .acquire("orders", &holder, Duration::from_secs(30), Timestamp::now())
             .await
             .unwrap();
         let (code, _, text) = request(addr, "GET", "/v1/tables", &[], "").await;

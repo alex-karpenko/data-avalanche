@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{Document, StateError};
@@ -30,7 +30,7 @@ pub struct GenerationRecord {
     pub hash: String,
     /// The node whose file it is.
     pub node: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// Who asked for it; none for a bootstrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<Actor>,
@@ -178,18 +178,16 @@ impl ConfigGenerations {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     use super::*;
     use crate::DocStore;
     use crate::generation::config_hash;
 
-    fn t(s: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap()
+    fn t(s: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + s).unwrap()
     }
 
     fn gens() -> ConfigGenerations {

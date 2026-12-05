@@ -4,7 +4,7 @@
 //! writes the status and takes the requests at its poll. The desired-state transitions of
 //! pause, stop and resume are here too.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::{Document, MODIFY_ATTEMPTS, StateError, Versioned};
@@ -43,7 +43,7 @@ pub struct StatusDoc {
     pub code: Option<String>,
     /// Sink commits or state writes are failing and being retried (the last error).
     pub degraded: Option<String>,
-    pub written_at: DateTime<Utc>,
+    pub written_at: Timestamp,
 }
 
 impl Document for StatusDoc {
@@ -56,7 +56,7 @@ impl Document for StatusDoc {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub id: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// `requests.json`: the last restart and the last flush asked of the pipeline. The owner takes
@@ -209,11 +209,9 @@ impl PipelineDocs {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use chrono::TimeZone;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     use super::*;
     use crate::doc::DocStore;
@@ -224,8 +222,10 @@ mod tests {
         PipelineDocs::new(DocStore::new(Arc::new(store)))
     }
 
-    fn t(s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 23, 10, 0, s).unwrap()
+    fn t(s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 10, 23, 10, 0, s, 0))
+            .unwrap()
     }
 
     fn request(id: &str) -> Request {

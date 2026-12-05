@@ -4,8 +4,8 @@
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use data_avalanche_state::{EventQuery, MAX_EVENTS, StateError};
+use jiff::Timestamp;
 use serde_json::json;
 
 use crate::{Api, Failure, body, starting};
@@ -32,15 +32,13 @@ pub const PARAMETERS: &[(&str, &str)] = &[
 /// The default page.
 pub(crate) const DEFAULT_LIMIT: usize = 100;
 
-pub(crate) fn time(name: &str, value: &str) -> Result<DateTime<Utc>, Failure> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|t| t.with_timezone(&Utc))
-        .map_err(|e| {
-            Failure::new(
-                StatusCode::BAD_REQUEST,
-                format!("{name} is an RFC 3339 time (2026-11-14T13:55:00Z): {e}"),
-            )
-        })
+pub(crate) fn time(name: &str, value: &str) -> Result<Timestamp, Failure> {
+    value.parse::<Timestamp>().map_err(|e| {
+        Failure::new(
+            StatusCode::BAD_REQUEST,
+            format!("{name} is an RFC 3339 time (2026-11-14T13:55:00Z): {e}"),
+        )
+    })
 }
 
 /// The query of `params`, each once but `kind`.
@@ -148,7 +146,6 @@ fn unreadable(e: &StateError) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
     use data_avalanche_state::{Actor, EventSeverity};
 
     use data_avalanche_state::EventDoc;
@@ -157,8 +154,10 @@ mod tests {
     use super::*;
     use crate::test_support::{CONFIG, api, json_of, lone, open, serve};
 
-    fn at(h: u32, m: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 14, h, m, 0).unwrap()
+    fn at(h: i8, m: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, 14, h, m, 0, 0))
+            .unwrap()
     }
 
     #[test]

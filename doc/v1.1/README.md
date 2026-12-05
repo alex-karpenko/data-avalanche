@@ -97,3 +97,10 @@ Collected as the milestones land, for the release's notes.
   longer counts its truncate.
 - **Rolling back to 1.1.0** (M17a): remove `lag_target` and `globals.console.attention` from the
   config first; 1.1.0 refuses them.
+- **A time's fraction carries only the digits it needs** (M17c): the state documents' and the
+  API's times read `2026-12-05T10:00:00.12Z` where 1.1.0 wrote `.120Z`. Each version reads the
+  other's, so an upgrade and a rollback read every document.
+- **A duration of a month or more is shown in days** (M17c): messages, the reload diff and the
+  resolved config show `90days` where 1.1.0 showed `2months 29days 2h 52m 48s`. The config's
+  durations read as before: the grammar is `humantime`'s, now our own (spec patch S-M17c), but
+  for a number split by a space (`1 0s`, which 1.1.0 read as `10s`), now refused.

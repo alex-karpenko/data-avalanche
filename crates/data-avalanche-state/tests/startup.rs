@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_config::{
     ClusterAnchor, FingerprintKey, LockBackend, Pipeline, ResolvedConfig, StateLocation,
     check_cluster_anchor, load_str,
@@ -20,6 +19,7 @@ use data_avalanche_state::{
 use data_avalanche_storage::{
     Location, ObjectStoreVersioned, colocated_state, explicit_state, globals_state,
 };
+use jiff::Timestamp;
 use object_store::memory::InMemory;
 
 const CONFIG: &str = r#"
@@ -120,7 +120,7 @@ async fn start(buckets: &Buckets, node: &str, text: &str) -> Result<Started, Str
         hash_algo: HashAlgo::Xxh3,
         fingerprint_key: *FingerprintKey::random().as_bytes(),
         established_by: node.to_owned(),
-        established_at: Utc::now(),
+        established_at: Timestamp::now(),
     };
     let anchor = establish_anchor(&globals, &proposal)
         .await
@@ -149,7 +149,7 @@ async fn start(buckets: &Buckets, node: &str, text: &str) -> Result<Started, Str
     //    (Clustering §9.3): the generation's text, not this node's local file, is the running
     //    config from here on.
     let (generation, _created) = ConfigGenerations::new(globals)
-        .bootstrap_or_adopt(text, node, Utc::now())
+        .bootstrap_or_adopt(text, node, Timestamp::now())
         .await
         .map_err(|e| e.to_string())?;
 

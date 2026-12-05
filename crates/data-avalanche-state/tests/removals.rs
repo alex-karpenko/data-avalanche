@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use data_avalanche_state::{DocStore, RemovalDoc, Removals};
 use data_avalanche_storage::ObjectStoreVersioned;
 use data_avalanche_testkit::{delete_prefix, require_gcs, require_it, stores, unique_prefix};
+use jiff::Timestamp;
 use object_store::ObjectStore;
 
 fn removed(generation: u64) -> RemovalDoc {
@@ -15,7 +15,7 @@ fn removed(generation: u64) -> RemovalDoc {
         pipeline_id: "p".into(),
         generation,
         hash: format!("blake3:{generation}"),
-        removed_at: Utc::now(),
+        removed_at: Timestamp::now(),
         done_at: None,
         records: 0,
     }
@@ -30,7 +30,7 @@ async fn a_record_since_the_read_wins(store: Arc<dyn ObjectStore>, test: &str) {
     let read = removals.pending_versioned("p").await.unwrap().unwrap();
     // Another node adopts a generation that removes `p` again: the removal under way is kept.
     removals.record(&removed(4)).await.unwrap();
-    let done = removals.done_if(&read, Utc::now()).await.unwrap();
+    let done = removals.done_if(&read, Timestamp::now()).await.unwrap();
     assert!(
         !done,
         "a done against the version read before the record is refused"
@@ -42,7 +42,7 @@ async fn a_record_since_the_read_wins(store: Arc<dyn ObjectStore>, test: &str) {
         .expect("still under way");
     assert_eq!((kept.generation, kept.records), (3, 2));
     let read = removals.pending_versioned("p").await.unwrap().unwrap();
-    assert!(removals.done_if(&read, Utc::now()).await.unwrap());
+    assert!(removals.done_if(&read, Timestamp::now()).await.unwrap());
     assert_eq!(removals.pending("p").await.unwrap(), None);
     delete_prefix(store.as_ref(), &prefix).await;
 }

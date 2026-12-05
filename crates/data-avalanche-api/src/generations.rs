@@ -289,7 +289,7 @@ mod tests {
         for i in 0..FINGERPRINT_READS + 4 {
             let text = format!("{CONFIG}# {i}\n");
             base = g
-                .publish(&base, &text, "node-a", chrono::Utc::now())
+                .publish(&base, &text, "node-a", jiff::Timestamp::now())
                 .await
                 .unwrap()
                 .pointer;

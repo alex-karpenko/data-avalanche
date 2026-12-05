@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, Utc};
 use data_avalanche_storage::{StoreError, escape_segment};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{DocStore, Document, StateError};
@@ -52,7 +53,7 @@ pub struct Actor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventDoc {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// Dotted, the family first: `action.pipeline.pause`, `lease.takeover`, `table.halted`.
     pub kind: String,
     pub severity: EventSeverity,
@@ -85,7 +86,7 @@ impl Document for EventDoc {
 impl EventDoc {
     /// An event at `at`, recorded by `node`, with nothing else set.
     pub fn new(
-        at: DateTime<Utc>,
+        at: Timestamp,
         node: &str,
         kind: &str,
         severity: EventSeverity,
@@ -120,9 +121,9 @@ impl EventDoc {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventQuery {
     /// Events at or after.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     /// Events before.
-    pub until: Option<DateTime<Utc>>,
+    pub until: Option<Timestamp>,
     /// Kinds, each a whole kind or a family: `action` matches `action.pipeline.pause`.
     pub kinds: Vec<String>,
     /// A pipeline id, or an object's name.
@@ -149,11 +150,11 @@ pub struct EventPage {
 }
 
 /// The key of an event at `at`: `events/<day>/<HHMMSS.ffffff>Z-<seq>-<node>.json`.
-pub fn event_key(at: DateTime<Utc>, seq: u64, node: &str) -> String {
+pub fn event_key(at: Timestamp, seq: u64, node: &str) -> String {
     format!(
         "{EVENTS_PREFIX}/{}/{}Z-{seq:06}-{}.json",
-        at.format("%Y-%m-%d"),
-        at.format("%H%M%S%.6f"),
+        at.strftime("%Y-%m-%d"),
+        at.strftime("%H%M%S%.6f"),
         escape_segment(node),
     )
 }
@@ -208,10 +209,10 @@ impl Events {
         };
         let store = self.docs.store();
         let mut days = store.folders(EVENTS_PREFIX).await?;
-        days.retain(|d| d.parse::<NaiveDate>().is_ok());
+        days.retain(|d| d.parse::<Date>().is_ok());
         days.reverse();
-        let first_day = query.until.map(|t| t.format("%Y-%m-%d").to_string());
-        let last_day = query.since.map(|t| t.format("%Y-%m-%d").to_string());
+        let first_day = query.until.map(|t| t.strftime("%Y-%m-%d").to_string());
+        let last_day = query.since.map(|t| t.strftime("%Y-%m-%d").to_string());
         let mut out = Vec::new();
         let mut scanned = 0;
         for day in days {
@@ -276,22 +277,18 @@ impl Events {
     ///
     /// # Errors
     /// A storage failure; what was deleted before it stays deleted.
-    pub async fn prune(
-        &self,
-        retention: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<usize, StateError> {
-        let Some(cutoff) = chrono::Duration::from_std(retention)
+    pub async fn prune(&self, retention: Duration, now: Timestamp) -> Result<usize, StateError> {
+        let Some(cutoff) = SignedDuration::try_from(retention)
             .ok()
-            .and_then(|r| now.checked_sub_signed(r))
+            .and_then(|r| now.checked_sub(r).ok())
         else {
             return Ok(0);
         };
-        let keep_from = cutoff.format("%Y-%m-%d").to_string();
+        let keep_from = cutoff.strftime("%Y-%m-%d").to_string();
         let store = self.docs.store();
         let mut deleted = 0;
         for day in store.folders(EVENTS_PREFIX).await? {
-            if day.parse::<NaiveDate>().is_err() || day >= keep_from {
+            if day.parse::<Date>().is_err() || day >= keep_from {
                 continue;
             }
             let keys = store.list(&format!("{EVENTS_PREFIX}/{day}")).await?;
@@ -331,16 +328,16 @@ fn matches(q: &EventQuery, e: &EventDoc) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use chrono::TimeZone;
     use data_avalanche_storage::{ObjectStoreVersioned, VersionedStore};
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     use super::*;
 
-    fn at(day: u32, h: u32, m: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, day, h, m, 0).unwrap()
+    fn at(day: i8, h: i8, m: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::datetime(2026, 11, day, h, m, 0, 0))
+            .unwrap()
     }
 
     fn events() -> (Events, Arc<dyn VersionedStore>) {
@@ -349,7 +346,7 @@ mod tests {
         (Events::new(DocStore::new(Arc::clone(&store))), store)
     }
 
-    fn event(t: DateTime<Utc>, kind: &str, node: &str) -> EventDoc {
+    fn event(t: Timestamp, kind: &str, node: &str) -> EventDoc {
         EventDoc::new(
             t,
             node,
@@ -363,6 +360,12 @@ mod tests {
     fn a_key_orders_by_time_and_names_the_day() {
         let k = event_key(at(14, 13, 55), 7, "node/b");
         assert_eq!(k, "events/2026-11-14/135500.000000Z-000007-node%2Fb.json");
+        // Microseconds, a nanosecond fraction cut off, as 1.1.0 named them.
+        let fine = at(14, 13, 55) + SignedDuration::from_nanos(123_456_789);
+        assert_eq!(
+            event_key(fine, 7, "n"),
+            "events/2026-11-14/135500.123456Z-000007-n.json"
+        );
         assert!(event_key(at(14, 9, 0), 0, "z") < event_key(at(14, 10, 0), 0, "a"));
         assert!(event_key(at(13, 23, 59), 9, "z") < event_key(at(14, 0, 0), 0, "a"));
     }
@@ -592,7 +595,7 @@ mod tests {
         ev.record(&wanted).await.unwrap();
         let base = at(14, 0, 0);
         for i in 0..=MAX_SCANNED {
-            let t = base + chrono::Duration::milliseconds(i64::try_from(i).unwrap());
+            let t = base + SignedDuration::from_millis(i64::try_from(i).unwrap());
             ev.record(&event(t, "member.joined", "a")).await.unwrap();
         }
         let q = EventQuery {

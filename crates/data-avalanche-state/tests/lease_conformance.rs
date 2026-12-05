@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use data_avalanche_state::{Acquired, DocStore, Holder, LeaseDoc, Leases, StateError, Versioned};
 use data_avalanche_storage::{
     Backend, BucketSpec, ObjectStoreVersioned, Timeouts, VersionedStore, open_bucket,
@@ -14,6 +13,7 @@ use data_avalanche_storage::{
 use data_avalanche_testkit::{
     delete_prefix, require_cloud, require_gcs, require_it, required_env, stores, unique_prefix,
 };
+use jiff::Timestamp;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
@@ -35,8 +35,8 @@ fn node(id: impl Into<String>) -> Holder {
     }
 }
 
-fn now() -> DateTime<Utc> {
-    Utc::now()
+fn now() -> Timestamp {
+    Timestamp::now()
 }
 
 async fn mine(l: &Leases, id: &str, who: &str) -> Versioned<LeaseDoc> {

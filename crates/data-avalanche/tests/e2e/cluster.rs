@@ -54,7 +54,8 @@ async fn a_killed_nodes_pipelines_are_taken_over() {
     assert_eq!(after[&c.e.test].1, epoch + 1);
     for (id, was) in &last {
         let now = c.e.lease_of(id).await.expect("a lease").doc;
-        let waited = (now.acquired_at - was.renewed_at).to_std().expect("after");
+        let waited =
+            std::time::Duration::try_from(now.acquired_at - was.renewed_at).expect("after");
         assert!(
             waited >= LEASE,
             "{id}: taken over {waited:?} after the last renewal"

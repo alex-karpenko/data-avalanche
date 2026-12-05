@@ -895,7 +895,7 @@ mod tests {
         // (15 s); `p`'s lease is free, claimed at once, and its Phase 0 takes the permit.
         let n0 = crate::test_support::holder("n0");
         leases(&store)
-            .acquire("q", &n0, Duration::from_secs(1), chrono::Utc::now())
+            .acquire("q", &n0, Duration::from_secs(1), jiff::Timestamp::now())
             .await
             .unwrap();
         let (_, view) = watch::channel(alone("n1"));
@@ -1450,7 +1450,7 @@ mod tests {
                 "x",
                 &crate::test_support::holder("n9"),
                 timing().duration,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
             .unwrap();

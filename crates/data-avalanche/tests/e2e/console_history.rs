@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use data_avalanche_testkit::require_it;
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::harness::{Doc, eventually};
@@ -82,7 +82,7 @@ async fn a_pipeline_s_history_follows_it_across_its_nodes() {
         !written.is_empty(),
         "the holder wrote lag samples before the kill: {before}"
     );
-    let killed = Utc::now().timestamp();
+    let killed = Timestamp::now().as_second();
     let i = c.index(&holder);
     assert!(!c.nodes[i].proc.take().unwrap().kill().await.success());
     c.settled().await;

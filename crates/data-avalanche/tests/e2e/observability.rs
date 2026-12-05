@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use data_avalanche_testkit::require_it;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -229,12 +229,12 @@ async fn get(path: &str) -> Option<String> {
 
 /// The spans of the traces of `operation` that started since `since` (`GET /api/v3/traces`);
 /// none when Jaeger has none, or doesn't answer within 5 s.
-async fn traced(operation: &str, since: DateTime<Utc>) -> Vec<Span> {
-    let at = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+async fn traced(operation: &str, since: Timestamp) -> Vec<Span> {
+    let at = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let path = format!(
         "/api/v3/traces?query.service_name=data-avalanche&query.operation_name={operation}&query.start_time_min={}&query.start_time_max={}&query.num_traces=100",
-        at(since - chrono::Duration::seconds(5)),
-        at(Utc::now() + chrono::Duration::seconds(5)),
+        at(since - SignedDuration::from_secs(5)),
+        at(Timestamp::now() + SignedDuration::from_secs(5)),
     );
     let Ok(Some(answer)) = tokio::time::timeout(Duration::from_secs(5), get(&path)).await else {
         return Vec::new();
@@ -306,7 +306,7 @@ async fn the_flushes_commits_and_chunks_are_traced_to_the_collector() {
         },
     )
     .await;
-    let since = Utc::now();
+    let since = Timestamp::now();
     let mut p = e.start(&[]);
     p.ready().await;
     e.converged("items").await;
