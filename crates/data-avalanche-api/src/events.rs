@@ -33,13 +33,22 @@ pub const PARAMETERS: &[(&str, &str)] = &[
 pub(crate) const DEFAULT_LIMIT: usize = 100;
 
 pub(crate) fn time(name: &str, value: &str) -> Result<Timestamp, Failure> {
-    value.parse::<Timestamp>().map_err(|e| {
+    let bad = |why: String| {
         Failure::new(
             StatusCode::BAD_REQUEST,
-            format!("{name} is an RFC 3339 time (2026-11-14T13:55:00Z): {e}"),
+            format!("{name} is an RFC 3339 time (2026-11-14T13:55:00Z): {why}"),
         )
-    })
+    };
+    let t = value.parse::<Timestamp>().map_err(|e| bad(e.to_string()))?;
+    // Years before 0000 parse (ISO 8601), but RFC 3339 has none, and `until - 1h` would overflow.
+    if t < Timestamp::from_second(YEAR_ZERO).unwrap_or(Timestamp::MIN) {
+        return Err(bad("it must be from year 0000 on".to_owned()));
+    }
+    Ok(t)
 }
+
+/// 0000-01-01T00:00:00Z in Unix seconds: RFC 3339's first time.
+const YEAR_ZERO: i64 = -62_167_219_200;
 
 /// The query of `params`, each once but `kind`.
 fn query(params: &[(String, String)]) -> Result<EventQuery, Failure> {
@@ -191,6 +200,12 @@ mod tests {
             let e = p(bad).unwrap_err();
             assert_eq!(e.code, StatusCode::BAD_REQUEST, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_time_before_year_0000_is_refused() {
+        assert!(time("since", "-000001-12-31T23:59:59Z").is_err());
+        assert!(time("since", "0000-01-01T00:00:00Z").is_ok());
     }
 
     #[tokio::test]

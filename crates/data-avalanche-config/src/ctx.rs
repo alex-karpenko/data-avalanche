@@ -151,7 +151,7 @@ impl<'e> Ctx<'e> {
     /// G3 (config §11.1): a value obtained by substituting `${VAR}` is never printed in a
     /// diagnostic, and neither is any fragment of it — the parser's own failure `reason` and the
     /// caller-built `message` both quote pieces of the resolved text (e.g. `write e.g. "12s"`,
-    /// `unknown time unit "xyz"`), and no amount of substring surgery on the built message can be
+    /// `unknown unit "xyz"`), and no amount of substring surgery on the built message can be
     /// trusted to catch every such fragment. So when `leaf` was templated (its written text differs
     /// from the resolved `text`), `reason`/`message` are never even built: the diagnostic is a fixed
     /// sentence naming the leaf's own `${VAR}` text and `T::EXPECTED`. A literal (non-templated)
@@ -302,7 +302,7 @@ mod tests {
     }
 
     /// G3: the parser's own failure reason (`parse_duration`'s `write e.g. "12s"` /
-    /// `unknown time unit "xyz"`) quotes a fragment of the resolved text — not the whole value a
+    /// `unknown unit "xyz"`) quotes a fragment of the resolved text — not the whole value a
     /// substring replacement could catch — so a templated leaf must skip that reason entirely,
     /// not merely redact known-equal substrings out of it.
     #[test]

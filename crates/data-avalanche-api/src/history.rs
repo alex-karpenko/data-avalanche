@@ -409,7 +409,10 @@ pub(crate) async fn read(State(api): State<Api>, RawQuery(raw): RawQuery) -> Res
         Err(f) => return f.into(),
     };
     let retention = config.globals.console.history.retention;
-    let kept_since = now - SignedDuration::try_from(retention).unwrap_or(MAX_SPAN);
+    let kept_since = SignedDuration::try_from(retention)
+        .ok()
+        .and_then(|r| now.checked_sub(r).ok())
+        .unwrap_or(Timestamp::MIN);
     let mut series = match answer(node, &q, kept_since, now).await {
         Ok(series) => series,
         Err(e) => {
@@ -626,6 +629,8 @@ mod tests {
         assert_eq!(q.step, 3600, "a coarser step is kept");
         let q = query(&params("until=2026-11-19T00:00:00Z"), &c, now).unwrap();
         assert_eq!(q.until, now, "never past now");
+        let e = query(&params("until=-009999-01-02T01:59:59Z"), &c, now).unwrap_err();
+        assert_eq!(e.code, StatusCode::BAD_REQUEST, "no panic before year 0000");
         let q = query(&params("pipeline=orders,orders"), &c, now).unwrap();
         assert!(
             matches!(&q.asked, Asked::Pipelines(p) if p.len() == 1),

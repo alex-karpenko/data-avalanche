@@ -206,8 +206,11 @@ impl Sessions {
 
     /// When a session signed in at `signed_in` (Unix seconds) ends.
     pub(crate) fn ends(&self, signed_in: i64) -> Timestamp {
-        Timestamp::from_second(signed_in).ok().unwrap_or_default()
-            + SignedDuration::try_from(self.ttl).unwrap_or_default()
+        let start = Timestamp::from_second(signed_in).ok().unwrap_or_default();
+        SignedDuration::try_from(self.ttl)
+            .ok()
+            .and_then(|ttl| start.checked_add(ttl).ok())
+            .unwrap_or(Timestamp::MAX)
     }
 }
 

@@ -104,3 +104,9 @@ Collected as the milestones land, for the release's notes.
   resolved config show `90days` where 1.1.0 showed `2months 29days 2h 52m 48s`. The config's
   durations read as before: the grammar is `humantime`'s, now our own (spec patch S-M17c), but
   for a number split by a space (`1 0s`, which 1.1.0 read as `10s`), now refused.
+- **Rolling back to 1.1.0 with a duration only 1.1.1 reads** (M17c): a fraction that is whole in
+  nanoseconds but not in seconds above an hour (`1.0001h`), or a number of nanoseconds past 2^64,
+  doesn't load on 1.1.0; write such durations as 1.1.0 reads them first (e.g. `1h 360ms`).
+- **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of
+  year 9999 is now a 400, where 1.1.0 read it (and the history clamped `until` to now); and a time
+  before year 0000 is a 400, as it was.

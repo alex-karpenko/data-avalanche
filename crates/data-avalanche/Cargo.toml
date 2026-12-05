@@ -10,7 +10,6 @@ description = "The data-avalanche process: the CLI, the wiring of sources, sinks
 workspace = true
 
 [dependencies]
-jiff.workspace = true
 clap.workspace = true
 data-avalanche-api.workspace = true
 data-avalanche-cluster.workspace = true
@@ -23,6 +22,7 @@ data-avalanche-source-pg.workspace = true
 data-avalanche-state.workspace = true
 data-avalanche-storage.workspace = true
 data-avalanche-telemetry.workspace = true
+jiff.workspace = true
 object_store.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
