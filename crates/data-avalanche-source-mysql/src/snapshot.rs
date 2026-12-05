@@ -17,7 +17,6 @@
 //! [`data_avalanche_core::ChunkVisibility`]: the pipeline orders it against the stream by the
 //! window rule (Data-Flow, snapshot step c).
 
-use chrono::{Datelike, Timelike};
 use data_avalanche_config::column_override;
 use data_avalanche_core::{
     Chunk, ColumnValue, HaltReason, KeysetCursor, Row, SourceError, TableRef, TableSchema,
@@ -189,7 +188,7 @@ fn integer_param(n: i128) -> Value {
 
 /// A date and time as a parameter. `micros` counts from 1970-01-01 00:00.
 fn clock_param(micros: i64) -> Option<Value> {
-    let t = chrono::DateTime::from_timestamp_micros(micros)?.naive_utc();
+    let t = value::after_epoch(jiff::SignedDuration::from_micros(micros))?;
     Some(Value::Date(
         u16::try_from(t.year()).ok()?,
         t.month() as u8,
@@ -197,7 +196,7 @@ fn clock_param(micros: i64) -> Option<Value> {
         t.hour() as u8,
         t.minute() as u8,
         t.second() as u8,
-        t.nanosecond() / 1000,
+        (t.subsec_nanosecond() / 1000) as u32,
     ))
 }
 
@@ -517,6 +516,20 @@ mod tests {
 
     use super::*;
     use crate::value::Charset;
+
+    /// A key at either end of MySQL's calendar is a parameter, though the last day is past the
+    /// last `jiff::Timestamp`.
+    #[test]
+    fn a_key_at_the_ends_of_the_calendar_is_a_parameter() {
+        assert_eq!(
+            clock_param(253_402_300_799_999_999),
+            Some(Value::Date(9999, 12, 31, 23, 59, 59, 999_999))
+        );
+        assert_eq!(
+            clock_param(-354_285 * 86_400_000_000),
+            Some(Value::Date(1000, 1, 1, 0, 0, 0, 0))
+        );
+    }
 
     /// An ENUM or SET key's members moved, not appended, are a change under the snapshot
     /// (DA-SNAP-14).

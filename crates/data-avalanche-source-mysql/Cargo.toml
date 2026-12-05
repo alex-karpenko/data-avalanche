@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 data-avalanche-config.workspace = true
 data-avalanche-core.workspace = true
 flate2.workspace = true
