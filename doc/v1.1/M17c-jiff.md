@@ -5681,3 +5681,41 @@ git commit -m "feat(state,pipeline,cluster,api): our times on jiff; chrono leave
 
 Pause for the whole-branch review (on request). Then push `feat/claude/m17c-jiff` and open its PR
 against `main`. When it merges: DA-DEP-6 ✅ in the gap tracker, M17c's index row merged.
+
+## Deviations during execution
+
+- **Task 1** ran as written; its review approved it with no Critical or Important finding. 188
+  config tests, 1 882 workspace tests.
+- **Task 2**: Step 1's `snapshot.rs` hunk put the new test between the ENUM test's doc comment
+  (DA-SNAP-14) and its function, so the comment described the new test; moved back in one fix
+  round (the task's commit amended, `7ae3902`). With the emulators the MySQL source's suite ran
+  169/169, its TLS tests included (the scratch workspace had skipped those four).
+- **Task 3** ran as written; its review approved it. 1 885 workspace tests, the live suites 1 078
+  (every binary, `--no-fail-fast`), the E2E 69/69 on PostgreSQL (848 s) and MySQL (792 s). No crate
+  of ours depends on chrono or `humantime`.
+- **The whole-branch review** (Opus) found no Critical issue and one Important one, fixed in one
+  wave (`8196f77`) and re-reviewed. It ran our grammar against `humantime` 2.4.0 on 3 million
+  random texts (no value differs; the only texts one reads and the other doesn't are D-M17c.1's)
+  and read chrono 0.4.45's and `jiff` 1.1.0's RFC 3339 side by side (each reads what the other
+  writes):
+  - `jiff` parses ISO 8601's six-digit years, which chrono's RFC 3339 refused, so
+    `GET /v1/history?until=-009999-01-02T01:59:59Z` panicked subtracting an hour from
+    `Timestamp::MIN`: the API's `since` and `until` refuse a time before year 0000 with a 400, as
+    1.1.0 did.
+
+  And from the review's minors and the tasks' deferred ones:
+  - a session's end and the history's retention cutoff add and subtract with checked arithmetic,
+    as the prunes do, so no config value can overflow them;
+  - D-M17c.1's change pinned: `1 0s` refused, `1.0001h` read as 3600.36 s;
+  - two comments in `ctx.rs` quote our `unknown unit "…"`, not `humantime`'s wording;
+  - `jiff.workspace` in alphabetical order in six crates' `Cargo.toml`;
+  - the 1.1.1 release notes: rolling back with a duration only 1.1.1 reads; an API time past
+    9999-12-30T22:00Z is a 400 where 1.1.0 read it (left so: clamping it needs a parser of our
+    own; the console never sends it).
+
+  Left as ruled: fractions longer than 38 digits are refused as too large (`humantime` refused
+  them too); the binlog's TIMESTAMP text path gets no pre-1970 or year-9999 test (it is unsigned,
+  1970–2038); `t.year() as u16` is unchanged and unreachable below year 0; test modules' import
+  grouping stays as rustfmt leaves it; `jiff` reads more RFC 3339 and ISO 8601 forms than chrono
+  (`T13:55Z`, `+0000`, `[UTC]`), each as the right time. After the wave: 1 886 workspace tests, the
+  API's live suite 246, the E2E 69/69 on PostgreSQL (792 s) and MySQL (843 s).
