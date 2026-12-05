@@ -702,7 +702,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.metrics.per_table",
         Value("false"),
-        "Add the `table` label to the per-table metrics; it multiplies the series.",
+        "Add the `table` label to the per-table metrics: snapshot progress and state, the rows written and the MERGE cost (files rewritten, rows copied); it multiplies the series.",
     ),
     f(
         "pipelines.*.sink.iceberg.strategy",

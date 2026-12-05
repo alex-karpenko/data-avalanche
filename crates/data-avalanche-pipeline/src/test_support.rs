@@ -11,8 +11,8 @@ use bytes::Bytes;
 use data_avalanche_config::{FingerprintKey, Pipeline, load_str};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
-    CdcEvent, ColumnSchema, ColumnValue, ColumnValueType as V, Op, Row, SchemaChange, Sink,
-    SourcePosition, SourceSeq, TableRef, TableSchema, TableSpec, TransactionBoundary,
+    CdcEvent, ColumnSchema, ColumnValue, ColumnValueType as V, CommitCost, Op, Row, SchemaChange,
+    Sink, SourcePosition, SourceSeq, TableRef, TableSchema, TableSpec, TransactionBoundary,
 };
 use data_avalanche_state::{DocStore, PipelineDocs, SlotDoc, SnapshotStatus, TableSnapshotDoc};
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
@@ -147,10 +147,10 @@ where
 }
 
 /// What an [`Ears`] observer heard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Heard {
     Flushed { rows: u64 },
-    Committed { rows: u64 },
+    Committed { table: String, rows: u64 },
     CommitFailed,
     ChunkRead,
 }
@@ -183,9 +183,12 @@ impl Observer for Ears {
         self.0.lock().unwrap().push(Heard::Flushed { rows });
     }
 
-    fn committed(&self, rows: u64, took: Duration) {
+    fn committed(&self, table: &TableRef, rows: u64, _: CommitCost, took: Duration) {
         self.1.lock().unwrap().push(took);
-        self.0.lock().unwrap().push(Heard::Committed { rows });
+        self.0.lock().unwrap().push(Heard::Committed {
+            table: table.to_string(),
+            rows,
+        });
     }
 
     fn commit_failed(&self) {

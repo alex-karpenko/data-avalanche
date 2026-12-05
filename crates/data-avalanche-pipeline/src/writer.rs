@@ -260,7 +260,7 @@ impl Writer {
                         at: chrono::Utc::now(),
                         took: at.elapsed(),
                     }));
-                    observer.committed(rows, at.elapsed());
+                    observer.committed(&cs.table, rows, cost, at.elapsed());
                     span.record("outcome", "committed");
                     self.degraded(None);
                     return Ok(None);
@@ -660,8 +660,14 @@ mod tests {
         assert_eq!(
             r.ears.heard(),
             [
-                Heard::Committed { rows: 2 },
-                Heard::Committed { rows: 1 },
+                Heard::Committed {
+                    table: "public.a".into(),
+                    rows: 2
+                },
+                Heard::Committed {
+                    table: "public.b".into(),
+                    rows: 1
+                },
                 Heard::Flushed { rows: 3 },
                 Heard::Flushed { rows: 3 },
             ]
@@ -773,7 +779,10 @@ mod tests {
             [
                 Heard::CommitFailed,
                 Heard::CommitFailed,
-                Heard::Committed { rows: 1 },
+                Heard::Committed {
+                    table: "public.a".into(),
+                    rows: 1
+                },
                 Heard::CommitFailed,
                 Heard::Flushed { rows: 2 },
             ]

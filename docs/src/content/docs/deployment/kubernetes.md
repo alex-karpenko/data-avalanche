@@ -179,3 +179,30 @@ authentication, and because each scrape through the Ingress lands on a random po
 see one series jump between pods' counters. Scrape the pods instead. With the API's TLS on, the
 controller must reach the pods over HTTPS: set its annotation in `ingress.annotations` (ingress-nginx:
 `nginx.ingress.kubernetes.io/backend-protocol: HTTPS`). The health probes aren't routed.
+
+## Prometheus and Grafana
+
+With the Prometheus Operator, the chart can add a ServiceMonitor of every pod's `/metrics`, a
+PrometheusRule of the [alert rules](/data-avalanche/deployment/observability/#alerts) and a
+ConfigMap of the [dashboards](/data-avalanche/deployment/observability/#dashboards) for Grafana's
+sidecar. Each is off by default; give each the labels your Prometheus and Grafana select by:
+
+```yaml
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels: { release: kube-prometheus-stack }
+  prometheusRule:
+    enabled: true
+    labels: { release: kube-prometheus-stack }
+  dashboards:
+    enabled: true
+```
+
+Grafana's dashboard sidecar searches only its own namespace for the ConfigMap unless told
+otherwise (kube-prometheus-stack: `grafana.sidecar.dashboards.searchNamespace: ALL`). The
+dashboards' `job` variable selects every release scraped under the job: with several releases in
+one Prometheus the Cluster dashboard shows them together.
+
+With the API's TLS on, the ServiceMonitor scrapes over HTTPS: give it the CA in
+`monitoring.serviceMonitor.tlsConfig`.

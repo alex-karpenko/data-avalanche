@@ -1,43 +1,46 @@
-# Example Prometheus alert rules for data-avalanche (roadmap M10): a starting point, to be tuned
-# to each deployment's thresholds. Every series is in the mandatory catalogue (System-Overview
-# §Observability catalogue); alerts.test.yaml exercises each rule:
+# Prometheus alert rules for data-avalanche (1.1.1, DA-OBS-11): a starting set, to be tuned to
+# each deployment. Every data_avalanche_* series is in the mandatory catalogue (System-Overview
+# §Observability catalogue); the per-pipeline thresholds are the ones the nodes export
+# (lag_target, globals.console.attention), so a reload moves the alerts with the console.
+# Assumes the scrape job is named data-avalanche (the chart's ServiceMonitor names it so).
+# alerts.test.yaml exercises each rule:
 #   promtool test rules deploy/prometheus/alerts.test.yaml
+# Each rule's runbook is a section of the site's Alerts runbook.
 groups:
-  - name: data-avalanche
+  - name: data-avalanche-cluster
     rules:
-      # The oldest change read but not yet durable in the sink (D-M10.3).
-      - alert: DataAvalancheReplicationLag
-        expr: data_avalanche_replication_lag_seconds > 60
+      - alert: DataAvalancheNodeDown
+        expr: up{job="data-avalanche"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+          description: "Prometheus hasn't scraped the node for 2 minutes. Its pipelines move to the other nodes once their leases expire."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchenodedown
+
+      # A node that sees fewer members than the nodes up: the cluster split, or gossip can't
+      # reach it.
+      - alert: DataAvalancheMembersMissing
+        expr: data_avalanche_cluster_members < on (job, namespace, service) group_left count by (job, namespace, service) (up{job="data-avalanche"} == 1)
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.pipeline }} is {{ $value | humanizeDuration }} behind its source"
+          summary: "{{ $labels.instance }} sees {{ $value }} members, fewer than the nodes up"
+          description: "The node's gossip doesn't reach every running node: the cluster may be split into groups."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemembersmissing
 
-      # A renewal failed and the lease runs on its safety deadline (Clustering §6).
-      - alert: DataAvalancheLeaseDegraded
-        expr: data_avalanche_lease_state{state="degraded"} == 1
-        for: 2m
+      # Nodes running different config generations: a reload that didn't reach every node.
+      - alert: DataAvalancheConfigGenerationsDiffer
+        expr: max by (job, namespace, service) (data_avalanche_config_generation) != min by (job, namespace, service) (data_avalanche_config_generation)
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.pipeline }}'s lease isn't renewed"
-
-      # A table stopped by an unsupported schema change or an unknown type; the pipeline goes on
-      # without it (Data-Flow §halt).
-      - alert: DataAvalancheTablesHalted
-        expr: data_avalanche_halted_tables > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $labels.pipeline }} has {{ $value }} halted tables"
-
-      - alert: DataAvalanchePipelineError
-        expr: data_avalanche_pipeline_status{status="error"} == 1
-        labels:
-          severity: critical
-        annotations:
-          summary: "{{ $labels.pipeline }} is in ERROR"
+          summary: "The nodes run different config generations"
+          description: "For 10 minutes, a node hasn't applied the newest config generation (the newest is {{ $value }})."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheconfiggenerationsdiffer
 
       # Events the node couldn't write to the cluster's timeline (Admin_Console §6): the store
       # kept failing, or more came than the writer keeps up with. The trail has gaps.
@@ -47,12 +50,220 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }} dropped events from the cluster's timeline"
+          description: "The timeline has gaps: the state store kept failing, or events came faster than the node writes them."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheeventsdropped
 
-      # The WAL a PostgreSQL slot retains for the pipeline: it fills the server's disk.
+      # Resident memory near the container's limit (absent without one): the next OOM kill is
+      # close.
+      - alert: DataAvalancheMemoryNearLimit
+        expr: process_resident_memory_bytes / data_avalanche_process_memory_limit_bytes > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit"
+          description: "Over 90% of the container's memory limit for 10 minutes."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchememorynearlimit
+
+      # Other members suspected this node again and again: it pauses, or its network drops
+      # gossip.
+      - alert: DataAvalancheGossipSuspicions
+        expr: increase(data_avalanche_gossip_suspicions_total{direction="received"}[15m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} was suspected {{ $value | humanize }} times in 15 minutes"
+          description: "Other members' probes of the node keep failing; it refutes each, but its leases may move."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchegossipsuspicions
+
+  - name: data-avalanche-leases
+    rules:
+      # A renewal failed and the lease runs on its safety deadline (Clustering §6).
+      - alert: DataAvalancheLeaseDegraded
+        expr: data_avalanche_lease_state{state="degraded"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s lease isn't renewed"
+          description: "The node's renewals of the pipeline's lease fail; it stops the pipeline at the lease's safety deadline."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheleasedegraded
+
+      # A live node lost a pipeline's lease: taken over, or its store refused it.
+      - alert: DataAvalancheLeaseLost
+        expr: increase(data_avalanche_lease_renew_failures_total{class="lost"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} lost {{ $labels.pipeline }}'s lease"
+          description: "The pipeline stopped on this node and runs again on whichever node takes its lease."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheleaselost
+
+  - name: data-avalanche-pipelines
+    rules:
+      # The oldest change read but not yet durable in the sink, against the pipeline's
+      # lag_target (D-M10.3, DA-OPS-15).
+      - alert: DataAvalancheReplicationLag
+        expr: data_avalanche_replication_lag_seconds > data_avalanche_lag_target_seconds
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }} is {{ $value | humanizeDuration }} behind its source"
+          description: "Above its lag_target for 5 minutes."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag
+      - alert: DataAvalancheReplicationLag
+        expr: data_avalanche_replication_lag_seconds > 10 * data_avalanche_lag_target_seconds
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.pipeline }} is {{ $value | humanizeDuration }} behind its source"
+          description: "Above ten times its lag_target for 15 minutes."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag
+
+      - alert: DataAvalanchePipelineError
+        expr: data_avalanche_pipeline_status{status="error"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.pipeline }} is in ERROR"
+          description: "The pipeline stopped on an error an operator must act on."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelineerror
+
+      # Paused or stopped by an operator, and left so.
+      - alert: DataAvalanchePipelineNotRunning
+        expr: data_avalanche_pipeline_status{status=~"paused|stopped"} == 1
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.pipeline }} has been {{ $labels.status }} for an hour"
+          description: "Its source keeps its changes meanwhile: a PostgreSQL slot holds WAL, a MySQL binlog may expire."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelinenotrunning
+
+      # A table stopped by an unsupported schema change or an unknown type; the pipeline goes on
+      # without it (Data-Flow §halt).
+      - alert: DataAvalancheTablesHalted
+        expr: data_avalanche_halted_tables > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }} has {{ $value }} halted tables"
+          description: "The pipeline goes on without them until an operator copies them again."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchetableshalted
+
+      - alert: DataAvalancheSourceReconnects
+        expr: increase(data_avalanche_source_reconnects_total[15m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }} reconnected to {{ $labels.source_host }} {{ $value | humanize }} times in 15 minutes"
+          description: "The stream keeps failing and reopening; the pipeline's log says why."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesourcereconnects
+
+      # The WAL a PostgreSQL slot retains for the pipeline, against what the console allows it
+      # (globals.console.attention): it fills the server's disk, or the server invalidates the slot.
       - alert: DataAvalancheWalLag
-        expr: data_avalanche_wal_lag_bytes > 10 * 1024 * 1024 * 1024
+        expr: data_avalanche_wal_lag_bytes > data_avalanche_wal_lag_threshold_bytes
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "{{ $labels.pipeline }}'s slot retains {{ $value | humanize1024 }}B of WAL"
+          description: "Above its threshold for 10 minutes."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchewallag
+
+      # A binlog stream far behind, against how long the server keeps its binlogs: past it, the
+      # position is purged and the pipeline must copy its tables again.
+      - alert: DataAvalancheBinlogExpiring
+        expr: data_avalanche_binlog_lag_seconds > 0.5 * data_avalanche_binlog_expire_seconds
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }} reads {{ $value | humanizeDuration }} behind, past half its binlogs' expiry"
+          description: "The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring
+      - alert: DataAvalancheBinlogExpiring
+        expr: data_avalanche_binlog_lag_seconds > 0.8 * data_avalanche_binlog_expire_seconds
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.pipeline }} reads {{ $value | humanizeDuration }} behind, past 80% of its binlogs' expiry"
+          description: "The server purges the binlogs the stream still needs once the lag reaches binlog_expire_logs_seconds."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchebinlogexpiring
+
+  - name: data-avalanche-sink
+    rules:
+      # Every failed attempt counts, retried ones included.
+      - alert: DataAvalancheCommitFailures
+        expr: increase(data_avalanche_sink_commit_failures_total[15m]) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s commits failed {{ $value | humanize }} times in 15 minutes"
+          description: "The sink's store throttles or refuses; the pipeline's log says why."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchecommitfailures
+
+      # The slowest commits, retries and their backoff included: a commit slower than the flush
+      # interval holds the next flush back.
+      - alert: DataAvalancheSlowCommits
+        expr: histogram_quantile(0.99, sum by (pipeline, source_host, source_db, sink_type, le) (rate(data_avalanche_sink_commit_duration_seconds_bucket[15m]))) > 60
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s slowest commits take {{ $value | humanizeDuration }}"
+          description: "The 99th percentile of its commits is above a minute for 15 minutes."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheslowcommits
+
+      # Rows a MERGE copied unchanged for each row it wrote (D-MS.15): random keys over large
+      # tables rewrite most of their files. A small table copies many rows per row too, at no
+      # real cost: the rows copied must also be many.
+      - alert: DataAvalancheMergeAmplification
+        expr: sum by (pipeline, source_host, source_db) (rate(data_avalanche_sink_merge_rows_copied_total[30m])) / sum by (pipeline, source_host, source_db) (rate(data_avalanche_rows_written_total[30m])) > 100 and sum by (pipeline, source_host, source_db) (rate(data_avalanche_sink_merge_rows_copied_total[30m])) > 10000
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.pipeline }}'s MERGEs copy {{ $value | humanize }} rows for each row they write"
+          description: "Each flush rewrites much more of its tables than it changes: over 10,000 rows copied a second."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergeamplification
+
+  - name: data-avalanche-snapshots
+    rules:
+      - alert: DataAvalancheSnapshotJobFailed
+        expr: increase(data_avalanche_snapshot_jobs_total{outcome="failed"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A snapshot job of {{ $labels.pipeline }} failed"
+          description: "The job's tables that failed say why; a job is retried by asking for it again."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotjobfailed
+
+      # Snapshots running throughout the last 30 minutes, and no row copied meanwhile. The wait
+      # covers a table's first chunk with sink.metrics.per_table, whose series start with it: a running
+      # snapshot with no rows-done series yet counts as no change.
+      - alert: DataAvalancheSnapshotStalled
+        expr: sum by (pipeline, source_host, source_db) (min_over_time(data_avalanche_snapshot_state{state="running"}[30m])) > 0 and (sum by (pipeline, source_host, source_db) (changes(data_avalanche_snapshot_rows_done[30m])) or 0 * sum by (pipeline, source_host, source_db) (data_avalanche_snapshot_state{state="running"})) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s snapshots copied nothing for 30 minutes"
+          description: "Its running table snapshots read no rows; the source may hold them, or a chunk keeps failing."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotstalled
+
+      # A snapshot that waits on transactions in flight at its start, or on a schema change a
+      # rescan found.
+      - alert: DataAvalancheSnapshotWaiting
+        expr: sum by (pipeline, source_host, source_db) (data_avalanche_snapshot_state{state="waiting"}) > 0
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.pipeline }} has {{ $value }} table snapshots waiting for an hour"
+          description: "They read nothing until the transactions or the schema change they wait on end."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotwaiting

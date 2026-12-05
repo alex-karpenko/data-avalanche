@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use data_avalanche_telemetry::{
-    LeaseState, Metrics, PipelineLabels, PipelineStatus, RenewFailure, RowsRead, SnapshotState,
-    Totals,
+    JobOutcome, LeaseState, Metrics, PipelineLabels, PipelineStatus, RenewFailure, RowsRead,
+    SnapshotState, Totals, Written,
 };
 
 const PIPELINE: &[&str] = &["pipeline", "source_host", "source_db"];
@@ -24,6 +24,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     // Source health
     ("data_avalanche_wal_lag_bytes", Some(&[])),
     ("data_avalanche_binlog_lag_seconds", Some(&[])),
+    ("data_avalanche_binlog_expire_seconds", Some(&[])),
     ("data_avalanche_source_reconnects_total", Some(&[])),
     // Snapshot
     ("data_avalanche_snapshot_rows_done", Some(&[])),
@@ -32,6 +33,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
         "data_avalanche_snapshot_chunk_duration_seconds_count",
         Some(&[]),
     ),
+    ("data_avalanche_snapshot_jobs_total", Some(&["outcome"])),
     ("data_avalanche_reconcile_log_entries", Some(&[])),
     ("data_avalanche_reconcile_log_keys", Some(&[])),
     // Sink
@@ -58,6 +60,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     ),
     ("data_avalanche_cluster_members", None),
     ("data_avalanche_owned_pipelines", None),
+    ("data_avalanche_config_generation", None),
     ("data_avalanche_ring_generation", None),
     // Status
     ("data_avalanche_pipeline_status", Some(&["status"])),
@@ -77,6 +80,12 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
 const PER_TABLE: &[(&str, &[&str])] = &[
     ("data_avalanche_snapshot_rows_done", &["table"]),
     ("data_avalanche_snapshot_state", &["table", "state"]),
+    ("data_avalanche_rows_written_total", &["table"]),
+    (
+        "data_avalanche_sink_merge_files_rewritten_total",
+        &["table"],
+    ),
+    ("data_avalanche_sink_merge_rows_copied_total", &["table"]),
 ];
 
 fn labels() -> PipelineLabels {
@@ -116,6 +125,8 @@ fn everything(per_table: bool) -> Metrics {
     p.renewed(Duration::from_millis(5));
     p.wal_lag_bytes(Some(1));
     p.binlog_lag(Some(Duration::from_secs(1)));
+    p.binlog_expire_seconds(Some(1));
+    p.snapshot_job_ended(JobOutcome::Failed);
     p.snapshot_rows_done(&[("public.a".to_owned(), 5)]);
     p.snapshot_state(&[("public.a".to_owned(), SnapshotState::Running)]);
     p.halted_tables(0);
@@ -126,13 +137,19 @@ fn everything(per_table: bool) -> Metrics {
     p.transaction_buffer_bytes(0);
     p.soft_dropped_columns(0);
     p.flushed(1, Duration::from_millis(1));
-    p.committed(1, Duration::from_millis(1));
+    p.committed(
+        "public.a",
+        Written {
+            rows: 1,
+            files_rewritten: 1,
+            rows_copied: 1,
+        },
+        Duration::from_millis(1),
+    );
     p.commit_failed();
     p.chunk_read(Duration::from_millis(1));
     p.totals(Totals {
         source_reconnects: 1,
-        sink_merge_files_rewritten: 1,
-        sink_merge_rows_copied: 1,
         rows_read: RowsRead {
             insert: 1,
             ..RowsRead::default()
@@ -140,6 +157,7 @@ fn everything(per_table: bool) -> Metrics {
     });
     m.owned_by(1);
     m.set_cluster_members(1);
+    m.set_config_generation(1);
     m.set_ring_generation(1);
     m.gossip_probe_rtt(Duration::from_millis(1));
     m
@@ -166,7 +184,7 @@ fn every_mandatory_series_is_exported_with_its_labels() {
 }
 
 #[test]
-fn per_table_adds_the_table_label_to_the_snapshot_series_only() {
+fn per_table_adds_the_table_label_to_the_per_table_series_only() {
     let found = samples(&everything(true).encode());
     for (name, extra) in PER_TABLE {
         let want: BTreeSet<String> = PIPELINE
@@ -216,28 +234,355 @@ fn selectors(text: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// The example alert rules (`deploy/prometheus/alerts.yaml`, roadmap M10) name only series of
-/// the catalogue, and match only on the labels those carry; promtool runs them in CI.
+/// The node series of the catalogue `CATALOGUE` leaves to `metrics.rs`, with their labels: one
+/// with a label of its own, and the container's limits, which only a process reading sets. The
+/// alert rules and the dashboards use them.
+const NODE_LABELLED: &[(&str, &[&str])] = &[
+    ("data_avalanche_gossip_suspicions_total", &["direction"]),
+    ("data_avalanche_process_memory_limit_bytes", &[]),
+    ("data_avalanche_process_cpu_limit_cores", &[]),
+];
+
+/// The labels a catalogued series carries; a histogram's bucket, named by its `_count`, adds `le`.
+fn carried(name: &str) -> Vec<&'static str> {
+    if let Some(histogram) = name.strip_suffix("_bucket") {
+        let mut labels = carried(&format!("{histogram}_count"));
+        labels.push("le");
+        return labels;
+    }
+    if let Some((_, extra)) = CATALOGUE.iter().find(|(n, _)| *n == name) {
+        return match extra {
+            Some(extra) => PIPELINE.iter().chain(*extra).copied().collect(),
+            None => Vec::new(),
+        };
+    }
+    let (_, labels) = NODE_LABELLED
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
+    labels.to_vec()
+}
+
+/// The labels Prometheus adds to every series it scrapes: `job` and `instance`, and the Prometheus
+/// Operator's `namespace` and `service` (the ServiceMonitor's target labels; absent outside
+/// Kubernetes, where grouping on them changes nothing).
+const SCRAPED: &[&str] = &["job", "instance", "namespace", "service"];
+
+/// The labels listed in the expression's grouping and matching clauses (`by`, `without`, `on`,
+/// `ignoring`, `group_left`, `group_right`), in order of appearance.
+fn grouped(text: &str) -> Vec<String> {
+    const CLAUSES: [&str; 6] = [
+        "by",
+        "without",
+        "on",
+        "ignoring",
+        "group_left",
+        "group_right",
+    ];
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    for (at, _) in text.char_indices() {
+        if text[..at].chars().next_back().is_some_and(word) {
+            continue;
+        }
+        let rest = &text[at..];
+        for clause in CLAUSES {
+            let Some(after) = rest.strip_prefix(clause) else {
+                continue;
+            };
+            let Some(list) = after.trim_start().strip_prefix('(') else {
+                continue;
+            };
+            let close = list.find(')').expect("a closed label list");
+            found.extend(
+                list[..close]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    found
+}
+
+/// The labels an expression may group or match on: those a series it names carries, the `table`
+/// (and `state`) of a per-table series, which a sum over `table` leaves off, and a scrape's.
+fn groupable(name: &str) -> Vec<&'static str> {
+    let mut labels = carried(name);
+    if let Some((_, extra)) = PER_TABLE.iter().find(|(n, _)| *n == name) {
+        labels.extend(*extra);
+    }
+    labels
+}
+
+/// Panics unless every grouping label of the expression is groupable on a series it names, or
+/// is one a scrape adds.
+fn check_grouped(at: &str, expr: &str) {
+    let series = selectors(expr);
+    for label in grouped(expr) {
+        assert!(
+            SCRAPED.contains(&label.as_str())
+                || series
+                    .iter()
+                    .any(|(name, _)| groupable(name).contains(&label.as_str())),
+            "{at}: no series has {label} to group on"
+        );
+    }
+}
+
 #[test]
-fn the_alert_rules_name_only_catalogued_series_and_labels() {
-    let rules = include_str!(concat!(
+fn the_grouping_labels_are_found_in_every_clause() {
+    assert_eq!(
+        grouped("sum by (pipeline, le) (rate(x[5m])) / on (pipeline) group_left (table) y"),
+        ["pipeline", "le", "pipeline", "table"]
+    );
+    assert_eq!(grouped("max without(instance) (x)"), ["instance"]);
+    for none in [
+        r#"label_replace(x, "table", "all tables", "table", "")"#,
+        "vector(0)",
+        r#"x{job="a"}"#,
+        "data_avalanche_cluster_members",
+        "bytes_on_disk(x)",
+        "sum by () (x) / on () y",
+    ] {
+        assert!(grouped(none).is_empty(), "{none}");
+    }
+}
+
+const RUNBOOKS: &str = "https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/";
+
+/// The alert rules (`deploy/prometheus/alerts.yaml`, DA-OBS-11) name only series of the
+/// catalogue and match and group only on the labels those carry; each has a severity, a summary and a
+/// description, and a runbook: the section of the site's Alerts runbook named after it. promtool
+/// runs them in CI.
+#[test]
+fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../deploy/prometheus/alerts.yaml"
     ));
-    let named = selectors(rules);
-    assert_eq!(named.len(), 6, "{named:?}");
-    for (name, labels) in named {
-        let (_, extra) = CATALOGUE
+    let rules: serde_json::Value = serde_saphyr::from_str(text).expect("the rules parse");
+    let mut count = 0;
+    for group in rules["groups"].as_array().expect("groups") {
+        for rule in group["rules"].as_array().expect("a group's rules") {
+            count += 1;
+            let alert = rule["alert"].as_str().expect("an alert");
+            let severity = rule["labels"]["severity"].as_str();
+            assert!(
+                matches!(severity, Some("critical" | "warning" | "info")),
+                "{alert}: {severity:?}"
+            );
+            let runbook = format!("{RUNBOOKS}#{}", alert.to_lowercase());
+            assert_eq!(
+                rule["annotations"]["runbook_url"].as_str(),
+                Some(runbook.as_str()),
+                "{alert}"
+            );
+            for key in ["summary", "description"] {
+                assert!(rule["annotations"][key].is_string(), "{alert}: {key}");
+            }
+            let expr = rule["expr"].as_str().expect("an expr");
+            for (name, labels) in selectors(expr) {
+                let carried = carried(&name);
+                for label in labels {
+                    assert!(carried.contains(&label.as_str()), "{name} has no {label}");
+                }
+            }
+            check_grouped(alert, expr);
+        }
+    }
+    assert_eq!(count, 23, "the rules alerts.test.yaml tests");
+}
+
+/// The site's Alerts runbook has a section for each alert, the one its `runbook_url` names, and
+/// none for an alert that isn't.
+#[test]
+fn every_alert_has_its_section_in_the_runbook() {
+    let rules: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.yaml"
+    )))
+    .expect("the rules parse");
+    let alerts: BTreeSet<&str> = rules["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .flat_map(|g| g["rules"].as_array().expect("a group's rules"))
+        .map(|r| r["alert"].as_str().expect("an alert"))
+        .collect();
+    let runbook = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/src/content/docs/runbooks/alerts.md"
+    ));
+    // An alert may have several rules (two thresholds): one section each name, no more.
+    let headings: Vec<&str> = runbook
+        .lines()
+        .filter_map(|l| l.strip_prefix("### "))
+        .filter(|h| h.starts_with("DataAvalanche"))
+        .collect();
+    let sections: BTreeSet<&str> = headings.iter().copied().collect();
+    assert_eq!(sections, alerts);
+    assert_eq!(headings.len(), sections.len(), "a section is duplicated");
+}
+
+/// Every alert has a case in `alerts.test.yaml` (an `alertname:` entry).
+#[test]
+fn every_alert_is_tested() {
+    let rules: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.yaml"
+    )))
+    .expect("the rules parse");
+    let tests = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/prometheus/alerts.test.yaml"
+    ));
+    let tested: BTreeSet<&str> = tests
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("alertname:"))
+        .map(str::trim)
+        .collect();
+    for group in rules["groups"].as_array().expect("groups") {
+        for rule in group["rules"].as_array().expect("a group's rules") {
+            let alert = rule["alert"].as_str().expect("an alert");
+            assert!(
+                tested.contains(alert),
+                "{alert} has no case in alerts.test.yaml"
+            );
+        }
+    }
+}
+
+/// The Grafana dashboards (`deploy/grafana`, DA-OBS-10), by uid.
+const DASHBOARDS: &[(&str, &str)] = &[
+    (
+        "data-avalanche-cluster",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-cluster.json"
+        )),
+    ),
+    (
+        "data-avalanche-pipelines",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-pipelines.json"
+        )),
+    ),
+    (
+        "data-avalanche-pipeline",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/grafana/data-avalanche-pipeline.json"
+        )),
+    ),
+];
+
+/// The dashboards query only series of the catalogue, on the labels those carry and the ones a
+/// scrape adds, through the data source their variable picks; together they show every series
+/// of the catalogue.
+#[test]
+fn the_dashboards_show_every_catalogued_series_and_only_those() {
+    let source = serde_json::json!({"type": "prometheus", "uid": "${datasource}"});
+    let mut shown = BTreeSet::new();
+    let mut check = |at: &str, expr: &str| {
+        for (name, labels) in selectors(expr) {
+            let carried = carried(&name);
+            for label in labels {
+                assert!(
+                    carried.contains(&label.as_str()) || SCRAPED.contains(&label.as_str()),
+                    "{at}: {name} has no {label}"
+                );
+            }
+            let name = name
+                .strip_suffix("_bucket")
+                .map_or(name.clone(), |h| format!("{h}_count"));
+            shown.insert(name);
+        }
+        check_grouped(at, expr);
+    };
+    for (uid, text) in DASHBOARDS {
+        let d: serde_json::Value =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{uid}: {e}"));
+        assert_eq!(d["uid"], *uid);
+        let variables = d["templating"]["list"].as_array().expect("variables");
+        assert!(
+            variables.iter().any(|v| v["name"] == "datasource"
+                && v["type"] == "datasource"
+                && v["query"] == "prometheus"),
+            "{uid}: no data source variable"
+        );
+        for v in variables.iter().filter(|v| v["type"] == "query") {
+            assert_eq!(v["datasource"], source, "{uid}: {}", v["name"]);
+            check(uid, v["definition"].as_str().expect("a definition"));
+        }
+        for p in d["panels"].as_array().expect("panels") {
+            if p["type"] == "row" {
+                continue;
+            }
+            let title = p["title"].as_str().expect("a title");
+            let at = format!("{uid}: {title}");
+            assert_eq!(p["datasource"], source, "{at}");
+            assert!(p["description"].is_string(), "{at}: no description");
+            for t in p["targets"].as_array().expect("targets") {
+                assert_eq!(t["datasource"], source, "{at}");
+                check(&at, t["expr"].as_str().expect("an expr"));
+            }
+        }
+    }
+    let catalogued = CATALOGUE
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(NODE_LABELLED.iter().map(|(n, _)| *n));
+    for name in catalogued {
+        assert!(shown.contains(name), "no panel shows {name}");
+    }
+}
+
+/// Every `url` string under the value.
+fn urls<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match v.as_str() {
+                    Some(url) if k == "url" => out.push(url),
+                    _ => urls(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| urls(v, out)),
+        _ => {}
+    }
+}
+
+/// A panel's id is its own within a dashboard (Grafana keys the layout on it), and the Pipelines
+/// dashboard's data links open the Pipeline dashboard, whose uid is the one in `DASHBOARDS`.
+#[test]
+fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashboard() {
+    let (pipeline_uid, _) = DASHBOARDS
+        .iter()
+        .find(|(uid, _)| uid.ends_with("-pipeline"))
+        .expect("the Pipeline dashboard");
+    for (uid, text) in DASHBOARDS {
+        let d: serde_json::Value = serde_json::from_str(text).expect("a dashboard");
+        let panels = d["panels"].as_array().expect("panels");
+        let ids: Vec<i64> = panels
             .iter()
-            .find(|(n, _)| *n == name)
-            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
-        let carried: Vec<&str> = PIPELINE
-            .iter()
-            .chain(extra.unwrap_or_default())
-            .copied()
+            .map(|p| p["id"].as_i64().expect("a panel id"))
             .collect();
-        for label in labels {
-            assert!(carried.contains(&label.as_str()), "{name} has no {label}");
+        let unique: BTreeSet<i64> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "{uid}: a panel id is repeated");
+        if *uid == "data-avalanche-pipelines" {
+            let mut links = Vec::new();
+            urls(&d["panels"], &mut links);
+            assert!(!links.is_empty(), "{uid}: no data links");
+            for url in links {
+                assert!(
+                    url.starts_with(&format!("/d/{pipeline_uid}/")),
+                    "{uid}: {url}"
+                );
+            }
         }
     }
 }

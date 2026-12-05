@@ -43,6 +43,15 @@ const LIVE: &[(&str, &str)] = &[
     ("data_avalanche_snapshot_state", r#",state="running""#),
     ("data_avalanche_snapshot_state", r#",state="waiting""#),
     ("data_avalanche_snapshot_chunk_duration_seconds_count", ""),
+    (
+        "data_avalanche_snapshot_jobs_total",
+        r#",outcome="completed""#,
+    ),
+    ("data_avalanche_snapshot_jobs_total", r#",outcome="failed""#),
+    (
+        "data_avalanche_snapshot_jobs_total",
+        r#",outcome="cancelled""#,
+    ),
     ("data_avalanche_reconcile_log_entries", ""),
     ("data_avalanche_reconcile_log_keys", ""),
     (
@@ -137,10 +146,23 @@ async fn a_running_pipeline_exports_the_catalogue() {
     for node in [
         "data_avalanche_cluster_members",
         "data_avalanche_owned_pipelines",
+        "data_avalanche_config_generation",
         "data_avalanche_ring_generation",
     ] {
         assert!(sample(&text, node, "", "").is_some(), "{node}:\n{text}");
     }
+    // The server's binlog expiry, as the pipeline's live figures read it; PostgreSQL has none.
+    let expire = sample(&text, "data_avalanche_binlog_expire_seconds", &labels, "");
+    if e.source.is_postgres() {
+        assert_eq!(expire, None, "{text}");
+    } else {
+        let live = format!("/v1/pipelines/{}/live", e.test);
+        let (code, v) = p.call("GET", &live).await;
+        assert_eq!(code, 200, "{v}");
+        let read = v["source"]["detail"]["binlog_expire_seconds"].as_f64();
+        assert_eq!(expire, read, "{v}\n{text}");
+    }
+
     assert!(
         !text
             .lines()

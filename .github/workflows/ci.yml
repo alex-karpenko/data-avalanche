@@ -56,18 +56,25 @@ jobs:
           docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool
           prom/prometheus:v3.16.0 test rules /rules/alerts.test.yaml
       # The Helm chart (M11a): lint, render with its example values, and validate the objects
-      # against the Kubernetes API's schemas; packaging.rs validates the example's config.
+      # against the Kubernetes API's schemas, the Prometheus Operator's from the CRDs catalog
+      # (pinned); packaging.rs validates the example's config.
       - uses: azure/setup-helm@v5
         with:
           version: v4.3.2
       - name: Helm chart
         run: |
           chart=deploy/helm/data-avalanche
+          crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
           for values in "$chart"/ci/*-values.yaml; do
             helm lint --strict "$chart" -f "$values"
             helm template ci "$chart" -f "$values" \
-              | docker run --rm -i ghcr.io/yannh/kubeconform:v0.8.0 -strict -summary -kubernetes-version 1.37.0 -
+              | docker run --rm -i ghcr.io/yannh/kubeconform:v0.8.0 -strict -summary -kubernetes-version 1.37.0 \
+                  -schema-location default -schema-location "$crds" -
           done
+          # The monitoring objects only when asked (1.1.1).
+          kinds() { helm template ci "$chart" -f "$chart/ci/$1-values.yaml" | sed -n 's/^kind: //p' | sort | tr '\n' ' '; }
+          [ "$(kinds monitoring)" = "ConfigMap ConfigMap PodDisruptionBudget PrometheusRule Service Service ServiceAccount ServiceMonitor StatefulSet " ]
+          [ "$(kinds example)" = "ConfigMap PodDisruptionBudget Service Service ServiceAccount StatefulSet " ]
           # The API's TLS turns the probes to HTTPS.
           [ "$(helm template ci "$chart" -f "$chart/ci/tls-values.yaml" | grep -c 'scheme: HTTPS')" = 3 ]
           # The console on: the notes give its address.

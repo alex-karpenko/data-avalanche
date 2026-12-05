@@ -2,9 +2,10 @@
 //! node's gauges, and a handle per pipeline that sets that pipeline's series.
 //!
 //! Every pipeline series carries `{pipeline, source_host, source_db}`; a `table` label is added
-//! only with `sink.metrics.per_table`, and only to `snapshot_rows_done` and `snapshot_state`. The
-//! sink's commit series add `sink_type`. Counter families get the OpenMetrics `_total` suffix on
-//! their samples (`data_avalanche_source_reconnects_total`).
+//! only with `sink.metrics.per_table`, and only to `snapshot_rows_done`, `snapshot_state`,
+//! `rows_written` and the MERGE cost (`sink_merge_files_rewritten`, `sink_merge_rows_copied`).
+//! The sink's commit series add `sink_type`. Counter families get the OpenMetrics `_total` suffix
+//! on their samples (`data_avalanche_source_reconnects_total`).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
@@ -90,6 +91,8 @@ pub enum Suspicion {
 }
 
 impl Suspicion {
+    const ALL: [Self; 2] = [Self::Raised, Self::Received];
+
     fn label(self) -> &'static str {
         match self {
             Self::Raised => "raised",
@@ -167,6 +170,26 @@ impl SnapshotState {
     }
 }
 
+/// `data_avalanche_snapshot_jobs_total{outcome}`: how a snapshot job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobOutcome {
+    const ALL: [Self; 3] = [Self::Completed, Self::Failed, Self::Cancelled];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// The labels every series of a pipeline carries, and the sink type its commit series add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineLabels {
@@ -218,9 +241,18 @@ impl RowsRead {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
     pub source_reconnects: u64,
-    pub sink_merge_files_rewritten: u64,
-    pub sink_merge_rows_copied: u64,
     pub rows_read: RowsRead,
+}
+
+/// What a table's commit wrote, and what it cost the sink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    /// Upserts and deletes.
+    pub rows: u64,
+    /// Files the commit replaced or removed.
+    pub files_rewritten: u64,
+    /// Rows the commit rewrote unchanged because they share a file with a changed row.
+    pub rows_copied: u64,
 }
 
 #[derive(Debug)]
@@ -262,7 +294,9 @@ struct Families {
     flush_rows: HistogramFamily,
     transaction_buffer_bytes: Family<Labels, Gauge>,
     binlog_lag: Family<Labels, Seconds>,
+    binlog_expire: Family<Labels, Gauge>,
     snapshot_state: Family<Labels, Gauge>,
+    snapshot_jobs: Family<Labels, Counter>,
     snapshot_chunk_duration: HistogramFamily,
     sink_commit_duration: HistogramFamily,
     sink_commit_failures: Family<Labels, Counter>,
@@ -340,7 +374,9 @@ impl Metrics {
             flush_rows: Family::new_with_constructor(rows),
             transaction_buffer_bytes: Family::default(),
             binlog_lag: Family::default(),
+            binlog_expire: Family::default(),
             snapshot_state: Family::default(),
+            snapshot_jobs: Family::default(),
             snapshot_chunk_duration: Family::new_with_constructor(duration),
             sink_commit_duration: Family::new_with_constructor(duration),
             sink_commit_failures: Family::default(),
@@ -513,9 +549,19 @@ impl Metrics {
             f.binlog_lag.clone(),
         );
         r.register(
+            "binlog_expire_seconds",
+            "How long the source server keeps its binlogs (binlog_expire_logs_seconds)",
+            f.binlog_expire.clone(),
+        );
+        r.register(
             "snapshot_state",
             "Running table snapshots, by state",
             f.snapshot_state.clone(),
+        );
+        r.register(
+            "snapshot_jobs",
+            "The pipeline's snapshot jobs that ended, by outcome",
+            f.snapshot_jobs.clone(),
         );
         r.register(
             "snapshot_chunk_duration_seconds",
@@ -537,10 +583,19 @@ impl Metrics {
             "Sink columns the source no longer has: kept, written NULL",
             f.sink_soft_dropped_columns.clone(),
         );
-        Self {
+        let metrics = Self {
             registry: Arc::new(root),
             families: Arc::new(families),
+        };
+        // The suspicions start at zero: the first one is then an increase.
+        for d in Suspicion::ALL {
+            metrics
+                .families
+                .gossip_suspicions
+                .get_or_create(&vec![("direction", d.label().to_owned())])
+                .inc_by(0);
         }
+        metrics
     }
 
     /// The OpenMetrics text `/metrics` serves ([`CONTENT_TYPE`]).
@@ -658,6 +713,8 @@ struct Seen {
     tables: BTreeSet<String>,
     /// The tables `snapshot_state` has series of (with `per_table`).
     state_tables: BTreeSet<String>,
+    /// The tables `rows_written` and the MERGE cost have series of (with `per_table`).
+    written_tables: BTreeSet<String>,
 }
 
 /// One pipeline's series. The controller that owns the pipeline sets them; [`Self::remove`]
@@ -712,6 +769,9 @@ impl PipelineMetrics {
         }
     }
 
+    /// The pipeline's state, set while this node holds it. The failure counters (renewals,
+    /// commits) and the snapshot jobs' outcomes start here, at zero: the first failure is then an
+    /// increase.
     pub fn status(&self, status: PipelineStatus) {
         for s in PipelineStatus::ALL {
             let labels = self.labels().with(&[("status", s.label())]);
@@ -720,6 +780,30 @@ impl PipelineMetrics {
                 .get_or_create(&labels)
                 .set(i64::from(s == status));
         }
+        for o in JobOutcome::ALL {
+            self.families
+                .snapshot_jobs
+                .get_or_create(&self.labels().with(&[("outcome", o.label())]))
+                .inc_by(0);
+        }
+        for c in RenewFailure::ALL {
+            self.families
+                .lease_renew_failures
+                .get_or_create(&self.labels().with(&[("class", c.label())]))
+                .inc_by(0);
+        }
+        self.families
+            .sink_commit_failures
+            .get_or_create(&self.labels().sink())
+            .inc_by(0);
+    }
+
+    /// A snapshot job of the pipeline ended.
+    pub fn snapshot_job_ended(&self, outcome: JobOutcome) {
+        self.families
+            .snapshot_jobs
+            .get_or_create(&self.labels().with(&[("outcome", outcome.label())]))
+            .inc();
     }
 
     pub fn lease(&self, state: LeaseState) {
@@ -860,6 +944,22 @@ impl PipelineMetrics {
         }
     }
 
+    /// `None` drops the series: the source isn't a binlog, the server never expires its binlogs,
+    /// or it hasn't been read yet.
+    pub fn binlog_expire_seconds(&self, seconds: Option<u64>) {
+        match seconds {
+            Some(s) => {
+                self.families
+                    .binlog_expire
+                    .get_or_create(&self.base())
+                    .set(gauge(s));
+            }
+            None => {
+                self.families.binlog_expire.remove(&self.base());
+            }
+        }
+    }
+
     /// The running snapshots' states: with `per_table`, each table's series is 1 on its state; else
     /// each state counts its tables. A table whose snapshot ended loses its series.
     pub fn snapshot_state(&self, tables: &[(String, SnapshotState)]) {
@@ -911,12 +1011,34 @@ impl PipelineMetrics {
             .observe(took.as_secs_f64());
     }
 
-    /// A table's commit landed: the rows it wrote, and how long it took.
-    pub fn committed(&self, rows: u64, took: Duration) {
+    /// `table`'s commit landed: what it wrote and cost, counted for the table with `per_table`,
+    /// else for the pipeline; and how long it took.
+    pub fn committed(&self, table: &str, written: Written, took: Duration) {
         let f = &self.families;
-        f.rows_written.get_or_create(&self.base()).inc_by(rows);
+        let (labels, per_table) = self
+            .labels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let counted = if per_table {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .written_tables
+                .insert(table.to_owned());
+            labels.with(&[("table", table)])
+        } else {
+            labels.with(&[])
+        };
+        f.rows_written.get_or_create(&counted).inc_by(written.rows);
+        f.sink_merge_files_rewritten
+            .get_or_create(&counted)
+            .inc_by(written.files_rewritten);
+        f.sink_merge_rows_copied
+            .get_or_create(&counted)
+            .inc_by(written.rows_copied);
         f.sink_commit_duration
-            .get_or_create(&self.labels().sink())
+            .get_or_create(&labels.sink())
             .observe(took.as_secs_f64());
     }
 
@@ -950,16 +1072,6 @@ impl PipelineMetrics {
             &f.source_reconnects,
             now.source_reconnects,
             last.source_reconnects,
-        );
-        add(
-            &f.sink_merge_files_rewritten,
-            now.sink_merge_files_rewritten,
-            last.sink_merge_files_rewritten,
-        );
-        add(
-            &f.sink_merge_rows_copied,
-            now.sink_merge_rows_copied,
-            last.sink_merge_rows_copied,
         );
         for op in RowOp::ALL {
             let (now, last) = (now.rows_read.get(op), last.rows_read.get(op));
@@ -1005,6 +1117,7 @@ impl PipelineMetrics {
         for family in [
             &f.wal_lag_bytes,
             &f.wal_lag_threshold,
+            &f.binlog_expire,
             &f.halted_tables,
             &f.reconcile_log_entries,
             &f.reconcile_log_keys,
@@ -1034,7 +1147,21 @@ impl PipelineMetrics {
             f.snapshot_state
                 .remove(&self.labels().with(&[("state", s.label())]));
         }
+        for o in JobOutcome::ALL {
+            f.snapshot_jobs
+                .remove(&self.labels().with(&[("outcome", o.label())]));
+        }
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        for table in std::mem::take(&mut seen.written_tables) {
+            let labels = self.labels().with(&[("table", &table)]);
+            for family in [
+                &f.rows_written,
+                &f.sink_merge_files_rewritten,
+                &f.sink_merge_rows_copied,
+            ] {
+                family.remove(&labels);
+            }
+        }
         for table in std::mem::take(&mut seen.tables) {
             f.snapshot_rows_done
                 .remove(&self.labels().with(&[("table", &table)]));
