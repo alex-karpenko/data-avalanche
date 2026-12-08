@@ -56,14 +56,40 @@ is full, stops reading the source until the storage answers.
   clock as a UTC instant at protocol 1/2; `string` writes its text.
 - `checkpoint_interval` (10) and `log_retention` (30 days): Delta's own `delta.checkpointInterval`
   and `delta.logRetentionDuration`.
-- `merge_memory_limit` caps one MERGE's memory. A MERGE that needs more fails on every replay, so
-  the table halts `SINK_REJECTED` naming the key: raise it or lower the flush bounds, then
-  re-snapshot the table.
+- `merge_memory_limit` caps the memory DataFusion tracks for one MERGE: its joins and sorts, not
+  the files it reads and writes, which take most of a MERGE's memory (a 64 MiB limit on a
+  million-row table's MERGE peaked at 361 MiB, and succeeded). A MERGE that needs more than the
+  limit fails on every replay, so the table halts `SINK_REJECTED` naming the key: raise it or
+  lower the flush bounds, then re-snapshot the table. To bound a node's memory, limit its MERGEs
+  instead ([below](#a-nodes-merges)).
 - `table_properties` passes table properties through; `delta.*` keys must be on the allow-list
   (V-093).
 - `column_mapping: name` is refused in v1: delta-rs can't add a column to a column-mapped table.
 
 Partitioning (`tables.partitioning`) takes `identity` fields only on Delta.
+
+## A node's MERGEs
+
+A pipeline MERGEs its tables one at a time, but a node's pipelines MERGE side by side, and a
+MERGE's memory follows its table's size: changes spread over a table rewrite about all of it, so
+a MERGE takes two to three times its table's size on storage. `globals.sink.merge_concurrency`
+limits how many MERGEs a node runs at once, over all its pipelines:
+
+| `merge_concurrency` | |
+|---|---|
+| `off` (the default) | no limit |
+| a number, 1 to 1024 | at most that many at once |
+| `auto` | as many as half the node's memory limit holds (the container's limit, else the machine's memory), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone |
+
+MERGEs are let in the order they come, so a large one isn't overtaken for ever. A waiting MERGE
+delays its pipeline's flush, so its lag grows; `data_avalanche_sink_merge_wait_seconds_total`
+counts the time they wait. A reload applies a new value to the MERGEs not yet let in.
+
+```yaml
+globals:
+  sink:
+    merge_concurrency: auto
+```
 
 ## What lands in the table
 

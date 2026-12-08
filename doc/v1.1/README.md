@@ -110,6 +110,15 @@ Collected as the milestones land, for the release's notes.
 - **Rolling back to 1.1.0 with a duration only 1.1.1 reads** (M17c): a fraction that is whole in
   nanoseconds but not in seconds above an hour (`1.0001h`), or a number of nanoseconds past 2^64,
   doesn't load on 1.1.0; write such durations as 1.1.0 reads them first (e.g. `1h 360ms`).
+- **jemalloc** (M17d): the binary allocates with jemalloc, tuned to hand freed memory back within
+  a second (a background thread does it on Linux). Under concurrent MERGEs the C library's
+  allocator held about 3 GiB where jemalloc holds 450–600 MiB.
+- **`globals.sink.merge_concurrency`** (M17d): `off` (the default), a number, or `auto` limits
+  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, and
+  the Pipeline dashboard shows it. Rolling back to 1.1.0: remove `globals.sink` from the config
+  first; 1.1.0 refuses it.
+- **`merge_memory_limit` bounds what DataFusion tracks** (M17d): its joins and sorts, not the
+  files a MERGE reads and writes; the docs said it bounded the MERGE.
 - **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of
   year 9999 is now a 400, where 1.1.0 read it (and the history clamped `until` to now); and a time
   before year 0000 is a 400, as it was.
