@@ -1172,6 +1172,14 @@ pub const RULES: &[RuleMeta] = &[
         r#"lag_target"#,
         r#"1 s – 24 h."#,
     ),
+    rule(
+        "V-141",
+        Error,
+        L::Config,
+        Config,
+        r#"globals.sink.merge_concurrency"#,
+        r#"An integer is 1 – 1024 (0 would admit no MERGE; off is no limit)."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1185,7 +1193,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 134);
+        assert_eq!(RULES.len(), 135);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

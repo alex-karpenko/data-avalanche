@@ -44,6 +44,7 @@ pub struct Globals {
     pub tracing: Tracing,
     pub azure: Azure,
     pub console: Console,
+    pub sink: GlobalSink,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -192,6 +193,32 @@ pub struct Tracing {
 pub struct Azure {
     /// `None` = from the credential chain.
     pub account_name: Option<String>,
+}
+
+/// `globals.sink` (§6.9): what the sinks of every pipeline on a node share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GlobalSink {
+    pub merge_concurrency: MergeConcurrency,
+}
+
+/// How many Delta MERGEs a node runs at once (§6.9): `off` (no limit), a number, or `auto` (as
+/// many as half the node's memory holds, each MERGE weighed by its table's size).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergeConcurrency {
+    #[default]
+    Off,
+    Count(u32),
+    Auto,
+}
+
+impl Serialize for MergeConcurrency {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_str("off"),
+            Self::Count(n) => s.serialize_u32(*n),
+            Self::Auto => s.serialize_str("auto"),
+        }
+    }
 }
 
 /// `globals.console` (§6.8): the web console under `/ui/`, the retention of the events and the

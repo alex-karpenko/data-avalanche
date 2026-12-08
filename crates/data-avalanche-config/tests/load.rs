@@ -154,6 +154,13 @@ fn applies_spec_defaults() {
         },
         "config §6.8's defaults: the console off, its records kept 24 h and 30 days, the attention thresholds 1.1.0 fixed"
     );
+    assert_eq!(
+        g.sink,
+        GlobalSink {
+            merge_concurrency: MergeConcurrency::Off
+        },
+        "config §6.9's default: no limit on a node's MERGEs"
+    );
     let p = &cfg.pipelines["orders"];
     assert_eq!(p.source.ssl_mode, SslMode::Require);
     assert_eq!(p.source.timeouts.snapshot, Duration::from_secs(6 * 3600));
@@ -283,6 +290,43 @@ fn a_mysql_server_id_and_heartbeat_resolve() {
     let set = resolve(mysql("server_id: 42, heartbeat: 5s"));
     assert_eq!(set.server_id, 42);
     assert_eq!(set.heartbeat, Duration::from_secs(5));
+}
+
+/// `globals.sink.merge_concurrency` (§6.9) is `off`, a number or `auto`; anything else is no
+/// value of it, and names the three.
+#[test]
+fn merge_concurrency_is_off_a_number_or_auto() {
+    let with = |v: &str| {
+        MINIMAL.replace(
+            "state: { bucket: app-state }",
+            &format!("state: {{ bucket: app-state }}\n  sink: {{ merge_concurrency: {v} }}"),
+        )
+    };
+    for (written, read) in [
+        ("off", MergeConcurrency::Off),
+        ("1", MergeConcurrency::Count(1)),
+        ("4", MergeConcurrency::Count(4)),
+        ("auto", MergeConcurrency::Auto),
+    ] {
+        let loaded = load_str(&with(written), &env(&[("PW", "pw")]), &fp_key())
+            .unwrap_or_else(|r| panic!("{written}: {r:#?}"));
+        assert_eq!(
+            loaded.config.globals.sink.merge_concurrency, read,
+            "{written}"
+        );
+    }
+    for written in ["Auto", "false", "-1", "two", "1.5"] {
+        let report = load_str(&with(written), &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
+        let d = report
+            .iter()
+            .find(|d| d.path == "globals.sink.merge_concurrency")
+            .unwrap_or_else(|| panic!("{written}: {report:#?}"));
+        assert!(
+            d.message.contains("off, auto or a number of MERGEs"),
+            "{written}: {}",
+            d.message
+        );
+    }
 }
 
 #[test]

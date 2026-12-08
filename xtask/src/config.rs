@@ -72,6 +72,10 @@ const BLOCKS: &[(&str, &str)] = &[
         "When the Overview lists something as needing attention. Each pipeline's lag target is its own `lag_target`.",
     ),
     (
+        "globals.sink",
+        "What the sinks of every pipeline on a node share.",
+    ),
+    (
         "pipelines.*",
         "One pipeline: a source database, its tables, and the sink they replicate to. The map's key is the pipeline's name.",
     ),
@@ -167,6 +171,7 @@ fn noun(expects: &str) -> String {
         "an IP address" => "IP address".into(),
         "a log filter" => "log filter".into(),
         "a logical type" => "logical type".into(),
+        "off, auto or a number of MERGEs" => "`off` | `auto` | integer".into(),
         other => other.into(),
     }
 }

@@ -39,6 +39,14 @@ pub(crate) struct RawGlobals {
     pub tracing: Option<RawTracing>,
     pub azure: Option<RawAzure>,
     pub console: Option<RawConsole>,
+    pub sink: Option<RawGlobalSink>,
+}
+
+/// `globals.sink` (§6.9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawGlobalSink {
+    pub merge_concurrency: L<crate::MergeConcurrency>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

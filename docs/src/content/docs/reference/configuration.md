@@ -230,6 +230,14 @@ Rules for the whole block: [V-139](/data-avalanche/reference/validation-rules/#v
 | `unheld_for` | duration | `30s` | applied |  | A lease with no holder, or one that stopped renewing, for this long needs attention; 5 seconds to 10 minutes (V-139). |
 | `removal_pending_for` | duration | `2m` | applied |  | A removed pipeline whose teardown is still pending this long needs attention; 30 seconds to 1 hour (V-139). |
 
+## `globals.sink`
+
+What the sinks of every pipeline on a node share.
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `merge_concurrency` | `off` \| `auto` \| integer | `off` | applied | [V-141](/data-avalanche/reference/validation-rules/#v-141) | How many Delta MERGEs this node runs at once, across all its pipelines: `off` (no limit), a number from 1 to 1024 (V-141), or `auto`: as many as half the node's memory limit holds (its cgroup limit, else its RAM), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone. A waiting MERGE is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies it. |
+
 ## `pipelines.<name>`
 
 One pipeline: a source database, its tables, and the sink they replicate to. The map's key is the pipeline's name.

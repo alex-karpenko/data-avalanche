@@ -43,6 +43,7 @@ pub(crate) const CLASSES: &[(&str, Mutability)] = &[
     ("globals.tracing", R),
     ("globals.azure", Proc),
     ("globals.console", R),
+    ("globals.sink", R),
     ("pipelines.*.name", R),
     // Diffs match pipelines by `id`, so a field-level `id` change never happens (an `id` change is
     // remove + add, §9.1). This entry exists only so `unclassified_paths` covers the path.

@@ -87,6 +87,24 @@ fn a_threshold_change_applies_in_place() {
     );
 }
 
+/// A node's MERGE limit is class R (§6.9): a reload applies it to the MERGEs not yet started.
+#[test]
+fn a_merge_concurrency_change_applies_in_place() {
+    let new = MINIMAL.replace(
+        "state: { bucket: app-state }",
+        "state: { bucket: app-state }\n  sink: { merge_concurrency: auto }",
+    );
+    let d = diff(&load(MINIMAL), &load(&new), &unknown);
+    assert!(!d.is_rejected());
+    let globals: Vec<(&str, Mutability)> = d
+        .globals
+        .iter()
+        .map(|g| (g.path.as_str(), g.class))
+        .collect();
+    assert_eq!(globals, [("globals.sink.merge_concurrency", Mutability::R)]);
+    assert!(d.pipelines.is_empty(), "{:#?}", d.pipelines);
+}
+
 #[test]
 fn pr_change_restarts_the_pipeline() {
     let new = MINIMAL.replace("db.example.com", "db2.example.com");
