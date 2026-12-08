@@ -1,7 +1,7 @@
 ---
 updated: 2026-12-08
 domain: Architecture
-tags: [v1.1.1, implementation-plan, m17e, logs, json, observability]
+tags: [v1.1.1, implementation-plan, m17e, logs, json, observability, e2e, jaeger, flaky-test]
 ---
 
 # M17e — The JSON Log Line Implementation Plan
@@ -10,7 +10,8 @@ tags: [v1.1.1, implementation-plan, m17e, logs, json, observability]
 
 **Goal:** A JSON log line reads as people scan it (Oleksii, 2026-12-08): `timestamp` first,
 then `level`, in lower case, then `message`, then everything else, with the event's fields at
-the top level rather than under `fields`.
+the top level rather than under `fields`. And the E2E test that reads those lines stops failing
+when it runs right after itself (Task 2).
 
 **Architecture:** One function changes. `correlated()` in `crates/data-avalanche/src/logging.rs`
 already parses each line `tracing-subscriber`'s JSON format writes, to add the trace ids and the
@@ -24,6 +25,11 @@ spans' `pipeline`. It now also writes the line again, key by key, in a fixed ord
 6. anything else the format writes, by name (nothing today).
 
 Each value is written as `serde_json` writes it. `compact` and `pretty` are unchanged.
+
+Task 2 is a test fix. The tracing E2E test asks Jaeger for the flushes from 5 s before the run's
+start, and its pipeline has the same name in every run. So a run that starts within 5 s of the
+last one can take that run's flush for its own. The test now leaves out every span that started
+before the run.
 
 **Tech Stack:** Rust 1.100.1 (edition 2024); `tracing-subscriber` 0.3's JSON format and
 `serde_json` (with `arbitrary_precision`, as the workspace has it), already dependencies. Nothing
@@ -60,7 +66,8 @@ is added.
 - **Code blocks:**
   - They are the verified content (built and run in a scratch workspace before this plan was
     presented; see Verification), already formatted.
-  - Every block is a `git apply`-ready diff, and Step 3's diff applies on top of Step 1's.
+  - Every block is a `git apply`-ready diff, applied in the order given: Task 1's Step 3 on top
+    of its Step 1, Task 2's on top of Task 1's.
 - One commit per task, with the message given. Every commit ends with the session's attribution
   trailer, if one is configured.
 
@@ -106,7 +113,12 @@ task after the arrow.
   release note touch the same lines of `doc/v1.1/README.md` as M17d's, so whichever merges second
   is rebased on the other.
 - **D-M17e.6 No gap.** M17e is Oleksii's request, not a gap in the design, so the tracker gets no
-  row.
+  row. Neither does Task 2's flake: a test's bug, fixed here.
+- **D-M17e.7 The tracing E2E test's flake, in M17e** (Oleksii, 2026-12-08: "can we include
+  flacky tests fix to the same logs fix milestone?"). Found while verifying Task 1, its cause
+  measured (see Verification). The spans are cut by their own start time, which Jaeger keeps to
+  the nanosecond: the query's 5 s margin stays, because its bounds are whole seconds. A unique
+  pipeline name per run would fix it too, but it changes the harness every E2E test shares.
 
 ## File map
 
@@ -117,6 +129,7 @@ task after the arrow.
 | `docs/src/content/docs/deployment/observability.md` | 1 | "The log": the line's shape, an example |
 | `doc/research/Observability_Metrics_and_Tracing.md` | 1 | §4: `pipeline` at the top level, the line's shape |
 | `doc/v1.1/README.md` | 1 | the 1.1.1 release note |
+| `crates/data-avalanche/tests/e2e/observability.rs` | 2 | `traced()` leaves out the spans that started before the run |
 
 ## Verification (where the code came from)
 
@@ -151,9 +164,23 @@ runbooks' "a WARN" is prose.
   flushes, their ids read from the new keys, and one or two traced flushes, none of them
   logged. Unchanged
   `b089c79` fails the same way, 1 of 5 runs, so the flake predates M17e. Both ran while M17d's
-  day run loaded the machine. A guess, not yet confirmed: the test takes Jaeger's flushes as soon
-  as it sees one, and that one may be a flush that logged no `flush durable` line. If Step 6
-  fails on this assertion, rerun it. Fixing the test is outside M17e.
+  day run loaded the machine.
+
+**The flake** (Task 2). Each failing run's "traced" flush, looked up in Jaeger, started before
+that run did, during the run just before it:
+
+| Failing run (ran) | The flush it saw started | The run before ended |
+|---|---|---|
+| M17e, run 2 (16:43:27–40) | 16:43:23 | 16:43:24 |
+| M17e, run 4 (16:43:58–44:11) | 16:43:54 | 16:43:57 |
+| `b089c79`, run 4 (16:46:27–40) | 16:46:22 | 16:46:24 |
+
+The query asks from 5 s before `since`, and the pipeline is `traced` in every run. A flush of
+the run before met the wait at once, before this run's flushes reached Jaeger: the failing runs
+were the short ones (about 13 s, against 14–19 s). Jaeger keeps a span's
+`startTimeUnixNano` as a decimal string. With Task 2's fix, the test ran fifteen times back to
+back, ten on MySQL and then five on PostgreSQL: 15 passed. Then `cargo fmt --all --check` and
+the E2E clippy run passed.
 
 The diffs were then replayed from this document on `b089c79` (`git apply`, in the task's order),
 and the result matched the scratch workspace byte for byte.
@@ -487,15 +514,102 @@ DATA_AVALANCHE_IT=1 cargo test -p data-avalanche --features e2e-hooks --test e2e
 DATA_AVALANCHE_IT=1 DATA_AVALANCHE_E2E_SOURCE=mysql cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_flushes_commits_and_chunks_are_traced_to_the_collector
 ```
 
-Expected: everything passes; the E2E test `1 passed` on each. On MySQL it can fail on
-`a logged flush's ids are a traced flush's`, a flake that predates M17e (see Verification):
-rerun it.
+Expected: everything passes; the E2E test `1 passed` on each. Run within a few seconds of an
+earlier run, it can fail on `a logged flush's ids are a traced flush's`: that is Task 2's flake,
+so rerun it after a pause.
 
 - [ ] **Step 7: Commit**
 
 ```bash
 git add crates/data-avalanche/src/logging.rs crates/data-avalanche/tests/e2e/observability.rs docs/src/content/docs/deployment/observability.md doc/research/Observability_Metrics_and_Tracing.md doc/v1.1/README.md
 git commit -m "feat(data-avalanche): a JSON log line in order: timestamp, level, message, its fields"
+```
+
+### Task 2: The tracing E2E test takes only its own run's spans
+
+**Files:**
+- Modify: `crates/data-avalanche/tests/e2e/observability.rs` (`traced()`)
+
+**Interfaces:**
+- Consumes: `traced(operation: &str, since: Timestamp) -> Vec<Span>`, whose two callers in
+  `the_flushes_commits_and_chunks_are_traced_to_the_collector` (the flush's wait, the chunk's
+  wait) pass the time taken just before the binary starts. Neither signature changes.
+- Produces: nothing new.
+
+- [ ] **Step 1: See it fail**
+
+Run the test back to back, so that each run starts within 5 s of the last one's flushes:
+
+```bash
+for i in 1 2 3 4 5; do DATA_AVALANCHE_IT=1 DATA_AVALANCHE_E2E_SOURCE=mysql cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_flushes_commits_and_chunks_are_traced_to_the_collector 2>&1 | grep -E 'test result|traced \['; done
+```
+
+Expected: some runs fail on `a logged flush's ids are a traced flush's` (measured: 3 of 7 on
+MySQL, see Verification). It's a race, so a set of five can also pass; the test is the fix's
+reason, not its proof.
+
+- [ ] **Step 2: The fix**
+
+`traced()` skips each span whose `startTimeUnixNano` is before `since`. A span with no start
+time, or one that doesn't parse, is skipped too.
+
+````diff
+diff --git a/crates/data-avalanche/tests/e2e/observability.rs b/crates/data-avalanche/tests/e2e/observability.rs
+index dce08bb..74a04f1 100644
+--- a/crates/data-avalanche/tests/e2e/observability.rs
++++ b/crates/data-avalanche/tests/e2e/observability.rs
+@@ -228,7 +228,9 @@ async fn get(path: &str) -> Option<String> {
+ }
+ 
+ /// The spans of the traces of `operation` that started since `since` (`GET /api/v3/traces`);
+-/// none when Jaeger has none, or doesn't answer within 5 s.
++/// none when Jaeger has none, or doesn't answer within 5 s. Jaeger outlives a run, and its query
++/// counts whole seconds (so it's asked from 5 s before): a span that started before `since`, an
++/// earlier run's of the same pipeline, is left out.
+ async fn traced(operation: &str, since: Timestamp) -> Vec<Span> {
+     let at = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+     let path = format!(
+@@ -254,6 +256,12 @@ async fn traced(operation: &str, since: Timestamp) -> Vec<Span> {
+         let resource = attributes(&rs["resource"]["attributes"]);
+         for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+             for s in ss["spans"].as_array().into_iter().flatten() {
++                let started = s["startTimeUnixNano"]
++                    .as_str()
++                    .and_then(|n| n.parse::<i128>().ok());
++                if started.is_none_or(|n| n < since.as_nanosecond()) {
++                    continue;
++                }
+                 spans.push(Span {
+                     trace: s["traceId"].as_str().unwrap_or_default().to_owned(),
+                     id: s["spanId"].as_str().unwrap_or_default().to_owned(),
+````
+
+- [ ] **Step 3: Run it back to back**
+
+```bash
+for src in mysql mysql mysql mysql mysql mysql mysql mysql mysql mysql postgres postgres postgres postgres postgres; do
+  if [ $src = mysql ]; then export DATA_AVALANCHE_E2E_SOURCE=mysql; else unset DATA_AVALANCHE_E2E_SOURCE; fi
+  DATA_AVALANCHE_IT=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_flushes_commits_and_chunks_are_traced_to_the_collector 2>&1 | grep 'test result'
+done
+```
+
+Expected: `test result: ok. 1 passed` fifteen times.
+
+- [ ] **Step 4: The gates**
+
+```bash
+cargo fmt --all --check
+cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings
+```
+
+Expected: both pass. The file is in the E2E target only, so the workspace's own clippy and tests
+don't build it.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/data-avalanche/tests/e2e/observability.rs
+git commit -m "test(e2e): the tracing test takes only the spans of its own run"
 ```
 
 ## After the last task
