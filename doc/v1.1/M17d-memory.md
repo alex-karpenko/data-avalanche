@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-05
+updated: 2026-12-08
 domain: Sink
 tags: [v1.1.1, implementation-plan, m17d, memory, jemalloc, merge, merge-concurrency, delta]
 resolves: [DA-SINK-13, DA-SINK-14]
@@ -216,6 +216,18 @@ the arrow.
   pod's memory, restarts, owned pipelines, lag and MERGE wait read every hour. It passes with no
   pod restarted, and each pod's peak working set in the last 12 hours within 10% of its peak in
   the first 12 (no growth). The manual setup keeps 1Gi and `auto` when it passes.
+- **D-M17d.9 The manual setup vacuums its lakes** (Oleksii, 2026-12-08, from the day run: "we
+  should use it in our manual test setup"). At 20,000-row tables the lakes grew 9 to 14 GB an
+  hour, not D-M17d.8's 1.4 GB, and would have filled Docker's disk in about six and a half hours;
+  the day run went on with a scratch vacuum from its fifth hour (Task 6's deviations). Task 7 makes
+  it the setup's own: a CronJob `vacuum` in `da-manual` runs every table through delta-rs's Python
+  bindings every 30 minutes, in Lite mode (only files a committed version removed, never one a
+  running MERGE wrote) with an hour's retention. Every 30 minutes rather than hourly: at the
+  measured rate an hour's run would let up to two hours of removed files (about 28 GB) build up.
+  It's the maintenance the spec leaves to the operator (System-Overview: VACUUM is external, the
+  app never deletes data files), so the product doesn't change and no spec does. Python rather
+  than a Rust tool on the workspace's delta-rs: its image builds in seconds, like the loader's,
+  where the Rust one compiled for twelve minutes; and it is the "delta-rs tooling" the spec names.
 
 ## File map
 
@@ -236,6 +248,7 @@ the arrow.
 | `crates/data-avalanche/tests/e2e/observability.rs` | 4 | the live series include the wait |
 | `docs/src/content/docs/configuration/sink.md`, `deployment/kubernetes.md`, `deploy/helm/data-avalanche/README.md`, `crates/data-avalanche-sink-delta/src/config.rs`, `doc/v1.1/README.md` | 5 | the texts |
 | `test-infra/manual/values.yaml`, `config.yaml`, the Memory tables of Task 5's pages | 6 | the day run's settings and results |
+| `test-infra/manual/vacuum/Dockerfile`, `vacuum.py` (new), `manifests.yaml`, `up.sh`, `README.md` | 7 | the lakes' vacuum, a CronJob |
 
 ## Verification (where the code came from)
 
@@ -304,6 +317,18 @@ workspace byte for byte.
 
 Task 6's sampler hasn't run: the manual-test setup wasn't up while planning. Its Step 2 runs it
 once by hand before the day starts.
+
+**Task 7** (added 2026-12-08, during Task 6's day run). Its image was built from the blocks below
+(`python:3.15-slim`; `deltalake` 1.7.0, `boto3` 1.44.20 at build time):
+- against test-infra's RustFS, a scratch bucket with two tables (`a/x/t1`, `a/y/t2`), each written
+  four times with `mode="overwrite"`, the script at a retention of 0: the dry run counted 6 files;
+  the real run deleted them and committed VACUUM START and END; each table read back its last
+  version's rows, one Parquet file left. A second run counted the same 6 again: Lite mode reads
+  the log's tombstones, so a run's count isn't the space it freed;
+- in k3s, a Job with the CronJob's container and `VACUUM_DRY_RUN=1`, against the day run's lakes:
+  `36 tables, 15963 files to delete, 0 skipped`, in 17 s, with `AWS_REGION`, `AWS_ENDPOINT_URL`
+  and `AWS_ALLOW_HTTP` as the CronJob gives them. That is the one in-cluster run: the CronJob and
+  `up.sh`'s lines first run in Task 7, after the day run.
 
 ---
 
@@ -2594,6 +2619,225 @@ git commit -m "test(manual): the day run under 1Gi with merge_concurrency auto, 
 ```
 
 Then `test-infra/manual/down.sh --keep-k3s` (it deletes the run's lakes and state).
+
+### Task 7: The lakes vacuumed
+
+Run by the controller after Task 6, which leaves the setup down (D-M17d.9).
+
+**Files:**
+- Create: `test-infra/manual/vacuum/Dockerfile`, `test-infra/manual/vacuum/vacuum.py`
+- Modify: `test-infra/manual/manifests.yaml` (its header, the CronJob `vacuum`),
+  `test-infra/manual/up.sh` (the image), `test-infra/manual/README.md`
+
+**Interfaces:**
+- Consumes: the bucket `lake` on `rustfs:9000` and its keys, as the Job `rustfs-bucket` uses them;
+  the lakes under `lake/<pipeline>/<schema>/<table>`, each with its `_delta_log/`.
+- Produces: nothing the product reads. The image `da-manual-vacuum:dev` and the CronJob `vacuum`.
+
+- [ ] **Step 1: The script and its image**
+
+`test-infra/manual/vacuum/Dockerfile`:
+
+```dockerfile
+# The manual-test setup's vacuum (vacuum.py): built by test-infra/manual/up.sh and imported into
+# k3s as da-manual-vacuum:dev, run every 30 minutes by the CronJob `vacuum`. Its packages take
+# their newest versions at build time.
+FROM python:3.15-slim
+RUN pip install --no-cache-dir deltalake boto3
+COPY vacuum.py /vacuum.py
+CMD ["python", "-u", "/vacuum.py"]
+```
+
+`test-infra/manual/vacuum/vacuum.py`:
+
+```python
+"""The manual-test setup's vacuum: data-avalanche leaves VACUUM to the lake's own maintenance
+(System-Overview), so this is that maintenance. It finds every Delta table in the bucket (a
+directory holding `_delta_log/`) and vacuums it in delta-rs's Lite mode: only the files that a
+committed version removed more than VACUUM_RETENTION_HOURS ago, never a file a running MERGE has
+written but not committed. The S3 endpoint and keys come from the AWS_* variables.
+
+  VACUUM_BUCKET            the bucket (lake)
+  VACUUM_RETENTION_HOURS   how long a removed file stays (1)
+  VACUUM_DRY_RUN=1         count the files, delete nothing
+"""
+import os
+
+import boto3
+from deltalake import DeltaTable
+
+BUCKET = os.environ.get("VACUUM_BUCKET", "lake")
+RETENTION_HOURS = int(os.environ.get("VACUUM_RETENTION_HOURS", "1"))
+DRY_RUN = os.environ.get("VACUUM_DRY_RUN") == "1"
+
+
+def tables(s3, prefix=""):
+    """The bucket's table roots under `prefix`, without the trailing slash."""
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=BUCKET, Prefix=prefix, Delimiter="/"
+    )
+    dirs = [p["Prefix"] for page in pages for p in page.get("CommonPrefixes", [])]
+    if prefix + "_delta_log/" in dirs:
+        yield prefix.rstrip("/")
+        return
+    for d in dirs:
+        yield from tables(s3, d)
+
+
+def main():
+    found = list(tables(boto3.client("s3")))
+    files = skipped = 0
+    for table in found:
+        try:
+            removed = DeltaTable(f"s3://{BUCKET}/{table}").vacuum(
+                retention_hours=RETENTION_HOURS,
+                dry_run=DRY_RUN,
+                enforce_retention_duration=False,
+                full=False,
+            )
+        except Exception as e:  # its commit lost to a pipeline's MERGE: the next run retries
+            skipped += 1
+            print(f"{table}: skipped: {str(e).splitlines()[0]}")
+            continue
+        files += len(removed)
+        if removed:
+            print(f"{table}: {len(removed)} files")
+    verb = "to delete" if DRY_RUN else "deleted"
+    print(f"{len(found)} tables, {files} files {verb}, {skipped} skipped")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Step 2: The CronJob**
+
+In `test-infra/manual/manifests.yaml`, the header's third line names it:
+
+```yaml
+# RustFS as the S3 store with its bucket `lake`, the loader, and the vacuum that keeps the lakes'
+# disk in check. up.sh fills each @…_IMAGE@ from
+```
+
+(the rest of the header reflowed to match). At the end of the file, after the loader, with the
+comment line replaced by the Job `rustfs-bucket`'s two key lines, as they are:
+
+```yaml
+---
+# The lakes' maintenance (README.md, "The lakes grow fast"): every 30 minutes, vacuum/vacuum.py
+# deletes the files a committed version removed more than an hour ago. Never two at once.
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: vacuum }
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: vacuum
+              image: da-manual-vacuum:dev
+              imagePullPolicy: Never
+              env:
+                # (the Job rustfs-bucket's AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY lines)
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: AWS_ENDPOINT_URL, value: "http://rustfs:9000" }
+                - { name: AWS_ALLOW_HTTP, value: "true" }
+                - { name: VACUUM_RETENTION_HOURS, value: "1" }
+              resources:
+                requests: { cpu: 100m, memory: 128Mi }
+```
+
+- [ ] **Step 3: `up.sh` builds and imports it**
+
+```diff
+-step "the loader's image"
++step "the loader's and the vacuum's images"
+ docker build -q -t da-manual-loader:dev "$here/loader" >/dev/null
+ import da-manual-loader:dev
++docker build -q -t da-manual-vacuum:dev "$here/vacuum" >/dev/null
++import da-manual-vacuum:dev
+```
+
+```diff
+-step "PostgreSQL, MySQL, MariaDB, RustFS and the loader"
++step "PostgreSQL, MySQL, MariaDB, RustFS, the loader and the vacuum"
+```
+
+- [ ] **Step 4: The README**
+
+In "What runs", after the loader's row:
+
+```markdown
+| The vacuum | CronJob `vacuum`, every 30 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Lite mode |
+```
+
+"The lakes grow fast" becomes:
+
+```markdown
+**The lakes grow fast.** Random updates rewrite about a whole table's file each flush: at the cap
+of 20,000 rows the lakes grew 9 to 14 GB an hour (M17d's day run), and at a 200,000-row cap they
+filled Docker's disk in three and a half hours and the node evicted every pod. data-avalanche
+leaves VACUUM to the lake's own maintenance, so the setup runs it: every 30 minutes the CronJob
+`vacuum` deletes the files that a committed version removed more than an hour ago
+(`VACUUM_RETENTION_HOURS`), with delta-rs's Lite mode, which never touches a file a running MERGE
+wrote. Its commits (VACUUM START and END) can make a pipeline's MERGE retry once ("table updated
+during transaction"). Keep the cap of 20,000 rows; raise it only for a short test, and destroy the
+setup (`down.sh`) when you're done.
+```
+
+And to the commands after it:
+
+```sh
+kubectl -n da-manual create job vacuum-now --from=cronjob/vacuum  # vacuum now
+kubectl -n da-manual logs job/vacuum-now                          # the tables, the files deleted
+```
+
+A run's count is the tombstones past the retention, including those an earlier run already
+deleted (Lite mode reads them from the log): the volume's size, not the count, is the space
+freed.
+
+- [ ] **Step 5: Run it**
+
+```bash
+test-infra/manual/up.sh --no-build
+export KUBECONFIG=$PWD/test-infra/.k3s/kubeconfig.yaml
+kubectl -n da-manual get cronjob vacuum
+```
+
+Expected: the CronJob, schedule `*/30 * * * *`. Once every pipeline streams, run one by hand:
+
+```bash
+kubectl -n da-manual create job vacuum-now --from=cronjob/vacuum
+kubectl -n da-manual wait --for=condition=complete job/vacuum-now --timeout=10m
+kubectl -n da-manual logs job/vacuum-now | tail -1
+```
+
+Expected: `36 tables, 0 files deleted, 0 skipped` (nothing was removed an hour ago yet). Leave it
+two hours, then read the CronJob's last run and the RustFS volume:
+
+```bash
+kubectl -n da-manual logs job/$(kubectl -n da-manual get jobs -o name | grep -o 'vacuum-[0-9]*' | sort | tail -1) | tail -1
+docker compose -f test-infra/compose.yaml --profile k3s exec -T k3s sh -c 'du -sh /var/lib/rancher/k3s/storage/*rustfs*'
+kubectl -n da-manual get pods -l app.kubernetes.io/name=data-avalanche
+```
+
+Expected: `36 tables, N files deleted` with N above 0 and few or no tables skipped; the volume
+under 30 GB (unvacuumed, two hours were about 20 GB, growing); no data-avalanche pod restarted.
+Then `test-infra/manual/down.sh --keep-k3s`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add test-infra/manual/vacuum/Dockerfile test-infra/manual/vacuum/vacuum.py test-infra/manual/manifests.yaml test-infra/manual/up.sh test-infra/manual/README.md
+git commit -m "test(manual): the lakes vacuumed every 30 minutes, with delta-rs's Python bindings"
+```
 
 ## After the last task
 
