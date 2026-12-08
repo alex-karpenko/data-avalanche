@@ -1,0 +1,509 @@
+---
+updated: 2026-12-08
+domain: Architecture
+tags: [v1.1.1, implementation-plan, m17e, logs, json, observability]
+---
+
+# M17e — The JSON Log Line Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A JSON log line reads as people scan it (Oleksii, 2026-12-08): `timestamp` first,
+then `level`, in lower case, then `message`, then everything else, with the event's fields at
+the top level rather than under `fields`.
+
+**Architecture:** One function changes. `correlated()` in `crates/data-avalanche/src/logging.rs`
+already parses each line `tracing-subscriber`'s JSON format writes, to add the trace ids and the
+spans' `pipeline`. It now also writes the line again, key by key, in a fixed order:
+
+1. `timestamp`;
+2. `level`, in lower case;
+3. `message`;
+4. the event's other fields, by name (the spans' `pipeline` among them);
+5. `target`, `span`, `spans`, `trace_id` and `span_id`;
+6. anything else the format writes, by name (nothing today).
+
+Each value is written as `serde_json` writes it. `compact` and `pretty` are unchanged.
+
+**Tech Stack:** Rust 1.100.1 (edition 2024); `tracing-subscriber` 0.3's JSON format and
+`serde_json` (with `arbitrary_precision`, as the workspace has it), already dependencies. Nothing
+is added.
+
+**Spec:**
+- `doc/specs/Configuration_Specification.md` §6.4 (`globals.log.format`: `json`, "Output format
+  on stderr") and §6.6 ("`trace_id` / `span_id` are injected into JSON log records"). Neither
+  describes the line's shape, and both stay true: **no spec change**.
+- `doc/research/Observability_Metrics_and_Tracing.md` §4 (the correlation as built in M10): its
+  `fields.pipeline` becomes `pipeline`, and it records the line's shape.
+
+## Global Constraints
+
+- Toolchain `1.100.1`, edition `2024`. `unsafe_code = "forbid"`. Before every commit these pass:
+  - `cargo fmt --all --check`;
+  - `cargo clippy --workspace --all-targets -- -D warnings`;
+  - `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings`;
+  - `cargo test --workspace`.
+- **The key order:** `timestamp`, `level`, `message`, the event's fields by name, `target`,
+  `span`, `spans`, `trace_id`, `span_id`. A key with no value on a line is left out, not written
+  `null`.
+- **The level** is `trace`, `debug`, `info`, `warn` or `error`.
+- **What M10 built stays:** the ids only in a sampled span; the spans' `pipeline` unless the
+  event names its own; a line that isn't a JSON object written as the format wrote it.
+- **One line per event**, ending in a newline. A value is never reformatted: a `u64` past 2^53
+  and a float keep the format's digits.
+- **Test gates:** plain `cargo test` stays hermetic. The E2E suite runs with
+  `--features e2e-hooks` and `--test-threads=1`, on PostgreSQL and on MySQL
+  (`DATA_AVALANCHE_E2E_SOURCE=mysql`). It logs in `compact`, except
+  `observability::the_flushes_commits_and_chunks_are_traced_to_the_collector`, which logs in
+  JSON and reads the lines.
+- **The site follows the behaviour in the same milestone** (`doc/v1.0/README.md`).
+- **Code blocks:**
+  - They are the verified content (built and run in a scratch workspace before this plan was
+    presented; see Verification), already formatted.
+  - Every block is a `git apply`-ready diff, and Step 3's diff applies on top of Step 1's.
+- One commit per task, with the message given. Every commit ends with the session's attribution
+  trailer, if one is configured.
+
+## Review Focus
+
+The inputs most likely to hurt someone reading 1.1.1's logs. Each is pinned by a test in the
+task after the arrow.
+
+1. **A field named like one of the line's keys** (`target`, `level`, `span`, …), whether a log
+   call names it or a library does. Written as is, the line would hold the key twice, and a
+   parser keeps one of them silently → `a_json_line_reads_timestamp_level_message_then_its_fields`
+   (`field.target`, `field.span`).
+2. **A message with quotes, a newline or non-ASCII text** (an error from a database or a cloud
+   API). It must stay one valid JSON line → the same test.
+3. **Large and fractional numbers** (byte counts past 2^53, ratios). Rewriting them must not
+   round them → the same test (`18446744073709551615`, `0.1`).
+4. **An event with no message, outside every span, untraced.** There's no `message` key and no
+   empty one; no `pipeline`, no ids → `a_json_line_without_a_message_or_spans_has_neither`.
+5. **The level as a log query matches it.** It must be lower case at every level, including
+   above INFO where the format layer's own filter applies →
+   `a_warn_level_line_keeps_its_ids_and_its_pipeline` (`"warn"`).
+
+## Decisions and rulings
+
+- **D-M17e.1 Fields by name** (Oleksii, 2026-12-08: "Alphabetical"). After `message`, the
+  event's fields come in the order of their names: a stable order whatever the call site wrote.
+  `serde_json`'s map is ordered by key, so that order needs no work.
+- **D-M17e.2 Lower case, in the rewrite** (Oleksii, 2026-12-08: "only if possible without severe
+  changes"). `tracing-subscriber` writes the level in upper case and has no option for it. The
+  rewrite that orders the keys lowers it too.
+- **D-M17e.3 The line is written key by key.** `serde_json`'s map sorts its keys, and its
+  `preserve_order` feature would change the map type for the whole workspace (the config, the
+  API's answers, the state documents). So the line is written as text: each key and value as
+  `serde_json` writes it, joined in the order above. `tracing-subscriber`'s `flatten_event`
+  isn't used: it would still sort the keys once parsed, and it writes a clashing field twice.
+- **D-M17e.4 A clash is written `field.<name>`** (my call). An event's field named like one of
+  the line's own keys (`timestamp`, `level`, `target`, `span`, `spans`, `trace_id`, `span_id`) is
+  written as `field.<name>`, in its place among the fields. The line keeps one value per key,
+  and nothing is lost. None of our log calls uses such a name today. A field named `fields` is
+  just a field now.
+- **D-M17e.5 Its own milestone** (Oleksii, 2026-12-08: "Own milestone M17e"). M17e is built on
+  its own branch from `main`, beside M17d, and goes into 1.1.1. Its plan, its index row and its
+  release note touch the same lines of `doc/v1.1/README.md` as M17d's, so whichever merges second
+  is rebased on the other.
+- **D-M17e.6 No gap.** M17e is Oleksii's request, not a gap in the design, so the tracker gets no
+  row.
+
+## File map
+
+| File | Task | What changes |
+|---|---|---|
+| `crates/data-avalanche/src/logging.rs` | 1 | `correlated()` writes the line in order; `LINE_KEYS`; its tests |
+| `crates/data-avalanche/tests/e2e/observability.rs` | 1 | the flush's lines read `message` and `pipeline` at the top level |
+| `docs/src/content/docs/deployment/observability.md` | 1 | "The log": the line's shape, an example |
+| `doc/research/Observability_Metrics_and_Tracing.md` | 1 | §4: `pipeline` at the top level, the line's shape |
+| `doc/v1.1/README.md` | 1 | the 1.1.1 release note |
+
+## Verification (where the code came from)
+
+**The line as 1.1.0 writes it**, read from a pod of the manual-test setup (M17d's day run,
+2026-12-08): `tracing-subscriber`'s JSON format, parsed and written again by `correlated()`
+through `serde_json`'s map, so every key is in alphabetical order and the event's fields are
+nested:
+
+```json
+{"fields":{"message":"lease acquired","owner_epoch":1,"pipeline":"maria-billing"},"level":"INFO","target":"data_avalanche_cluster::controller","timestamp":"2026-12-08T13:32:25.015111Z"}
+```
+
+The site's example is the same event as M17e writes it.
+
+**What reads the line** (searched on `b089c79`):
+- `logging.rs`'s tests (`fields.message`, `fields.pipeline`);
+- the E2E test that logs in JSON (`observability.rs`, its flush filter).
+
+Nothing else parses it. The rest of the E2E suite logs in `compact`, so the smoke test's
+`!log.contains("ERROR")` still sees the upper-case level. No script under `test-infra/`,
+`deploy/` or `xtask/`, and no page of the site, reads `fields` or an upper-case level. The
+runbooks' "a WARN" is prose.
+
+**The code.** Every block below was built and run in a scratch workspace on `b089c79`:
+- Step 2: `test result: FAILED. 8 passed; 6 failed`, the six named in the step, each failing as
+  it says;
+- Step 4: `test result: ok. 14 passed`;
+- then `cargo fmt --all --check`, both clippy runs, and `cargo test --workspace`: 1,888 passed;
+- the E2E test that reads the lines, with the test containers up: on PostgreSQL 18, 1 passed; on
+  MySQL 8.4, 4 of 7 runs passed. The other three failed on
+  `a logged flush's ids are a traced flush's`. The two whose message was kept had three logged
+  flushes, their ids read from the new keys, and one or two traced flushes, none of them
+  logged. Unchanged
+  `b089c79` fails the same way, 1 of 5 runs, so the flake predates M17e. Both ran while M17d's
+  day run loaded the machine. A guess, not yet confirmed: the test takes Jaeger's flushes as soon
+  as it sees one, and that one may be a flush that logged no `flush durable` line. If Step 6
+  fails on this assertion, rerun it. Fixing the test is outside M17e.
+
+The diffs were then replayed from this document on `b089c79` (`git apply`, in the task's order),
+and the result matched the scratch workspace byte for byte.
+
+## Tasks
+
+### Task 1: The JSON line in order
+
+**Files:**
+- Modify: `crates/data-avalanche/src/logging.rs` (`Correlated`'s doc, `correlated()`, a new
+  `LINE_KEYS`, the tests)
+- Modify: `crates/data-avalanche/tests/e2e/observability.rs`
+- Modify: `docs/src/content/docs/deployment/observability.md`,
+  `doc/research/Observability_Metrics_and_Tracing.md`, `doc/v1.1/README.md`
+
+**Interfaces:**
+- Consumes: `correlated(line: &str, ids: Option<(String, String)>) -> Option<String>`, called by
+  `Correlated::format_event` with the line `tracing-subscriber`'s JSON format wrote and the
+  span's ids. Its signature and its caller don't change.
+- Produces: the line's shape, which the E2E suite and the docs read.
+
+- [ ] **Step 1: The tests**
+
+The tests that read `fields.message` and `fields.pipeline` read them at the top level. The WARN
+line's level is `"warn"`. Two tests call `correlated()` directly on lines in the format's own
+shape and compare the whole output, which pins the order, the clash and the values. The E2E
+filter reads the top level too.
+
+````diff
+diff --git a/crates/data-avalanche/src/logging.rs b/crates/data-avalanche/src/logging.rs
+index 04ee609..48863c6 100644
+--- a/crates/data-avalanche/src/logging.rs
++++ b/crates/data-avalanche/src/logging.rs
+@@ -461,7 +461,7 @@ mod tests {
+         let after = buf.lines("after");
+         assert_eq!(after.len(), 1, "{after:?}");
+         let line: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
+-        assert_eq!(line["fields"]["message"], "after");
++        assert_eq!(line["message"], "after");
+     }
+ 
+     #[test]
+@@ -589,8 +589,9 @@ mod tests {
+             Some(16),
+             "{inside}"
+         );
+-        assert_eq!(inside["fields"]["pipeline"], "orders");
++        assert_eq!(inside["pipeline"], "orders");
+         assert!(buf.lines("informed in the commit").is_empty());
++        assert_eq!(inside["level"], "warn");
+     }
+ 
+     fn line(buf: &Buf, what: &str) -> serde_json::Value {
+@@ -611,14 +612,14 @@ mod tests {
+         let (trace, span) = (inside["trace_id"].as_str(), inside["span_id"].as_str());
+         assert_eq!(trace.map(str::len), Some(32), "{inside}");
+         assert_eq!(span.map(str::len), Some(16), "{inside}");
+-        assert_eq!(inside["fields"]["pipeline"], "orders");
++        assert_eq!(inside["pipeline"], "orders");
+         let named = line(&buf, "naming its own");
+-        assert_eq!(named["fields"]["pipeline"], "named");
++        assert_eq!(named["pipeline"], "named");
+         assert_eq!(named["trace_id"].as_str(), trace, "the same trace");
+         assert_ne!(named["span_id"].as_str(), span, "the flush, not the commit");
+         let outside = line(&buf, "outside");
+         assert!(outside.get("trace_id").is_none(), "{outside}");
+-        assert!(outside["fields"].get("pipeline").is_none(), "{outside}");
++        assert!(outside.get("pipeline").is_none(), "{outside}");
+     }
+ 
+     /// Without an endpoint nothing is sampled: no ids, but the `pipeline` still.
+@@ -628,7 +629,7 @@ mod tests {
+         let inside = line(&buf, "in the commit");
+         assert!(inside.get("trace_id").is_none(), "{inside}");
+         assert!(inside.get("span_id").is_none(), "{inside}");
+-        assert_eq!(inside["fields"]["pipeline"], "orders");
++        assert_eq!(inside["pipeline"], "orders");
+     }
+ 
+     /// DA-OBS-6: the text logs carry no escape sequences unless they are in colour.
+@@ -656,6 +657,35 @@ mod tests {
+         }
+     }
+ 
++    /// Observability research §4: a JSON line reads `timestamp`, `level` (in lower case),
++    /// `message`, the event's own fields by name (the spans' `pipeline` among them, a field named
++    /// like a key of the line's own as `field.<name>`), then `target`, `span`, `spans` and the
++    /// ids; values as the format wrote them.
++    #[test]
++    fn a_json_line_reads_timestamp_level_message_then_its_fields() {
++        let line = r#"{"timestamp":"2026-12-08T10:00:00.000000Z","level":"WARN","fields":{"message":"a \"quoted\"\nline ü","zeta":1,"alpha":"a","target":"t","span":"x","big":18446744073709551615,"ratio":0.1},"target":"data_avalanche_sink_delta::sink","span":{"table":"public.a","name":"sink.commit"},"spans":[{"pipeline":"orders","name":"pipeline.flush"},{"table":"public.a","name":"sink.commit"}]}"#;
++        let ids = (
++            "0af7651916cd43dd8448eb211c80319c".to_owned(),
++            "b7ad6b7169203331".to_owned(),
++        );
++        assert_eq!(
++            correlated(line, Some(ids)).unwrap(),
++            r#"{"timestamp":"2026-12-08T10:00:00.000000Z","level":"warn","message":"a \"quoted\"\nline ü","alpha":"a","big":18446744073709551615,"pipeline":"orders","ratio":0.1,"field.span":"x","field.target":"t","zeta":1,"target":"data_avalanche_sink_delta::sink","span":{"name":"sink.commit","table":"public.a"},"spans":[{"name":"pipeline.flush","pipeline":"orders"},{"name":"sink.commit","table":"public.a"}],"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331"}"#
++        );
++    }
++
++    /// An event without a message, outside every span, untraced: no `message`, no `pipeline`,
++    /// no ids; and a line that isn't an object is left to the caller.
++    #[test]
++    fn a_json_line_without_a_message_or_spans_has_neither() {
++        let line = r#"{"timestamp":"t","level":"INFO","fields":{"rows":3},"target":"x"}"#;
++        assert_eq!(
++            correlated(line, None).unwrap(),
++            r#"{"timestamp":"t","level":"info","rows":3,"target":"x"}"#
++        );
++        assert_eq!(correlated("[1]", None), None);
++    }
++
+     #[test]
+     fn colour_needs_a_terminal_and_no_no_color() {
+         use std::ffi::OsStr;
+diff --git a/crates/data-avalanche/tests/e2e/observability.rs b/crates/data-avalanche/tests/e2e/observability.rs
+index 4ea77c3..dce08bb 100644
+--- a/crates/data-avalanche/tests/e2e/observability.rs
++++ b/crates/data-avalanche/tests/e2e/observability.rs
+@@ -352,7 +352,7 @@ async fn the_flushes_commits_and_chunks_are_traced_to_the_collector() {
+         .log()
+         .lines()
+         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+-        .filter(|v| v["fields"]["message"] == "flush durable" && v["fields"]["pipeline"] == e.test)
++        .filter(|v| v["message"] == "flush durable" && v["pipeline"] == e.test)
+         .filter_map(|v| {
+             Some((
+                 v["trace_id"].as_str()?.to_ascii_lowercase(),
+````
+
+- [ ] **Step 2: Run them to see them fail**
+
+```bash
+cargo test -p data-avalanche --lib logging
+```
+
+Expected: `test result: FAILED. 8 passed; 6 failed`. The six:
+- `a_json_line_reads_timestamp_level_message_then_its_fields` and
+  `a_json_line_without_a_message_or_spans_has_neither`: the line comes back as 1.1.0 wrote it
+  (`{"fields":{…},"level":"WARN",…}`);
+- `a_generation_changes_the_level_and_the_format`: `message` is `Null`;
+- `a_warn_level_line_keeps_its_ids_and_its_pipeline`,
+  `a_json_line_in_a_sampled_span_carries_its_ids_and_its_pipeline` and
+  `without_traces_a_json_line_carries_its_pipeline_but_no_ids`: `pipeline` is `Null`.
+
+- [ ] **Step 3: The line in order**
+
+`correlated()` takes the event's fields out of `fields`, adds the spans' `pipeline` among them
+and the ids to the line, and lowers the level. Then it writes the keys in `LINE_KEYS`' order
+around the fields, each as `serde_json` writes it.
+
+````diff
+diff --git a/crates/data-avalanche/src/logging.rs b/crates/data-avalanche/src/logging.rs
+index 48863c6..e0cd5fc 100644
+--- a/crates/data-avalanche/src/logging.rs
++++ b/crates/data-avalanche/src/logging.rs
+@@ -197,7 +197,8 @@ fn coloured(terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+ 
+ /// The JSON format, correlated (config §6.6, Observability research §4): a line logged in a
+ /// sampled span carries the span's `trace_id` and `span_id`, and one logged in a span with a
+-/// `pipeline` field carries it as `fields.pipeline` unless it names its own.
++/// `pipeline` field carries it as `pipeline` unless it names its own; in the order
++/// [`correlated`] writes.
+ struct Correlated {
+     json: EventFormat<Json>,
+     process: Process,
+@@ -227,24 +228,65 @@ where
+     }
+ }
+ 
+-/// `line`, a JSON log line, with the ids and the spans' `pipeline` added; `None` when it isn't
+-/// an object.
++/// A JSON line's own keys, in its order: `timestamp` and `level` before the event's fields, the
++/// rest after them. An event's field of one of these names is written `field.<name>`.
++const LINE_KEYS: [&str; 7] = [
++    "timestamp",
++    "level",
++    "target",
++    "span",
++    "spans",
++    "trace_id",
++    "span_id",
++];
++
++/// `line`, a JSON log line as the format writes it, written again: `timestamp`, `level` in lower
++/// case, `message`, the event's other fields by name (the spans' `pipeline` among them), then
++/// `target`, `span`, `spans`, and the ids; `None` when it isn't an object.
+ fn correlated(line: &str, ids: Option<(String, String)>) -> Option<String> {
+     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(line) else {
+         return None;
+     };
++    let mut fields = match map.remove("fields") {
++        Some(Value::Object(fields)) => fields,
++        _ => serde_json::Map::new(),
++    };
+     let pipeline = map
+         .get("spans")
+         .and_then(Value::as_array)
+         .and_then(|spans| spans.iter().rev().find_map(|s| s.get("pipeline")).cloned());
+-    if let (Some(pipeline), Some(Value::Object(fields))) = (pipeline, map.get_mut("fields")) {
++    if let Some(pipeline) = pipeline {
+         fields.entry("pipeline").or_insert(pipeline);
+     }
+     if let Some((trace, span)) = ids {
+         map.insert("trace_id".to_owned(), trace.into());
+         map.insert("span_id".to_owned(), span.into());
+     }
+-    Some(Value::Object(map).to_string())
++    if let Some(Value::String(level)) = map.get_mut("level") {
++        level.make_ascii_lowercase();
++    }
++    let mut out: Vec<(String, Value)> = Vec::new();
++    for key in &LINE_KEYS[..2] {
++        out.extend(map.remove(*key).map(|v| ((*key).to_owned(), v)));
++    }
++    out.extend(fields.remove("message").map(|v| ("message".to_owned(), v)));
++    for (name, value) in fields {
++        let key = if LINE_KEYS.contains(&name.as_str()) {
++            format!("field.{name}")
++        } else {
++            name
++        };
++        out.push((key, value));
++    }
++    for key in &LINE_KEYS[2..] {
++        out.extend(map.remove(*key).map(|v| ((*key).to_owned(), v)));
++    }
++    out.extend(map);
++    let entries: Vec<String> = out
++        .into_iter()
++        .map(|(key, value)| format!("{}:{value}", Value::String(key)))
++        .collect();
++    Some(format!("{{{}}}", entries.join(",")))
+ }
+ 
+ /// Installs the process's dispatch; logs go to stderr, in colour on a terminal.
+````
+
+- [ ] **Step 4: Run them to see them pass**
+
+```bash
+cargo test -p data-avalanche --lib logging
+```
+
+Expected: `test result: ok. 14 passed; 0 failed`.
+
+- [ ] **Step 5: The docs**
+
+The site's "The log" gets the line's shape and an example (a real line from the manual-test
+setup, as M17e writes it). Research §4's `fields.pipeline` becomes `pipeline`, and §4 records the
+shape and what 1.1.0 wrote. The release note goes in `doc/v1.1/README.md`'s "For the 1.1.1
+release notes".
+
+````diff
+diff --git a/doc/research/Observability_Metrics_and_Tracing.md b/doc/research/Observability_Metrics_and_Tracing.md
+index 795be31..6151dca 100644
+--- a/doc/research/Observability_Metrics_and_Tracing.md
++++ b/doc/research/Observability_Metrics_and_Tracing.md
+@@ -1,5 +1,5 @@
+ ---
+-updated: 2026-11-19
++updated: 2026-12-08
+ domain: Architecture
+ tags: [observability, metrics, prometheus, tracing, otlp, logs, correlation, cardinality, cdc, chart-history, console]
+ resolves: [G-33, G-32]
+@@ -159,9 +159,14 @@ trace backend.
+ **As built (M10, D-M10.13, D-M10.14):**
+ - A JSON line logged in a sampled span carries `trace_id` (32 hex digits) and `span_id` (16) at the
+   top level. A span that wasn't sampled gives no ids.
+-- A line logged in a span with a `pipeline` field carries it as `fields.pipeline`, unless the event
++- A line logged in a span with a `pipeline` field carries it as `pipeline`, unless the event
+   names its own. The controller's lines name the pipeline already; a library's line inside a
+   commit gets it from the span.
++- **The line's shape (M17e, 1.1.1):** `timestamp`, `level` in lower case, `message`, the event's
++  own fields by name, then `target`, `span`, `spans`, `trace_id`, `span_id`; the fields are no
++  longer nested under `fields`. A field named like one of the line's own keys is written
++  `field.<name>`. 1.1.0 wrote `{"fields":{"message":…},"level":"INFO",…}`, its keys in
++  alphabetical order.
+ - The formatter reads the ids through the process's dispatch, held weakly, because inside an event
+   a scoped dispatch isn't the current one.
+ - The text formats are in colour only when stderr is a terminal and `NO_COLOR` is unset or empty
+diff --git a/doc/v1.1/README.md b/doc/v1.1/README.md
+index bff5548..fcf78c6 100644
+--- a/doc/v1.1/README.md
++++ b/doc/v1.1/README.md
+@@ -110,3 +110,7 @@ Collected as the milestones land, for the release's notes.
+ - **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of
+   year 9999 is now a 400, where 1.1.0 read it (and the history clamped `until` to now); and a time
+   before year 0000 is a 400, as it was.
++- **A JSON log line has its fields at the top level** (M17e): `timestamp`, `level`, `message`,
++  the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
++  A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
++  `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.
+diff --git a/docs/src/content/docs/deployment/observability.md b/docs/src/content/docs/deployment/observability.md
+index 980e3f9..072cffb 100644
+--- a/docs/src/content/docs/deployment/observability.md
++++ b/docs/src/content/docs/deployment/observability.md
+@@ -221,6 +221,16 @@ To stderr, as `globals.log.format`: `json` (one object a line), `compact` or `pr
+ `globals.log.level`, a level or a filter such as `info,data_avalanche_pipeline=debug`. Both apply
+ on reload, and `--log-level` / `--log-format` override them. A log line never carries a secret.
+ 
++A JSON line reads `timestamp`, `level` (`trace`, `debug`, `info`, `warn` or `error`), `message`,
++then the event's own fields by name, then `target` (the module that logged it), `span` and
++`spans` (the span it was logged in and those around it, when there are any) and the trace ids
++(below). A line logged inside a pipeline's work carries `pipeline`. A field named like one of the
++line's own keys is written `field.<name>`.
++
++```json
++{"timestamp":"2026-12-08T13:32:25.015111Z","level":"info","message":"lease acquired","owner_epoch":1,"pipeline":"maria-billing","target":"data_avalanche_cluster::controller"}
++```
++
+ ## Traces
+ 
+ With `globals.tracing.otlp_endpoint` set, a node sends spans over OTLP/HTTP (protobuf) to
+````
+
+- [ ] **Step 6: The gates and the E2E test that reads the lines**
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Then, with the test containers up (`test-infra/up.sh`), on both sources:
+
+```bash
+DATA_AVALANCHE_IT=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_flushes_commits_and_chunks_are_traced_to_the_collector
+DATA_AVALANCHE_IT=1 DATA_AVALANCHE_E2E_SOURCE=mysql cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_flushes_commits_and_chunks_are_traced_to_the_collector
+```
+
+Expected: everything passes; the E2E test `1 passed` on each. On MySQL it can fail on
+`a logged flush's ids are a traced flush's`, a flake that predates M17e (see Verification):
+rerun it.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add crates/data-avalanche/src/logging.rs crates/data-avalanche/tests/e2e/observability.rs docs/src/content/docs/deployment/observability.md doc/research/Observability_Metrics_and_Tracing.md doc/v1.1/README.md
+git commit -m "feat(data-avalanche): a JSON log line in order: timestamp, level, message, its fields"
+```
+
+## After the last task
+
+Pause for the whole-branch review (on request). Then push `feat/claude/m17e-log-format` and open
+its PR against `main`, rebased on M17d's if that merged first (D-M17e.5). When it merges, M17e's
+index row reads merged.
+
+## Deviations during execution
+
+(none yet)
