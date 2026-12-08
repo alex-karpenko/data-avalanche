@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
@@ -20,6 +21,7 @@ use crate::DeltaSinkConfig;
 use crate::config::utf8_vars;
 use crate::error::{permanent, sink_error};
 use crate::evolve::evolve;
+use crate::gate::{MergeGate, MergeLimit};
 use crate::marker::{app_id, commit_metadata};
 use crate::table::TableHandle;
 use crate::write::{check_columns, check_keys, marker_only, merge, truncate};
@@ -68,6 +70,9 @@ pub struct DeltaSink {
     options: HashMap<String, String>,
     tables: Mutex<HashMap<TableRef, Slot>>,
     stats: Mutex<DeltaStats>,
+    /// The node's MERGE gate, shared with the other pipelines' sinks; its own, unlimited, until
+    /// [`Self::with_merge_gate`].
+    gate: Arc<MergeGate>,
 }
 
 enum Step {
@@ -124,7 +129,19 @@ impl DeltaSink {
             config,
             tables: Mutex::default(),
             stats: Mutex::default(),
+            gate: Arc::new(MergeGate::new(MergeLimit::Off, None)),
         }
+    }
+
+    /// MERGEs through the node's gate (config §6.9).
+    pub fn with_merge_gate(mut self, gate: Arc<MergeGate>) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// The gate the sink MERGEs through.
+    pub fn merge_gate(&self) -> &Arc<MergeGate> {
+        &self.gate
     }
 
     pub fn stats(&self) -> DeltaStats {
@@ -200,13 +217,15 @@ impl DeltaSink {
     }
 
     /// One try at a commit, from the fence to the marker. `refresh` re-reads the table first;
-    /// only a test leaves it stale, to lose a race on purpose.
+    /// only a test leaves it stale, to lose a race on purpose. `waited` adds up the call's waits
+    /// for the node's MERGE gate, over its tries.
     async fn attempt(
         &self,
         h: &mut TableHandle,
         cs: &TableChangeSet,
         marker: &CommitMarker,
         refresh: bool,
+        waited: &mut Duration,
     ) -> Result<Step, SinkError> {
         if refresh && !h.refresh().await? {
             return Err(SinkError::NoTable {
@@ -286,7 +305,18 @@ impl DeltaSink {
         let before = table.version();
         if cs.upsert_rows() + cs.delete_rows() > 0 {
             let props = self.props(marker.owner_epoch, txn_version, Some(&position));
-            match merge(table, cs, &types, props, self.config.merge_memory_limit).await {
+            let bytes = table
+                .snapshot()
+                .map_err(sink_error)?
+                .log_data()
+                .iter()
+                .map(|f| u64::try_from(f.size()).unwrap_or(0))
+                .sum();
+            let permit = self.gate.admit(bytes).await;
+            *waited += permit.waited();
+            let merged = merge(table, cs, &types, props, self.config.merge_memory_limit).await;
+            drop(permit);
+            match merged {
                 Ok((t, metrics)) => {
                     rewritten += metrics.num_target_files_removed as u64;
                     copied += metrics.num_target_rows_copied as u64;
@@ -318,6 +348,7 @@ impl DeltaSink {
                 files_rewritten: rewritten,
                 rows_copied: copied,
                 files,
+                waited: *waited,
             },
         }))
     }
@@ -529,11 +560,12 @@ impl DeltaSink {
     ) -> Result<CommitOutcome, SinkError> {
         self.with_table(&cs.table, async |h| {
             let mut lost = String::new();
+            let mut waited = Duration::ZERO;
             for attempt in 0..COMMIT_ATTEMPTS {
                 if attempt > 0 {
                     self.count(|s| s.retries += 1);
                 }
-                match self.attempt(h, cs, marker, refresh).await? {
+                match self.attempt(h, cs, marker, refresh, &mut waited).await? {
                     Step::Done(outcome) => {
                         self.count(|s| match outcome {
                             CommitOutcome::Committed { .. } => s.commits += 1,
@@ -555,6 +587,8 @@ impl DeltaSink {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use data_avalanche_core::position::Lsn;
 
     use super::*;
@@ -580,7 +614,9 @@ mod tests {
     async fn stale_attempt(s: &DeltaSink, cs: &TableChangeSet, epoch: u64) -> Step {
         let mut guard = s.lock(&cs.table).await.unwrap();
         let h = guard.as_mut().unwrap();
-        s.attempt(h, cs, &marker(epoch, cs), false).await.unwrap()
+        s.attempt(h, cs, &marker(epoch, cs), false, &mut Duration::default())
+            .await
+            .unwrap()
     }
 
     /// DA-SRC-32: the sink lists every table under its root, escaped names too, and not the
@@ -982,7 +1018,8 @@ mod tests {
                 cost: CommitCost {
                     files_rewritten: 0,
                     rows_copied: 0,
-                    files: Some(1)
+                    files: Some(1),
+                    waited: Duration::ZERO,
                 }
             }
         );
@@ -1014,7 +1051,8 @@ mod tests {
             CommitCost {
                 files_rewritten: 0,
                 rows_copied: 0,
-                files: Some(1)
+                files: Some(1),
+                waited: Duration::ZERO,
             }
         );
         let update = rows(20, &[1]);

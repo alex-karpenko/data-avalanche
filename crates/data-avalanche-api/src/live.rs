@@ -443,6 +443,7 @@ mod tests {
                 files_rewritten: 6,
                 rows_copied: 0,
                 files: Some(820),
+                ..CommitCost::default()
             },
             at: now,
             took: std::time::Duration::ZERO,

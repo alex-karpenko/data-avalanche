@@ -485,6 +485,7 @@ mod tests {
                     files_rewritten: rows / 10,
                     rows_copied: 0,
                     files: Some(12),
+                    ..CommitCost::default()
                 },
                 at: now - SignedDuration::from_secs(secs),
                 took: Duration::from_millis(millis),

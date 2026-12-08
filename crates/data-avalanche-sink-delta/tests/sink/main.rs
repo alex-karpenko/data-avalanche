@@ -4,6 +4,7 @@
 
 mod common;
 mod conformance;
+mod gate;
 mod keys;
 mod local;
 mod scenarios;

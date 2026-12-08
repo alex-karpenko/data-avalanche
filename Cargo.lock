@@ -1937,6 +1937,7 @@ dependencies = [
  "futures-util",
  "proptest",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "url",
