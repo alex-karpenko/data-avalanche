@@ -1,3 +1,11 @@
 # `cargo xtask <command>`: the repository's automation (roadmap §2), e.g. `cargo xtask docs`.
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# jemalloc's tuning, built into the binary (M17d): freed pages go back to the system within a
+# second, and on Linux a background thread returns them. Elsewhere jemalloc has no background
+# thread (asking for one prints a warning at every start), so only Linux's targets name it.
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:1000,muzzy_decay_ms:0"
+X86_64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_MALLOC_CONF = "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_MALLOC_CONF = "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
