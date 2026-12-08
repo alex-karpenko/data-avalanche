@@ -60,6 +60,7 @@ const LIVE: &[(&str, &str)] = &[
     ),
     ("data_avalanche_sink_merge_files_rewritten_total", ""),
     ("data_avalanche_sink_merge_rows_copied_total", ""),
+    ("data_avalanche_sink_merge_wait_seconds_total", ""),
     ("data_avalanche_sink_soft_dropped_columns", ""),
     ("data_avalanche_lease_state", r#",state="held""#),
     ("data_avalanche_lease_renew_latency_seconds_count", ""),

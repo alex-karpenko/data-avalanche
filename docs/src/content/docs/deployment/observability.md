@@ -14,14 +14,15 @@ exposes the pipelines it owns. Every pipeline series has the labels `pipeline`, 
 `data_avalanche_config_generation`) and its event counters have none. `sink.metrics.per_table: true` adds a `table` label
 to the snapshot gauges, the rows written and the MERGE cost
 (`data_avalanche_rows_written_total`, `data_avalanche_sink_merge_files_rewritten_total`,
-`data_avalanche_sink_merge_rows_copied_total`: their sum over `table` is the pipeline's).
+`data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total`:
+their sum over `table` is the pipeline's).
 
 | Family | Metrics |
 |---|---|
 | Replication | `data_avalanche_replication_lag_seconds`, `data_avalanche_rows_read_total{op}`, `data_avalanche_rows_written_total`, `data_avalanche_flush_duration_seconds`, `data_avalanche_flush_rows`, `data_avalanche_transaction_buffer_bytes` |
 | Source | `data_avalanche_wal_lag_bytes` (PostgreSQL), `data_avalanche_binlog_lag_seconds` and `data_avalanche_binlog_expire_seconds` (MySQL, MariaDB: the server's `binlog_expire_logs_seconds`, absent when it never expires its binlogs), `data_avalanche_source_reconnects_total` |
 | Snapshots | `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`, `data_avalanche_snapshot_chunk_duration_seconds`, `data_avalanche_snapshot_jobs_total{outcome}` (the jobs that ended: `completed`, `failed`, `cancelled`; counted by the node that runs the pipeline, from zero on a new owner), `data_avalanche_reconcile_log_entries`, `data_avalanche_reconcile_log_keys` |
-| Sink | `data_avalanche_sink_commit_duration_seconds{sink_type}`, `data_avalanche_sink_commit_failures_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_soft_dropped_columns` |
+| Sink | `data_avalanche_sink_commit_duration_seconds{sink_type}`, `data_avalanche_sink_commit_failures_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total` (the time MERGEs waited for the node's [`merge_concurrency`](/data-avalanche/configuration/sink/#a-nodes-merges)), `data_avalanche_sink_soft_dropped_columns` |
 | Cluster | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_owned_pipelines`, `data_avalanche_config_generation`, `data_avalanche_ring_generation` |
 | Status | `data_avalanche_pipeline_status` (running, paused, stopped, error), `data_avalanche_halted_tables` |
 | Events | `data_avalanche_events_written_total`, `data_avalanche_events_dropped_total`: the node's writes to the cluster's [timeline](/data-avalanche/deployment/events/) |

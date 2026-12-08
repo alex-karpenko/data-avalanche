@@ -806,7 +806,7 @@
     },
     {
       "id": 23,
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 40},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 40},
       "type": "timeseries",
       "title": "Rows copied per row written",
       "description": "What a MERGE rewrites unchanged for each row it writes, by table with sink.metrics.per_table.",
@@ -831,6 +831,38 @@
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
           "expr": "label_replace(sum by (table) (rate(data_avalanche_sink_merge_rows_copied_total{job=\"$job\",pipeline=\"$pipeline\"}[$__rate_interval])) / sum by (table) (rate(data_avalanche_rows_written_total{job=\"$job\",pipeline=\"$pipeline\"}[$__rate_interval])), \"table\", \"all tables\", \"table\", \"\")",
+          "legendFormat": "{{table}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 40},
+      "type": "timeseries",
+      "title": "MERGE wait",
+      "description": "The share of time the MERGEs waited for the node's globals.sink.merge_concurrency, by table with sink.metrics.per_table: 1 is a MERGE waiting all the time.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "label_replace(sum by (table) (rate(data_avalanche_sink_merge_wait_seconds_total{job=\"$job\",pipeline=\"$pipeline\"}[$__rate_interval])), \"table\", \"all tables\", \"table\", \"\")",
           "legendFormat": "{{table}}",
           "refId": "A"
         }

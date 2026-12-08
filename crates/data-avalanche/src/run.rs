@@ -199,6 +199,7 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     let docs = Arc::clone(&buckets);
     let docs: Arc<DocsFn> = Arc::new(move |p| docs.pipeline_docs(p).map_err(|e| e.to_string()));
     let fingerprints = FingerprintKey::from_bytes(joined.fingerprint_key);
+    let factory = Arc::new(Factory::new(&config.globals).map_err(Fatal::Config)?);
     let deps = ControllerDeps {
         leases: Leases::new(joined.globals.clone()),
         removals: Removals::new(joined.globals.clone()),
@@ -209,7 +210,7 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
             Arc::clone(&docs),
         ),
         holder,
-        factory: Arc::new(Factory::new(&config.globals).map_err(Fatal::Config)?),
+        factory: Arc::clone(&factory) as _,
         metrics: metrics.clone(),
         settings: settings(&config),
         recorder: recorder.clone(),
@@ -309,6 +310,7 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
                 log.apply(&g.log);
                 log.trace(&g.tracing);
                 reloaded_auth.set(&g.api, &g.console);
+                factory.reload(g);
                 retention.send_replace(g.console.events.retention);
                 history_retention.send_replace(g.console.history.retention);
             }),

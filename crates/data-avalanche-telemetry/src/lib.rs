@@ -3,7 +3,8 @@
 //!
 //! Every pipeline series carries `{pipeline, source_host, source_db}`; a `table` label is added
 //! only with `sink.metrics.per_table`, and only to `snapshot_rows_done`, `snapshot_state`,
-//! `rows_written` and the MERGE cost (`sink_merge_files_rewritten`, `sink_merge_rows_copied`).
+//! `rows_written` and the MERGE cost (`sink_merge_files_rewritten`, `sink_merge_rows_copied`,
+//! `sink_merge_wait_seconds`).
 //! The sink's commit series add `sink_type`. Counter families get the OpenMetrics `_total` suffix
 //! on their samples (`data_avalanche_source_reconnects_total`).
 
@@ -253,6 +254,8 @@ pub struct Written {
     pub files_rewritten: u64,
     /// Rows the commit rewrote unchanged because they share a file with a changed row.
     pub rows_copied: u64,
+    /// How long its MERGE waited for the node's `merge_concurrency` (config §6.9).
+    pub merge_wait: Duration,
 }
 
 #[derive(Debug)]
@@ -285,6 +288,7 @@ struct Families {
     reconcile_log_keys: Family<Labels, Gauge>,
     sink_merge_files_rewritten: Family<Labels, Counter>,
     sink_merge_rows_copied: Family<Labels, Counter>,
+    sink_merge_wait_seconds: Family<Labels, Counter<f64, AtomicU64>>,
     replication_lag: Family<Labels, Seconds>,
     lag_target: Family<Labels, Seconds>,
     wal_lag_threshold: Family<Labels, Gauge>,
@@ -365,6 +369,7 @@ impl Metrics {
             reconcile_log_keys: Family::default(),
             sink_merge_files_rewritten: Family::default(),
             sink_merge_rows_copied: Family::default(),
+            sink_merge_wait_seconds: Family::default(),
             replication_lag: Family::default(),
             lag_target: Family::default(),
             wal_lag_threshold: Family::default(),
@@ -506,6 +511,11 @@ impl Metrics {
             "sink_merge_rows_copied",
             "Rows a MERGE rewrote unchanged because they share a file with a changed row",
             f.sink_merge_rows_copied.clone(),
+        );
+        r.register(
+            "sink_merge_wait_seconds",
+            "Time MERGEs waited for the node's merge_concurrency limit",
+            f.sink_merge_wait_seconds.clone(),
         );
         r.register(
             "replication_lag_seconds",
@@ -1037,6 +1047,9 @@ impl PipelineMetrics {
         f.sink_merge_rows_copied
             .get_or_create(&counted)
             .inc_by(written.rows_copied);
+        f.sink_merge_wait_seconds
+            .get_or_create(&counted)
+            .inc_by(written.merge_wait.as_secs_f64());
         f.sink_commit_duration
             .get_or_create(&labels.sink())
             .observe(took.as_secs_f64());
@@ -1138,6 +1151,7 @@ impl PipelineMetrics {
         ] {
             family.remove(&base);
         }
+        f.sink_merge_wait_seconds.remove(&base);
         f.sink_commit_failures.remove(&self.labels().sink());
         for op in RowOp::ALL {
             f.rows_read
@@ -1161,6 +1175,7 @@ impl PipelineMetrics {
             ] {
                 family.remove(&labels);
             }
+            f.sink_merge_wait_seconds.remove(&labels);
         }
         for table in std::mem::take(&mut seen.tables) {
             f.snapshot_rows_done

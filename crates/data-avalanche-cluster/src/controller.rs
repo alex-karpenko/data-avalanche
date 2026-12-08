@@ -461,6 +461,7 @@ impl Observer for Observed {
             rows,
             files_rewritten: cost.files_rewritten,
             rows_copied: cost.rows_copied,
+            merge_wait: cost.waited,
         };
         self.metrics.committed(&table.to_string(), written, took);
     }

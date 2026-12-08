@@ -3,10 +3,15 @@
 use std::sync::Arc;
 
 use data_avalanche_cluster::{Parts, WorkerFactory};
-use data_avalanche_config::{Globals, Pipeline, SinkType, SourceType, TimestampNtzAs};
+use data_avalanche_config::{
+    Globals, MergeConcurrency, Pipeline, SinkType, SourceType, TimestampNtzAs,
+};
 use data_avalanche_core::SourceConnector;
 use data_avalanche_pipeline::{Hooks, NoHooks};
-use data_avalanche_sink_delta::{DeltaLocation, DeltaSink, DeltaSinkConfig, NtzAs, TableDefaults};
+use data_avalanche_sink_delta::{
+    DeltaLocation, DeltaSink, DeltaSinkConfig, MergeGate, MergeLimit, NtzAs, TableDefaults,
+    node_memory,
+};
 use data_avalanche_source_mysql::MySqlConnector;
 use data_avalanche_source_pg::PgConnector;
 
@@ -44,22 +49,64 @@ pub fn delta_config(globals: &Globals, p: &Pipeline) -> Result<DeltaSinkConfig, 
     })
 }
 
+/// `globals.sink.merge_concurrency` (config §6.9) as the Delta sink's gate takes it.
+fn merge_limit(c: MergeConcurrency) -> MergeLimit {
+    match c {
+        MergeConcurrency::Off => MergeLimit::Off,
+        MergeConcurrency::Count(n) => MergeLimit::Count(n),
+        MergeConcurrency::Auto => MergeLimit::Auto,
+    }
+}
+
 /// Builds the pipeline's source (`source.type`: PostgreSQL, or MySQL / MariaDB) and the Delta
-/// sink.
+/// sink. Every sink MERGEs through the node's one gate.
 #[derive(Debug)]
 pub struct Factory {
     globals: Globals,
     hooks: Arc<dyn Hooks>,
+    gate: Arc<MergeGate>,
 }
 
 impl Factory {
     /// # Errors
     /// With the `e2e-hooks` feature: a `DATA_AVALANCHE_E2E_CRASH` that names no crash point.
     pub fn new(globals: &Globals) -> Result<Self, String> {
+        let limit = merge_limit(globals.sink.merge_concurrency);
+        let gate = MergeGate::new(limit, node_memory());
+        if limit == MergeLimit::Auto {
+            match gate.budget() {
+                Some(b) => tracing::info!(
+                    budget_bytes = b,
+                    "MERGEs admitted within half the node's memory"
+                ),
+                None => tracing::warn!(
+                    "merge_concurrency: auto, but the node's memory can't be read: MERGEs run unlimited"
+                ),
+            }
+        }
         Ok(Self {
             globals: globals.clone(),
             hooks: hooks()?,
+            gate: Arc::new(gate),
         })
+    }
+
+    /// The node's MERGE gate.
+    pub fn gate(&self) -> Arc<MergeGate> {
+        Arc::clone(&self.gate)
+    }
+
+    /// A reload's globals: the MERGE limit applies to the MERGEs waiting and the next ones.
+    pub fn reload(&self, globals: &Globals) {
+        self.gate.set(merge_limit(globals.sink.merge_concurrency));
+    }
+
+    /// The Delta sink of `p`, on the node's gate.
+    ///
+    /// # Errors
+    /// The pipeline's sink isn't Delta.
+    pub fn delta_sink(&self, p: &Pipeline) -> Result<DeltaSink, String> {
+        Ok(DeltaSink::new(delta_config(&self.globals, p)?).with_merge_gate(self.gate()))
     }
 }
 
@@ -86,7 +133,7 @@ impl WorkerFactory for Factory {
             SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
             SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
         };
-        let sink = DeltaSink::new(delta_config(&self.globals, p)?);
+        let sink = self.delta_sink(p)?;
         Ok(Parts {
             source,
             sink: Arc::new(sink),
@@ -100,6 +147,9 @@ mod tests {
     use std::time::Duration;
 
     use data_avalanche_storage::Backend;
+
+    use data_avalanche_config::MergeConcurrency;
+    use data_avalanche_sink_delta::{MergeLimit, node_memory};
 
     use super::*;
     use crate::run::tests::config;
@@ -159,6 +209,39 @@ pipelines:
         factory
             .build(&config().pipelines["orders"])
             .expect("the PostgreSQL parts");
+    }
+
+    /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit
+    /// `globals.sink.merge_concurrency` sets (config §6.9); `auto`'s budget is half the node's
+    /// memory.
+    #[test]
+    fn the_sinks_of_a_node_share_its_merge_gate() {
+        let mut c = config();
+        c.globals.sink.merge_concurrency = MergeConcurrency::Count(2);
+        let factory = Factory::new(&c.globals).unwrap();
+        assert_eq!(factory.gate().limit(), MergeLimit::Count(2));
+        let p = &c.pipelines["orders"];
+        let (a, b) = (
+            factory.delta_sink(p).unwrap(),
+            factory.delta_sink(p).unwrap(),
+        );
+        assert!(Arc::ptr_eq(a.merge_gate(), &factory.gate()));
+        assert!(Arc::ptr_eq(b.merge_gate(), &factory.gate()));
+        c.globals.sink.merge_concurrency = MergeConcurrency::Auto;
+        let auto = Factory::new(&c.globals).unwrap().gate();
+        assert_eq!(auto.limit(), MergeLimit::Auto);
+        assert_eq!(auto.budget(), node_memory().map(|m| m / 2));
+    }
+
+    /// A reload's `merge_concurrency` reaches the gate the running sinks share.
+    #[test]
+    fn a_reload_sets_the_merge_limit() {
+        let mut c = config();
+        let factory = Factory::new(&c.globals).unwrap();
+        assert_eq!(factory.gate().limit(), MergeLimit::Off, "the default");
+        c.globals.sink.merge_concurrency = MergeConcurrency::Count(1);
+        factory.reload(&c.globals);
+        assert_eq!(factory.gate().limit(), MergeLimit::Count(1));
     }
 
     #[test]

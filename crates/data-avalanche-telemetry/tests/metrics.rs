@@ -184,7 +184,7 @@ fn a_pipeline_the_node_no_longer_owns_loses_its_series_but_its_renew_failures() 
     p.soft_dropped_columns(1);
     p.snapshot_state(&[("public.a".to_owned(), SnapshotState::Running)]);
     p.flushed(1, Duration::from_millis(1));
-    p.committed("public.a", written(1, 1, 1), Duration::from_millis(1));
+    p.committed("public.a", written(1, 1, 1, 1), Duration::from_millis(1));
     p.commit_failed();
     p.chunk_read(Duration::from_millis(1));
     m.owned_by(1);
@@ -286,11 +286,12 @@ fn the_thresholds_sit_beside_what_they_bound() {
     assert!(!m.encode().contains("data_avalanche_lag_target_seconds{"));
 }
 
-fn written(rows: u64, files_rewritten: u64, rows_copied: u64) -> Written {
+fn written(rows: u64, files_rewritten: u64, rows_copied: u64, wait_ms: u64) -> Written {
     Written {
         rows,
         files_rewritten,
         rows_copied,
+        merge_wait: Duration::from_millis(wait_ms),
     }
 }
 
@@ -303,8 +304,16 @@ fn flushes_and_commits_are_timed_and_counted() {
     let p = m.pipeline(labels(), false);
     p.flushed(40, Duration::from_millis(30));
     p.flushed(2, Duration::from_millis(10));
-    p.committed("public.a", written(25, 3, 100), Duration::from_millis(20));
-    p.committed("public.b", written(15, 1, 7), Duration::from_millis(20));
+    p.committed(
+        "public.a",
+        written(25, 3, 100, 1500),
+        Duration::from_millis(20),
+    );
+    p.committed(
+        "public.b",
+        written(15, 1, 7, 500),
+        Duration::from_millis(20),
+    );
     p.commit_failed();
     p.chunk_read(Duration::from_millis(8));
     let text = m.encode();
@@ -316,6 +325,7 @@ fn flushes_and_commits_are_timed_and_counted() {
         format!("data_avalanche_rows_written_total{{{L}}} 40"),
         format!("data_avalanche_sink_merge_files_rewritten_total{{{L}}} 4"),
         format!("data_avalanche_sink_merge_rows_copied_total{{{L}}} 107"),
+        format!("data_avalanche_sink_merge_wait_seconds_total{{{L}}} 2.0"),
         format!("data_avalanche_sink_commit_duration_seconds_count{{{L},{s}}} 2"),
         format!("data_avalanche_sink_commit_failures_total{{{L},{s}}} 1"),
         format!("data_avalanche_snapshot_chunk_duration_seconds_count{{{L}}} 1"),
@@ -524,16 +534,32 @@ fn the_event_counters_count() {
     );
 }
 
-/// With `per_table`, the rows written and the MERGE cost are counted per table, and their sum is
+/// With `per_table`, the rows written, the MERGE cost and its wait are counted per table, and their sum is
 /// the pipeline's; the node losing the pipeline drops every table's series.
 #[test]
 fn per_table_counts_each_tables_writes_and_their_cost() {
     let m = Metrics::new();
     let p = m.pipeline(labels(), true);
-    p.committed("public.a", written(25, 3, 100), Duration::from_millis(20));
-    p.committed("public.b", written(15, 1, 7), Duration::from_millis(20));
-    p.committed("public.a", written(5, 2, 0), Duration::from_millis(20));
+    p.committed(
+        "public.a",
+        written(25, 3, 100, 250),
+        Duration::from_millis(20),
+    );
+    p.committed(
+        "public.b",
+        written(15, 1, 7, 500),
+        Duration::from_millis(20),
+    );
+    p.committed("public.a", written(5, 2, 0, 0), Duration::from_millis(20));
     let text = m.encode();
+    let name = "data_avalanche_sink_merge_wait_seconds_total";
+    assert_eq!(
+        samples(&text, name),
+        [
+            format!(r#"{name}{{{L},table="public.a"}} 0.25"#),
+            format!(r#"{name}{{{L},table="public.b"}} 0.5"#),
+        ]
+    );
     for (name, a, b) in [
         ("data_avalanche_rows_written_total", 30, 15),
         ("data_avalanche_sink_merge_files_rewritten_total", 5, 1),
