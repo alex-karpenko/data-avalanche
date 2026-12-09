@@ -1,7 +1,7 @@
 ---
 updated: 2026-12-09
 domain: Sink
-tags: [v1.1.1, implementation-plan, m17d, memory, jemalloc, merge, merge-concurrency, delta]
+tags: [v1.1.1, implementation-plan, m17d, memory, jemalloc, merge, merge-concurrency, delta, alerts, dashboards]
 resolves: [DA-SINK-13, DA-SINK-14]
 ---
 
@@ -36,6 +36,10 @@ under a 1Gi limit shows it.
   Memory sections of the site and the chart, the 1.1.1 release notes.
 - **The day run** (Task 6): the manual-test setup on k3s at 20,000 rows, three pods at a 1Gi limit,
   `merge_concurrency: auto`, for 24 hours, each pod's memory read every hour.
+- **The alert and the node's view** (Task 8, `deploy/`, the docs): `DataAvalancheMergeWait` when a
+  pipeline's MERGEs wait over half the time for 15 minutes; the Cluster dashboard's "MERGE wait by
+  node"; the runbook's section, and the wait named in the lag's, the slow commits' and the
+  memory's.
 
 **Tech Stack:** Rust 1.100.1 (edition 2024). `tikv-jemallocator` 0.7.0 (`tikv-jemalloc-sys`
 0.7.1, jemalloc 5.3) and, for the test, `tikv-jemalloc-ctl` 0.7.0 with `stats`; `sysinfo` 0.38
@@ -239,6 +243,18 @@ the arrow.
   deviations), so it measured ten hours, not the day's comparison. Task 7 runs next; then Task 6
   runs again from its Step 1, on a setup that vacuums itself. Its sampler also reads the RustFS
   volume's size.
+- **D-M17d.11 The MERGE wait alerts, and shows by node** (Oleksii, 2026-12-09: "does it worth to
+  review and update grafana dashboards and alerts rules"). Task 4 put the wait on the Pipeline
+  dashboard only. Task 8 adds the rest. An alert, `DataAvalancheMergeWait` (warning): a pipeline's
+  MERGEs waiting over half the time for 15 minutes, by node (`instance`), as the gate is the
+  node's. It names the cause where `DataAvalancheReplicationLag` and `DataAvalancheSlowCommits`
+  (whose time includes the wait) name only the effect. A pipeline MERGEs one table at a time, so
+  its rate is at most 1, and 0.5 is half its time; the bound is a starting point, like the other
+  rules' (the day runs never saw a wait: `auto` held no MERGE back). The Cluster dashboard's
+  Resources row gains "MERGE wait by node", beside memory: the node short of memory is the one
+  waiting. The runbook names the wait in the lag's, the slow commits' and the memory's sections.
+  No new series, so no spec change: the rules and the dashboards are examples (DA-OBS-10,
+  DA-OBS-11). Task 8 runs after the day run, which it doesn't touch.
 
 ## File map
 
@@ -260,6 +276,8 @@ the arrow.
 | `docs/src/content/docs/configuration/sink.md`, `deployment/kubernetes.md`, `deploy/helm/data-avalanche/README.md`, `crates/data-avalanche-sink-delta/src/config.rs`, `doc/v1.1/README.md` | 5 | the texts |
 | `test-infra/manual/values.yaml`, `config.yaml`, the Memory tables of Task 5's pages | 6 | the day run's settings and results |
 | `test-infra/manual/vacuum/Dockerfile`, `vacuum.py` (new), `manifests.yaml`, `up.sh`, `README.md` | 7 | the lakes' vacuum, a CronJob, every 10 minutes |
+| `deploy/prometheus/alerts.yaml`, `alerts.test.yaml`, `crates/data-avalanche-telemetry/tests/catalogue.rs`, `deploy/grafana/data-avalanche-cluster.json`, the chart's copies | 8 | `DataAvalancheMergeWait`; "MERGE wait by node" |
+| `docs/src/content/docs/runbooks/alerts.md`, `deployment/observability.md`, `doc/v1.1/README.md` | 8 | the alert's section, its row, the release note |
 
 ## Verification (where the code came from)
 
@@ -345,6 +363,19 @@ Revised 2026-12-09 (D-M17d.9): the bindings take the retention in whole hours
 (`retention_hours=0.25` raises `TypeError: 'float' object cannot be interpreted as an integer`;
 `0` works), so the retention is 0 and the run every 10 minutes. The S3 test above already ran at a
 retention of 0. The revised blocks were built into the image again and replayed as before.
+
+**Task 8** (added 2026-12-09, during Task 6's second day run). Its blocks were applied to a
+scratch worktree at `04a9bef` and checked there:
+- promtool (`prom/prometheus:v3.16.0`, as CI): without the rule, `FAILED` at 25m, `got:[]`; with
+  it, `SUCCESS`, and `promtool check rules` `24 rules found`. The first draft expected the alert at
+  16m, as `DataAvalancheSlowCommits`'s case does: promtool's `rate` doesn't extrapolate before a
+  series' first sample, so the 15-minute rate climbs 0.053 a minute, passes 0.5 at 10m, and the
+  alert fires at 25m. A ratio (`histogram_quantile`) isn't affected;
+- `cargo test -p data-avalanche-telemetry --test catalogue`: before the rule, the count's
+  `left: 23`, `right: 24`, and the runbook's section without its alert; with it, 8 passed (the
+  dashboards' tests included: the new panel's series, labels and id);
+- the chart's copies `cmp` equal to the files. `packaging` and the workspace's gates weren't run
+  in the scratch tree (the day run was on): Step 6 runs them.
 
 ---
 
@@ -2861,6 +2892,231 @@ from nothing.
 ```bash
 git add test-infra/manual/vacuum/Dockerfile test-infra/manual/vacuum/vacuum.py test-infra/manual/manifests.yaml test-infra/manual/up.sh test-infra/manual/README.md
 git commit -m "test(manual): the lakes vacuumed every 10 minutes, with delta-rs's Python bindings"
+```
+
+### Task 8: The MERGE wait's alert, by node, in the runbook
+
+Run after Task 6's day run (D-M17d.11). No E2E, no manual setup.
+
+**Files:**
+- Modify: `deploy/prometheus/alerts.yaml`, `alerts.test.yaml`; the chart's copy
+  `deploy/helm/data-avalanche/files/alerts.yaml`
+- Modify: `crates/data-avalanche-telemetry/tests/catalogue.rs` (the count of rules)
+- Modify: `deploy/grafana/data-avalanche-cluster.json`; the chart's copy
+  `deploy/helm/data-avalanche/files/dashboards/data-avalanche-cluster.json`
+- Modify: `docs/src/content/docs/runbooks/alerts.md`, `docs/src/content/docs/deployment/observability.md`,
+  `doc/v1.1/README.md` (the 1.1.1 release notes)
+
+**Interfaces:**
+- Consumes: `data_avalanche_sink_merge_wait_seconds_total{pipeline, source_host, source_db[, table]}`
+  (Task 4), the seconds a pipeline's MERGEs waited for the node's gate. A pipeline MERGEs one table
+  at a time, so its rate is at most 1. The commit's duration includes the wait (the gate is inside
+  `Sink::commit`, which the writer times).
+- Produces: the alert `DataAvalancheMergeWait`; the Cluster dashboard's panel "MERGE wait by node"
+  (id 22).
+
+- [ ] **Step 1: The rule's test**
+
+In `deploy/prometheus/alerts.test.yaml`, the sink's group (the one with
+`data_avalanche_sink_commit_failures_total`): after its `data_avalanche_rows_written_total` series,
+
+```yaml
+  # orders's MERGEs wait 48 s a minute (80% of the time), audit's 24 s (40%: under the bound).
+  - series: 'data_avalanche_sink_merge_wait_seconds_total{instance="node-a:8080",job="data-avalanche",pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0+48x40
+  - series: 'data_avalanche_sink_merge_wait_seconds_total{instance="node-a:8080",job="data-avalanche",pipeline="audit",source_host="db1",source_db="shop"}'
+    values: 0+24x40
+```
+
+and after `DataAvalancheSlowCommits`'s firing case,
+
+```yaml
+  # The 15-minute rate climbs from the series' start: past 0.5 at 10m, then 15 minutes pending.
+  - eval_time: 24m
+    alertname: DataAvalancheMergeWait
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: DataAvalancheMergeWait
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: node-a:8080
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders's MERGEs wait for node-a:8080 80% of the time
+        description: 'Over half the time for 15 minutes: the node''s merge_concurrency lets in fewer MERGEs at once than its pipelines need.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergewait'
+```
+
+In `crates/data-avalanche-telemetry/tests/catalogue.rs`, the rules now number 24:
+
+```rust
+    assert_eq!(count, 24, "the rules alerts.test.yaml tests");
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+```bash
+docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool prom/prometheus:v3.16.0 test rules /rules/alerts.test.yaml
+cargo test -p data-avalanche-telemetry --test catalogue
+```
+
+Expected: promtool `FAILED`, `alertname: DataAvalancheMergeWait, time: 25m`, `got:[]`; the
+catalogue's `the_alert_rules_name_only_catalogued_series_and_have_a_runbook` fails with `left: 23`,
+`right: 24`.
+
+- [ ] **Step 3: The rule and its runbook**
+
+In `deploy/prometheus/alerts.yaml`, the group `data-avalanche-sink`, after
+`DataAvalancheSlowCommits`:
+
+```yaml
+      # The share of time a pipeline's MERGEs waited for their node's
+      # globals.sink.merge_concurrency (a pipeline MERGEs one table at a time, so 1 is waiting all
+      # the time): the node's pipelines need more MERGEs at once than it lets in, and each wait
+      # delays a flush.
+      - alert: DataAvalancheMergeWait
+        expr: sum by (instance, pipeline, source_host, source_db) (rate(data_avalanche_sink_merge_wait_seconds_total[15m])) > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s MERGEs wait for {{ $labels.instance }} {{ $value | humanizePercentage }} of the time"
+          description: "Over half the time for 15 minutes: the node's merge_concurrency lets in fewer MERGEs at once than its pipelines need."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergewait
+```
+
+Then copy the file over the chart's:
+`cp deploy/prometheus/alerts.yaml deploy/helm/data-avalanche/files/alerts.yaml`.
+
+In `docs/src/content/docs/runbooks/alerts.md`, after `### DataAvalancheSlowCommits`'s paragraph,
+which also changes (the wait is in the commit's time; the new alert is its next cause):
+
+```markdown
+### DataAvalancheSlowCommits
+
+The slowest 1% of a pipeline's commits have taken over a minute for 15 minutes, retries, their
+backoff and the MERGE's wait for its node included. A commit slower than the flush interval holds
+the next flush back, and the lag grows. The usual cause is a MERGE that rewrites much of a large
+table ([DataAvalancheMergeAmplification](#dataavalanchemergeamplification)); then a MERGE waiting
+for its node ([DataAvalancheMergeWait](#dataavalanchemergewait)), and the store's latency.
+
+### DataAvalancheMergeWait
+
+For 15 minutes, a pipeline's MERGEs have waited over half the time for their node's
+`globals.sink.merge_concurrency`: the node's pipelines need more MERGEs at once than it lets in
+([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Each wait delays a flush,
+so the lag grows next. With `auto`, the node's memory limit is small for the tables it writes, or
+one MERGE larger than half of it runs alone: raise the limit, or spread the pipelines over more
+nodes ([Memory](/data-avalanche/deployment/kubernetes/#memory)). With a number, raise it if the
+node's memory allows. The Cluster dashboard's MERGE wait by node shows which nodes wait.
+```
+
+`### DataAvalancheReplicationLag`'s list of what to look at gains the wait:
+
+```markdown
+keep up: look at the commit time, the MERGEs' wait for their node and the rows copied per row
+written ([DataAvalancheSlowCommits](#dataavalancheslowcommits),
+[DataAvalancheMergeWait](#dataavalanchemergewait),
+[DataAvalancheMergeAmplification](#dataavalanchemergeamplification)), at reconnects, and at a
+```
+
+and `### DataAvalancheMemoryNearLimit` says what `merge_concurrency` trades (its last sentence
+stays after it):
+
+```markdown
+([Memory](/data-avalanche/deployment/kubernetes/#memory)). Without
+`globals.sink.merge_concurrency`, the node's pipelines MERGE all at once: `auto` makes them take
+turns within half the limit, and they wait instead
+([DataAvalancheMergeWait](#dataavalanchemergewait)). Linux only: the figures come from the
+cgroup.
+```
+
+- [ ] **Step 4: Run them to see them pass**
+
+The two commands of Step 2. Expected: promtool `SUCCESS`; the catalogue's 8 tests pass (the
+runbook's section is the one `every_alert_has_its_section_in_the_runbook` wants).
+
+- [ ] **Step 5: The Cluster dashboard and the pages**
+
+In `deploy/grafana/data-avalanche-cluster.json`, the Resources row holds three panels a third wide:
+Memory (id 13) becomes `"gridPos": {"h": 8, "w": 8, "x": 0, "y": 14}`, CPU (id 14)
+`"gridPos": {"h": 8, "w": 8, "x": 8, "y": 14}`, and after CPU:
+
+```json
+    {
+      "id": 22,
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 14},
+      "type": "timeseries",
+      "title": "MERGE wait by node",
+      "description": "The share of time each node's MERGEs waited for its globals.sink.merge_concurrency, over all its pipelines: 1 is one MERGE waiting all the time, and the waits of several add up.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (instance) (rate(data_avalanche_sink_merge_wait_seconds_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+```
+
+Then `cp deploy/grafana/data-avalanche-cluster.json deploy/helm/data-avalanche/files/dashboards/`.
+
+In `docs/src/content/docs/deployment/observability.md`, the alerts' table, after
+`DataAvalancheSlowCommits`:
+
+```markdown
+| `DataAvalancheMergeWait` | warning | a pipeline's MERGEs waiting for their node's `merge_concurrency` over half the time, for 15 minutes |
+```
+
+and in the Cluster dashboard's line, after "memory and CPU against the limits,":
+``the MERGEs' wait for `merge_concurrency`,``.
+
+In `doc/v1.1/README.md`, the 1.1.1 notes' `globals.sink.merge_concurrency` item:
+
+```markdown
+  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
+  Pipeline dashboard shows them by table and the Cluster dashboard by node, and the alert
+  `DataAvalancheMergeWait` fires when a pipeline's MERGEs wait over half the time. Rolling back
+  to 1.1.0: remove `globals.sink` from the config first; 1.1.0 refuses it.
+```
+
+- [ ] **Step 6: The gates**
+
+```bash
+cargo test -p data-avalanche-telemetry --test catalogue
+cargo test -p data-avalanche --test packaging
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+```
+
+Expected: all pass. The catalogue's dashboard tests check the new panel (catalogued series, its
+labels, a unique id); `packaging` checks the chart's copies are the files'.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add deploy/prometheus/alerts.yaml deploy/prometheus/alerts.test.yaml deploy/helm/data-avalanche/files/alerts.yaml crates/data-avalanche-telemetry/tests/catalogue.rs deploy/grafana/data-avalanche-cluster.json deploy/helm/data-avalanche/files/dashboards/data-avalanche-cluster.json docs/src/content/docs/runbooks/alerts.md docs/src/content/docs/deployment/observability.md doc/v1.1/README.md
+git commit -m "feat(deploy): the MERGE wait's alert, by node on the Cluster dashboard, in the runbook"
 ```
 
 ## After the last task
