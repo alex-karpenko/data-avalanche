@@ -243,7 +243,7 @@ the arrow.
   deviations), so it measured ten hours, not the day's comparison. Task 7 runs next; then Task 6
   runs again from its Step 1, on a setup that vacuums itself. Its sampler also reads the RustFS
   volume's size.
-- **D-M17d.11 The MERGE wait alerts, and shows by node** (Oleksii, 2026-12-09: "does it worth to
+- **D-M17d.11 The MERGE wait alerts, and shows by node** (Oleksii, approved 2026-12-09: "does it worth to
   review and update grafana dashboards and alerts rules"). Task 4 put the wait on the Pipeline
   dashboard only. Task 8 adds the rest. An alert, `DataAvalancheMergeWait` (warning): a pipeline's
   MERGEs waiting over half the time for 15 minutes, by node (`instance`), as the gate is the
