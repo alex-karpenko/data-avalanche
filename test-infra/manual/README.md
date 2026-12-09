@@ -85,7 +85,8 @@ kubectl -n da-manual logs job/vacuum-now                          # the tables, 
 ```
 
 A vacuum's count is the removed files it found in the log, including those an earlier run
-already deleted: the RustFS volume's size, not the count, is the space freed.
+already deleted: the RustFS volume's size, not the count, is the space freed. A run that skips
+every table fails (`kubectl -n da-manual get jobs`): the store or its keys, not the MERGEs.
 
 ## Things to try
 

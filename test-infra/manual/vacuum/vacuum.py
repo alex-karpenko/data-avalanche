@@ -51,6 +51,9 @@ def main():
             print(f"{table}: {len(removed)} files")
     verb = "to delete" if DRY_RUN else "deleted"
     print(f"{len(found)} tables, {files} files {verb}, {skipped} skipped")
+    if found and skipped == len(found):
+        # A MERGE takes a few tables' commits at most: every one lost is the store or its keys.
+        raise SystemExit("every table skipped: the store or its keys, not the pipelines' MERGEs")
 
 
 if __name__ == "__main__":
