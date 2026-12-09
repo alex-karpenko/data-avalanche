@@ -234,7 +234,7 @@ the arrow.
   so the product doesn't change and no spec does. Python rather than a Rust tool on the
   workspace's delta-rs: its image builds in seconds, like the loader's, where the Rust one
   compiled for twelve minutes; and it is the "delta-rs tooling" the spec names.
-- **D-M17d.10 Task 7, then the day run again** (proposed 2026-12-09). The first day run ended in
+- **D-M17d.10 Task 7, then the day run again** (Oleksii, approved 2026-12-09). The first day run ended in
   its eleventh hour with the node out of disk, under an hourly scratch vacuum (Task 6's
   deviations), so it measured ten hours, not the day's comparison. Task 7 runs next; then Task 6
   runs again from its Step 1, on a setup that vacuums itself. Its sampler also reads the RustFS
