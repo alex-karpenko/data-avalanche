@@ -2051,3 +2051,10 @@ The whole-branch review found 0 Critical, 0 Important and 6 Minor. This wave fix
   flush, chunk or schema-change span, or one that names its own `pipeline`).
 
 Left: `correlated()` builds a string per key (polish).
+
+Tasks 4 and 5 (added 2026-12-10) were executed as planned: each commit's tree is the plan's diffs
+applied on the task's base, and both reviews were clean (0 Critical, 0 Important). Left as Minor:
+the release note's rollback line could add that 1.1.0 has no `auto` default (the note already says
+`off` is 1.1.0's behaviour); and if a slot's creation timed out while
+`a_slot_being_created_is_no_stream` holds its transaction, the pipeline would make the slot
+again, which the test's check still meets.
