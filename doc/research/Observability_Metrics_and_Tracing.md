@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-19
+updated: 2026-12-08
 domain: Architecture
 tags: [observability, metrics, prometheus, tracing, otlp, logs, correlation, cardinality, cdc, chart-history, console]
 resolves: [G-33, G-32]
@@ -159,9 +159,14 @@ trace backend.
 **As built (M10, D-M10.13, D-M10.14):**
 - A JSON line logged in a sampled span carries `trace_id` (32 hex digits) and `span_id` (16) at the
   top level. A span that wasn't sampled gives no ids.
-- A line logged in a span with a `pipeline` field carries it as `fields.pipeline`, unless the event
+- A line logged in a span with a `pipeline` field carries it as `pipeline`, unless the event
   names its own. The controller's lines name the pipeline already; a library's line inside a
   commit gets it from the span.
+- **The line's shape (M17e, 1.1.1):** `timestamp`, `level` in lower case, `message`, the event's
+  own fields by name, then `target`, `span`, `spans`, `trace_id`, `span_id`; the fields are no
+  longer nested under `fields`. A field named like one of the line's own keys is written
+  `field.<name>`. 1.1.0 wrote `{"fields":{"message":…},"level":"INFO",…}`, its keys in
+  alphabetical order.
 - The formatter reads the ids through the process's dispatch, held weakly, because inside an event
   a scoped dispatch isn't the current one.
 - The text formats are in colour only when stderr is a terminal and `NO_COLOR` is unset or empty

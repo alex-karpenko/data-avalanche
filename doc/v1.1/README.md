@@ -125,3 +125,7 @@ Collected as the milestones land, for the release's notes.
 - **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of
   year 9999 is now a 400, where 1.1.0 read it (and the history clamped `until` to now); and a time
   before year 0000 is a 400, as it was.
+- **A JSON log line has its fields at the top level** (M17e): `timestamp`, `level`, `message`,
+  the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
+  A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
+  `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.

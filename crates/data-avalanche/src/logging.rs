@@ -197,7 +197,8 @@ fn coloured(terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
 
 /// The JSON format, correlated (config §6.6, Observability research §4): a line logged in a
 /// sampled span carries the span's `trace_id` and `span_id`, and one logged in a span with a
-/// `pipeline` field carries it as `fields.pipeline` unless it names its own.
+/// `pipeline` field carries it as `pipeline` unless it names its own; in the order
+/// [`correlated`] writes.
 struct Correlated {
     json: EventFormat<Json>,
     process: Process,
@@ -227,24 +228,65 @@ where
     }
 }
 
-/// `line`, a JSON log line, with the ids and the spans' `pipeline` added; `None` when it isn't
-/// an object.
+/// A JSON line's own keys, in its order: `timestamp` and `level` before the event's fields, the
+/// rest after them. An event's field of one of these names is written `field.<name>`.
+const LINE_KEYS: [&str; 7] = [
+    "timestamp",
+    "level",
+    "target",
+    "span",
+    "spans",
+    "trace_id",
+    "span_id",
+];
+
+/// `line`, a JSON log line as the format writes it, written again: `timestamp`, `level` in lower
+/// case, `message`, the event's other fields by name (the spans' `pipeline` among them), then
+/// `target`, `span`, `spans`, and the ids; `None` when it isn't an object.
 fn correlated(line: &str, ids: Option<(String, String)>) -> Option<String> {
     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(line) else {
         return None;
+    };
+    let mut fields = match map.remove("fields") {
+        Some(Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
     };
     let pipeline = map
         .get("spans")
         .and_then(Value::as_array)
         .and_then(|spans| spans.iter().rev().find_map(|s| s.get("pipeline")).cloned());
-    if let (Some(pipeline), Some(Value::Object(fields))) = (pipeline, map.get_mut("fields")) {
+    if let Some(pipeline) = pipeline {
         fields.entry("pipeline").or_insert(pipeline);
     }
     if let Some((trace, span)) = ids {
         map.insert("trace_id".to_owned(), trace.into());
         map.insert("span_id".to_owned(), span.into());
     }
-    Some(Value::Object(map).to_string())
+    if let Some(Value::String(level)) = map.get_mut("level") {
+        level.make_ascii_lowercase();
+    }
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for key in &LINE_KEYS[..2] {
+        out.extend(map.remove(*key).map(|v| ((*key).to_owned(), v)));
+    }
+    out.extend(fields.remove("message").map(|v| ("message".to_owned(), v)));
+    for (name, value) in fields {
+        let key = if LINE_KEYS.contains(&name.as_str()) {
+            format!("field.{name}")
+        } else {
+            name
+        };
+        out.push((key, value));
+    }
+    for key in &LINE_KEYS[2..] {
+        out.extend(map.remove(*key).map(|v| ((*key).to_owned(), v)));
+    }
+    out.extend(map);
+    let entries: Vec<String> = out
+        .into_iter()
+        .map(|(key, value)| format!("{}:{value}", Value::String(key)))
+        .collect();
+    Some(format!("{{{}}}", entries.join(",")))
 }
 
 /// Installs the process's dispatch; logs go to stderr, in colour on a terminal.
@@ -461,7 +503,7 @@ mod tests {
         let after = buf.lines("after");
         assert_eq!(after.len(), 1, "{after:?}");
         let line: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
-        assert_eq!(line["fields"]["message"], "after");
+        assert_eq!(line["message"], "after");
     }
 
     #[test]
@@ -589,8 +631,9 @@ mod tests {
             Some(16),
             "{inside}"
         );
-        assert_eq!(inside["fields"]["pipeline"], "orders");
+        assert_eq!(inside["pipeline"], "orders");
         assert!(buf.lines("informed in the commit").is_empty());
+        assert_eq!(inside["level"], "warn");
     }
 
     fn line(buf: &Buf, what: &str) -> serde_json::Value {
@@ -611,14 +654,14 @@ mod tests {
         let (trace, span) = (inside["trace_id"].as_str(), inside["span_id"].as_str());
         assert_eq!(trace.map(str::len), Some(32), "{inside}");
         assert_eq!(span.map(str::len), Some(16), "{inside}");
-        assert_eq!(inside["fields"]["pipeline"], "orders");
+        assert_eq!(inside["pipeline"], "orders");
         let named = line(&buf, "naming its own");
-        assert_eq!(named["fields"]["pipeline"], "named");
+        assert_eq!(named["pipeline"], "named");
         assert_eq!(named["trace_id"].as_str(), trace, "the same trace");
         assert_ne!(named["span_id"].as_str(), span, "the flush, not the commit");
         let outside = line(&buf, "outside");
         assert!(outside.get("trace_id").is_none(), "{outside}");
-        assert!(outside["fields"].get("pipeline").is_none(), "{outside}");
+        assert!(outside.get("pipeline").is_none(), "{outside}");
     }
 
     /// Without an endpoint nothing is sampled: no ids, but the `pipeline` still.
@@ -628,7 +671,7 @@ mod tests {
         let inside = line(&buf, "in the commit");
         assert!(inside.get("trace_id").is_none(), "{inside}");
         assert!(inside.get("span_id").is_none(), "{inside}");
-        assert_eq!(inside["fields"]["pipeline"], "orders");
+        assert_eq!(inside["pipeline"], "orders");
     }
 
     /// DA-OBS-6: the text logs carry no escape sequences unless they are in colour.
@@ -654,6 +697,35 @@ mod tests {
             let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
             assert_eq!(text.contains("\x1b["), ansi, "{format}: {text:?}");
         }
+    }
+
+    /// Observability research §4: a JSON line reads `timestamp`, `level` (in lower case),
+    /// `message`, the event's own fields by name (the spans' `pipeline` among them, a field named
+    /// like a key of the line's own as `field.<name>`), then `target`, `span`, `spans` and the
+    /// ids; values as the format wrote them.
+    #[test]
+    fn a_json_line_reads_timestamp_level_message_then_its_fields() {
+        let line = r#"{"timestamp":"2026-12-08T10:00:00.000000Z","level":"WARN","fields":{"message":"a \"quoted\"\nline ü","zeta":1,"alpha":"a","target":"t","span":"x","big":18446744073709551615,"ratio":0.1},"target":"data_avalanche_sink_delta::sink","span":{"table":"public.a","name":"sink.commit"},"spans":[{"pipeline":"orders","name":"pipeline.flush"},{"table":"public.a","name":"sink.commit"}]}"#;
+        let ids = (
+            "0af7651916cd43dd8448eb211c80319c".to_owned(),
+            "b7ad6b7169203331".to_owned(),
+        );
+        assert_eq!(
+            correlated(line, Some(ids)).unwrap(),
+            r#"{"timestamp":"2026-12-08T10:00:00.000000Z","level":"warn","message":"a \"quoted\"\nline ü","alpha":"a","big":18446744073709551615,"pipeline":"orders","ratio":0.1,"field.span":"x","field.target":"t","zeta":1,"target":"data_avalanche_sink_delta::sink","span":{"name":"sink.commit","table":"public.a"},"spans":[{"name":"pipeline.flush","pipeline":"orders"},{"name":"sink.commit","table":"public.a"}],"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331"}"#
+        );
+    }
+
+    /// An event without a message, outside every span, untraced: no `message`, no `pipeline`,
+    /// no ids; and a line that isn't an object is left to the caller.
+    #[test]
+    fn a_json_line_without_a_message_or_spans_has_neither() {
+        let line = r#"{"timestamp":"t","level":"INFO","fields":{"rows":3},"target":"x"}"#;
+        assert_eq!(
+            correlated(line, None).unwrap(),
+            r#"{"timestamp":"t","level":"info","rows":3,"target":"x"}"#
+        );
+        assert_eq!(correlated("[1]", None), None);
     }
 
     #[test]

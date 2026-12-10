@@ -353,7 +353,7 @@ async fn the_flushes_commits_and_chunks_are_traced_to_the_collector() {
         .log()
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["fields"]["message"] == "flush durable" && v["fields"]["pipeline"] == e.test)
+        .filter(|v| v["message"] == "flush durable" && v["pipeline"] == e.test)
         .filter_map(|v| {
             Some((
                 v["trace_id"].as_str()?.to_ascii_lowercase(),
