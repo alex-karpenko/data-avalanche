@@ -63,7 +63,7 @@ is added.
   **spec patch S-M17e.1** (D-M17e.9), approved with Task 3 and applied (`2419dc2`).
 - §6.9 (`globals.sink`), V-141 and §9.4.3's `merge_memory_limit` row name the key and its
   default, and so does System-Overview's metrics table. Task 4 changes them: **spec patch
-  S-M17e.2** (D-M17e.12), to approve with Task 4.
+  S-M17e.2** (D-M17e.12), approved with Task 4 and applied (`7d7a3c5`).
 - `doc/research/Observability_Metrics_and_Tracing.md` §4 (the correlation as built in M10): its
   `fields.pipeline` becomes `pipeline`, and it records the line's shape.
 
@@ -186,11 +186,11 @@ task after the arrow.
   memory is spoken for, and `data_avalanche_sink_merge_wait_seconds_total` and
   `DataAvalancheMergeWait` show the wait. `off` brings back 1.1.0's behaviour; the release note
   says so.
-- **D-M17e.12 Spec patch S-M17e.2** (to approve with Task 4; applied as its own `spec:` commit
-  before the task). Config §6.9: the block per sink type, the row `delta.merge_concurrency` with
-  default `auto` (its values in the order auto, a number, off); §9.4.3's `merge_memory_limit`
-  row and V-141: the new path; the full example: the `delta` block, set to `4`. System-Overview's
-  metrics table: the new path. Replayed with `git apply` on `920de3e`:
+- **D-M17e.12 Spec patch S-M17e.2** (Oleksii, 2026-12-10: "approve", with Tasks 4 and 5; applied in
+  `7d7a3c5`, its own `spec:` commit before the task). Config §6.9: the block per sink type, the row
+  `delta.merge_concurrency` with default `auto` (its values in the order auto, a number, off);
+  §9.4.3's `merge_memory_limit` row and V-141: the new path; the full example: the `delta` block,
+  set to `4`. System-Overview's metrics table: the new path. Replayed with `git apply` on `920de3e`:
 
 ````diff
 diff --git a/doc/specs/Configuration_Specification.md b/doc/specs/Configuration_Specification.md
