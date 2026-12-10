@@ -3,6 +3,8 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+# jemalloc's tuning is this file's [env]; the rest of .cargo/ stays out.
+!.cargo/config.toml
 !crates/
 !xtask/
 !ui/
