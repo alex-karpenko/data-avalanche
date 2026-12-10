@@ -281,7 +281,7 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) {
             "V-141",
             &mc_at,
             loc,
-            format!("merge_concurrency must be 1 to 1024 MERGEs, or off, got {n}"),
+            format!("merge_concurrency must be 1 to 1024 MERGEs, off or auto, got {n}"),
         );
     }
 }
