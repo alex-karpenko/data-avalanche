@@ -11,6 +11,7 @@ use data_avalanche_telemetry::{Traces, shown, trace_ids};
 use serde_json::Value;
 use tracing::dispatcher::WeakDispatch;
 use tracing::field::{Field, Visit};
+use tracing::subscriber::Interest;
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 use tracing_subscriber::filter::{FilterExt as _, LevelFilter, Targets, filter_fn};
 use tracing_subscriber::fmt::format::{Format as EventFormat, Json, Writer};
@@ -136,6 +137,12 @@ struct OnceAProcess(AtomicBool);
 impl<S> Filter<S> for OnceAProcess {
     fn enabled(&self, _: &Metadata<'_>, _: &Context<'_, S>) -> bool {
         true
+    }
+
+    /// Every callsite passes: the decision is per event, in `event_enabled`. `always` keeps
+    /// tracing's callsite caching for the layer this filters.
+    fn callsite_enabled(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::always()
     }
 
     fn event_enabled(&self, event: &Event<'_>, _: &Context<'_, S>) -> bool {
@@ -619,6 +626,37 @@ mod tests {
         });
         assert_eq!(buf.lines("raising the upload budget").len(), 1);
         assert_eq!(buf.lines("multipart upload").len(), 2);
+    }
+
+    /// A level that hides the budget warning drops it without spending the one line: the next
+    /// one after the level shows it is written once, and a further one isn't.
+    #[test]
+    fn a_level_that_hides_the_budget_warning_doesn_t_spend_its_one_line() {
+        let buf = Buf::default();
+        let (dispatch, logger) = build(
+            &log("error", LogFormat::Json),
+            "n1",
+            &args(None, None),
+            buf.clone(),
+            false,
+        )
+        .unwrap();
+        let budget = || {
+            tracing::warn!(
+                target: "deltalake_core::datafile::writer",
+                "target file size is large for the memory available; raising the upload budget \
+                 to {} bytes so more than one upload can be in flight",
+                419_430_400
+            );
+        };
+        tracing::dispatcher::with_default(&dispatch, || {
+            budget();
+            assert!(buf.lines("raising the upload budget").is_empty());
+            logger.apply(&log("info", LogFormat::Json));
+            budget();
+            budget();
+        });
+        assert_eq!(buf.lines("raising the upload budget").len(), 1);
     }
 
     /// The traces take the pipeline's spans once an endpoint is set, whatever the log level:
