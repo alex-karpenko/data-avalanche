@@ -1,4 +1,4 @@
-//! [`MergeGate`]: how many Delta MERGEs a node runs at once (`globals.sink.merge_concurrency`,
+//! [`MergeGate`]: how many Delta MERGEs a node runs at once (`globals.sink.delta.merge_concurrency`,
 //! config §6.9), shared by every pipeline's sink on the node.
 //!
 //! A MERGE's memory follows its table's size, not its change set's: random-key churn rewrites

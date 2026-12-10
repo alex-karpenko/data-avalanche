@@ -1177,7 +1177,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Config,
         Config,
-        r#"globals.sink.merge_concurrency"#,
+        r#"globals.sink.delta.merge_concurrency"#,
         r#"An integer is 1 – 1024 (0 would admit no MERGE; off is no limit)."#,
     ),
 ];

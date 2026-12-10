@@ -115,8 +115,9 @@ Collected as the milestones land, for the release's notes.
 - **jemalloc** (M17d): the binary allocates with jemalloc, tuned to hand freed memory back within
   a second (a background thread does it on Linux). Under concurrent MERGEs the C library's
   allocator held about 3 GiB where jemalloc holds 450–600 MiB.
-- **`globals.sink.merge_concurrency`** (M17d): `off` (the default), a number, or `auto` limits
-  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
+- **`globals.sink.delta.merge_concurrency`** (M17d, M17e): `auto` (the default: as many MERGEs as
+  half the node's memory limit holds), a number, or `off` (no limit, as 1.1.0) limits a node's
+  MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
   Pipeline dashboard shows them by table and the Cluster dashboard by node, and the alert
   `DataAvalancheMergeWait` fires when a pipeline's MERGEs wait over half the time. Rolling back
   to 1.1.0: remove `globals.sink` from the config first; 1.1.0 refuses it.

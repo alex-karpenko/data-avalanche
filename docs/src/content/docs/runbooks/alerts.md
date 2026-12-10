@@ -55,11 +55,10 @@ kept failing, or events came faster than it writes them. The timeline has gaps
 A node has used over 90% of its container's memory limit for 10 minutes, and the next OOM kill is
 close. A node's memory follows the size of the tables it writes more than the rate of changes:
 raise the limit, or spread the pipelines over more nodes
-([Memory](/data-avalanche/deployment/kubernetes/#memory)). Without
-`globals.sink.merge_concurrency`, the node's pipelines MERGE all at once: `auto` makes them take
-turns within half the limit, and they wait instead
-([DataAvalancheMergeWait](#dataavalanchemergewait)). Linux only: the figures come from the
-cgroup.
+([Memory](/data-avalanche/deployment/kubernetes/#memory)). With
+`globals.sink.delta.merge_concurrency` set to `off` or a large number, the node's pipelines MERGE
+all at once: `auto`, the default, makes them take turns within half the limit, and they wait instead
+([DataAvalancheMergeWait](#dataavalanchemergewait)). Linux only: the figures come from the cgroup.
 
 ### DataAvalancheGossipSuspicions
 
@@ -160,7 +159,7 @@ for its node ([DataAvalancheMergeWait](#dataavalanchemergewait)), and the store'
 ### DataAvalancheMergeWait
 
 For 15 minutes, a pipeline's MERGEs have waited over half the time for their node's
-`globals.sink.merge_concurrency`: the node's pipelines need more MERGEs at once than it lets in
+`globals.sink.delta.merge_concurrency`: the node's pipelines need more MERGEs at once than it lets in
 ([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Each wait delays a flush,
 so the lag grows next. With `auto`, the node's memory limit is small for the tables it writes, or
 one MERGE larger than half of it runs alone: raise the limit, or spread the pipelines over more

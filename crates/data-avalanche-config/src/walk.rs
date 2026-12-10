@@ -395,7 +395,8 @@ walk_fields!(RawTracing {
     headers
 });
 walk_fields!(RawAzure { account_name });
-walk_fields!(RawGlobalSink { merge_concurrency });
+walk_fields!(RawGlobalSink { delta });
+walk_fields!(RawGlobalDelta { merge_concurrency });
 walk_fields!(RawConsole {
     enabled,
     session_key,

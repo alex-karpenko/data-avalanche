@@ -26,6 +26,20 @@ fn spec_example_resolves() {
     assert_eq!(cluster.discovery, Discovery::Dns);
     assert_eq!(cluster.memberlist.join_members.len(), 1);
     assert_eq!(cfg.globals.tracing.sample_ratio, 0.05);
+    let console = &cfg.globals.console;
+    assert!(console.enabled);
+    assert!(console.prometheus.is_some());
+    assert_eq!(console.attention.wal_share, 0.6);
+    assert_eq!(console.attention.paused_for, Duration::from_secs(2 * 3600));
+    assert_eq!(
+        cfg.globals.sink.delta.merge_concurrency,
+        MergeConcurrency::Count(4)
+    );
+    assert!(
+        cfg.pipelines
+            .values()
+            .all(|p| p.lag_target == Duration::from_secs(60))
+    );
     assert_eq!(
         cfg.pipelines.keys().collect::<Vec<_>>(),
         ["events_mysql", "orders_pg"]
@@ -157,9 +171,11 @@ fn applies_spec_defaults() {
     assert_eq!(
         g.sink,
         GlobalSink {
-            merge_concurrency: MergeConcurrency::Off
+            delta: GlobalDelta {
+                merge_concurrency: MergeConcurrency::Auto
+            }
         },
-        "config §6.9's default: no limit on a node's MERGEs"
+        "config §6.9's default: a node's MERGEs as many as half its memory holds"
     );
     let p = &cfg.pipelines["orders"];
     assert_eq!(p.source.ssl_mode, SslMode::Require);
@@ -292,14 +308,16 @@ fn a_mysql_server_id_and_heartbeat_resolve() {
     assert_eq!(set.heartbeat, Duration::from_secs(5));
 }
 
-/// `globals.sink.merge_concurrency` (§6.9) is `off`, a number or `auto`; anything else is no
-/// value of it, and names the three.
+/// `globals.sink.delta.merge_concurrency` (§6.9) is `off`, a number or `auto`; anything else is
+/// no value of it, and names the three.
 #[test]
 fn merge_concurrency_is_off_a_number_or_auto() {
     let with = |v: &str| {
         MINIMAL.replace(
             "state: { bucket: app-state }",
-            &format!("state: {{ bucket: app-state }}\n  sink: {{ merge_concurrency: {v} }}"),
+            &format!(
+                "state: {{ bucket: app-state }}\n  sink: {{ delta: {{ merge_concurrency: {v} }} }}"
+            ),
         )
     };
     for (written, read) in [
@@ -311,7 +329,7 @@ fn merge_concurrency_is_off_a_number_or_auto() {
         let loaded = load_str(&with(written), &env(&[("PW", "pw")]), &fp_key())
             .unwrap_or_else(|r| panic!("{written}: {r:#?}"));
         assert_eq!(
-            loaded.config.globals.sink.merge_concurrency, read,
+            loaded.config.globals.sink.delta.merge_concurrency, read,
             "{written}"
         );
     }
@@ -319,7 +337,7 @@ fn merge_concurrency_is_off_a_number_or_auto() {
         let report = load_str(&with(written), &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
         let d = report
             .iter()
-            .find(|d| d.path == "globals.sink.merge_concurrency")
+            .find(|d| d.path == "globals.sink.delta.merge_concurrency")
             .unwrap_or_else(|| panic!("{written}: {report:#?}"));
         assert!(
             d.message.contains("off, auto or a number of MERGEs"),
@@ -327,6 +345,23 @@ fn merge_concurrency_is_off_a_number_or_auto() {
             d.message
         );
     }
+}
+
+/// A node's MERGE limit is Delta's (§6.9): `globals.sink.merge_concurrency`, beside `delta`, is no
+/// key.
+#[test]
+fn the_merge_limit_is_under_delta() {
+    let yaml = MINIMAL.replace(
+        "state: { bucket: app-state }",
+        "state: { bucket: app-state }\n  sink: { merge_concurrency: 2 }",
+    );
+    let report = load_str(&yaml, &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
+    assert!(
+        report.iter().any(|d| d.rule == "PARSE"
+            && d.message
+                .contains("unknown field `merge_concurrency`, expected one of delta")),
+        "{report:#?}"
+    );
 }
 
 #[test]

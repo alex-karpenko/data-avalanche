@@ -49,7 +49,7 @@ pub fn delta_config(globals: &Globals, p: &Pipeline) -> Result<DeltaSinkConfig, 
     })
 }
 
-/// `globals.sink.merge_concurrency` (config §6.9) as the Delta sink's gate takes it.
+/// `globals.sink.delta.merge_concurrency` (config §6.9) as the Delta sink's gate takes it.
 fn merge_limit(c: MergeConcurrency) -> MergeLimit {
     match c {
         MergeConcurrency::Off => MergeLimit::Off,
@@ -71,7 +71,7 @@ impl Factory {
     /// # Errors
     /// With the `e2e-hooks` feature: a `DATA_AVALANCHE_E2E_CRASH` that names no crash point.
     pub fn new(globals: &Globals) -> Result<Self, String> {
-        let limit = merge_limit(globals.sink.merge_concurrency);
+        let limit = merge_limit(globals.sink.delta.merge_concurrency);
         let gate = MergeGate::new(limit, node_memory());
         if limit == MergeLimit::Auto {
             match gate.budget() {
@@ -98,7 +98,8 @@ impl Factory {
 
     /// A reload's globals: the MERGE limit applies to the MERGEs waiting and the next ones.
     pub fn reload(&self, globals: &Globals) {
-        self.gate.set(merge_limit(globals.sink.merge_concurrency));
+        self.gate
+            .set(merge_limit(globals.sink.delta.merge_concurrency));
     }
 
     /// The Delta sink of `p`, on the node's gate.
@@ -212,12 +213,12 @@ pipelines:
     }
 
     /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit
-    /// `globals.sink.merge_concurrency` sets (config §6.9); `auto`'s budget is half the node's
+    /// `globals.sink.delta.merge_concurrency` sets (config §6.9); `auto`'s budget is half the node's
     /// memory.
     #[test]
     fn the_sinks_of_a_node_share_its_merge_gate() {
         let mut c = config();
-        c.globals.sink.merge_concurrency = MergeConcurrency::Count(2);
+        c.globals.sink.delta.merge_concurrency = MergeConcurrency::Count(2);
         let factory = Factory::new(&c.globals).unwrap();
         assert_eq!(factory.gate().limit(), MergeLimit::Count(2));
         let p = &c.pipelines["orders"];
@@ -227,7 +228,7 @@ pipelines:
         );
         assert!(Arc::ptr_eq(a.merge_gate(), &factory.gate()));
         assert!(Arc::ptr_eq(b.merge_gate(), &factory.gate()));
-        c.globals.sink.merge_concurrency = MergeConcurrency::Auto;
+        c.globals.sink.delta.merge_concurrency = MergeConcurrency::Auto;
         let auto = Factory::new(&c.globals).unwrap().gate();
         assert_eq!(auto.limit(), MergeLimit::Auto);
         assert_eq!(auto.budget(), node_memory().map(|m| m / 2));
@@ -238,10 +239,13 @@ pipelines:
     fn a_reload_sets_the_merge_limit() {
         let mut c = config();
         let factory = Factory::new(&c.globals).unwrap();
-        assert_eq!(factory.gate().limit(), MergeLimit::Off, "the default");
-        c.globals.sink.merge_concurrency = MergeConcurrency::Count(1);
+        assert_eq!(factory.gate().limit(), MergeLimit::Auto, "the default");
+        c.globals.sink.delta.merge_concurrency = MergeConcurrency::Count(1);
         factory.reload(&c.globals);
         assert_eq!(factory.gate().limit(), MergeLimit::Count(1));
+        c.globals.sink.delta.merge_concurrency = MergeConcurrency::Off;
+        factory.reload(&c.globals);
+        assert_eq!(factory.gate().limit(), MergeLimit::Off);
     }
 
     #[test]

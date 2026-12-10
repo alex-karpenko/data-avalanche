@@ -547,7 +547,7 @@
       "gridPos": {"h": 8, "w": 8, "x": 16, "y": 14},
       "type": "timeseries",
       "title": "MERGE wait by node",
-      "description": "The share of time each node's MERGEs waited for its globals.sink.merge_concurrency, over all its pipelines: 1 is one MERGE waiting all the time, and the waits of several add up.",
+      "description": "The share of time each node's MERGEs waited for its globals.sink.delta.merge_concurrency, over all its pipelines: 1 is one MERGE waiting all the time, and the waits of several add up.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
         "defaults": {

@@ -471,13 +471,13 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) -> Option<Globals> {
         &at.key("console"),
         ctx,
     );
-    let sink = g.sink.clone().unwrap_or_default();
+    let delta = g.sink.clone().unwrap_or_default().delta.unwrap_or_default();
     let merge_concurrency = or(
         ctx,
-        &sink.merge_concurrency,
-        &at.key("sink"),
+        &delta.merge_concurrency,
+        &at.key("sink").key("delta"),
         "merge_concurrency",
-        MergeConcurrency::Off,
+        MergeConcurrency::Auto,
     );
     Some(Globals {
         cloud: cloud?,
@@ -501,7 +501,9 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) -> Option<Globals> {
         },
         console: console?,
         sink: GlobalSink {
-            merge_concurrency: merge_concurrency?,
+            delta: GlobalDelta {
+                merge_concurrency: merge_concurrency?,
+            },
         },
     })
 }

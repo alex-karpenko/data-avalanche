@@ -92,7 +92,7 @@ fn a_threshold_change_applies_in_place() {
 fn a_merge_concurrency_change_applies_in_place() {
     let new = MINIMAL.replace(
         "state: { bucket: app-state }",
-        "state: { bucket: app-state }\n  sink: { merge_concurrency: auto }",
+        "state: { bucket: app-state }\n  sink: { delta: { merge_concurrency: 2 } }",
     );
     let d = diff(&load(MINIMAL), &load(&new), &unknown);
     assert!(!d.is_rejected());
@@ -101,7 +101,10 @@ fn a_merge_concurrency_change_applies_in_place() {
         .iter()
         .map(|g| (g.path.as_str(), g.class))
         .collect();
-    assert_eq!(globals, [("globals.sink.merge_concurrency", Mutability::R)]);
+    assert_eq!(
+        globals,
+        [("globals.sink.delta.merge_concurrency", Mutability::R)]
+    );
     assert!(d.pipelines.is_empty(), "{:#?}", d.pipelines);
 }
 

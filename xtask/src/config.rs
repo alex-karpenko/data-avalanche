@@ -72,8 +72,8 @@ const BLOCKS: &[(&str, &str)] = &[
         "When the Overview lists something as needing attention. Each pipeline's lag target is its own `lag_target`.",
     ),
     (
-        "globals.sink",
-        "What the sinks of every pipeline on a node share.",
+        "globals.sink.delta",
+        "What the Delta sinks of every pipeline on a node share.",
     ),
     (
         "pipelines.*",

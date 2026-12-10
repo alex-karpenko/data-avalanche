@@ -77,9 +77,9 @@ The chart's PodDisruptionBudget lets one pod go at a time.
 A pod's memory follows the size of the tables it writes more than the rate of changes: each flush
 MERGEs every changed table, and changes spread over a whole table rewrite about all of it, so a
 MERGE takes two to three times its table's size on storage. A pod's pipelines MERGE side by side:
-`globals.sink.merge_concurrency: auto` lets in only as many as half the pod's limit holds
-([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Size the limit for the
-largest tables a pod can own, with room for a lost pod's pipelines.
+`globals.sink.delta.merge_concurrency`, `auto` by default, lets in only as many as half the pod's
+limit holds ([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Size the limit
+for the largest tables a pod can own, with room for a lost pod's pipelines.
 
 The image allocates with jemalloc, which hands freed memory back within a second. Up to 1.1.0 it
 used the C library's allocator, whose per-thread arenas kept what concurrent MERGEs freed: in a
