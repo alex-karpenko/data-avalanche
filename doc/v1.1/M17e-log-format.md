@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-08
+updated: 2026-12-10
 domain: Architecture
-tags: [v1.1.1, implementation-plan, m17e, logs, json, observability, e2e, jaeger, flaky-test]
+tags: [v1.1.1, implementation-plan, m17e, logs, json, observability, e2e, jaeger, flaky-test, delta-rs, upload-budget]
 ---
 
 # M17e — The JSON Log Line Implementation Plan
@@ -11,7 +11,9 @@ tags: [v1.1.1, implementation-plan, m17e, logs, json, observability, e2e, jaeger
 **Goal:** A JSON log line reads as people scan it (Oleksii, 2026-12-08): `timestamp` first,
 then `level`, in lower case, then `message`, then everything else, with the event's fields at
 the top level rather than under `fields`. And the E2E test that reads those lines stops failing
-when it runs right after itself (Task 2).
+when it runs right after itself (Task 2). And delta-rs's warning that it raised its upload
+budget, which comes on every commit under a memory limit of about 1.6Gi, is logged once a node
+(Task 3, added 2026-12-10).
 
 **Architecture:** One function changes. `correlated()` in `crates/data-avalanche/src/logging.rs`
 already parses each line `tracing-subscriber`'s JSON format writes, to add the trace ids and the
@@ -31,14 +33,23 @@ start, and its pipeline has the same name in every run. So a run that starts wit
 last one can take that run's flush for its own. The test now leaves out every span that started
 before the run.
 
+Task 3 adds a filter beside the log level's. deltalake-core 1.1 warns `target file size is large
+for the memory available` on every commit when a quarter of the memory limit is under four of its
+100 MiB target files (M17d's day run, at 1Gi: 450 to 640 lines a pod in 15 minutes, enough that
+the pods' logs rotated). The format layer now writes the first of those warnings and drops the
+rest; the module's other warnings (a failed multipart upload, a failed abort) are unchanged.
+
 **Tech Stack:** Rust 1.100.1 (edition 2024); `tracing-subscriber` 0.3's JSON format and
-`serde_json` (with `arbitrary_precision`, as the workspace has it), already dependencies. Nothing
+`serde_json` (with `arbitrary_precision`, as the workspace has it), already dependencies; for Task 3,
+`tracing-subscriber`'s per-layer `Filter::event_enabled`, which its `And` and `Or` pass on. Nothing
 is added.
 
 **Spec:**
 - `doc/specs/Configuration_Specification.md` §6.4 (`globals.log.format`: `json`, "Output format
   on stderr") and §6.6 ("`trace_id` / `span_id` are injected into JSON log records"). Neither
-  describes the line's shape, and both stay true: **no spec change**.
+  describes the line's shape, and both stay true: no spec change for Tasks 1 and 2.
+- §6.4's `level` row says how a bare level caps the Delta libraries' logs. Task 3 adds a sentence:
+  **spec patch S-M17e.1** (D-M17e.9), proposed with Task 3 and applied once approved.
 - `doc/research/Observability_Metrics_and_Tracing.md` §4 (the correlation as built in M10): its
   `fields.pipeline` becomes `pipeline`, and it records the line's shape.
 
@@ -89,6 +100,9 @@ task after the arrow.
 5. **The level as a log query matches it.** It must be lower case at every level, including
    above INFO where the format layer's own filter applies →
    `a_warn_level_line_keeps_its_ids_and_its_pipeline` (`"warn"`).
+6. **Another warning from delta-rs's writer module** (a failed multipart upload or abort), and a
+   generation's change of the log. The first must show every time, and the change must not bring
+   the budget warning back → `delta_rs_s_upload_budget_warning_is_logged_once`.
 
 ## Decisions and rulings
 
@@ -110,8 +124,9 @@ task after the arrow.
   just a field now.
 - **D-M17e.5 Its own milestone** (Oleksii, 2026-12-08: "Own milestone M17e"). M17e is built on
   its own branch from `main`, beside M17d, and goes into 1.1.1. Its plan, its index row and its
-  release note touch the same lines of `doc/v1.1/README.md` as M17d's, so whichever merges second
-  is rebased on the other.
+  release note touch the same lines of `doc/v1.1/README.md` as M17d's, and Task 3 the Memory
+  passages of `kubernetes.md` and the chart's README that M17d rewrites, so whichever merges
+  second is rebased on the other.
 - **D-M17e.6 No gap.** M17e is Oleksii's request, not a gap in the design, so the tracker gets no
   row. Neither does Task 2's flake: a test's bug, fixed here.
 - **D-M17e.7 The tracing E2E test's flake, in M17e** (Oleksii, 2026-12-08: "can we include
@@ -119,6 +134,22 @@ task after the arrow.
   measured (see Verification). The spans are cut by their own start time, which Jaeger keeps to
   the nanosecond: the query's 5 s margin stays, because its bounds are whole seconds. A unique
   pipeline name per run would fix it too, but it changes the harness every E2E test shares.
+- **D-M17e.8 delta-rs's upload-budget warning, once a node** (Oleksii, 2026-12-10: "Yes", to M17d's
+  open items; the mechanism my call). deltalake-core 1.1 sizes its upload budget at a quarter of
+  the memory limit, at least four 100 MiB target files, and warns on every commit it raises the
+  budget to that floor. Its module, `deltalake_core::datafile::writer`, also warns of failed
+  multipart uploads and aborts, so a cap on the target (as `QUIET` caps the MERGE's) would hide
+  those: the filter matches the target and the start of the message. A smaller target file size,
+  which would keep the floor under a quarter, was dropped in M17d (D-M17d.1). The text is
+  deltalake-core 1.1.5's (`datafile/writer.rs`): a delta-rs that rewords it brings back a line a
+  commit, as before this task. Once a process: the warning says the same each time, and the Memory
+  docs say what it means.
+- **D-M17e.9 Spec patch S-M17e.1** (proposed; needs Oleksii's approval). In
+  `doc/specs/Configuration_Specification.md` §6.4, the `level` row, after "a filter that names one
+  of them is taken as written.":
+  > deltalake-core's warning that it raised its upload budget (`target file size is large for the
+  > memory available`, on every commit under a memory limit of about 1.6Gi) is written once a
+  > process.
 
 ## File map
 
@@ -130,6 +161,9 @@ task after the arrow.
 | `doc/research/Observability_Metrics_and_Tracing.md` | 1 | §4: `pipeline` at the top level, the line's shape |
 | `doc/v1.1/README.md` | 1 | the 1.1.1 release note |
 | `crates/data-avalanche/tests/e2e/observability.rs` | 2 | `traced()` leaves out the spans that started before the run |
+| `crates/data-avalanche/src/logging.rs` | 3 | `ONCE`, `OnceAProcess`, `Message`; the format layer's filter; a test |
+| `docs/src/content/docs/deployment/kubernetes.md`, `deploy/helm/data-avalanche/README.md` | 3 | Memory: the warning, once a node |
+| `doc/v1.1/README.md` | 3 | the release note |
 
 ## Verification (where the code came from)
 
@@ -184,6 +218,19 @@ the E2E clippy run passed.
 
 The diffs were then replayed from this document on `b089c79` (`git apply`, in the task's order),
 and the result matched the scratch workspace byte for byte.
+
+**Task 3** (added 2026-12-10). The warning's frequency comes from M17d's second day run (1Gi, three
+pods): 450 to 640 lines a pod in the 15 minutes before 03:10Z on 2026-12-10, and the pods' logs
+rotated, losing what came before 02:55Z. Its condition and text are deltalake-core 1.1.5's
+`datafile/writer.rs` (`share < floor`, the floor four `DEFAULT_TARGET_FILE_SIZE` files); the
+module's seven other `warn!` calls are failed multipart uploads and aborts. Built in the scratch
+workspace on top of Tasks 1 and 2:
+- Step 2: `test result: FAILED. 14 passed; 1 failed`, `left: 3`, `right: 1`;
+- Step 4: `test result: ok. 15 passed`;
+- then `cargo fmt --all --check`, both clippy runs and `cargo test --workspace`: 1,889 passed.
+
+Its diffs were replayed with `git apply` on Task 2's files, in order, and matched the scratch
+workspace byte for byte. No E2E test reads the warning.
 
 ## Tasks
 
@@ -610,6 +657,263 @@ don't build it.
 ```bash
 git add crates/data-avalanche/tests/e2e/observability.rs
 git commit -m "test(e2e): the tracing test takes only the spans of its own run"
+```
+
+### Task 3: delta-rs's upload-budget warning, once a node
+
+**Files:**
+- Modify: `crates/data-avalanche/src/logging.rs` (`ONCE`, `OnceAProcess`, `Message`; the format
+  layer's filter in `build()`; a test)
+- Modify: `docs/src/content/docs/deployment/kubernetes.md` and `deploy/helm/data-avalanche/README.md`
+  (Memory: the warning once), `doc/v1.1/README.md` (the release note)
+
+**Interfaces:**
+- Consumes: `build(log, node, args, writer, ansi) -> Result<(Dispatch, Logger), String>`, whose
+  format layer is filtered by `spans_kept().or(filter_layer)`; the tests' `Buf`, `log()` and
+  `args()`; `Logger::apply`.
+- Produces: nothing public. The format layer's filter becomes
+  `spans_kept().or(filter_layer).and(OnceAProcess::default())`; the traces' layer is unchanged.
+
+- [ ] **Step 1: The test**
+
+The warning twice, a generation's change, then once more; and another warning of the same module,
+before and after. The log keeps the first budget warning and both others.
+
+````diff
+diff --git a/crates/data-avalanche/src/logging.rs b/crates/data-avalanche/src/logging.rs
+index e0cd5fc..1ba546e 100644
+--- a/crates/data-avalanche/src/logging.rs
++++ b/crates/data-avalanche/src/logging.rs
+@@ -532,6 +532,46 @@ mod tests {
+         );
+     }
+ 
++    /// deltalake-core 1.1 warns that it raised its upload budget on every commit under a ~1.6Gi
++    /// memory limit (D-M17e.8): the log keeps the first, through a generation's change too, and
++    /// the module's other warnings every time.
++    #[test]
++    fn delta_rs_s_upload_budget_warning_is_logged_once() {
++        let buf = Buf::default();
++        let (dispatch, logger) = build(
++            &log("info", LogFormat::Json),
++            "n1",
++            &args(None, None),
++            buf.clone(),
++            false,
++        )
++        .unwrap();
++        let budget = || {
++            tracing::warn!(
++                target: "deltalake_core::datafile::writer",
++                "target file size is large for the memory available; raising the upload budget \
++                 to {} bytes so more than one upload can be in flight",
++                419_430_400
++            );
++        };
++        let abort = || {
++            tracing::warn!(
++                target: "deltalake_core::datafile::writer",
++                "failed to abort an in-progress multipart upload: gone"
++            );
++        };
++        tracing::dispatcher::with_default(&dispatch, || {
++            budget();
++            budget();
++            abort();
++            logger.apply(&log("info", LogFormat::Compact));
++            budget();
++            abort();
++        });
++        assert_eq!(buf.lines("raising the upload budget").len(), 1);
++        assert_eq!(buf.lines("multipart upload").len(), 2);
++    }
++
+     /// The traces take the pipeline's spans once an endpoint is set, whatever the log level:
+     /// none before it, and none of the libraries'.
+     #[test]
+````
+
+- [ ] **Step 2: Run it to see it fail**
+
+```bash
+cargo test -p data-avalanche --lib logging
+```
+
+Expected: `test result: FAILED. 14 passed; 1 failed`, the new test on its first assert
+(`left: 3`, `right: 1`): every budget warning is written.
+
+- [ ] **Step 3: The filter**
+
+`OnceAProcess` is a per-layer filter beside the level's: it passes every metadata, and of the
+events from `deltalake_core::datafile::writer` whose message starts with `ONCE`'s text, only the
+first. Its flag lives in the format layer's filter, which a generation's change doesn't replace
+(it reloads the `EnvFilter` inside), so "once" holds for the process. `And` asks the level first,
+so a level that hides warnings doesn't spend the one.
+
+````diff
+diff --git a/crates/data-avalanche/src/logging.rs b/crates/data-avalanche/src/logging.rs
+index 1ba546e..22c5f89 100644
+--- a/crates/data-avalanche/src/logging.rs
++++ b/crates/data-avalanche/src/logging.rs
+@@ -3,17 +3,19 @@
+ //! (D-M10.6). The log level filters the log alone: the traces' layer has a filter of its own,
+ //! which passes the pipeline's spans while an endpoint is set and nothing otherwise.
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+ 
+ use data_avalanche_config::{Log, LogFormat, Tracing};
+ use data_avalanche_telemetry::{Traces, shown, trace_ids};
+ use serde_json::Value;
+ use tracing::dispatcher::WeakDispatch;
+-use tracing::{Dispatch, Event, Level, Subscriber};
++use tracing::field::{Field, Visit};
++use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
+ use tracing_subscriber::filter::{FilterExt as _, LevelFilter, Targets, filter_fn};
+ use tracing_subscriber::fmt::format::{Format as EventFormat, Json, Writer};
+ use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+-use tracing_subscriber::layer::SubscriberExt;
++use tracing_subscriber::layer::{Context, Filter, SubscriberExt};
+ use tracing_subscriber::registry::LookupSpan;
+ use tracing_subscriber::{EnvFilter, Layer, Registry, reload};
+ 
+@@ -119,6 +121,51 @@ fn spans_kept<S>() -> impl tracing_subscriber::layer::Filter<S> {
+     })
+ }
+ 
++/// deltalake-core 1.1's warning that it raised its upload budget: it comes on every commit when
++/// a quarter of the memory limit is under four of its 100 MiB files (about 1.6Gi), and the log
++/// keeps the first of them (D-M17e.8). Its target and the start of its message.
++const ONCE: (&str, &str) = (
++    "deltalake_core::datafile::writer",
++    "target file size is large for the memory available",
++);
++
++/// [`ONCE`]'s warning written once a process, every other event as the level says.
++#[derive(Debug, Default)]
++struct OnceAProcess(AtomicBool);
++
++impl<S> Filter<S> for OnceAProcess {
++    fn enabled(&self, _: &Metadata<'_>, _: &Context<'_, S>) -> bool {
++        true
++    }
++
++    fn event_enabled(&self, event: &Event<'_>, _: &Context<'_, S>) -> bool {
++        if event.metadata().target() != ONCE.0 {
++            return true;
++        }
++        let mut message = Message::default();
++        event.record(&mut message);
++        !message.0.starts_with(ONCE.1) || !self.0.swap(true, Ordering::Relaxed)
++    }
++}
++
++/// An event's `message`, as text.
++#[derive(Default)]
++struct Message(String);
++
++impl Visit for Message {
++    fn record_str(&mut self, field: &Field, value: &str) {
++        if field.name() == "message" {
++            value.clone_into(&mut self.0);
++        }
++    }
++
++    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
++        if field.name() == "message" {
++            self.0 = format!("{value:?}");
++        }
++    }
++}
++
+ /// The process's dispatch, once built: the JSON format reads a span's trace ids through it.
+ /// Inside an event a scoped dispatch isn't the current one any more, so it is held, weakly.
+ type Process = Arc<OnceLock<WeakDispatch>>;
+@@ -167,7 +214,9 @@ where
+     let traces = Arc::new(Traces::new(node));
+     let (spans_filter, spans) = reload::Layer::new(Targets::new());
+     let layers: Vec<Format> = vec![
+-        Box::new(format_layer.with_filter(spans_kept().or(filter_layer))),
++        Box::new(
++            format_layer.with_filter(spans_kept().or(filter_layer).and(OnceAProcess::default())),
++        ),
+         Box::new(traces.layer().with_filter(spans_filter)),
+     ];
+     let dispatch = Dispatch::new(tracing_subscriber::registry().with(layers));
+````
+
+- [ ] **Step 4: Run it to see it pass**
+
+```bash
+cargo test -p data-avalanche --lib logging
+```
+
+Expected: `test result: ok. 15 passed`.
+
+- [ ] **Step 5: The docs**
+
+````diff
+diff --git a/docs/src/content/docs/deployment/kubernetes.md b/docs/src/content/docs/deployment/kubernetes.md
+index c7369d4..af408b1 100644
+--- a/docs/src/content/docs/deployment/kubernetes.md
++++ b/docs/src/content/docs/deployment/kubernetes.md
+@@ -79,8 +79,9 @@ MERGEs every changed table, and changes spread over a whole table rewrite about
+ the limit for the largest tables a pod can own, with room for a lost pod's pipelines.
+ 
+ Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
+-uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
+-available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
++uploading, at least 400 MiB; under about 1.6Gi it raises the budget to that floor on every commit
++and warns `target file size is large for the memory available`, which a node logs once. On a test
++cluster with 200,000-row tables, pods at a 1Gi limit were
+ OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
+ in turn; with 20,000-row tables and 2Gi they held 250–370 MiB.
+ 
+diff --git a/deploy/helm/data-avalanche/README.md b/deploy/helm/data-avalanche/README.md
+index 80ddb64..e508198 100644
+--- a/deploy/helm/data-avalanche/README.md
++++ b/deploy/helm/data-avalanche/README.md
+@@ -138,8 +138,8 @@ can own, and for more pipelines than its share: when a pod is lost, the others t
+ 
+ Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
+ limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
+-about 1.6Gi it raises the budget to that floor anyway and logs `target file size is large for the
+-memory available` on every commit.
++about 1.6Gi it raises the budget to that floor anyway, on every commit, and warns `target file size
++is large for the memory available`, which a node logs once.
+ 
+ Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
+ tables each, about 500 changes a second, 2026-12-03):
+diff --git a/doc/v1.1/README.md b/doc/v1.1/README.md
+index fcf78c6..8831c85 100644
+--- a/doc/v1.1/README.md
++++ b/doc/v1.1/README.md
+@@ -114,3 +114,7 @@ Collected as the milestones land, for the release's notes.
+   the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
+   A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
+   `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.
++- **delta-rs's upload-budget warning, once a node** (M17e): under a memory limit of about 1.6Gi,
++  `target file size is large for the memory available` came on every commit (450 to 640 lines a
++  pod in 15 minutes at 1Gi); a node now logs the first, in every format and at every level that
++  shows warnings. delta-rs's other warnings are unchanged.
+````
+
+- [ ] **Step 6: The gates**
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Expected: all pass (measured: 1,889 passed).
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add crates/data-avalanche/src/logging.rs docs/src/content/docs/deployment/kubernetes.md deploy/helm/data-avalanche/README.md doc/v1.1/README.md
+git commit -m "fix(data-avalanche): delta-rs's upload-budget warning, once a node"
 ```
 
 ## After the last task
