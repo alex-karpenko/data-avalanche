@@ -186,10 +186,12 @@ the arrow.
   MiB at glibc's speed. The tuning is compiled in: jemalloc's build reads
   `JEMALLOC_SYS_WITH_MALLOC_CONF`, and first its target-prefixed form, so `.cargo/config.toml` gives
   Linux's two targets the background thread and every other target the rest (on macOS jemalloc
-  has no background thread, and asking prints a warning at every start). The Dockerfile copies
-  `.cargo/`, and the release builds from the repository's root, where cargo reads it; a build
-  from elsewhere would lose the tuning, which `the_allocator_is_jemalloc_with_its_tuning` catches
-  in CI.
+  has no background thread, and asking prints a warning at every start). The Dockerfile's
+  `COPY . .` takes `.cargo/config.toml` into the build since the final review's fix (before it,
+  `.dockerignore` left `.cargo/` out of the context, and the image built without the tuning);
+  `the_image_is_built_with_jemalloc_s_tuning` catches that. The release builds from the
+  repository's root, where cargo reads it; a build from elsewhere would lose the tuning, which
+  `the_allocator_is_jemalloc_with_its_tuning` catches in CI.
 - **D-M17d.3 One gate per node, in the Delta sink** (Oleksii, 2026-12-05: "off by default, can
   be off, a number or auto"). The memory is the node's, so the limit is: the worker factory owns
   one `MergeGate` and every sink it builds shares it. The gate holds only the MERGE: a truncate is
@@ -3126,6 +3128,28 @@ PR against `main`. When it merges: DA-SINK-13 and DA-SINK-14 ✅ in the gap trac
 row merged.
 
 ## Deviations during execution
+
+**Task 2: V-141's registry text.** It became the spec's ("An integer is 1 – 1024 (`0` would admit
+no MERGE; `off` is no limit)."), and `validation-rules.md` was regenerated: the plan's text
+differed from the spec's, which is binding (the ledger's "Task 2: Ruling:").
+
+**Task 3's fix round.** Under `off` an admit doesn't wait for the line's head (the spec's "no
+limit" outranks the plan's code), with a deterministic test. `node_memory` returns `None` when
+the total memory reads 0, where sysinfo's cgroup limits assert on it. The gate gained
+`MergeGate::waiting()` (the MERGEs in line), and the two sink tests poll it before they drop the
+permit they hold, in place of sleeping (the ledger's "Task 3: Ruling:" lines).
+
+**The final review's fixes.**
+- The image built without jemalloc's tuning. `.dockerignore` admits only what it names, and
+  `.cargo/` wasn't named, so the Dockerfile's build never read `.cargo/config.toml`'s `[env]`: the
+  image printed `config.malloc_conf: ""`, no background thread and `dirty_decay_ms` 10000. Both
+  day runs therefore ran jemalloc at its defaults (dirty pages decaying over 10 s, not 1 s, and no
+  background thread), and the 1Gi result held untuned. `.dockerignore` now admits
+  `!.cargo/config.toml`, and `packaging.rs` has a test for it; D-M17d.2's sentence that the
+  Dockerfile copies `.cargo/` is corrected in place;
+- under `auto` with no readable node memory, the gate admits as `off` does (no waiting for the
+  line's head), as the spec's "no limit" says, with a test;
+- V-141's message names `auto` ("must be 1 to 1024 MERGEs, off or auto, got {n}").
 
 **Task 6, the first day run (2026-12-08 13:33Z to 2026-12-09 00:17Z): stopped in its eleventh
 hour.** The image from Task 5's commit, 1Gi, `auto`, 20,000-row tables, sampled hourly:
