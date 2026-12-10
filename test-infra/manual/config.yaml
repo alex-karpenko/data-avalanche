@@ -23,7 +23,12 @@ globals:
     memberlist: { node_name: "${POD_NAME}", advertise_addr: "${POD_IP}" }
 defaults:
   tables: { snapshots: { mode: initial } }
-  sink: { type: delta, bucket: lake, delta: {} }
+  sink:
+    type: delta
+    bucket: lake
+    # The vacuum's retention (vacuum/vacuum.py): a removed file goes 15 minutes after its commit,
+    # and leaves the log at the next checkpoint after that.
+    delta: { table_properties: { delta.deletedFileRetentionDuration: interval 15 minutes } }
 pipelines:
   pg-shop:
     id: pg-shop
