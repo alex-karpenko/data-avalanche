@@ -3,17 +3,19 @@
 //! (D-M10.6). The log level filters the log alone: the traces' layer has a filter of its own,
 //! which passes the pipeline's spans while an endpoint is set and nothing otherwise.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use data_avalanche_config::{Log, LogFormat, Tracing};
 use data_avalanche_telemetry::{Traces, shown, trace_ids};
 use serde_json::Value;
 use tracing::dispatcher::WeakDispatch;
-use tracing::{Dispatch, Event, Level, Subscriber};
+use tracing::field::{Field, Visit};
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 use tracing_subscriber::filter::{FilterExt as _, LevelFilter, Targets, filter_fn};
 use tracing_subscriber::fmt::format::{Format as EventFormat, Json, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Filter, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, Registry, reload};
 
@@ -119,6 +121,51 @@ fn spans_kept<S>() -> impl tracing_subscriber::layer::Filter<S> {
     })
 }
 
+/// deltalake-core 1.1's warning that it raised its upload budget: it comes on every commit when
+/// a quarter of the memory limit is under four of its 100 MiB files (about 1.6Gi), and the log
+/// keeps the first of them (D-M17e.8). Its target and the start of its message.
+const ONCE: (&str, &str) = (
+    "deltalake_core::datafile::writer",
+    "target file size is large for the memory available",
+);
+
+/// [`ONCE`]'s warning written once a process, every other event as the level says.
+#[derive(Debug, Default)]
+struct OnceAProcess(AtomicBool);
+
+impl<S> Filter<S> for OnceAProcess {
+    fn enabled(&self, _: &Metadata<'_>, _: &Context<'_, S>) -> bool {
+        true
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, _: &Context<'_, S>) -> bool {
+        if event.metadata().target() != ONCE.0 {
+            return true;
+        }
+        let mut message = Message::default();
+        event.record(&mut message);
+        !message.0.starts_with(ONCE.1) || !self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// An event's `message`, as text.
+#[derive(Default)]
+struct Message(String);
+
+impl Visit for Message {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            value.clone_into(&mut self.0);
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
 /// The process's dispatch, once built: the JSON format reads a span's trace ids through it.
 /// Inside an event a scoped dispatch isn't the current one any more, so it is held, weakly.
 type Process = Arc<OnceLock<WeakDispatch>>;
@@ -167,7 +214,9 @@ where
     let traces = Arc::new(Traces::new(node));
     let (spans_filter, spans) = reload::Layer::new(Targets::new());
     let layers: Vec<Format> = vec![
-        Box::new(format_layer.with_filter(spans_kept().or(filter_layer))),
+        Box::new(
+            format_layer.with_filter(spans_kept().or(filter_layer).and(OnceAProcess::default())),
+        ),
         Box::new(traces.layer().with_filter(spans_filter)),
     ];
     let dispatch = Dispatch::new(tracing_subscriber::registry().with(layers));
@@ -530,6 +579,46 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&loud[0]).is_err(),
             "{loud:?}"
         );
+    }
+
+    /// deltalake-core 1.1 warns that it raised its upload budget on every commit under a ~1.6Gi
+    /// memory limit (D-M17e.8): the log keeps the first, through a generation's change too, and
+    /// the module's other warnings every time.
+    #[test]
+    fn delta_rs_s_upload_budget_warning_is_logged_once() {
+        let buf = Buf::default();
+        let (dispatch, logger) = build(
+            &log("info", LogFormat::Json),
+            "n1",
+            &args(None, None),
+            buf.clone(),
+            false,
+        )
+        .unwrap();
+        let budget = || {
+            tracing::warn!(
+                target: "deltalake_core::datafile::writer",
+                "target file size is large for the memory available; raising the upload budget \
+                 to {} bytes so more than one upload can be in flight",
+                419_430_400
+            );
+        };
+        let abort = || {
+            tracing::warn!(
+                target: "deltalake_core::datafile::writer",
+                "failed to abort an in-progress multipart upload: gone"
+            );
+        };
+        tracing::dispatcher::with_default(&dispatch, || {
+            budget();
+            budget();
+            abort();
+            logger.apply(&log("info", LogFormat::Compact));
+            budget();
+            abort();
+        });
+        assert_eq!(buf.lines("raising the upload budget").len(), 1);
+        assert_eq!(buf.lines("multipart upload").len(), 2);
     }
 
     /// The traces take the pipeline's spans once an endpoint is set, whatever the log level:

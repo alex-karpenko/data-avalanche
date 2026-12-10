@@ -87,8 +87,9 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
 600 MiB with jemalloc.
 
 Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
-uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
-available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
+uploading, at least 400 MiB; under about 1.6Gi it raises the budget to that floor on every commit
+and warns `target file size is large for the memory available`, which a node logs once. On a test
+cluster with 200,000-row tables, pods at a 1Gi limit were
 OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
 in turn; with 20,000-row tables and 2Gi they held 250–370 MiB. With jemalloc and
 `merge_concurrency: auto`, pods at a 1Gi limit ran a day without a restart, at 150–390 MiB resident

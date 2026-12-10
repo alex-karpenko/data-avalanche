@@ -129,3 +129,7 @@ Collected as the milestones land, for the release's notes.
   the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
   A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
   `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.
+- **delta-rs's upload-budget warning, once a node** (M17e): under a memory limit of about 1.6Gi,
+  `target file size is large for the memory available` came on every commit (450 to 640 lines a
+  pod in 15 minutes at 1Gi); a node now logs the first, in every format and at every level that
+  shows warnings. delta-rs's other warnings are unchanged.

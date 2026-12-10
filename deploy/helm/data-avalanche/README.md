@@ -145,8 +145,8 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
 
 Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
 limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
-about 1.6Gi it raises the budget to that floor anyway and logs `target file size is large for the
-memory available` on every commit.
+about 1.6Gi it raises the budget to that floor anyway, on every commit, and warns `target file size
+is large for the memory available`, which a node logs once.
 
 Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
 tables each, about 500 changes a second):
