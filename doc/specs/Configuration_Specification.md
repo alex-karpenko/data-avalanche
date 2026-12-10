@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-05
+updated: 2026-12-10
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -410,7 +410,7 @@ error, to accommodate that topology.
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `level` | string | no | `info` | R | `trace`\|`debug`\|`info`\|`warn`\|`error`; per-module granularity allowed (`tracing` EnvFilter syntax, e.g. `info,rustcdc::sink=debug`). A bare level of `info` or quieter also caps the Delta libraries: `buoyant_kernel` and `deltalake_core` at `warn`, `deltalake_core::operations::merge` at `error`; a filter that names one of them is taken as written. Hot-changeable. |
+| `level` | string | no | `info` | R | `trace`\|`debug`\|`info`\|`warn`\|`error`; per-module granularity allowed (`tracing` EnvFilter syntax, e.g. `info,rustcdc::sink=debug`). A bare level of `info` or quieter also caps the Delta libraries: `buoyant_kernel` and `deltalake_core` at `warn`, `deltalake_core::operations::merge` at `error`; a filter that names one of them is taken as written. deltalake-core's warning that it raised its upload budget (`target file size is large for the memory available`, on every commit under a memory limit of about 1.6Gi) is written once a process. Hot-changeable. |
 | `format` | enum `json`\|`compact`\|`pretty` | no | `json` | R | Output format on stderr. |
 
 > Note: `System-Overview.md` states log level/format are command-line parameters. This spec
