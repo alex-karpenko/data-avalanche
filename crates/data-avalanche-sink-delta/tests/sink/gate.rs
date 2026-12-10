@@ -33,6 +33,23 @@ fn under_off_no_merge_waits_for_the_line() {
     drop(a);
 }
 
+/// `auto` without the node's memory is no limit, as `off`: a MERGE doesn't wait for the line.
+#[test]
+fn under_auto_without_the_nodes_memory_no_merge_waits_for_the_line() {
+    let gate = MergeGate::new(MergeLimit::Count(1), None);
+    let a = gate.admit(0).now_or_never().expect("the first");
+    let mut b = Box::pin(gate.admit(0));
+    assert!((&mut b).now_or_never().is_none(), "a second waits");
+    gate.set(MergeLimit::Auto);
+    let c = gate
+        .admit(u64::MAX)
+        .now_or_never()
+        .expect("auto, with no budget, admits at once");
+    assert_eq!(c.waited(), Duration::ZERO);
+    assert!(b.now_or_never().is_some(), "and the one waiting");
+    drop(a);
+}
+
 #[test]
 fn a_number_admits_that_many_and_the_next_when_one_ends() {
     let gate = MergeGate::new(MergeLimit::Count(2), None);

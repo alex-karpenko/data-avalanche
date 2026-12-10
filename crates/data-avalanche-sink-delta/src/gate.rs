@@ -105,7 +105,13 @@ impl MergeGate {
             wake.as_mut().enable();
             {
                 let mut s = self.lock();
-                let turn = s.limit == MergeLimit::Off || s.line.front() == Some(&place.id);
+                // Without the node's memory `auto` is no limit, and no one waits for the line.
+                let unlimited = match s.limit {
+                    MergeLimit::Off => true,
+                    MergeLimit::Auto => self.budget.is_none(),
+                    MergeLimit::Count(_) => false,
+                };
+                let turn = unlimited || s.line.front() == Some(&place.id);
                 if turn && self.fits(&s, weight) {
                     s.line.retain(|id| *id != place.id);
                     s.running += 1;
