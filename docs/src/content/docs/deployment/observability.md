@@ -223,6 +223,17 @@ To stderr, as `globals.log.format`: `json` (one object a line), `compact` or `pr
 `globals.log.level`, a level or a filter such as `info,data_avalanche_pipeline=debug`. Both apply
 on reload, and `--log-level` / `--log-format` override them. A log line never carries a secret.
 
+A JSON line reads `timestamp`, `level` (`trace`, `debug`, `info`, `warn` or `error`), `message`,
+then the event's own fields by name, then `target` (the module that logged it), `span` and
+`spans` (the span it was logged in and those around it, when it was logged inside a pipeline's
+flush, snapshot chunk or schema change) and the trace ids (below). A line logged inside one of
+those spans carries `pipeline`, as does one that names its own `pipeline`. A field named like one
+of the line's own keys is written `field.<name>`.
+
+```json
+{"timestamp":"2026-12-08T13:32:25.015111Z","level":"info","message":"lease acquired","owner_epoch":1,"pipeline":"maria-billing","target":"data_avalanche_cluster::controller"}
+```
+
 ## Traces
 
 With `globals.tracing.otlp_endpoint` set, a node sends spans over OTLP/HTTP (protobuf) to

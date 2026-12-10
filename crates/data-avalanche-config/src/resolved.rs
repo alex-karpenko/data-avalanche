@@ -195,19 +195,25 @@ pub struct Azure {
     pub account_name: Option<String>,
 }
 
-/// `globals.sink` (§6.9): what the sinks of every pipeline on a node share.
+/// `globals.sink` (§6.9): what the sinks of every pipeline on a node share, by sink type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct GlobalSink {
+    pub delta: GlobalDelta,
+}
+
+/// `globals.sink.delta` (§6.9): what the Delta sinks on a node share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GlobalDelta {
     pub merge_concurrency: MergeConcurrency,
 }
 
-/// How many Delta MERGEs a node runs at once (§6.9): `off` (no limit), a number, or `auto` (as
-/// many as half the node's memory holds, each MERGE weighed by its table's size).
+/// How many Delta MERGEs a node runs at once (§6.9): `auto` (as many as half the node's memory
+/// holds, each MERGE weighed by its table's size; the default), a number, or `off` (no limit).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MergeConcurrency {
-    #[default]
     Off,
     Count(u32),
+    #[default]
     Auto,
 }
 

@@ -558,22 +558,22 @@ pub fn cases() -> Vec<Case> {
             pg_delta().set("/defaults/lag_target", json!("24h"))
         }),
         case("V-141", Error, "no MERGE at a time", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!(0))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!(0))
         }),
         case("V-141", Error, "1025 MERGEs at a time", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!(1025))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!(1025))
         }),
         case("V-141", Silent, "one MERGE at a time", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!(1))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!(1))
         }),
         case("V-141", Silent, "1024 MERGEs at a time", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!(1024))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!(1024))
         }),
         case("V-141", Silent, "auto", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!("auto"))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!("auto"))
         }),
         case("V-141", Silent, "off", || {
-            pg_delta().set("/globals/sink/merge_concurrency", json!("off"))
+            pg_delta().set("/globals/sink/delta/merge_concurrency", json!("off"))
         }),
         case("V-132", Silent, "the bounds", || {
             pg_delta().set("/globals/console", json!({"session_ttl": "7d", "history": {"retention": "1h"}, "events": {"retention": "400d"}}))

@@ -42,10 +42,17 @@ pub(crate) struct RawGlobals {
     pub sink: Option<RawGlobalSink>,
 }
 
-/// `globals.sink` (§6.9).
+/// `globals.sink` (§6.9): a block per sink type.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawGlobalSink {
+    pub delta: Option<RawGlobalDelta>,
+}
+
+/// `globals.sink.delta` (§6.9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawGlobalDelta {
     pub merge_concurrency: L<crate::MergeConcurrency>,
 }
 

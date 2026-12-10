@@ -434,9 +434,9 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "A removed pipeline whose teardown is still pending this long needs attention; 30 seconds to 1 hour (V-139).",
     ),
     f(
-        "globals.sink.merge_concurrency",
-        Value("off"),
-        "How many Delta MERGEs this node runs at once, across all its pipelines: `off` (no limit), a number from 1 to 1024 (V-141), or `auto`: as many as half the node's memory limit holds (its cgroup limit, else its RAM), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone. When the node's memory can't be read, `auto` is no limit and the node warns at start. A waiting MERGE is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies it.",
+        "globals.sink.delta.merge_concurrency",
+        Value("auto"),
+        "How many Delta MERGEs this node runs at once, across all its pipelines: `auto`, as many as half the node's memory limit holds (its cgroup limit, else its RAM), each MERGE counted at three times its table's size on storage, a MERGE larger than that alone; a number from 1 to 1024 (V-141); or `off`, no limit. When the node's memory can't be read, `auto` is no limit and the node warns at start. A waiting MERGE is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies it.",
     ),
     // ---- a pipeline (config §9) ----
     f(

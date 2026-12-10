@@ -77,9 +77,9 @@ The chart's PodDisruptionBudget lets one pod go at a time.
 A pod's memory follows the size of the tables it writes more than the rate of changes: each flush
 MERGEs every changed table, and changes spread over a whole table rewrite about all of it, so a
 MERGE takes two to three times its table's size on storage. A pod's pipelines MERGE side by side:
-`globals.sink.merge_concurrency: auto` lets in only as many as half the pod's limit holds
-([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Size the limit for the
-largest tables a pod can own, with room for a lost pod's pipelines.
+`globals.sink.delta.merge_concurrency`, `auto` by default, lets in only as many as half the pod's
+limit holds ([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Size the limit
+for the largest tables a pod can own, with room for a lost pod's pipelines.
 
 The image allocates with jemalloc, which hands freed memory back within a second. Up to 1.1.0 it
 used the C library's allocator, whose per-thread arenas kept what concurrent MERGEs freed: in a
@@ -87,8 +87,9 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
 600 MiB with jemalloc.
 
 Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
-uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
-available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
+uploading, at least 400 MiB; under about 1.6Gi it raises the budget to that floor on every commit
+and warns `target file size is large for the memory available`, which a node logs once. On a test
+cluster with 200,000-row tables, pods at a 1Gi limit were
 OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
 in turn; with 20,000-row tables and 2Gi they held 250–370 MiB. With jemalloc and
 `merge_concurrency: auto`, pods at a 1Gi limit ran a day without a restart, at 150–390 MiB resident

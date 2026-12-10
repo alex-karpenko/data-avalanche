@@ -220,8 +220,8 @@ groups:
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheslowcommits
 
       # The share of time a pipeline's MERGEs waited for their node's
-      # globals.sink.merge_concurrency (a pipeline MERGEs one table at a time, so 1 is waiting all
-      # the time): the node's pipelines need more MERGEs at once than it lets in, and each wait
+      # globals.sink.delta.merge_concurrency (a pipeline MERGEs one table at a time, so 1 is waiting
+      # all the time): the node's pipelines need more MERGEs at once than it lets in, and each wait
       # delays a flush.
       - alert: DataAvalancheMergeWait
         expr: sum by (instance, pipeline, source_host, source_db) (rate(data_avalanche_sink_merge_wait_seconds_total[15m])) > 0.5

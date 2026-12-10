@@ -72,14 +72,14 @@ Partitioning (`tables.partitioning`) takes `identity` fields only on Delta.
 
 A pipeline MERGEs its tables one at a time, but a node's pipelines MERGE side by side, and a
 MERGE's memory follows its table's size: changes spread over a table rewrite about all of it, so
-a MERGE takes two to three times its table's size on storage. `globals.sink.merge_concurrency`
+a MERGE takes two to three times its table's size on storage. `globals.sink.delta.merge_concurrency`
 limits how many MERGEs a node runs at once, over all its pipelines:
 
 | `merge_concurrency` | |
 |---|---|
-| `off` (the default) | no limit |
+| `auto` (the default) | as many as half the node's memory limit holds (the container's limit, else the machine's memory), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone; when the node's memory can't be read, no limit, and the node warns at start |
 | a number, 1 to 1024 | at most that many at once |
-| `auto` | as many as half the node's memory limit holds (the container's limit, else the machine's memory), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone; when the node's memory can't be read, no limit, and the node warns at start |
+| `off` | no limit |
 
 MERGEs are let in the order they come, so a large one isn't overtaken for ever. A waiting MERGE
 delays its pipeline's flush, so its lag grows; `data_avalanche_sink_merge_wait_seconds_total`
@@ -88,7 +88,8 @@ counts the time they wait. A reload applies a new value to the MERGEs not yet le
 ```yaml
 globals:
   sink:
-    merge_concurrency: auto
+    delta:
+      merge_concurrency: 2   # or off, for no limit
 ```
 
 ## What lands in the table

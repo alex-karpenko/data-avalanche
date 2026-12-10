@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-05
+updated: 2026-12-10
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -410,7 +410,7 @@ error, to accommodate that topology.
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `level` | string | no | `info` | R | `trace`\|`debug`\|`info`\|`warn`\|`error`; per-module granularity allowed (`tracing` EnvFilter syntax, e.g. `info,rustcdc::sink=debug`). A bare level of `info` or quieter also caps the Delta libraries: `buoyant_kernel` and `deltalake_core` at `warn`, `deltalake_core::operations::merge` at `error`; a filter that names one of them is taken as written. Hot-changeable. |
+| `level` | string | no | `info` | R | `trace`\|`debug`\|`info`\|`warn`\|`error`; per-module granularity allowed (`tracing` EnvFilter syntax, e.g. `info,rustcdc::sink=debug`). A bare level of `info` or quieter also caps the Delta libraries: `buoyant_kernel` and `deltalake_core` at `warn`, `deltalake_core::operations::merge` at `error`; a filter that names one of them is taken as written. deltalake-core's warning that it raised its upload budget (`target file size is large for the memory available`, on every commit under a memory limit of about 1.6Gi) is written once a process. Hot-changeable. |
 | `format` | enum `json`\|`compact`\|`pretty` | no | `json` | R | Output format on stderr. |
 
 > Note: `System-Overview.md` states log level/format are command-line parameters. This spec
@@ -582,11 +582,12 @@ console:
 
 ### 6.9 `globals.sink`
 
-What the sinks of every pipeline on a node share.
+What the sinks of every pipeline on a node share, in a block per sink type: `delta`, the only
+one in v1.
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `merge_concurrency` | `off` \| integer \| `auto` | no | `off` | R | How many Delta MERGEs a node runs at once, over all its pipelines (a pipeline MERGEs its tables one at a time; a node's pipelines MERGE side by side). `off`: no limit. An integer: at most that many, 1 – 1024 (V-141). `auto`: as many as half the node's memory holds — its cgroup memory limit, else its total memory — each MERGE counted at three times its table's data files' bytes; a MERGE heavier than the whole budget runs alone; when the node's memory can't be read, no limit. MERGEs are admitted in the order they ask. A waiting MERGE delays its pipeline's flush; the time is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies to the MERGEs not yet admitted; those running finish. |
+| `delta.merge_concurrency` | `auto` \| integer \| `off` | no | `auto` | R | How many Delta MERGEs a node runs at once, over all its pipelines (a pipeline MERGEs its tables one at a time; a node's pipelines MERGE side by side). `auto`: as many as half the node's memory holds — its cgroup memory limit, else its total memory — each MERGE counted at three times its table's data files' bytes; a MERGE heavier than the whole budget runs alone; when the node's memory can't be read, no limit. An integer: at most that many, 1 – 1024 (V-141). `off`: no limit. MERGEs are admitted in the order they ask. A waiting MERGE delays its pipeline's flush; the time is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies to the MERGEs not yet admitted; those running finish. |
 
 ---
 
@@ -908,7 +909,7 @@ Settings apply when the sink **creates** a table; existing tables keep their pro
 | `checkpoint_interval` | integer | no | `10` | PR (new tables) | → `delta.checkpointInterval`. ≥ 1. |
 | `log_retention` | Duration | no | `30d` | PR (new tables) | → `delta.logRetentionDuration`. Expired-log cleanup runs as a post-commit hook (format metadata housekeeping). |
 | `timestamp_ntz_as` | enum `timestamp_ntz`\|`timestamp`\|`string` | no | `timestamp_ntz` | PR (new tables) | Delta type for source `timestamp without time zone` columns (DA-MS-8). `timestamp_ntz`: exact semantics, but the table is created at **reader v3 / writer v7** (`timestampNtz` table feature) — engines without table-feature support cannot read it. `timestamp`: the wall-clock value stored as a UTC instant; keeps the protocol at reader 1 / writer 2, loses the no-time-zone marker. `string`: `YYYY-MM-DD HH:MM:SS.ffffff`. A per-column `tables.column_type_overrides` entry takes precedence. Existing tables keep their column type. V-114. |
-| `merge_memory_limit` | ByteSize \| null | no | `null` | PR | Ceiling on the memory DataFusion's pool tracks for one table's MERGE: its joins and sorts, not the data files it reads and writes, which take most of a MERGE's memory (a 64 MiB ceiling on a million-row table's MERGE peaked at 361 MiB, M17d). `null` = no ceiling. A node's MERGEs are bounded by `globals.sink.merge_concurrency` (§6.9). A MERGE that needs more fails the same way on every replay, so the failure is permanent: the table halts `SINK_REJECTED`, its reason naming this key; raise it, or lower the `flush` bounds, then re-snapshot the table. ≥ 16 MiB when set (V-119). |
+| `merge_memory_limit` | ByteSize \| null | no | `null` | PR | Ceiling on the memory DataFusion's pool tracks for one table's MERGE: its joins and sorts, not the data files it reads and writes, which take most of a MERGE's memory (a 64 MiB ceiling on a million-row table's MERGE peaked at 361 MiB, M17d). `null` = no ceiling. A node's MERGEs are bounded by `globals.sink.delta.merge_concurrency` (§6.9). A MERGE that needs more fails the same way on every replay, so the failure is permanent: the table halts `SINK_REJECTED`, its reason naming this key; raise it, or lower the `flush` bounds, then re-snapshot the table. ≥ 16 MiB when set (V-119). |
 | `table_properties` | map<string,string> | no | `{}` | PR (new tables) | Passthrough of table properties. `delta.*` keys must be on the allow-list (V-093): `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`, `delta.deletedFileRetentionDuration`, `delta.targetFileSize`, `delta.tuneFileSizesForRewrites`, `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`. Keys without the `delta.` prefix pass through unchanged. |
 | `catalog.type` | enum `none`\|`glue`\|`unity`\|`hive` | no | `none` | PR | Catalog **registration** of Delta tables. v1 implements `none` (path-based tables); other values are reserved (V-088). |
 
@@ -1395,7 +1396,7 @@ errors.
 | V-122 | `globals.cluster.memberlist` gossip timers | `gossip_interval`, `probe_interval`, `probe_timeout` and `push_pull_interval` above zero; `gossip_nodes` and `retransmit_factor` at least 1; `probe_timeout` below `probe_interval`. | error | config |
 | V-123 | `source.postgres.source_change_action` | ∈ {error, re_snapshot}. | error | pipeline |
 | V-140 | `lag_target` | 1 s – 24 h. | error | pipeline |
-| V-141 | `globals.sink.merge_concurrency` | An integer is 1 – 1024 (`0` would admit no MERGE; `off` is no limit). | error | config |
+| V-141 | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (`0` would admit no MERGE; `off` is no limit). | error | config |
 
 ### 13.4 Cross-field / conditional
 
@@ -1564,7 +1565,8 @@ globals:
       extra_labels: { cluster: prod-eu }
     attention: { wal_share: 0.6, paused_for: 2h }  # the rest at their defaults (§6.8)
   sink:
-    merge_concurrency: auto                    # off (default) | 1–1024 | auto: half the node's memory (§6.9)
+    delta:
+      merge_concurrency: 4                     # auto (default): half the node's memory | 1–1024 | off (§6.9)
 
 defaults:
   lag_target: 60s                              # each pipeline's; a pipeline may set its own (§9.8)

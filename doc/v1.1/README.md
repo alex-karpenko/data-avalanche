@@ -38,7 +38,8 @@ merges (Admin_Console §14).
 | [`M17a-thresholds.md`](M17a-thresholds.md) | 1.1.1: the console's attention thresholds as config (DA-OPS-15): each pipeline's `lag_target` and `globals.console.attention` (V-139, V-140, spec patch S-M17a), class R; the node that runs a pipeline exports its lag target and its slot's WAL threshold (`data_avalanche_lag_target_seconds`, `data_avalanche_wal_lag_threshold_bytes`) beside the lag and the WAL; the API sends them, the console reads them | **Approved 2026-12-04**, with spec patch S-M17a (applied); **Done**: five tasks, the whole-branch review and its fixes (a table's `stale` against its pipeline's `lag_target`); deviations in the plan. **Merged (#46)** |
 | [`M17b-alerts-dashboards.md`](M17b-alerts-dashboards.md) | 1.1.1: the alerts and the dashboards (DA-OBS-11, DA-OBS-10), with the metrics they need (spec patch S-M17b): the server's binlog expiry, the snapshot jobs by outcome, the config generation catalogued, the rows written and the MERGE cost counted at each commit and per table with `per_table`; 21 alerts (23 rules) with `promtool` tests and a runbook section each; Grafana dashboards of the cluster, the pipelines and a pipeline; the chart's ServiceMonitor, PrometheusRule and dashboards' ConfigMap, off by default | **Approved 2026-12-04**, with spec patch S-M17b (applied); **Done**: six tasks, the whole-branch review and its fixes (the failure counters from 0, a release's nodes compared within it, a stalled per-table snapshot); deviations in the plan. **Merged (#47)** |
 | [`M17c-jiff.md`](M17c-jiff.md) | 1.1.1: our times on `jiff` and the config's durations on a grammar of our own (DA-DEP-6, spec patch S-M17c): the grammar `humantime` 2.4 read, its text form in days at most; MySQL's calendar through `jiff::civil`, to 9999-12-31; every `DateTime<Utc>` a `Timestamp`, the state documents' times, the events' and charts' keys unchanged; chrono and `humantime` leave our dependencies (arrow and delta-rs keep linking them) | **Approved 2026-12-05**, with spec patch S-M17c (applied); **Done**: three tasks, a fix round on Task 2, the whole-branch review and its fixes (a time before year 0000 refused by the API, as 1.1.0 did); deviations in the plan. **Merged (#48)** |
-| [`M17d-memory.md`](M17d-memory.md) | 1.1.1: memory (DA-SINK-13, DA-SINK-14): the binary on jemalloc, tuned to hand freed memory back; `globals.sink.merge_concurrency` (`off`, a number, or `auto`: half the node's memory, each MERGE at three times its table; V-141, spec patch S-M17d.1), class R, its waits counted (`data_avalanche_sink_merge_wait_seconds_total`, S-M17d.2) and on the Pipeline dashboard; what `merge_memory_limit` bounds, corrected; a day-long run on k3s under a 1Gi limit; the manual setup's lakes vacuumed every 10 minutes (a CronJob); the wait's alert (`DataAvalancheMergeWait`) and the Cluster dashboard's wait by node. The smaller target file size was measured and dropped | **Approved 2026-12-05**, with spec patches S-M17d.1 and S-M17d.2 (applied, `a8f9d5c`); Task 7, the lakes' vacuum, approved 2026-12-08, **revised and approved 2026-12-09** (every 10 minutes; Task 7 before the day run again); Task 8, the MERGE wait's alert and Cluster panel, approved 2026-12-09; **Done**: eight tasks, the day run at 1Gi ruled a pass (Oleksii, 2026-12-10), the whole-branch review and its fixes (the image built without jemalloc's tuning, now in its context); deviations in the plan |
+| [`M17d-memory.md`](M17d-memory.md) | 1.1.1: memory (DA-SINK-13, DA-SINK-14): the binary on jemalloc, tuned to hand freed memory back; `globals.sink.merge_concurrency` (`off`, a number, or `auto`: half the node's memory, each MERGE at three times its table; V-141, spec patch S-M17d.1), class R, its waits counted (`data_avalanche_sink_merge_wait_seconds_total`, S-M17d.2) and on the Pipeline dashboard; what `merge_memory_limit` bounds, corrected; a day-long run on k3s under a 1Gi limit; the manual setup's lakes vacuumed every 10 minutes (a CronJob); the wait's alert (`DataAvalancheMergeWait`) and the Cluster dashboard's wait by node. The smaller target file size was measured and dropped | **Approved 2026-12-05**, with spec patches S-M17d.1 and S-M17d.2 (applied, `a8f9d5c`); Task 7, the lakes' vacuum, approved 2026-12-08, **revised and approved 2026-12-09** (every 10 minutes; Task 7 before the day run again); Task 8, the MERGE wait's alert and Cluster panel, approved 2026-12-09; **Done**: eight tasks, the day run at 1Gi ruled a pass (Oleksii, 2026-12-10), the whole-branch review and its fixes (the image built without jemalloc's tuning, now in its context); deviations in the plan. **Merged (#49)** |
+| [`M17e-log-format.md`](M17e-log-format.md) | 1.1.1: the JSON log line in order (Oleksii, 2026-12-08): `timestamp`, `level` in lower case, `message`, the event's fields by name at the top level (no `fields` object), then `target`, the spans and the trace ids; a field named like one of the line's keys written `field.<name>`; `compact` and `pretty` unchanged; spec patch S-M17e.1 (config §6.4). And the tracing E2E test takes only its own run's spans (its flake when run within 5 s of itself) | **Approved 2026-12-08**; Task 3, delta-rs's upload-budget warning once a node, with spec patch S-M17e.1 (applied), **approved 2026-12-10**; **Done**: three tasks, the whole-branch review and its fixes; deviations in the plan. Task 4, added 2026-12-10: `globals.sink.delta.merge_concurrency`, `auto` by default, with spec patch S-M17e.2; Task 5, the E2E harness waits for PostgreSQL's walsender (#50's CI): **approved 2026-12-10**, S-M17e.2 applied; **Done**: Tasks 4 and 5, each reviewed |
 
 ## For the 1.1.0 release notes
 
@@ -62,7 +63,8 @@ to 1.0" (2026-12-02).
 The next maintenance release, built as five plans, each on its own branch with its own PR
 (Oleksii, 2026-12-04): **M17a** the thresholds (first: M17b's alerts compare with its metrics),
 **M17b** the alerts and the dashboards, **M17c** jiff, **M17d** memory, then
-`v1.1.1-release.md` (the refresh, the verification, the bump). Settled with them: the nodes
+`v1.1.1-release.md` (the refresh, the verification, the bump). **M17e**, the JSON log line in
+order, joined them on 2026-12-08 (Oleksii). Settled with them: the nodes
 export the thresholds as metrics, so the alerts follow the configured values; the alerts and the
 dashboards ship as files and as chart options, off by default (a `PrometheusRule`, a
 `ServiceMonitor`, the dashboards in a ConfigMap labelled for Grafana's sidecar); the memory item
@@ -113,8 +115,9 @@ Collected as the milestones land, for the release's notes.
 - **jemalloc** (M17d): the binary allocates with jemalloc, tuned to hand freed memory back within
   a second (a background thread does it on Linux). Under concurrent MERGEs the C library's
   allocator held about 3 GiB where jemalloc holds 450–600 MiB.
-- **`globals.sink.merge_concurrency`** (M17d): `off` (the default), a number, or `auto` limits
-  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
+- **`globals.sink.delta.merge_concurrency`** (M17d, M17e): `auto` (the default: as many MERGEs as
+  half the node's memory limit holds), a number, or `off` (no limit, as 1.1.0) limits a node's
+  MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
   Pipeline dashboard shows them by table and the Cluster dashboard by node, and the alert
   `DataAvalancheMergeWait` fires when a pipeline's MERGEs wait over half the time. Rolling back
   to 1.1.0: remove `globals.sink` from the config first; 1.1.0 refuses it.
@@ -123,3 +126,11 @@ Collected as the milestones land, for the release's notes.
 - **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of
   year 9999 is now a 400, where 1.1.0 read it (and the history clamped `until` to now); and a time
   before year 0000 is a 400, as it was.
+- **A JSON log line has its fields at the top level** (M17e): `timestamp`, `level`, `message`,
+  the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
+  A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
+  `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.
+- **delta-rs's upload-budget warning, once a node** (M17e): under a memory limit of about 1.6Gi,
+  `target file size is large for the memory available` came on every commit (450 to 640 lines a
+  pod in 15 minutes at 1Gi); a node now logs the first, in every format and at every level that
+  shows warnings. delta-rs's other warnings are unchanged.

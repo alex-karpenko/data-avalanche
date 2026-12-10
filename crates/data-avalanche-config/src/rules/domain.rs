@@ -271,10 +271,10 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) {
         }
     }
     // V-141
-    let mc_at = root.key("sink").key("merge_concurrency");
-    if let Some(s) = &g.sink
+    let mc_at = root.key("sink").key("delta").key("merge_concurrency");
+    if let Some(d) = g.sink.as_ref().and_then(|s| s.delta.as_ref())
         && let Some((crate::MergeConcurrency::Count(n), loc)) =
-            val(ctx, &s.merge_concurrency, &mc_at)
+            val(ctx, &d.merge_concurrency, &mc_at)
         && !(1..=1024).contains(&n)
     {
         ctx.error(

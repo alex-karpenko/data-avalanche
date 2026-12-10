@@ -18,7 +18,7 @@ env:
   - { name: AWS_ENDPOINT_URL, value: "http://rustfs:9000" }
   - { name: AWS_ALLOW_HTTP, value: "true" }
 # A pod's MERGEs grow with its tables (random updates rewrite about the whole table):
-# `merge_concurrency: auto` (config.yaml) lets in only as many as half the limit holds, and
+# `merge_concurrency`'s default, `auto`, lets in only as many as half the limit holds, and
 # jemalloc hands their memory back (M17d's day run: under 400 MiB a pod, with tables growing to
 # 17,000-480,000 rows). delta-rs 1.1.5 sizes its upload budget from the limit and warns under
 # ~1.6Gi, on every commit.

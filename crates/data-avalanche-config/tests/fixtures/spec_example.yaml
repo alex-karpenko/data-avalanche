@@ -36,10 +36,21 @@ globals:
       probe_timeout: 500ms
       push_pull_interval: 30s
   tracing:
-    otlp_endpoint: http://otel-collector.observability:4317
+    otlp_endpoint: http://otel-collector.observability:4318
     sample_ratio: 0.05
+  console:
+    enabled: true                              # off by default; served under /ui/
+    # no session_key: with auth jwt the console has no sessions (the proxy sends a token on every request)
+    prometheus:
+      url: https://prometheus.observability:9090
+      extra_labels: { cluster: prod-eu }
+    attention: { wal_share: 0.6, paused_for: 2h }  # the rest at their defaults (§6.8)
+  sink:
+    delta:
+      merge_concurrency: 4                     # auto (default): half the node's memory | 1–1024 | off (§6.9)
 
 defaults:
+  lag_target: 60s                              # each pipeline's; a pipeline may set its own (§9.8)
   source:
     type: postgres
     port: 5432

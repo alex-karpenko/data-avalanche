@@ -134,9 +134,10 @@ A pod's memory follows the size of the tables it writes more than the rate of ch
 flush MERGEs every changed table: delta-rs reads the files the changes touch and writes them
 again, so changes spread over a whole table (random updates, say) rewrite about all of it, and
 the pod's memory rises with the size of those files: a MERGE takes two to three times its table's
-size on storage. A pod's pipelines MERGE side by side; `globals.sink.merge_concurrency: auto`
-lets in only as many as half the pod's limit holds. Size the limit for the largest tables a pod
-can own, and for more pipelines than its share: when a pod is lost, the others take its pipelines.
+size on storage. A pod's pipelines MERGE side by side; `globals.sink.delta.merge_concurrency`,
+`auto` by default, lets in only as many as half the pod's limit holds. Size the limit for the
+largest tables a pod can own, and for more pipelines than its share: when a pod is lost, the others
+take its pipelines.
 
 The image allocates with jemalloc, which hands freed memory back within a second. Up to 1.1.0 it
 used the C library's allocator, whose per-thread arenas kept what concurrent MERGEs freed: in a
@@ -145,8 +146,8 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
 
 Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
 limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
-about 1.6Gi it raises the budget to that floor anyway and logs `target file size is large for the
-memory available` on every commit.
+about 1.6Gi it raises the budget to that floor anyway, on every commit, and warns `target file size
+is large for the memory available`, which a node logs once.
 
 Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
 tables each, about 500 changes a second):

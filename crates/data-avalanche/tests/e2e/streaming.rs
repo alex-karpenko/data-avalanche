@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use data_avalanche_testkit::require_it;
 
-use crate::harness::{Doc, E2e, Options};
+use crate::harness::{Db, Doc, E2e, Options, eventually};
 
 const COLS: &[&str] = &["id", "doc"];
 
@@ -95,6 +95,49 @@ async fn a_large_transaction_lands_at_once() {
         before + 1,
         "the transaction is one commit"
     );
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// "The source streams" is the pipeline's stream, not its slot: creating the slot holds it
+/// (`active`) while it waits for the transactions running, and the pipeline makes its tables
+/// after that. A test that took the slot for the stream counted the table's commits before the
+/// table was made (`a_large_transaction_lands_at_once`, once in CI).
+#[tokio::test]
+async fn a_slot_being_created_is_no_stream() {
+    require_it!();
+    crate::postgres_only!();
+    let e = E2e::new(
+        "stream_slot",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
+        Options {
+            tables: ", snapshots: { mode: never }",
+            ..Options::default()
+        },
+    )
+    .await;
+    let held = Db::connect(e.source).await;
+    held.exec(&format!(
+        "BEGIN; INSERT INTO {}.items VALUES (1, 'held')",
+        e.schema
+    ))
+    .await
+    .expect("an open transaction");
+    let mut p = e.start(&[]);
+    p.ready().await;
+    eventually(
+        "the slot is being made",
+        Duration::from_secs(60),
+        async || e.slot_exists("").await == Some(true),
+    )
+    .await;
+    assert!(
+        !e.stream_open().await,
+        "the slot waits for the open transaction"
+    );
+    held.exec("ROLLBACK").await.expect("rolled back");
+    e.streaming().await;
+    assert_eq!(e.commits("items").await, 1, "the table is made first");
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
