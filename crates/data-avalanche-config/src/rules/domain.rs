@@ -270,6 +270,20 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) {
             );
         }
     }
+    // V-141
+    let mc_at = root.key("sink").key("merge_concurrency");
+    if let Some(s) = &g.sink
+        && let Some((crate::MergeConcurrency::Count(n), loc)) =
+            val(ctx, &s.merge_concurrency, &mc_at)
+        && !(1..=1024).contains(&n)
+    {
+        ctx.error(
+            "V-141",
+            &mc_at,
+            loc,
+            format!("merge_concurrency must be 1 to 1024 MERGEs, off or auto, got {n}"),
+        );
+    }
 }
 
 /// The rules of this module that read one field of a `RawPipeline`-shaped block. Shared by the

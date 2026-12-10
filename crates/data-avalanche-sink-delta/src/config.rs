@@ -195,9 +195,11 @@ pub struct DeltaSinkConfig {
     pub pipeline_id: String,
     pub location: DeltaLocation,
     pub table: TableDefaults,
-    /// A DataFusion memory ceiling for one MERGE (R-6, `sink.delta.merge_memory_limit`). A MERGE
-    /// that needs more fails `Permanent` instead of growing the process: the same set fails the
-    /// same way on every replay, so its table halts. `None`: no ceiling.
+    /// A ceiling on the memory DataFusion tracks for one MERGE (R-6,
+    /// `sink.delta.merge_memory_limit`): its joins and sorts, not the files it reads and writes
+    /// (M17d). A MERGE that needs more fails `Permanent`: the same set fails the same way on every
+    /// replay, so its table halts. `None`: no ceiling. A node's MERGEs are bounded by its
+    /// [`crate::MergeGate`].
     pub merge_memory_limit: Option<usize>,
 }
 

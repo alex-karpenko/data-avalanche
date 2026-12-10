@@ -65,6 +65,31 @@ fn the_image_s_build_context_holds_every_workspace_member() {
 }
 
 #[test]
+fn the_image_is_built_with_jemalloc_s_tuning() {
+    // The tuning is `.cargo/config.toml`'s `[env]`, read by the build script of jemalloc-sys: a
+    // build context without the file builds jemalloc at its defaults.
+    let admitted: Vec<String> = repo(".dockerignore").lines().map(str::to_owned).collect();
+    assert!(
+        admitted.contains(&"!.cargo/config.toml".to_owned()),
+        "the image's build context (.dockerignore) leaves out .cargo/config.toml"
+    );
+    let config = repo(".cargo/config.toml");
+    for target in [
+        "X86_64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_MALLOC_CONF",
+        "AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_MALLOC_CONF",
+    ] {
+        let line = config
+            .lines()
+            .find(|l| l.starts_with(target))
+            .unwrap_or_else(|| panic!("no {target} in .cargo/config.toml"));
+        assert!(
+            line.contains("background_thread:true,dirty_decay_ms:1000"),
+            "{target} isn't the tuning: {line}"
+        );
+    }
+}
+
+#[test]
 fn the_chart_s_versions_are_the_workspace_s() {
     // The release refuses a tag unless all three agree (.github/workflows/release.yml).
     let workspace = value(&repo("Cargo.toml"), "version = ");

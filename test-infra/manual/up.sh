@@ -47,9 +47,11 @@ pg=$(image_of postgres-18); my=$(image_of mysql-84); maria=$(image_of mariadb-11
 rustfs=$(image_of rustfs); awscli=$(image_of rustfs-init)
 for i in "$pg" "$my" "$maria" "$rustfs" "$awscli"; do import_once "$i"; done
 
-step "the loader's image"
+step "the loader's and the vacuum's images"
 docker build -q -t da-manual-loader:dev "$here/loader" >/dev/null
 import da-manual-loader:dev
+docker build -q -t da-manual-vacuum:dev "$here/vacuum" >/dev/null
+import da-manual-vacuum:dev
 
 step "namespace $ns"
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -59,7 +61,7 @@ if ! kubectl -n "$ns" get secret data-avalanche-console >/dev/null 2>&1; then
     --from-literal=session-key="$(openssl rand -hex 32)" >/dev/null
 fi
 
-step "PostgreSQL, MySQL, MariaDB, RustFS and the loader"
+step "PostgreSQL, MySQL, MariaDB, RustFS, the loader and the vacuum"
 # A Job's pod template can't change (a new aws-cli image would be refused): the bucket's Job runs
 # again from scratch, harmless, since it creates the bucket only when it's missing.
 kubectl -n "$ns" delete job rustfs-bucket --ignore-not-found >/dev/null

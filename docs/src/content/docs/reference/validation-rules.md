@@ -146,3 +146,4 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-138"></span>V-138 | error | `globals.api.advertise_url` | An absolute http/https URL with a host, without a path, query or fragment, at most 255 characters. |
 | <span id="v-139"></span>V-139 | error | `globals.console.attention` | lag_rising_over 1 min – 1 h; wal_share over 0, at most 1; wal_without_limit ≥ 64 MiB; paused_for 1 min – 7 days; failed_jobs_within 1 h – 30 days; lease_losses_within 1 min – 24 h; unheld_for 5 s – 10 min; removal_pending_for 30 s – 1 h. |
 | <span id="v-140"></span>V-140 | error | `lag_target` | 1 s – 24 h. |
+| <span id="v-141"></span>V-141 | error | `globals.sink.merge_concurrency` | An integer is 1 – 1024 (0 would admit no MERGE; off is no limit). |

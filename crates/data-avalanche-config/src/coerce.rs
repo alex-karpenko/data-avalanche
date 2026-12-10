@@ -95,6 +95,22 @@ impl LeafType for ByteSize {
     }
 }
 
+impl LeafType for crate::MergeConcurrency {
+    const EXPECTED: &'static str = "off, auto or a number of MERGEs";
+
+    fn parse_leaf(text: &str) -> Result<Self, String> {
+        match text {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            _ if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => text
+                .parse()
+                .map(Self::Count)
+                .map_err(|_| format!("{text:?} is out of range for a number of MERGEs")),
+            _ => Err(format!("{text:?} is not off, auto or a number of MERGEs")),
+        }
+    }
+}
+
 impl LeafType for HostPort {
     const EXPECTED: &'static str = "a host:port";
 

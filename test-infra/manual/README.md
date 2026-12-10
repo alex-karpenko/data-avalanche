@@ -36,6 +36,7 @@ rebuilt image. `down.sh` deletes every server's data, the lakes and the cluster'
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-118` (row binlog, `gtid_strict_mode`); root and `cdc` |
 | RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`) and the lakes (`lake/<pipeline>/`) |
 | The loader | Deployment `loader` | `loader/loader.py` |
+| The vacuum | CronJob `vacuum`, every 10 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Lite mode |
 
 Every password is `avalanche`, as in the rest of test-infra; the servers' images and settings
 come from `compose.yaml`, so they move with each release's refresh. The servers keep their data on
@@ -63,10 +64,16 @@ its own connection: about half inserts, a third updates and the rest deletes, un
 1 the nine databases take about 500 changes a second together. It logs what it did each minute,
 and reconnects on its own when a server restarts.
 
-**The lakes grow fast.** Random updates rewrite about a whole table's file each flush, and
-data-avalanche leaves vacuum to the lake's own maintenance, so every rewritten file stays: at a
-200,000-row cap the lakes grew about 14 GB an hour, filled Docker's disk in three and a half hours,
-and the node evicted every pod. Hence the cap of 20,000 rows; raise it only for a short test, and
+**The lakes grow fast.** Random updates rewrite about a whole table's file each flush, so the
+lakes grow with the tables: from 9 GB an hour at the start to 35 GB an hour after ten hours in
+M17d's first day run, whose tables outgrew the 20,000-row cap (the loader's deletes then aimed at
+random ids, many already gone; they now take the first row from one, so the cap holds); at a
+200,000-row cap they filled Docker's disk in three and a half hours and the node evicted every pod. data-avalanche leaves VACUUM to the lake's own
+maintenance, so the setup runs it: every 10 minutes the CronJob `vacuum` deletes the files that a
+committed version removed, with delta-rs's Lite mode, which never touches a file a running MERGE
+reads or writes. A read of an older version from outside (DuckDB) can fail on a file it deleted:
+run it again. Its commits (VACUUM START and END) can make a pipeline's MERGE retry once ("table
+updated during transaction"). Keep the cap of 20,000 rows; raise it only for a short test, and
 destroy the setup (`down.sh`) when you're done.
 
 ```sh
@@ -74,7 +81,17 @@ kubectl -n da-manual logs -f deployment/loader                   # what it wrote
 kubectl -n da-manual set env deployment/loader LOADER_SCALE=3    # three times the rates
 kubectl -n da-manual set env deployment/loader LOADER_WAVE_MINUTES=0  # steady rates
 kubectl -n da-manual scale deployment/loader --replicas=0        # stop writing
+kubectl -n da-manual create job vacuum-now --from=cronjob/vacuum  # vacuum now
+kubectl -n da-manual logs job/vacuum-now                          # the tables, the files deleted
 ```
+
+A vacuum's count is the removed files it found in the log, including those an earlier run
+already deleted: the RustFS volume's size, not the count, is the space freed. A run that skips
+every table fails (`kubectl -n da-manual get jobs`): the store or its keys, not the MERGEs.
+
+Lite mode re-deletes every tombstone still in the log, so the runs grow with the logs: after about a
+day they run back to back (12–16 minutes) and load RustFS enough to cost leases. For runs longer
+than a day, recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
 
 ## Things to try
 

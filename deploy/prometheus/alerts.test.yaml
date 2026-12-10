@@ -396,6 +396,11 @@ tests:
     values: 0+1000000x60
   - series: 'data_avalanche_rows_written_total{pipeline="orders",source_host="db1",source_db="shop"}'
     values: 0+5000x60
+  # orders's MERGEs wait 48 s a minute (80% of the time), audit's 24 s (40%: under the bound).
+  - series: 'data_avalanche_sink_merge_wait_seconds_total{instance="node-a:8080",job="data-avalanche",pipeline="orders",source_host="db1",source_db="shop"}'
+    values: 0+48x40
+  - series: 'data_avalanche_sink_merge_wait_seconds_total{instance="node-a:8080",job="data-avalanche",pipeline="audit",source_host="db1",source_db="shop"}'
+    values: 0+24x40
   alert_rule_test:
   - eval_time: 5m
     alertname: DataAvalancheCommitFailures
@@ -429,6 +434,23 @@ tests:
         summary: orders's slowest commits take 1m 59s
         description: The 99th percentile of its commits is above a minute for 15 minutes.
         runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheslowcommits'
+  # The 15-minute rate climbs from the series' start: past 0.5 at 10m, then 15 minutes pending.
+  - eval_time: 24m
+    alertname: DataAvalancheMergeWait
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: DataAvalancheMergeWait
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        instance: node-a:8080
+        pipeline: orders
+        source_host: db1
+        source_db: shop
+      exp_annotations:
+        summary: orders's MERGEs wait for node-a:8080 80% of the time
+        description: 'Over half the time for 15 minutes: the node''s merge_concurrency lets in fewer MERGEs at once than its pipelines need.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergewait'
   - eval_time: 48m
     alertname: DataAvalancheMergeAmplification
     exp_alerts: []

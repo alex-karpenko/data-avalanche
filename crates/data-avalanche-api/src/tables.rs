@@ -1121,6 +1121,7 @@ mod tests {
                 files_rewritten: rewritten,
                 rows_copied: 0,
                 files: Some(files),
+                ..CommitCost::default()
             },
             at: Timestamp::now(),
             took: std::time::Duration::ZERO,

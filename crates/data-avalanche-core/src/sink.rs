@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Duration;
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -252,6 +253,8 @@ pub struct CommitCost {
     pub rows_copied: u64,
     /// The table's files after the commit; `None` when the sink doesn't count them.
     pub files: Option<u64>,
+    /// How long the commit waited for the node's MERGE limit (config §6.9); zero when it didn't.
+    pub waited: Duration,
 }
 
 /// A table as the sink holds it now, read on request for the table's page. A figure the sink

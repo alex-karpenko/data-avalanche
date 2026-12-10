@@ -17,6 +17,7 @@ globals:
   console:
     enabled: true
     session_key: ${CONSOLE_SESSION_KEY}
+  sink: { merge_concurrency: auto }
   cluster:
     discovery: dns
     discovery_dns_name: ${DATA_AVALANCHE_DISCOVERY_DNS_NAME}

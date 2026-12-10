@@ -47,6 +47,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     ),
     ("data_avalanche_sink_merge_files_rewritten_total", Some(&[])),
     ("data_avalanche_sink_merge_rows_copied_total", Some(&[])),
+    ("data_avalanche_sink_merge_wait_seconds_total", Some(&[])),
     ("data_avalanche_sink_soft_dropped_columns", Some(&[])),
     // Clustering
     ("data_avalanche_lease_state", Some(&["state"])),
@@ -86,6 +87,7 @@ const PER_TABLE: &[(&str, &[&str])] = &[
         &["table"],
     ),
     ("data_avalanche_sink_merge_rows_copied_total", &["table"]),
+    ("data_avalanche_sink_merge_wait_seconds_total", &["table"]),
 ];
 
 fn labels() -> PipelineLabels {
@@ -143,6 +145,7 @@ fn everything(per_table: bool) -> Metrics {
             rows: 1,
             files_rewritten: 1,
             rows_copied: 1,
+            merge_wait: Duration::from_millis(1),
         },
         Duration::from_millis(1),
     );
@@ -392,7 +395,7 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
             check_grouped(alert, expr);
         }
     }
-    assert_eq!(count, 23, "the rules alerts.test.yaml tests");
+    assert_eq!(count, 24, "the rules alerts.test.yaml tests");
 }
 
 /// The site's Alerts runbook has a section for each alert, the one its `runbook_url` names, and

@@ -326,7 +326,8 @@ walk_fields!(RawGlobals {
     cluster,
     tracing,
     azure,
-    console
+    console,
+    sink
 });
 walk_fields!(RawGlobalState { bucket, prefix });
 walk_fields!(RawApi {
@@ -394,6 +395,7 @@ walk_fields!(RawTracing {
     headers
 });
 walk_fields!(RawAzure { account_name });
+walk_fields!(RawGlobalSink { merge_concurrency });
 walk_fields!(RawConsole {
     enabled,
     session_key,

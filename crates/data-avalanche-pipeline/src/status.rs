@@ -449,6 +449,7 @@ mod tests {
                 files_rewritten: rows,
                 rows_copied: 0,
                 files: Some(10),
+                ..CommitCost::default()
             },
             at: Timestamp::from_second(secs).unwrap(),
             took: Duration::from_millis(rows * 10),
@@ -472,7 +473,8 @@ mod tests {
             Some(CommitCost {
                 files_rewritten: 3,
                 rows_copied: 0,
-                files: Some(10)
+                files: Some(10),
+                ..CommitCost::default()
             })
         );
         let at = |secs| Timestamp::from_second(secs).unwrap();
@@ -525,7 +527,8 @@ mod tests {
             Some(CommitCost {
                 files_rewritten: 3,
                 rows_copied: 0,
-                files: Some(10)
+                files: Some(10),
+                ..CommitCost::default()
             })
         );
     }

@@ -219,6 +219,20 @@ groups:
           description: "The 99th percentile of its commits is above a minute for 15 minutes."
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheslowcommits
 
+      # The share of time a pipeline's MERGEs waited for their node's
+      # globals.sink.merge_concurrency (a pipeline MERGEs one table at a time, so 1 is waiting all
+      # the time): the node's pipelines need more MERGEs at once than it lets in, and each wait
+      # delays a flush.
+      - alert: DataAvalancheMergeWait
+        expr: sum by (instance, pipeline, source_host, source_db) (rate(data_avalanche_sink_merge_wait_seconds_total[15m])) > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pipeline }}'s MERGEs wait for {{ $labels.instance }} {{ $value | humanizePercentage }} of the time"
+          description: "Over half the time for 15 minutes: the node's merge_concurrency lets in fewer MERGEs at once than its pipelines need."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchemergewait
+
       # Rows a MERGE copied unchanged for each row it wrote (D-MS.15): random keys over large
       # tables rewrite most of their files. A small table copies many rows per row too, at no
       # real cost: the rows copied must also be many.
