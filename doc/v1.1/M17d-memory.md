@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-09
+updated: 2026-12-10
 domain: Sink
 tags: [v1.1.1, implementation-plan, m17d, memory, jemalloc, merge, merge-concurrency, delta, alerts, dashboards]
 resolves: [DA-SINK-13, DA-SINK-14]
@@ -3145,3 +3145,48 @@ hour.** The image from Task 5's commit, 1Gi, `auto`, 20,000-row tables, sampled 
 
 Result: memory within the limit for ten hours, levelled after the first; the day's comparison
 not made. D-M17d.9 (revised) and D-M17d.10.
+
+**Task 7, its run (2026-12-09 01:41Z to 02:41Z).** From nothing (`down.sh --keep-k3s`, `up.sh
+--no-build`): the CronJob every 10 minutes, each run complete in 16–17 s, the hour's last `36
+tables, 4049 files deleted, 2 skipped` (two tables' vacuum commits lost to MERGEs, done the next
+run); the RustFS volume 259 MB; no restarts. Its review's minor, a run that skips every table
+exiting 0, became a follow-up commit (Oleksii: "as its own"): such a run now fails its Job.
+
+**Task 6, the second day run (2026-12-09 03:08Z to 2026-12-10 03:10Z).** The image from 04a9bef,
+1Gi, `auto`, the vacuum CronJob beside it, sampled hourly. As in the first run, this k3s has no
+metrics-server: the sampler reads each pod's working set from the kubelet
+(`/api/v1/nodes/k3s/proxy/stats/summary`) in place of `kubectl top`, and adds the RustFS volume
+(D-M17d.10).
+- per pod (data-avalanche-0 / -1 / -2), RSS at hour 1: 230 / 167 / 200 MiB; hour 6: 151 / 220 /
+  250; hour 12: 305 / 372 / 342; hour 18: 311 / 351 / 276; hour 24: 213 / 361 / 289. The highest
+  in hours 0–12: 305 / 372 / 367; in hours 13–24: 391 (hour 15) / 366 / 382. The kubelet's working
+  set, page cache included, peaked at 568 MiB. No restarts;
+- the largest lag 93 s (hour 23), under 41 s otherwise. The MERGE wait 0 until hour 22, then
+  data-avalanche-2's pipelines 70 s, and 7 s at hour 24 (the counters restarted with the
+  pipelines, below);
+- Docker's free disk 57.9 GB to 25.0 GB; the lakes' volume 11 GB at the end (12 GB at hour 23),
+  growing about 0.5 GB an hour; the MySQL and MariaDB volumes 3.8 GB each at hour 17 (binlogs);
+- the loader's tables did not hold at `LOADER_MAX_ROWS` (20,000): past it a table deletes random
+  ids between its lowest and highest, and more and more of them are gone, so inserts still win.
+  At the end, per kind across the nine sources: accounts, products, customers 17,500–17,800 rows;
+  invoices, orders, warehouses 40,900–41,600; order_items, stock, payments 145,600–146,500;
+  movements, ledger, reviews 474,500–477,200 (Postgres `shop.reviews` 477,558 rows over ids
+  611–1,112,350), the largest still growing;
+- the vacuum runs grew from 25 s (hour 3) to 62–75 s (hour 11), 3.5–5 minutes (hour 15), and 12–16
+  minutes from about 02:18Z, back to back. Each reported about 50,000 files deleted: Lite mode
+  deletes every tombstone the log still carries, already-deleted files included, so its work grows
+  with the logs. Up to 16 of the 36 tables a run lost their vacuum commit to MERGEs;
+- from 03:00Z, under that load on RustFS, every pod lost leases (`lease lost: the renewal was still
+  unanswered at the safety deadline`; renewal failures over the day 234 / 449 / 370) and took them
+  back, no pod restarting: the hour-23 lag and the reset wait counters;
+- at 1Gi delta-rs logs `target file size is large for the memory available` on every commit
+  (450–640 lines a pod in 15 minutes): the pods' logs rotated, and nothing before about 02:55Z was
+  left to date the earlier lease losses by.
+
+Result: the check's letter fails for data-avalanche-0 (391 MiB in hours 13–24 against 305 in
+hours 0–12, 28% above; the others −2% and +4%). Ruling (Oleksii, 2026-12-10: option 1): a pass,
+with this deviation. Hourly samples of a pod swing by 150 MiB, none climbs over the day, and the
+highest, 391 MiB, is 38% of the limit, while the tables grew far past the 20,000 rows the run was
+planned at. Open, not fixed here: the vacuum's growing runs (not yet measured: the tombstones stay
+in the log until `delta.deletedFileRetentionDuration`, a week by default) and the loader's leaking
+cap, both test-infra; the warning's volume at limits under ~1.6Gi.

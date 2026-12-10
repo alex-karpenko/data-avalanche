@@ -149,9 +149,10 @@ about 1.6Gi it raises the budget to that floor anyway and logs `target file size
 memory available` on every commit.
 
 Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
-tables each, about 500 changes a second, 2026-12-03):
+tables each, about 500 changes a second):
 
-| Tables | Limit | After an hour |
+| Tables | Limit | Result |
 |---|---|---|
-| Up to 20,000 rows | 2Gi | 250–370 MiB a pod, no restarts |
-| Up to 200,000 rows | 1Gi | Pods with three pipelines passed 1Gi in about 15 minutes and were OOMKilled. Each kill moved its pipelines onto the other pods, which then ran out in turn |
+| Up to 20,000 rows (2026-12-03) | 2Gi | After an hour: 250–370 MiB a pod, no restarts |
+| Up to 200,000 rows (2026-12-03) | 1Gi | Pods with three pipelines passed 1Gi in about 15 minutes and were OOMKilled. Each kill moved its pipelines onto the other pods, which then ran out in turn |
+| Growing over the day to 17,000–480,000 rows, `merge_concurrency: auto` (2026-12-09) | 1Gi | After a day: 150–390 MiB a pod after the first hour, no restarts; MERGEs waited only in the last two hours, about a minute in all |
