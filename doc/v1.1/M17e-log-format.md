@@ -756,8 +756,9 @@ Expected: `test result: FAILED. 14 passed; 1 failed`, the new test on its first 
 `OnceAProcess` is a per-layer filter beside the level's: it passes every metadata, and of the
 events from `deltalake_core::datafile::writer` whose message starts with `ONCE`'s text, only the
 first. Its flag lives in the format layer's filter, which a generation's change doesn't replace
-(it reloads the `EnvFilter` inside), so "once" holds for the process. `And` asks the level first,
-so a level that hides warnings doesn't spend the one.
+(it reloads the `EnvFilter` inside), so "once" holds for the process. A level that hides warnings
+doesn't spend the one: `tracing-subscriber`'s `Filtered` asks a filter's `event_enabled` only for an
+event its `enabled` let through, so a hidden event never reaches `OnceAProcess`.
 
 ````diff
 diff --git a/crates/data-avalanche/src/logging.rs b/crates/data-avalanche/src/logging.rs
@@ -939,7 +940,12 @@ The whole-branch review found 0 Critical, 0 Important and 6 Minor. This wave fix
 
 - `OnceAProcess` passes every callsite, so it now says `Interest::always()` from
   `callsite_enabled` and the format layer keeps tracing's callsite caching.
-- A test: a level that hides the budget warning drops it without spending the one line.
+- A test: a level that hides the budget warning drops it without spending the one line. The
+  fix brief's check, that the test fails with the `.and(...)` operands swapped, didn't hold: it
+  passes either way, because `Filtered` asks `event_enabled` only for what `enabled` let through
+  (tracing-subscriber 0.3.23, `layer_filters/mod.rs`), whatever the operands' order. Task 3's
+  Step 3 said `And` asked the level first; it now gives that reason. The test pins the behaviour,
+  not the order.
 - The plan's spec-patch commit is `2419dc2` (it read `8aa45b0`, from before the rebase).
 - The index row names S-M17e.1 and reads Done, and the tracker's DA-SINK-13 and DA-SINK-14
   closing notes have their full stop.
