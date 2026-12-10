@@ -49,7 +49,7 @@ is added.
   on stderr") and §6.6 ("`trace_id` / `span_id` are injected into JSON log records"). Neither
   describes the line's shape, and both stay true: no spec change for Tasks 1 and 2.
 - §6.4's `level` row says how a bare level caps the Delta libraries' logs. Task 3 adds a sentence:
-  **spec patch S-M17e.1** (D-M17e.9), approved with Task 3 and applied (`8aa45b0`).
+  **spec patch S-M17e.1** (D-M17e.9), approved with Task 3 and applied (`2419dc2`).
 - `doc/research/Observability_Metrics_and_Tracing.md` §4 (the correlation as built in M10): its
   `fields.pipeline` becomes `pipeline`, and it records the line's shape.
 
@@ -144,7 +144,7 @@ task after the arrow.
   deltalake-core 1.1.5's (`datafile/writer.rs`): a delta-rs that rewords it brings back a line a
   commit, as before this task. Once a process: the warning says the same each time, and the Memory
   docs say what it means.
-- **D-M17e.9 Spec patch S-M17e.1** (Oleksii, 2026-12-10: "Approved"; applied in `8aa45b0`). In
+- **D-M17e.9 Spec patch S-M17e.1** (Oleksii, 2026-12-10: "Approved"; applied in `2419dc2`). In
   `doc/specs/Configuration_Specification.md` §6.4, the `level` row, after "a filter that names one
   of them is taken as written.":
   > deltalake-core's warning that it raised its upload budget (`target file size is large for the
@@ -933,4 +933,17 @@ index row reads merged.
 
 ## Deviations during execution
 
-(none yet)
+Tasks 1–3 were executed as planned (the rebase on M17d is in Verification).
+
+The whole-branch review found 0 Critical, 0 Important and 6 Minor. This wave fixed five:
+
+- `OnceAProcess` passes every callsite, so it now says `Interest::always()` from
+  `callsite_enabled` and the format layer keeps tracing's callsite caching.
+- A test: a level that hides the budget warning drops it without spending the one line.
+- The plan's spec-patch commit is `2419dc2` (it read `8aa45b0`, from before the rebase).
+- The index row names S-M17e.1 and reads Done, and the tracker's DA-SINK-13 and DA-SINK-14
+  closing notes have their full stop.
+- The site's log section says which lines carry `pipeline` (a line logged inside a pipeline's
+  flush, chunk or schema-change span, or one that names its own `pipeline`).
+
+Left: `correlated()` builds a string per key (polish).
