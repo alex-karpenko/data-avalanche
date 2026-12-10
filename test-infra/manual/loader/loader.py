@@ -150,7 +150,7 @@ class Table(threading.Thread):
         self.engine, self.db, self.table, self.cols = engine, db, table, cols
         self.base, self.phase = base * SCALE, phase
         self.done = {"insert": 0, "update": 0, "delete": 0, "error": 0}
-        self.lo = self.hi = self.rows = 0
+        self.lo = self.hi = self.rows = self.ops = 0
 
     def rate(self, t):
         if WAVE <= 0:
@@ -163,6 +163,10 @@ class Table(threading.Thread):
 
     def one(self, conn):
         e, t = self.engine, self.table
+        self.ops += 1
+        if self.ops % 50 == 0:  # deletes eat the lowest ids: aim within the rows there are
+            lo, hi = e.execute(conn, f"SELECT min(id), max(id) FROM {t}").fetchone()
+            self.lo, self.hi = lo or 0, hi or 0
         insert, update = (0.3, 0.6) if self.rows > MAX_ROWS else (0.5, 0.85)
         r = random.random()
         if r < insert or self.hi == 0:
@@ -179,13 +183,20 @@ class Table(threading.Thread):
             self.done["insert"] += 1
         elif r < update:
             col, kind = random.choice(self.cols)
-            e.execute(conn, f"UPDATE {t} SET {col} = %s, updated_at = {e.now()} WHERE id = %s",
+            e.execute(conn, f"UPDATE {t} SET {col} = %s, updated_at = {e.now()} {self.some_row()}",
                       (value(kind), random.randint(self.lo, self.hi)))
             self.done["update"] += 1
         else:
-            gone = e.execute(conn, f"DELETE FROM {t} WHERE id = %s", (random.randint(self.lo, self.hi),))
+            gone = e.execute(conn, f"DELETE FROM {t} {self.some_row()}", (random.randint(self.lo, self.hi),))
             self.rows -= max(gone.rowcount, 0)
             self.done["delete"] += 1
+
+    def some_row(self):
+        """The first row at or after a random id: deletes leave gaps, and an id in one names no row,
+        so aiming at it would make the table outgrow LOADER_MAX_ROWS and its updates miss."""
+        if self.engine.pg:  # PostgreSQL has no DELETE … LIMIT
+            return f"WHERE id = (SELECT id FROM {self.table} WHERE id >= %s ORDER BY id LIMIT 1)"
+        return "WHERE id >= %s ORDER BY id LIMIT 1"  # MySQL refuses a subquery on the same table
 
     def run(self):
         start = time.monotonic()

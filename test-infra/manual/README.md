@@ -65,9 +65,10 @@ its own connection: about half inserts, a third updates and the rest deletes, un
 and reconnects on its own when a server restarts.
 
 **The lakes grow fast.** Random updates rewrite about a whole table's file each flush, so the
-lakes grow with the tables: at the cap of 20,000 rows, from 9 GB an hour at the start to 35 GB an
-hour after ten hours (M17d's day run); at a 200,000-row cap they filled Docker's disk in three and
-a half hours and the node evicted every pod. data-avalanche leaves VACUUM to the lake's own
+lakes grow with the tables: from 9 GB an hour at the start to 35 GB an hour after ten hours in
+M17d's first day run, whose tables outgrew the 20,000-row cap (the loader's deletes then aimed at
+random ids, many already gone; they now take the first row from one, so the cap holds); at a
+200,000-row cap they filled Docker's disk in three and a half hours and the node evicted every pod. data-avalanche leaves VACUUM to the lake's own
 maintenance, so the setup runs it: every 10 minutes the CronJob `vacuum` deletes the files that a
 committed version removed, with delta-rs's Lite mode, which never touches a file a running MERGE
 reads or writes. A read of an older version from outside (DuckDB) can fail on a file it deleted:

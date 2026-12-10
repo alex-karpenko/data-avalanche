@@ -3214,3 +3214,12 @@ highest, 391 MiB, is 38% of the limit, while the tables grew far past the 20,000
 planned at. Open, not fixed here: the vacuum's growing runs (not yet measured: the tombstones stay
 in the log until `delta.deletedFileRetentionDuration`, a week by default) and the loader's leaking
 cap, both test-infra; the warning's volume at limits under ~1.6Gi.
+
+**After the review, the open items (Oleksii, 2026-12-10).** The loader's cap is fixed on this
+branch: an update or a delete takes the first row at or after its random id, and the table re-reads
+its lowest and highest id every 50 changes (deletes eat the lowest). Measured with one table's
+writer against throwaway PostgreSQL 18, MySQL 8.4 and MariaDB 11.4 servers, 6,000 changes at a cap
+of 300 rows: before, 877 rows, 53% of the updates and 50% of the deletes hitting a row; after, 302
+rows, every one hitting, under 1% aimed below the lowest row. The vacuum's growing runs go to a
+test-infra follow-up of their own, with a measured fix; delta-rs's warning to M17e (logging), as
+an addition to its plan.
