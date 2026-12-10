@@ -49,7 +49,7 @@ is added.
   on stderr") and §6.6 ("`trace_id` / `span_id` are injected into JSON log records"). Neither
   describes the line's shape, and both stay true: no spec change for Tasks 1 and 2.
 - §6.4's `level` row says how a bare level caps the Delta libraries' logs. Task 3 adds a sentence:
-  **spec patch S-M17e.1** (D-M17e.9), proposed with Task 3 and applied once approved.
+  **spec patch S-M17e.1** (D-M17e.9), approved with Task 3 and applied (`8aa45b0`).
 - `doc/research/Observability_Metrics_and_Tracing.md` §4 (the correlation as built in M10): its
   `fields.pipeline` becomes `pipeline`, and it records the line's shape.
 
@@ -135,7 +135,7 @@ task after the arrow.
   the nanosecond: the query's 5 s margin stays, because its bounds are whole seconds. A unique
   pipeline name per run would fix it too, but it changes the harness every E2E test shares.
 - **D-M17e.8 delta-rs's upload-budget warning, once a node** (Oleksii, 2026-12-10: "Yes", to M17d's
-  open items; the mechanism my call). deltalake-core 1.1 sizes its upload budget at a quarter of
+  open items, then "Approved"; the mechanism my call). deltalake-core 1.1 sizes its upload budget at a quarter of
   the memory limit, at least four 100 MiB target files, and warns on every commit it raises the
   budget to that floor. Its module, `deltalake_core::datafile::writer`, also warns of failed
   multipart uploads and aborts, so a cap on the target (as `QUIET` caps the MERGE's) would hide
@@ -144,7 +144,7 @@ task after the arrow.
   deltalake-core 1.1.5's (`datafile/writer.rs`): a delta-rs that rewords it brings back a line a
   commit, as before this task. Once a process: the warning says the same each time, and the Memory
   docs say what it means.
-- **D-M17e.9 Spec patch S-M17e.1** (proposed; needs Oleksii's approval). In
+- **D-M17e.9 Spec patch S-M17e.1** (Oleksii, 2026-12-10: "Approved"; applied in `8aa45b0`). In
   `doc/specs/Configuration_Specification.md` §6.4, the `level` row, after "a filter that names one
   of them is taken as written.":
   > deltalake-core's warning that it raised its upload budget (`target file size is large for the
