@@ -88,6 +88,10 @@ A vacuum's count is the removed files it found in the log, including those an ea
 already deleted: the RustFS volume's size, not the count, is the space freed. A run that skips
 every table fails (`kubectl -n da-manual get jobs`): the store or its keys, not the MERGEs.
 
+Lite mode re-deletes every tombstone still in the log, so the runs grow with the logs: after about a
+day they run back to back (12–16 minutes) and load RustFS enough to cost leases. For runs longer
+than a day, recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
+
 ## Things to try
 
 - **A source restart:** `kubectl -n da-manual delete pod mysql-0` (or `postgres-0`, `mariadb-0`).

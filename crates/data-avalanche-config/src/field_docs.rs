@@ -436,7 +436,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "globals.sink.merge_concurrency",
         Value("off"),
-        "How many Delta MERGEs this node runs at once, across all its pipelines: `off` (no limit), a number from 1 to 1024 (V-141), or `auto`: as many as half the node's memory limit holds (its cgroup limit, else its RAM), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone. A waiting MERGE is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies it.",
+        "How many Delta MERGEs this node runs at once, across all its pipelines: `off` (no limit), a number from 1 to 1024 (V-141), or `auto`: as many as half the node's memory limit holds (its cgroup limit, else its RAM), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone. When the node's memory can't be read, `auto` is no limit and the node warns at start. A waiting MERGE is counted in `data_avalanche_sink_merge_wait_seconds_total`. A reload applies it.",
     ),
     // ---- a pipeline (config §9) ----
     f(

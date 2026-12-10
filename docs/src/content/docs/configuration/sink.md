@@ -79,7 +79,7 @@ limits how many MERGEs a node runs at once, over all its pipelines:
 |---|---|
 | `off` (the default) | no limit |
 | a number, 1 to 1024 | at most that many at once |
-| `auto` | as many as half the node's memory limit holds (the container's limit, else the machine's memory), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone |
+| `auto` | as many as half the node's memory limit holds (the container's limit, else the machine's memory), each MERGE counted at three times its table's size on storage; a MERGE larger than that runs alone; when the node's memory can't be read, no limit, and the node warns at start |
 
 MERGEs are let in the order they come, so a large one isn't overtaken for ever. A waiting MERGE
 delays its pipeline's flush, so its lag grows; `data_avalanche_sink_merge_wait_seconds_total`
