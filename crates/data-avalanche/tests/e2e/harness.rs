@@ -566,11 +566,15 @@ pipelines:
     }
 
     /// Whether the source streams to the pipeline now: PostgreSQL's slot has a walsender,
-    /// MySQL runs a binlog dump for the pipeline's user.
+    /// MySQL runs a binlog dump for the pipeline's user. A slot being created is `active` too,
+    /// held by the session that creates it, so the holder must be a walsender
+    /// (`pg_stat_replication` lists only those).
     pub async fn stream_open(&self) -> bool {
         let sql = match self.source {
             Source::Postgres { .. } => format!(
-                "SELECT 1 FROM pg_replication_slots WHERE slot_name = '{}' AND active",
+                "SELECT 1 FROM pg_replication_slots s
+                 JOIN pg_stat_replication r ON r.pid = s.active_pid
+                 WHERE s.slot_name = '{}'",
                 self.schema
             ),
             Source::Mysql(_) => format!(
