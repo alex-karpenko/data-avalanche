@@ -1261,7 +1261,10 @@ M17e's plan (`doc/v1.1/M17e-log-format.md`, rebased on M17d): the JSON log line 
 E2E test's flake when it runs within 5 s of itself; and delta-rs's upload-budget warning, which
 comes on every commit under a memory limit of about 1.6Gi (450 to 640 lines a pod in 15 minutes in
 M17d's day run), logged once a node. Spec patch S-M17e.1 (config §6.4, the `level` row) approved
-with Task 3 (2026-12-10) and applied. No gap opened (D-M17e.6).
+with Task 3 (2026-12-10) and applied. No gap opened (D-M17e.6). Task 4, added the same day
+(Oleksii): M17d's `merge_concurrency` moves to `globals.sink.delta.merge_concurrency` and its
+default to `auto` (D-M17e.10, D-M17e.11), with spec patch S-M17e.2; and Task 5, the E2E
+harness's stream check on PostgreSQL (D-M17e.14).
 
 ---
 
