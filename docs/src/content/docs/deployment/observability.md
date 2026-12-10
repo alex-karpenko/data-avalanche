@@ -78,6 +78,7 @@ section of the [Alerts runbook](/data-avalanche/runbooks/alerts/).
 | `DataAvalancheBinlogExpiring` | warning, critical | the binlog lag past half the server's binlog expiry for 5 minutes; past 80% |
 | `DataAvalancheCommitFailures` | warning | more than 5 failed commit attempts in 15 minutes |
 | `DataAvalancheSlowCommits` | warning | the p99 commit above a minute for 15 minutes |
+| `DataAvalancheMergeWait` | warning | a pipeline's MERGEs waiting for their node's `merge_concurrency` over half the time, for 15 minutes |
 | `DataAvalancheMergeAmplification` | info | over 100 rows copied per row written, and over 10,000 a second, for 30 minutes |
 | `DataAvalancheSnapshotJobFailed` | warning | a snapshot job failed in the last 15 minutes |
 | `DataAvalancheSnapshotStalled` | warning | snapshots running 30 minutes without copying a row, for 15 more |
@@ -103,7 +104,7 @@ holds three Grafana dashboards (checked with Grafana 13.3), linked to each other
 
 | Dashboard | Shows |
 |---|---|
-| data-avalanche / Cluster | the nodes up, the members each sees, the config and ring generations, the pipelines each owns, memory and CPU against the limits, gossip, leases and the timeline's events |
+| data-avalanche / Cluster | the nodes up, the members each sees, the config and ring generations, the pipelines each owns, memory and CPU against the limits, the MERGEs' wait for `merge_concurrency`, gossip, leases and the timeline's events |
 | data-avalanche / Pipelines | every pipeline: its state, lag against its target, rows read and written, the WAL and the binlog against their bounds, commit time and failures, the MERGE cost; a line opens its pipeline |
 | data-avalanche / Pipeline | one pipeline: its state and the node that runs it, lag, reads by operation, writes, flushes, its source, its sink, its snapshots and its lease; by table with `sink.metrics.per_table` |
 

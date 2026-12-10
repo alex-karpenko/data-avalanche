@@ -114,9 +114,10 @@ Collected as the milestones land, for the release's notes.
   a second (a background thread does it on Linux). Under concurrent MERGEs the C library's
   allocator held about 3 GiB where jemalloc holds 450–600 MiB.
 - **`globals.sink.merge_concurrency`** (M17d): `off` (the default), a number, or `auto` limits
-  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, and
-  the Pipeline dashboard shows it. Rolling back to 1.1.0: remove `globals.sink` from the config
-  first; 1.1.0 refuses it.
+  a node's MERGEs at once; `data_avalanche_sink_merge_wait_seconds_total` counts their waits, the
+  Pipeline dashboard shows them by table and the Cluster dashboard by node, and the alert
+  `DataAvalancheMergeWait` fires when a pipeline's MERGEs wait over half the time. Rolling back
+  to 1.1.0: remove `globals.sink` from the config first; 1.1.0 refuses it.
 - **`merge_memory_limit` bounds what DataFusion tracks** (M17d): its joins and sorts, not the
   files a MERGE reads and writes; the docs said it bounded the MERGE.
 - **An API time past 9999-12-30T22:00Z is refused** (M17c): `until` or `since` at the very end of

@@ -55,7 +55,10 @@ kept failing, or events came faster than it writes them. The timeline has gaps
 A node has used over 90% of its container's memory limit for 10 minutes, and the next OOM kill is
 close. A node's memory follows the size of the tables it writes more than the rate of changes:
 raise the limit, or spread the pipelines over more nodes
-([Memory](/data-avalanche/deployment/kubernetes/#memory)). Linux only: the figures come from the
+([Memory](/data-avalanche/deployment/kubernetes/#memory)). Without
+`globals.sink.merge_concurrency`, the node's pipelines MERGE all at once: `auto` makes them take
+turns within half the limit, and they wait instead
+([DataAvalancheMergeWait](#dataavalanchemergewait)). Linux only: the figures come from the
 cgroup.
 
 ### DataAvalancheGossipSuspicions
@@ -87,8 +90,9 @@ and at the node's pauses ([Nodes, leases and failover](/data-avalanche/runbooks/
 
 A pipeline's lag (the oldest change read and not yet in the sink) has been above its `lag_target`
 for 5 minutes (`warning`), or above ten times it for 15 minutes (`critical`). The flushes don't
-keep up: look at the commit time and the rows copied per row written
-([DataAvalancheSlowCommits](#dataavalancheslowcommits),
+keep up: look at the commit time, the MERGEs' wait for their node and the rows copied per row
+written ([DataAvalancheSlowCommits](#dataavalancheslowcommits),
+[DataAvalancheMergeWait](#dataavalanchemergewait),
 [DataAvalancheMergeAmplification](#dataavalanchemergeamplification)), at reconnects, and at a
 transaction larger than the flush bounds. After a failover the lag counts from the oldest change
 the earlier node left uncommitted, and comes back once the new node has read that far again. See
@@ -147,10 +151,21 @@ the table. The pipeline's log says which, and why.
 
 ### DataAvalancheSlowCommits
 
-The slowest 1% of a pipeline's commits have taken over a minute for 15 minutes, retries and their
-backoff included. A commit slower than the flush interval holds the next flush back, and the lag
-grows. The usual cause is a MERGE that rewrites much of a large table
-([DataAvalancheMergeAmplification](#dataavalanchemergeamplification)); then the store's latency.
+The slowest 1% of a pipeline's commits have taken over a minute for 15 minutes, retries, their
+backoff and the MERGE's wait for its node included. A commit slower than the flush interval holds
+the next flush back, and the lag grows. The usual cause is a MERGE that rewrites much of a large
+table ([DataAvalancheMergeAmplification](#dataavalanchemergeamplification)); then a MERGE waiting
+for its node ([DataAvalancheMergeWait](#dataavalanchemergewait)), and the store's latency.
+
+### DataAvalancheMergeWait
+
+For 15 minutes, a pipeline's MERGEs have waited over half the time for their node's
+`globals.sink.merge_concurrency`: the node's pipelines need more MERGEs at once than it lets in
+([A node's MERGEs](/data-avalanche/configuration/sink/#a-nodes-merges)). Each wait delays a flush,
+so the lag grows next. With `auto`, the node's memory limit is small for the tables it writes, or
+one MERGE larger than half of it runs alone: raise the limit, or spread the pipelines over more
+nodes ([Memory](/data-avalanche/deployment/kubernetes/#memory)). With a number, raise it if the
+node's memory allows. The Cluster dashboard's MERGE wait by node shows which nodes wait.
 
 ### DataAvalancheMergeAmplification
 

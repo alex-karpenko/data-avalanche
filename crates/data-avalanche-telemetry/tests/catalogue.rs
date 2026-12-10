@@ -395,7 +395,7 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
             check_grouped(alert, expr);
         }
     }
-    assert_eq!(count, 23, "the rules alerts.test.yaml tests");
+    assert_eq!(count, 24, "the rules alerts.test.yaml tests");
 }
 
 /// The site's Alerts runbook has a section for each alert, the one its `runbook_url` names, and

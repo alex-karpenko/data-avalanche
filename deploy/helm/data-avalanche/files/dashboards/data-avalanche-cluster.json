@@ -428,7 +428,7 @@
     },
     {
       "id": 13,
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 14},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 14},
       "type": "timeseries",
       "title": "Memory",
       "description": "Resident memory, and the container's limit (dashed). Linux only.",
@@ -486,7 +486,7 @@
     },
     {
       "id": 14,
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 14},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 14},
       "type": "timeseries",
       "title": "CPU",
       "description": "CPU cores used, and the container's limit (dashed). Linux only.",
@@ -539,6 +539,38 @@
           "expr": "data_avalanche_process_cpu_limit_cores{job=\"$job\"}",
           "legendFormat": "{{instance}} limit",
           "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 14},
+      "type": "timeseries",
+      "title": "MERGE wait by node",
+      "description": "The share of time each node's MERGEs waited for its globals.sink.merge_concurrency, over all its pipelines: 1 is one MERGE waiting all the time, and the waits of several add up.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (instance) (rate(data_avalanche_sink_merge_wait_seconds_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
         }
       ]
     },
