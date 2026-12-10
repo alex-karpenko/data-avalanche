@@ -232,6 +232,15 @@ workspace on top of Tasks 1 and 2:
 Its diffs were replayed with `git apply` on Task 2's files, in order, and matched the scratch
 workspace byte for byte. No E2E test reads the warning.
 
+**Rebased on M17d** (2026-12-10, D-M17e.5). M17d merged first (#49, `e9fd3b5`), and this branch
+was rebased on it; the index's rows were the only conflict. Every diff in this plan was replayed
+from the document on the rebased branch, in order: Tasks 1 and 2 and Task 3's code applied as
+they were (at new offsets); Task 3's docs did not, M17d having rewritten the lines around the two
+Memory passages, so its Step 5 was made again on M17d's text, the same edits. With all three tasks
+applied: `cargo fmt --all --check`, both clippy runs and `cargo test --workspace`, 1,909 passed;
+`cargo test -p data-avalanche --lib logging`, 15 passed. The counts measured on `b089c79` above
+(1,888 and 1,889) are from before M17d's tests.
+
 ## Tasks
 
 ### Task 1: The JSON line in order
@@ -853,27 +862,11 @@ Expected: `test result: ok. 15 passed`.
 - [ ] **Step 5: The docs**
 
 ````diff
-diff --git a/docs/src/content/docs/deployment/kubernetes.md b/docs/src/content/docs/deployment/kubernetes.md
-index c7369d4..af408b1 100644
---- a/docs/src/content/docs/deployment/kubernetes.md
-+++ b/docs/src/content/docs/deployment/kubernetes.md
-@@ -79,8 +79,9 @@ MERGEs every changed table, and changes spread over a whole table rewrite about
- the limit for the largest tables a pod can own, with room for a lost pod's pipelines.
- 
- Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
--uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
--available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
-+uploading, at least 400 MiB; under about 1.6Gi it raises the budget to that floor on every commit
-+and warns `target file size is large for the memory available`, which a node logs once. On a test
-+cluster with 200,000-row tables, pods at a 1Gi limit were
- OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
- in turn; with 20,000-row tables and 2Gi they held 250–370 MiB.
- 
 diff --git a/deploy/helm/data-avalanche/README.md b/deploy/helm/data-avalanche/README.md
-index 80ddb64..e508198 100644
+index 5de047b..c810924 100644
 --- a/deploy/helm/data-avalanche/README.md
 +++ b/deploy/helm/data-avalanche/README.md
-@@ -138,8 +138,8 @@ can own, and for more pipelines than its share: when a pod is lost, the others t
+@@ -145,8 +145,8 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
  
  Keep the limit at 2Gi, the default, or more. delta-rs sets aside a quarter of the pod's memory
  limit for files still uploading, and at least 400 MiB (four of its 100 MiB target files). Under
@@ -883,12 +876,12 @@ index 80ddb64..e508198 100644
 +is large for the memory available`, which a node logs once.
  
  Measured on the manual-test setup (`test-infra/manual/`: k3s, three pods, nine pipelines of four
- tables each, about 500 changes a second, 2026-12-03):
+ tables each, about 500 changes a second):
 diff --git a/doc/v1.1/README.md b/doc/v1.1/README.md
-index fcf78c6..8831c85 100644
+index 75af773..2b42821 100644
 --- a/doc/v1.1/README.md
 +++ b/doc/v1.1/README.md
-@@ -114,3 +114,7 @@ Collected as the milestones land, for the release's notes.
+@@ -129,3 +129,7 @@ Collected as the milestones land, for the release's notes.
    the event's fields by name, then `target`, the spans and the trace ids; the level in lower case.
    A log query on `fields.message`, `fields.pipeline` or `"level":"INFO"` reads `message`,
    `pipeline` and `"level":"info"` instead. `compact` and `pretty` are unchanged.
@@ -896,6 +889,22 @@ index fcf78c6..8831c85 100644
 +  `target file size is large for the memory available` came on every commit (450 to 640 lines a
 +  pod in 15 minutes at 1Gi); a node now logs the first, in every format and at every level that
 +  shows warnings. delta-rs's other warnings are unchanged.
+diff --git a/docs/src/content/docs/deployment/kubernetes.md b/docs/src/content/docs/deployment/kubernetes.md
+index 4799d7a..eb5bcb3 100644
+--- a/docs/src/content/docs/deployment/kubernetes.md
++++ b/docs/src/content/docs/deployment/kubernetes.md
+@@ -87,8 +87,9 @@ test of three pipelines of four 200,000-row tables, a process held about 3 GiB w
+ 600 MiB with jemalloc.
+ 
+ Keep the chart's 2Gi limit or more. delta-rs sets aside a quarter of the limit for files still
+-uploading, at least 400 MiB; under about 1.6Gi it logs `target file size is large for the memory
+-available` on every commit. On a test cluster with 200,000-row tables, pods at a 1Gi limit were
++uploading, at least 400 MiB; under about 1.6Gi it raises the budget to that floor on every commit
++and warns `target file size is large for the memory available`, which a node logs once. On a test
++cluster with 200,000-row tables, pods at a 1Gi limit were
+ OOMKilled within about 15 minutes, and each kill moved its pipelines onto pods that then ran out
+ in turn; with 20,000-row tables and 2Gi they held 250–370 MiB. With jemalloc and
+ `merge_concurrency: auto`, pods at a 1Gi limit ran a day without a restart, at 150–390 MiB resident
 ````
 
 - [ ] **Step 6: The gates**
@@ -907,7 +916,7 @@ cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Expected: all pass (measured: 1,889 passed).
+Expected: all pass (measured: 1,909 passed, on M17d's `main`).
 
 - [ ] **Step 7: Commit**
 
