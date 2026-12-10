@@ -60,7 +60,7 @@ jobs:
       # (pinned); packaging.rs validates the example's config.
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - name: Helm chart
         run: |
           chart=deploy/helm/data-avalanche
@@ -321,7 +321,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - uses: docker/setup-buildx-action@v4
       - name: Start PostgreSQL 18 and RustFS
         run: |

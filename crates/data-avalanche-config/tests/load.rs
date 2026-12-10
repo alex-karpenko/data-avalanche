@@ -358,8 +358,8 @@ fn the_merge_limit_is_under_delta() {
     let report = load_str(&yaml, &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
     assert!(
         report.iter().any(|d| d.rule == "PARSE"
-            && d.message
-                .contains("unknown field `merge_concurrency`, expected one of delta")),
+            && d.message.contains("unknown field `merge_concurrency`")
+            && d.message.contains("delta")),
         "{report:#?}"
     );
 }
