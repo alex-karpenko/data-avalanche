@@ -229,7 +229,9 @@ async fn get(path: &str) -> Option<String> {
 }
 
 /// The spans of the traces of `operation` that started since `since` (`GET /api/v3/traces`);
-/// none when Jaeger has none, or doesn't answer within 5 s.
+/// none when Jaeger has none, or doesn't answer within 5 s. Jaeger outlives a run, and its query
+/// counts whole seconds (so it's asked from 5 s before): a span that started before `since`, an
+/// earlier run's of the same pipeline, is left out.
 async fn traced(operation: &str, since: Timestamp) -> Vec<Span> {
     let at = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let path = format!(
@@ -255,6 +257,12 @@ async fn traced(operation: &str, since: Timestamp) -> Vec<Span> {
         let resource = attributes(&rs["resource"]["attributes"]);
         for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
             for s in ss["spans"].as_array().into_iter().flatten() {
+                let started = s["startTimeUnixNano"]
+                    .as_str()
+                    .and_then(|n| n.parse::<i128>().ok());
+                if started.is_none_or(|n| n < since.as_nanosecond()) {
+                    continue;
+                }
                 spans.push(Span {
                     trace: s["traceId"].as_str().unwrap_or_default().to_owned(),
                     id: s["spanId"].as_str().unwrap_or_default().to_owned(),
