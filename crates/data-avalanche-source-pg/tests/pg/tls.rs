@@ -39,9 +39,13 @@ async fn admin() -> Client {
     for cert in CertificateDer::pem_file_iter(material("ca.crt")).expect("the test CA") {
         roots.add(cert.unwrap()).unwrap();
     }
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls);
     let dsn = format!(
         "host=localhost port={PORT} user=avalanche password=avalanche dbname=avalanche sslmode=require"

@@ -54,7 +54,7 @@ jobs:
       - name: Alert rules
         run: >-
           docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool
-          prom/prometheus:v3.16.0 test rules /rules/alerts.test.yaml
+          prom/prometheus:v3.17.0 test rules /rules/alerts.test.yaml
       # The Helm chart (M11a): lint, render with its example values, and validate the objects
       # against the Kubernetes API's schemas, the Prometheus Operator's from the CRDs catalog
       # (pinned); packaging.rs validates the example's config.
