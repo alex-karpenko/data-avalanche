@@ -1,0 +1,78 @@
+---
+updated: 2026-12-12
+domain: Architecture
+tags: [v1.2, implementation-plan, index, sources, console]
+---
+
+# v1.2 planning artifacts
+
+This folder holds the plans for building 1.2.0. 1.2.0 is a minor release: it widens the sources it
+supports and tests (newer PostgreSQL, MySQL and MariaDB lines, and MariaDB's InnoDB-based binlog),
+adds the console's theme switch, and carries 1.1.1's follow-ups. The research behind its source
+work is `doc/research/Source_Version_Support.md`. When a plan and a spec disagree, the spec wins:
+stop and raise it.
+
+The plans follow `doc/v1.0/README.md`. How they are written and run, the test gates, the release
+checklist and the commit conventions all apply unchanged. 1.2.0 is one release built as several
+milestones, each on its own branch with its own PR, and nothing is tagged until the last one
+merges.
+
+## Index
+
+| File | What it is | Status |
+|---|---|---|
+| [`../research/Source_Version_Support.md`](../research/Source_Version_Support.md) | What PostgreSQL 19, MySQL 9.7 LTS and 26.x, and MariaDB 12.3 LTS and 13.x changed for a CDC client, and our sources measured on each; the InnoDB binlog in GTID mode, measured with a spike | Done 2026-12-12; Q-1.2-1…6 decided (Oleksii) |
+
+## For 1.2.0
+
+Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12), then
+`v1.2.0-release.md` (the refresh, the verification, the bump):
+
+1. **M18a, the source versions** (Q-1.2-1, 2, 3, 4 and 6; DA-SRC-40, DA-TYPE-8).
+   - **Tested lines:**
+     - PostgreSQL 15–19, with 19 on every change and 15–18 weekly; 14, past its end on
+       2026-11-12, is no longer tested, but the start check still accepts it;
+     - MySQL 8.4 and 9.7 LTS, with 9.7 on every change, both in GTID and file/position mode;
+     - MariaDB 10.11, 11.4, 11.8 and 12.3 LTS, with 12.3 on every change.
+   - **Innovation and rolling releases** (MySQL 26.x, MariaDB 13.x) are neither tested nor
+     refused.
+   - **PostgreSQL 19 at `wal_level = replica`** is accepted, since the pipeline's own slot turns
+     logical decoding on. This is a spec change: config §11.2's PostgreSQL rows and
+     `Data-Flow.md`'s preflight.
+   - **`oid8`** maps to `decimal(20,0)`, like `BIGINT UNSIGNED`.
+   - **Also:** P-8 in the roadmap, the compose file, the CI matrices, the dependency holds, and
+     the docs, including MySQL 9.6's cascaded foreign-key rows.
+2. **M18b, MariaDB's InnoDB binlog** (Q-1.2-5; DA-SRC-41). After M18a, whose 12.3 target it
+   builds on. What the spike measured (`Source_Version_Support.md` §6):
+   - **GTID mode is supported:** `_seq` from the opening rotate's file and the running offset;
+     the purge check left to the dump's own refusal (1236); a refusal that isn't the purge
+     message halts instead of following `binlog_purge_action`; a two-phase XA streams as one
+     transaction.
+   - **File/position mode is refused at start**, naming `binlog_storage_engine` and
+     `replication_type: gtid`. This is a spec change: a config §11.2 row.
+   - **Testing:** a `mariadb-123-innodb` target with a small `max_binlog_size`.
+3. **M18c, the console's theme** (Oleksii, 2026-12-12).
+   - **The control:** Auto, Light or Dark in the user menu, kept in the browser's local storage
+     (per browser, no API).
+   - **No flash at load:** a small `theme.js` from the console's own origin sets the theme before
+     the page draws (the CSP stays `script-src 'self'`).
+   - **What follows the theme:** the charts and the sign-in pages.
+   - `Admin_Console.md`'s "Light and dark themes following the system setting" gains the choice.
+4. **M18d, 1.1.1's follow-ups** (`v1.1.1-release.md` §3).
+   - **The slot:** the `e2e_thresholds` E2E drops its PostgreSQL slot. It held 5.7 GB of WAL on
+     the test machine.
+   - **The retry:** the harness's lease read (`lease_of`) retries a brief network error, which
+     failed `cloud.yml`'s first attempt.
+   - **The first page:** its 909 ms against the 1 s budget, 481 ms the run before, is measured
+     again and explained, or brought down.
+
+Order: M18a first, then M18b; M18c and M18d go anywhere between them.
+
+## For the 1.2.0 release notes
+
+Collected as the milestones land, for the release's notes. Known from the research:
+
+- **PostgreSQL 14 is no longer tested** (M18a). It reached its end on 2026-11-12; 1.2.0 still
+  starts on it.
+- **MySQL 9.6 and later binlog a foreign key's cascaded rows** (M18a): a mirrored child table
+  receives those changes, where 8.4 logs only the parent's.

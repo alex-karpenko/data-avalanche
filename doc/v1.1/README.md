@@ -7,7 +7,7 @@ tags: [v1.1, implementation-plan, index, console]
 # v1.1 planning artifacts
 
 This folder holds the plans for **building** 1.1.0, the embedded admin console, and its 1.1.1
-maintenance release (below, "For 1.1.1"). 1.1.0's design is
+maintenance release (below, "For 1.1.1"); 1.2.0's plans are in `doc/v1.2/`. 1.1.0's design is
 `doc/research/Admin_Console.md` and its spec changes are in `doc/specs/` (the web console,
 `globals.console`, V-128…V-136). The approved page mockups are in [`mockups/`](mockups/). When a
 plan and a spec disagree, the spec wins: stop and raise it.
