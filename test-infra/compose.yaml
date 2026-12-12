@@ -164,7 +164,7 @@ services:
     ports: ["56443:56443", "58080:30080"]
 
   rustfs-init:
-    image: "amazon/aws-cli:2.43.2"
+    image: "amazon/aws-cli:2.43.7"
     profiles: [init]
     environment: { AWS_ACCESS_KEY_ID: avalanche, AWS_SECRET_ACCESS_KEY: avalanche-secret, AWS_DEFAULT_REGION: us-east-1 }
     entrypoint: ["/bin/sh", "-c"]
@@ -173,7 +173,7 @@ services:
          aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket data-avalanche-test >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
 
   azurite-init:
-    image: "mcr.microsoft.com/azure-cli:2.94.0-azurelinux4.0"
+    image: "mcr.microsoft.com/azure-cli:2.94.1-azurelinux4.0"
     profiles: [init]
     entrypoint: ["/bin/sh", "-c"]
     command:

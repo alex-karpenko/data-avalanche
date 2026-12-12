@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 exclude = ["prototypes"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -47,7 +47,7 @@ flate2 = "1"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
-serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "env-filter"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -74,11 +74,11 @@ deltalake-core = { version = "=1.1.5", default-features = false }
 url = "2"
 # The binary's allocator (M17d): jemalloc, its tuning built in (`.cargo/config.toml`), and
 # its control interface for the test that checks both.
-tikv-jemallocator = "0.7"
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
+tikv-jemallocator = "0.8"
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
 # The node's memory for `merge_concurrency: auto` (M17d): its cgroup limit, else its RAM, as
 # delta-rs reads it.
-sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # The PostgreSQL source (roadmap §2.1): the replication transport (the pgoutput decoder is ours;
 # the S-PG probes chose it on 0.4.1, the 1.0.1 integration suite verified 0.5), and rustls for the
 # catalog connection.
@@ -117,7 +117,7 @@ tracing-opentelemetry = { version = "=0.34.0", default-features = false }
 # core the gossip drives (Q-M8-1, probe `prototypes/cluster-capability`) and its random source;
 # the host's addresses, for an unset `advertise_addr`.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 foca = { version = "=2.0.0", default-features = false, features = ["std", "serde", "postcard-codec", "unstable-notifications"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 

@@ -195,7 +195,7 @@ impl Drop for MergePermit<'_> {
 /// The node's memory: its cgroup limit when one is set, else its RAM; `None` when neither can be
 /// read. Read as delta-rs reads it for its upload budget (deltalake-core 1.1 `writer.rs`).
 pub fn node_memory() -> Option<u64> {
-    let mut system = System::new();
+    let mut system = System::new().ok()?;
     system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     if system.total_memory() == 0 {
         return None;

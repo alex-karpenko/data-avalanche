@@ -54,13 +54,13 @@ jobs:
       - name: Alert rules
         run: >-
           docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool
-          prom/prometheus:v3.16.0 test rules /rules/alerts.test.yaml
+          prom/prometheus:v3.17.0 test rules /rules/alerts.test.yaml
       # The Helm chart (M11a): lint, render with its example values, and validate the objects
       # against the Kubernetes API's schemas, the Prometheus Operator's from the CRDs catalog
       # (pinned); packaging.rs validates the example's config.
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - name: Helm chart
         run: |
           chart=deploy/helm/data-avalanche
@@ -321,7 +321,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - uses: docker/setup-buildx-action@v4
       - name: Start PostgreSQL 18 and RustFS
         run: |

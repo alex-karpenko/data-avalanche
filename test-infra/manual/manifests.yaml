@@ -190,7 +190,8 @@ spec:
             requests: { cpu: 200m, memory: 128Mi }
 ---
 # The lakes' maintenance (README.md, "The lakes grow fast"): every 10 minutes, vacuum/vacuum.py
-# deletes the files a committed version removed. Never two at once.
+# deletes the files a committed version removed, and any file no version names, 15 minutes after
+# (each table's delta.deletedFileRetentionDuration, config.yaml). Never two at once.
 apiVersion: batch/v1
 kind: CronJob
 metadata: { name: vacuum }
@@ -215,6 +216,5 @@ spec:
                 - { name: AWS_REGION, value: us-east-1 }
                 - { name: AWS_ENDPOINT_URL, value: "http://rustfs:9000" }
                 - { name: AWS_ALLOW_HTTP, value: "true" }
-                - { name: VACUUM_RETENTION_HOURS, value: "0" }
               resources:
                 requests: { cpu: 100m, memory: 128Mi }

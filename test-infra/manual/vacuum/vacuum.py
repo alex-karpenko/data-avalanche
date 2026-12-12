@@ -1,11 +1,18 @@
 """The manual-test setup's vacuum: data-avalanche leaves VACUUM to the lake's own maintenance
 (System-Overview), so this is that maintenance. It finds every Delta table in the bucket (a
-directory holding `_delta_log/`) and vacuums it in delta-rs's Lite mode: only the files that a
-committed version removed more than VACUUM_RETENTION_HOURS ago, never a file a running MERGE
-reads or has written but not committed. The S3 endpoint and keys come from the AWS_* variables.
+directory holding `_delta_log/`) and vacuums it in delta-rs's Full mode at the table's own
+`delta.deletedFileRetentionDuration` (config.yaml gives every table 15 minutes): the files a
+committed version removed that long ago, and any file the log doesn't name that is that old. A
+file a running MERGE has written but not committed is younger, so it stays.
+
+Lite mode, which this ran before, deletes every removed file the log still names, whether an
+earlier run deleted it or not, and the log names a removed file for the table's retention (7 days
+by default): each run deleted more than the last, until after a day they ran back to back and
+loaded RustFS enough to cost leases. With the retention at 15 minutes a checkpoint drops a removed
+file soon after it expires, and Full mode, which lists the table's files, deletes it even if no run
+saw it in the log.
 
   VACUUM_BUCKET            the bucket (lake)
-  VACUUM_RETENTION_HOURS   how long a removed file stays, in whole hours (0)
   VACUUM_DRY_RUN=1         count the files, delete nothing
 """
 import os
@@ -14,8 +21,8 @@ import boto3
 from deltalake import DeltaTable
 
 BUCKET = os.environ.get("VACUUM_BUCKET", "lake")
-RETENTION_HOURS = int(os.environ.get("VACUUM_RETENTION_HOURS", "0"))
 DRY_RUN = os.environ.get("VACUUM_DRY_RUN") == "1"
+RETENTION = "delta.deletedFileRetentionDuration"
 
 
 def tables(s3, prefix=""):
@@ -36,12 +43,11 @@ def main():
     files = skipped = 0
     for table in found:
         try:
-            removed = DeltaTable(f"s3://{BUCKET}/{table}").vacuum(
-                retention_hours=RETENTION_HOURS,
-                dry_run=DRY_RUN,
-                enforce_retention_duration=False,
-                full=False,
-            )
+            dt = DeltaTable(f"s3://{BUCKET}/{table}")
+            if RETENTION not in dt.metadata().configuration:
+                # Made before config.yaml set it: 7 days, so this run deletes nothing young.
+                print(f"{table}: no {RETENTION}, the table keeps removed files 7 days")
+            removed = dt.vacuum(retention_hours=None, dry_run=DRY_RUN, full=True)
         except Exception as e:  # its commit lost to a pipeline's MERGE: the next run retries
             skipped += 1
             print(f"{table}: skipped: {str(e).splitlines()[0]}")

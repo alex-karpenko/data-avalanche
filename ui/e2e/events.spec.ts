@@ -41,10 +41,12 @@ test('the timeline: a pause arrives live, is opened, filtered, narrowed and expo
   expect(csv.some((l) => l.includes(',action.pipeline.pause,') && l.includes(`,${user},admin,`))).toBe(true);
 
   // A drag across the histogram's last tenth narrows the list; the address keeps it until cleared.
+  // It ends past the right edge, so at the last bar's end: ended short of it, at 99.9% of a day's
+  // width, it stopped 87 s before the next quarter-hour and left out a pause made in those 87 s.
   const box = (await page.locator('svg.histogram').boundingBox())!;
   await page.mouse.move(box.x + box.width * 0.9, box.y + box.height / 3);
   await page.mouse.down();
-  await page.mouse.move(box.x + box.width * 0.999, box.y + box.height / 3, { steps: 5 });
+  await page.mouse.move(box.x + box.width + 10, box.y + box.height / 3, { steps: 5 });
   await page.mouse.up();
   await expect(page).toHaveURL(/[?&]from=.+&to=/);
   await expect(pause).toBeVisible();

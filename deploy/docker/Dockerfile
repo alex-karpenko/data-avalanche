@@ -4,7 +4,7 @@
 #   docker build -f deploy/docker/Dockerfile -t data-avalanche .
 
 # The console's app: its files, embedded by the API crate's build.
-FROM node:26.14.0-trixie-slim AS ui
+FROM node:26.15.0-trixie-slim AS ui
 WORKDIR /src/ui
 COPY ui/package.json ui/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci

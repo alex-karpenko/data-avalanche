@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-10
+updated: 2026-12-11
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1265,6 +1265,23 @@ with Task 3 (2026-12-10) and applied. No gap opened (D-M17e.6). Task 4, added th
 (Oleksii): M17d's `merge_concurrency` moves to `globals.sink.delta.merge_concurrency` and its
 default to `auto` (D-M17e.10, D-M17e.11), with spec patch S-M17e.2; and Task 5, the E2E
 harness's stream check on PostgreSQL (D-M17e.14).
+
+## 82. 1.1.1 M17e merged; the release (2026-12-11)
+
+M17e merged (#50): the JSON log line in order, delta-rs's upload-budget warning once a node,
+`globals.sink.delta.merge_concurrency` with `auto` by default, and the E2E harness's walsender
+wait. The 1.1.1 release follows (`doc/v1.1/v1.1.1-release.md`, PR #51): the refresh (serde-saphyr
+3.0, sysinfo 0.40, jemalloc 0.8, if-addrs 0.16, 61 lockfile moves; every hold and advisory
+re-checked, none lifts), the version bump, and the verification: hermetic and integration 1911,
+E2E 70/70 on PostgreSQL 18 and MySQL 8.4, bench and chaos on both (D-V1.3's targets with 1.1.0's
+margins; the churn MERGE faster), CI and `cloud.yml` green, and the soak's 19 hourly checks before
+the test machine's disk filled (ruled a pass, Oleksii, 2026-12-11).
+
+§81's follow-up, the manual setup's vacuum, is fixed in the test setup (no product code): every
+table the setup's pipelines create gets `delta.deletedFileRetentionDuration: interval 15 minutes`,
+and the vacuum runs in delta-rs's Full mode at that retention. On k3s, 24 runs over four hours took
+14–25 s each, deleted a steady 639–758 files, and left no file past its retention. No gap opened
+or closed.
 
 ---
 

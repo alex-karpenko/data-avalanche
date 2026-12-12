@@ -36,7 +36,7 @@ rebuilt image. `down.sh` deletes every server's data, the lakes and the cluster'
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-118` (row binlog, `gtid_strict_mode`); root and `cdc` |
 | RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`) and the lakes (`lake/<pipeline>/`) |
 | The loader | Deployment `loader` | `loader/loader.py` |
-| The vacuum | CronJob `vacuum`, every 10 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Lite mode |
+| The vacuum | CronJob `vacuum`, every 10 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Full mode, 15 minutes' retention |
 
 Every password is `avalanche`, as in the rest of test-infra; the servers' images and settings
 come from `compose.yaml`, so they move with each release's refresh. The servers keep their data on
@@ -69,9 +69,11 @@ lakes grow with the tables: from 9 GB an hour at the start to 35 GB an hour afte
 M17d's first day run, whose tables outgrew the 20,000-row cap (the loader's deletes then aimed at
 random ids, many already gone; they now take the first row from one, so the cap holds); at a
 200,000-row cap they filled Docker's disk in three and a half hours and the node evicted every pod. data-avalanche leaves VACUUM to the lake's own
-maintenance, so the setup runs it: every 10 minutes the CronJob `vacuum` deletes the files that a
-committed version removed, with delta-rs's Lite mode, which never touches a file a running MERGE
-reads or writes. A read of an older version from outside (DuckDB) can fail on a file it deleted:
+maintenance, so the setup runs it: every 10 minutes the CronJob `vacuum` deletes, with delta-rs's
+Full mode, the files a committed version removed 15 minutes ago or more, and any file in a table's
+directory that no version names and that is as old. 15 minutes is each table's
+`delta.deletedFileRetentionDuration`, which `config.yaml` sets for every table the pipelines create;
+a running MERGE's files are younger, so they stay. A read of an older version from outside (DuckDB) can fail on a file it deleted:
 run it again. Its commits (VACUUM START and END) can make a pipeline's MERGE retry once ("table
 updated during transaction"). Keep the cap of 20,000 rows; raise it only for a short test, and
 destroy the setup (`down.sh`) when you're done.
@@ -85,13 +87,16 @@ kubectl -n da-manual create job vacuum-now --from=cronjob/vacuum  # vacuum now
 kubectl -n da-manual logs job/vacuum-now                          # the tables, the files deleted
 ```
 
-A vacuum's count is the removed files it found in the log, including those an earlier run
-already deleted: the RustFS volume's size, not the count, is the space freed. A run that skips
-every table fails (`kubectl -n da-manual get jobs`): the store or its keys, not the MERGEs.
+A vacuum's count is the files it deleted. A run that skips every table fails
+(`kubectl -n da-manual get jobs`): the store or its keys, not the MERGEs.
 
-Lite mode re-deletes every tombstone still in the log, so the runs grow with the logs: after about a
-day they run back to back (12–16 minutes) and load RustFS enough to cost leases. For runs longer
-than a day, recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
+Until 1.1.1 the vacuum ran in Lite mode at no retention, and the log names a removed file for 7
+days by default: each run deleted every removed file of the week again, so the runs grew until,
+after about a day, they ran back to back (12–16 minutes) and loaded RustFS enough to cost leases
+(M17d's day run). With 15 minutes' retention a checkpoint drops a removed file soon after it
+expires, and Full mode, which lists a table's files, deletes it whether or not a run saw it in the
+log. A table made before `config.yaml` set the retention keeps the 7 days, and the vacuum's log
+says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
 
 ## Things to try
 
