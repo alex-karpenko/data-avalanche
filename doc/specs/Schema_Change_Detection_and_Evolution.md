@@ -411,6 +411,7 @@ too), so:
 | PostgreSQL | `wal_level = logical`; on PostgreSQL 19 and later `replica` too | required | the pgoutput stream needs logical decoding. On 19 and later the server turns it on while a logical slot exists (`effective_wal_level`), the pipeline's own included |
 | MySQL | `binlog_format = ROW` | required | granular change capture |
 | MySQL | `binlog_row_image = FULL` | required | complete before-images / equality-delete keys |
+| MySQL | `replication_type: binlog` needs a file-based binlog: MariaDB's InnoDB-based binlog (12.3 and later, `binlog_storage_engine = innodb`) takes `replication_type: gtid` only | required | that binlog has no file offsets, so a file/position checkpoint can't be resumed |
 | MySQL | `binlog_row_metadata = FULL` | required | names/ENUM strings in `TABLE_MAP`, checked against the decode schema (§2.2); a table map without names halts the table |
 | MySQL | the source database's changes reach the binlog: no `binlog_do_db` / `binlog_ignore_db` filter (a statement is filtered by its session's database); a replica's `log_replica_updates` / `log_slave_updates` ON | required (a replica whose status can't be read: warn) | otherwise the stream never sees the tables' changes |
 | MySQL | `REPLICATION CLIENT` / `REPLICATION SLAVE` | required | binlog dump |
