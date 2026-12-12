@@ -131,7 +131,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         service: "mariadb-1011",
         gtid_off: false,
-        tls: true,
+        tls: false,
         twin: None,
     },
 ];

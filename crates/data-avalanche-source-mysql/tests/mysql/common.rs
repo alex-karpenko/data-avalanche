@@ -103,7 +103,7 @@ const TARGETS: [Target; 10] = [
         flavour: Flavour::Mariadb,
         replication: "gtid",
         gtid_off: false,
-        tls: true,
+        tls: false,
     },
 ];
 

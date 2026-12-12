@@ -99,10 +99,10 @@ impl PgConnector {
     }
 
     /// The pipeline-level start checks (config §11.2, `Schema_Change…` §9): the server is
-    /// PostgreSQL 14 or newer with `wal_level = logical` (or `replica` on 19 and later), the database encoding is UTF8 (D-M5.8),
-    /// the server is not a standby (in recovery), and the user can read the catalogs channels A/C/D
-    /// query. A user without the `REPLICATION`
-    /// attribute warns: a managed service may grant replication another way.
+    /// PostgreSQL 14 or newer with `wal_level = logical` (or `replica` on 19 and later), the
+    /// database encoding is UTF8 (D-M5.8), the server is not a standby (in recovery), and the user
+    /// can read the catalogs channels A/C/D query. A user without the `REPLICATION` attribute
+    /// warns: a managed service may grant replication another way.
     pub async fn preflight(&self) -> Result<Preflight, SourceError> {
         let client = self.conn.client().await?;
         let row = self
