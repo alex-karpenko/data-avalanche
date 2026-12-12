@@ -19,6 +19,7 @@ on `PATH`; it fetches DuckDB itself.
 | mysql-84, mysql-84-nogtid | mysql:8.4, the same two | 53384, 53385 | same | matrix |
 | mysql-tls | mysql:9.7 (GTID on), TLS required (`mysql-tls.sh`) | 53386 | root / avalanche; `avalanche_cert` / `unused` with its client certificate | default |
 | mariadb-123 | mariadb:12.3 (`gtid_strict_mode=1`) | 53323 | root / avalanche | default |
+| mariadb-123-innodb | mariadb:12.3 (InnoDB binlog, 64 KiB files, `gtid_strict_mode=1`); start it: `docker compose -f test-infra/compose.yaml up -d --wait mariadb-123-innodb` | 53324 | root / avalanche | default |
 | mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
 | rustfs (S3) | rustfs/rustfs:1.0.5 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |

@@ -20,6 +20,27 @@ async fn the_test_server_passes_preflight() {
     assert_eq!(c.flavour().await.unwrap(), target().flavour);
     assert_eq!(p.server_version, c.server_version().await.unwrap());
     assert_eq!(p.warnings, Vec::<String>::new());
+    assert_eq!(c.innodb_binlog().await.unwrap(), target().innodb_binlog);
+    cleanup(&n).await;
+}
+
+/// MariaDB's InnoDB binlog has GTID positions only: `replication_type: binlog` on it is refused.
+#[tokio::test]
+async fn an_innodb_binlog_refuses_file_positions() {
+    require_it!();
+    if !target().innodb_binlog {
+        eprintln!("skipped: needs MariaDB's InnoDB binlog (mariadb-123-innodb)");
+        return;
+    }
+    let (n, _a) = fresh("preflight_innodb", "").await;
+    let c = connector(&pipeline(&n, &["t"], "", ", replication_type: binlog"));
+    match c.preflight().await {
+        Err(SourceError::Permanent(m)) => {
+            assert!(m.starts_with("binlog_storage_engine is innodb"), "{m}");
+            assert!(m.contains("or use replication_type: gtid"), "{m}");
+        }
+        other => panic!("refused expected, got {other:?}"),
+    }
     cleanup(&n).await;
 }
 

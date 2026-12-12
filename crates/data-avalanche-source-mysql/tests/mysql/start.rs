@@ -11,7 +11,9 @@ use data_avalanche_source_mysql::{Flavour, Mode, MySqlConnector, MySqlStream};
 use data_avalanche_testkit::require_it;
 use mysql_async::prelude::Queryable;
 
-use crate::common::{cleanup, connector, fresh, pipeline, pipeline_as, target, user};
+use crate::common::{
+    cleanup, connector, fresh, no_file_positions, pipeline, pipeline_as, target, user,
+};
 
 const RE_SNAPSHOT: &str = ", binlog_purge_action: re_snapshot";
 
@@ -192,6 +194,9 @@ async fn changes_server(c: &MySqlConnector, cp: &Checkpoint, why: &str, covers: 
 #[tokio::test]
 async fn a_mariadb_position_off_an_event_boundary_is_another_server_s() {
     require_it!();
+    if no_file_positions() {
+        return;
+    }
     if target().flavour != Flavour::Mariadb {
         return;
     }
@@ -228,6 +233,9 @@ async fn a_mariadb_position_off_an_event_boundary_is_another_server_s() {
 #[tokio::test]
 async fn a_file_the_server_could_not_have_purged_is_another_server_s() {
     require_it!();
+    if no_file_positions() {
+        return;
+    }
     let (n, _a) = fresh("start_never_held", "").await;
     let halts = connector(&pipeline(&n, &["t"], "", FILE));
     let recovers = connector(&pipeline(&n, &["t"], "", &format!("{FILE}{RE_SNAPSHOT}")));
@@ -463,6 +471,9 @@ async fn to_commit(s: &mut MySqlStream) -> (Vec<CdcEvent>, SourcePosition) {
 #[tokio::test]
 async fn a_file_position_checkpoint_resumes_after_itself() {
     require_it!();
+    if no_file_positions() {
+        return;
+    }
     let (n, mut a) = fresh("start_file_resume", "CREATE TABLE t (id INT PRIMARY KEY)").await;
     let c = connector(&pipeline(&n, &["t"], "", FILE));
     assert_eq!(c.mode().await.unwrap(), Mode::File);
@@ -500,6 +511,9 @@ async fn a_file_position_checkpoint_resumes_after_itself() {
 #[tokio::test]
 async fn a_file_position_stream_opens_only_on_its_server() {
     require_it!();
+    if no_file_positions() {
+        return;
+    }
     let (n, _a) = fresh("start_file_server", "CREATE TABLE t (id INT PRIMARY KEY)").await;
     let c = connector(&pipeline(&n, &["t"], "", FILE));
     let tables = c.resolve_tables().await.unwrap().tables;
@@ -550,6 +564,9 @@ async fn a_file_position_stream_opens_only_on_its_server() {
 #[tokio::test]
 async fn a_server_change_found_at_the_dump_s_open_follows_the_purge_action() {
     require_it!();
+    if no_file_positions() {
+        return;
+    }
     let (n, _a) = fresh("start_open_changed", "CREATE TABLE t (id INT PRIMARY KEY)").await;
     let halts = connector(&pipeline(&n, &["t"], "", FILE));
     let recovers = connector(&pipeline(&n, &["t"], "", &format!("{FILE}{RE_SNAPSHOT}")));
