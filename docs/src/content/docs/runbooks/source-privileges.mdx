@@ -17,7 +17,9 @@ first start. Storage permissions are in [Storage](/data-avalanche/configuration/
 **Settings** (`postgresql.conf`; `wal_level` needs a server restart):
 
 ```ini
-wal_level = logical
+wal_level = logical             # on PostgreSQL 19 and later, replica is enough: the server turns
+                                # logical decoding on while a logical slot exists, the pipeline's
+                                # own included, and off once the last is gone (effective_wal_level)
 max_replication_slots = 10      # at least one per pipeline, plus your others
 max_wal_senders = 10
 max_slot_wal_keep_size = 100GB  # so a forgotten slot can't fill the disk

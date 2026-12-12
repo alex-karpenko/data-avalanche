@@ -1,11 +1,11 @@
-//! Fixtures for the crate's unit tests: a resolved pipeline for the compose `postgres-18`
+//! Fixtures for the crate's unit tests: a resolved pipeline for the compose `postgres-19`
 //! service.
 
 use std::collections::BTreeMap;
 
 use data_avalanche_config::{FingerprintKey, Pipeline, load_str};
 
-/// A pipeline reading `include` from the `postgres-18` service, with `tables` (YAML, the rest of
+/// A pipeline reading `include` from the `postgres-19` service, with `tables` (YAML, the rest of
 /// the `tables` block) added.
 pub(crate) fn pipeline_with(include: &str, tables: &str) -> Pipeline {
     let yaml = format!(
@@ -18,7 +18,7 @@ pipelines:
     id: p
     source:
       host: 127.0.0.1
-      port: 55418
+      port: 55419
       db: avalanche
       user: avalanche
       password: avalanche

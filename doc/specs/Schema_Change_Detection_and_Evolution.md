@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-11
+updated: 2026-12-12
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -408,6 +408,7 @@ too), so:
 |---|---|---|---|
 | Both | **The replication user holds SELECT on `information_schema` / catalogs**, used over a regular (non-replication) connection | **Required** (NEW) | Channels A/C/D query the source catalog on every pipeline, including MySQL. Single credential set — no separate read role. Validate at start. |
 | PostgreSQL | `REPLICA IDENTITY` ≠ `NOTHING` | required (already enforced) | delete keying |
+| PostgreSQL | `wal_level = logical`; on PostgreSQL 19 and later `replica` too | required | the pgoutput stream needs logical decoding. On 19 and later the server turns it on while a logical slot exists (`effective_wal_level`), the pipeline's own included |
 | MySQL | `binlog_format = ROW` | required | granular change capture |
 | MySQL | `binlog_row_image = FULL` | required | complete before-images / equality-delete keys |
 | MySQL | `binlog_row_metadata = FULL` | required | names/ENUM strings in `TABLE_MAP`, checked against the decode schema (§2.2); a table map without names halts the table |

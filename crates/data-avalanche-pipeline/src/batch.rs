@@ -513,6 +513,55 @@ mod tests {
         }
     }
 
+    /// PostgreSQL 19's `oid8[]` is an array of `UInt64` (DA-TYPE-8): a `List<Decimal128(20, 0)>`
+    /// that holds `u64::MAX` exactly, with a NULL element and a NULL array kept apart.
+    #[test]
+    fn an_array_of_unsigned_integers_builds_a_list_of_decimals() {
+        use ColumnValue as C;
+        use arrow_array::types::Decimal128Type;
+        let schema = TableSchema::new(
+            TableRef::new("public", "s"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("ids", V::Array(Box::new(V::UInt64)), "oid8[]"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        let row = |id: i64, ids: C| CollapsedRow {
+            kind: RowKind::Upsert,
+            values: vec![C::Int64(id), ids],
+            op: Op::Insert,
+            commit_ts_micros: 5,
+            position: SourcePosition::Pg(Lsn(0x10)),
+            seq: SourceSeq::Pg(Lsn(id as u64)),
+        };
+        let rows = vec![
+            row(
+                1,
+                C::Array {
+                    element_type: V::UInt64,
+                    values: vec![C::UInt64(u64::MAX), C::Null, C::UInt64(0)],
+                },
+            ),
+            row(2, C::Null),
+        ];
+        let (up, _) = build(&schema, &[0], rows, &lineage(), MAX_BATCH_BYTES);
+        let b = &up[0];
+        let ids = b.column_by_name("ids").unwrap();
+        let DataType::List(element) = ids.data_type() else {
+            panic!("expected a list, got {}", ids.data_type());
+        };
+        assert_eq!(element.data_type(), &DataType::Decimal128(20, 0));
+        assert!(ids.is_null(1), "a NULL array is an Arrow null");
+        let first = ids.as_list::<i32>().value(0);
+        let first = first.as_primitive::<Decimal128Type>();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first.value(0), i128::from(u64::MAX));
+        assert!(first.is_null(1));
+        assert_eq!(first.value(2), 0);
+    }
+
     #[test]
     fn no_rows_no_batches() {
         assert_eq!(built(vec![], MAX_BATCH_BYTES), (vec![], vec![]));

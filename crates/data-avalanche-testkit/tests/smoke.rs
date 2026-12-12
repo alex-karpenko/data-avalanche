@@ -2,9 +2,9 @@ use data_avalanche_testkit::{endpoints, install_crypto_provider, require_it};
 use mysql_async::prelude::Queryable;
 
 #[tokio::test]
-async fn postgres_18_runs_with_logical_wal() {
+async fn postgres_19_runs_with_logical_wal() {
     require_it!();
-    let (client, conn) = tokio_postgres::connect(endpoints::POSTGRES_18, tokio_postgres::NoTls)
+    let (client, conn) = tokio_postgres::connect(endpoints::POSTGRES_19, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(conn);
@@ -13,10 +13,10 @@ async fn postgres_18_runs_with_logical_wal() {
 }
 
 #[tokio::test]
-async fn mysql_84_has_gtid_and_full_row_image() {
+async fn mysql_97_has_gtid_and_full_row_image() {
     require_it!();
     install_crypto_provider();
-    let pool = mysql_async::Pool::new(endpoints::MYSQL_84);
+    let pool = mysql_async::Pool::new(endpoints::MYSQL_97);
     let mut conn = pool.get_conn().await.unwrap();
     let (gtid, format, image): (String, String, String) = conn
         .query_first("SELECT @@gtid_mode, @@binlog_format, @@binlog_row_image")
@@ -32,10 +32,10 @@ async fn mysql_84_has_gtid_and_full_row_image() {
 }
 
 #[tokio::test]
-async fn mariadb_118_has_row_format_and_strict_gtid() {
+async fn mariadb_123_has_row_format_and_strict_gtid() {
     require_it!();
     install_crypto_provider();
-    let pool = mysql_async::Pool::new(endpoints::MARIADB_118);
+    let pool = mysql_async::Pool::new(endpoints::MARIADB_123);
     let mut conn = pool.get_conn().await.unwrap();
     let (format, image, strict): (String, String, i64) = conn
         .query_first("SELECT @@binlog_format, @@binlog_row_image, @@gtid_strict_mode")

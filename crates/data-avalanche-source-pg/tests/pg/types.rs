@@ -460,6 +460,30 @@ fn cases(server_version: i32) -> Vec<Case> {
         c.push(case("ns", "numeric(3,-2)", vec![("12345", dec(12_300, 0))]));
         c.push(case("nf", "numeric(2,5)", vec![("0.00012", dec(12, 5))]));
     }
+    // oid8 and its array, and regdatabase: PostgreSQL 19 and later (DA-TYPE-8).
+    if server_version >= 190_000 {
+        c.push(case(
+            "o8",
+            "oid8",
+            vec![
+                ("'18446744073709551615'", V::UInt64(u64::MAX)),
+                ("'7'", V::UInt64(7)),
+            ],
+        ));
+        c.push(case(
+            "o8a",
+            "oid8[]",
+            vec![(
+                "'{1,18446744073709551615}'",
+                array(T::UInt64, vec![V::UInt64(1), V::UInt64(u64::MAX)]),
+            )],
+        ));
+        c.push(case(
+            "rd",
+            "regdatabase",
+            vec![("'avalanche'", text("avalanche"))],
+        ));
+    }
     c
 }
 

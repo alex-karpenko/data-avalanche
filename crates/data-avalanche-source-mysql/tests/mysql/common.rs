@@ -1,4 +1,4 @@
-//! Shared fixtures. The server under test is `DATA_AVALANCHE_MYSQL` (default `mysql-84`); each
+//! Shared fixtures. The server under test is `DATA_AVALANCHE_MYSQL` (default `mysql-97`); each
 //! test owns a database `it_<test>`, dropped and re-created at its start, so a failed run leaves
 //! nothing that breaks the next one. The pipeline id is the database name, so the derived replica
 //! ids of tests running at once differ (V-120).
@@ -18,50 +18,101 @@ pub struct Target {
     pub flavour: Flavour,
     /// `gtid` or `binlog`.
     pub replication: &'static str,
+    /// The server runs with `gtid_mode = OFF`.
+    pub gtid_off: bool,
+    /// The server offers TLS.
+    pub tls: bool,
 }
 
-const TARGETS: [Target; 6] = [
+const TARGETS: [Target; 10] = [
+    Target {
+        name: "mysql-97",
+        port: 53397,
+        flavour: Flavour::Mysql,
+        replication: "gtid",
+        gtid_off: false,
+        tls: true,
+    },
+    Target {
+        name: "mysql-97-nogtid",
+        port: 53398,
+        flavour: Flavour::Mysql,
+        replication: "binlog",
+        gtid_off: true,
+        tls: false,
+    },
     Target {
         name: "mysql-84",
         port: 53384,
         flavour: Flavour::Mysql,
         replication: "gtid",
+        gtid_off: false,
+        tls: true,
     },
     Target {
         name: "mysql-84-nogtid",
         port: 53385,
         flavour: Flavour::Mysql,
         replication: "binlog",
+        gtid_off: true,
+        tls: false,
+    },
+    Target {
+        name: "mariadb-123",
+        port: 53323,
+        flavour: Flavour::Mariadb,
+        replication: "gtid",
+        gtid_off: false,
+        tls: true,
+    },
+    Target {
+        name: "mariadb-123-binlog",
+        port: 53323,
+        flavour: Flavour::Mariadb,
+        replication: "binlog",
+        gtid_off: false,
+        tls: true,
     },
     Target {
         name: "mariadb-118",
         port: 53318,
         flavour: Flavour::Mariadb,
         replication: "gtid",
+        gtid_off: false,
+        tls: true,
     },
     Target {
         name: "mariadb-118-binlog",
         port: 53318,
         flavour: Flavour::Mariadb,
         replication: "binlog",
+        gtid_off: false,
+        tls: true,
     },
     Target {
         name: "mariadb-114",
         port: 53314,
         flavour: Flavour::Mariadb,
         replication: "gtid",
+        gtid_off: false,
+        tls: true,
     },
     Target {
         name: "mariadb-1011",
         port: 53311,
         flavour: Flavour::Mariadb,
         replication: "gtid",
+        gtid_off: false,
+        tls: false,
     },
 ];
 
-/// `DATA_AVALANCHE_MYSQL`, else `mysql-84`.
+/// The default target: the newest MySQL line, on every change (P-8).
+pub const DEFAULT_TARGET: &str = "mysql-97";
+
+/// `DATA_AVALANCHE_MYSQL`, else [`DEFAULT_TARGET`].
 pub fn target() -> Target {
-    let name = std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| "mysql-84".into());
+    let name = std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| DEFAULT_TARGET.into());
     TARGETS
         .into_iter()
         .find(|t| t.name == name)

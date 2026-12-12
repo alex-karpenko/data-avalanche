@@ -15,7 +15,7 @@ use tokio_postgres::Client;
 
 use crate::common::{Names, cleanup, collect, connector, first_stream, fresh};
 
-const PORT: u16 = 55419;
+const PORT: u16 = 55424;
 
 /// The tests run one at a time: [`sessions`] counts every catalog session of a user on the
 /// server, so another TLS test's sessions would show in it.

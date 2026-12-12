@@ -271,13 +271,13 @@ async fn a_lost_state_meets_a_recased_column_as_the_same_column() {
 async fn a_failover_in_file_position_mode_halts_the_pipeline() {
     require_it!();
     let t = crate::mysql_only!();
-    if t.name != "mysql-84-nogtid" {
-        eprintln!("skipped: file/position mode on MySQL (mysql-84-nogtid)");
+    let Some(twin) = t.twin else {
+        eprintln!("skipped: needs a MySQL target with a GTID twin (a `-nogtid` server)");
         return;
-    }
+    };
     // The server behind the address after the failover: the test's database, table and user
     // are there too, as on a replica.
-    let other = Source::Mysql(target("mysql-84"));
+    let other = Source::Mysql(target(twin));
     let replica = Db::connect(other).await;
     let s = "e2e_my_failover";
     replica
@@ -306,7 +306,7 @@ async fn a_failover_in_file_position_mode_halts_the_pipeline() {
     e.exec("INSERT INTO items VALUES (1, 'a')").await;
     e.mirrored("items", COLS).await;
 
-    proxy.switch(target("mysql-84").port);
+    proxy.switch(target(twin).port);
     p.metric(&e.status("error")).await;
     let log = p.log();
     assert!(halted_with(&log, "BINLOG_SOURCE_CHANGED"), "{log}");

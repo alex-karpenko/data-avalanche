@@ -17,11 +17,14 @@ that pipeline (or that table) with a message naming it; the other pipelines run.
 
 ## PostgreSQL
 
-Tested on PostgreSQL 14 to 18.
+Tested on PostgreSQL 15 to 19. PostgreSQL 14 reached its end on 2026-11-12: the source still starts on
+it, but it is no longer tested.
 
 **Server settings**
 
-- `wal_level = logical`.
+- `wal_level = logical`. On PostgreSQL 19 and later `replica` is enough: the server turns logical decoding on while a
+  logical slot exists, the pipeline's own included, and off once the last is gone
+  (`effective_wal_level` shows which).
 - A free replication slot and WAL sender per pipeline (`max_replication_slots`,
   `max_wal_senders`).
 
@@ -106,7 +109,12 @@ release.
 
 ## MySQL
 
-Tested on MySQL 8.4.
+Tested on MySQL 8.4 and 9.7, the LTS lines. Innovation releases (26.x) aren't tested and aren't
+refused.
+
+From MySQL 9.6, a foreign key's cascaded changes (`ON DELETE CASCADE`, `ON UPDATE CASCADE`) are
+written to the binlog as row changes of their own. A mirrored child table receives them, where 8.4
+logs only the parent's change. `innodb_native_foreign_keys` restores 8.4's behaviour.
 
 **Server settings**
 
@@ -187,7 +195,8 @@ pipelines:
 
 ## MariaDB
 
-MariaDB is read through the MySQL source (`type: mysql`); tested on MariaDB 10.11, 11.4 and 11.8.
+MariaDB is read through the MySQL source (`type: mysql`); tested on MariaDB 10.11, 11.4, 11.8 and 12.3, the
+LTS lines; rolling releases (13.x) aren't tested and aren't refused.
 What differs:
 
 - GTIDs need `gtid_strict_mode = 1`; positions are MariaDB's `domain-server-sequence` GTIDs.

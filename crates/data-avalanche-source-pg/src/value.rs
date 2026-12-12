@@ -12,6 +12,8 @@ pub enum Decode {
     Int16,
     Int32,
     Int64,
+    /// `oid8`, PostgreSQL 19.
+    UInt64,
     Float32,
     Float64,
     /// `numeric`, and `numeric(P,S)` overridden to a decimal.
@@ -111,6 +113,7 @@ pub fn decode(d: &Decode, text: &str) -> Result<ColumnValue, ValueError> {
         Decode::Int16 => V::Int16(text.parse().map_err(|_| bad("not an int2:", text))?),
         Decode::Int32 => V::Int32(text.parse().map_err(|_| bad("not an int4:", text))?),
         Decode::Int64 => V::Int64(text.parse().map_err(|_| bad("not an int8:", text))?),
+        Decode::UInt64 => V::UInt64(text.parse().map_err(|_| bad("not an oid8:", text))?),
         Decode::Float32 => V::Float32(text.parse().map_err(|_| bad("not a float4:", text))?),
         Decode::Float64 => V::Float64(text.parse().map_err(|_| bad("not a float8:", text))?),
         Decode::Numeric => V::Numeric(numeric(text)?),
@@ -585,6 +588,19 @@ mod tests {
             Err(ValueError::Unrepresentable(_))
         ));
         assert!(decode(&Decode::Date, "4714-11-24 BC").is_ok());
+    }
+
+    #[test]
+    fn an_oid8_decodes_to_its_full_range() {
+        assert_eq!(
+            decode(&Decode::UInt64, "0").unwrap(),
+            ColumnValue::UInt64(0)
+        );
+        assert_eq!(
+            decode(&Decode::UInt64, "18446744073709551615").unwrap(),
+            ColumnValue::UInt64(u64::MAX)
+        );
+        assert!(decode(&Decode::UInt64, "-1").is_err());
     }
 
     #[test]

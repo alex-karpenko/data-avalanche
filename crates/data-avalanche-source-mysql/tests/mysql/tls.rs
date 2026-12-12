@@ -1,7 +1,7 @@
 //! TLS against `mysql-tls`, which refuses any TCP connection without TLS
 //! (`require_secure_transport`): every connection that logs in there is encrypted. Its throwaway
 //! CA and client certificate are made when the container starts and read from the git-ignored
-//! `test-infra/.tls/mysql`. These run with the default `mysql-84` target only.
+//! `test-infra/.tls/mysql`. These run with the default target only (`DEFAULT_TARGET`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use data_avalanche_config::{FingerprintKey, Pipeline, load_str};
 use data_avalanche_core::SourceError;
 use data_avalanche_testkit::require_it;
 
-use crate::common::{connector, target};
+use crate::common::{DEFAULT_TARGET, connector, target};
 
 const PORT: u16 = 53386;
 
@@ -26,10 +26,10 @@ fn read(name: &str) -> String {
 }
 
 fn default_target() -> bool {
-    if target().name == "mysql-84" {
+    if target().name == DEFAULT_TARGET {
         return true;
     }
-    eprintln!("skipped: the TLS tests run with the mysql-84 target");
+    eprintln!("skipped: the TLS tests run with the {DEFAULT_TARGET} target");
     false
 }
 

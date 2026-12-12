@@ -19,33 +19,41 @@ x-mariadb: &mariadb
   healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
 services:
-  postgres-18: { <<: *pg, image: "postgres:18", ports: ["55418:5432"] }
+  postgres-19: { <<: *pg, image: "postgres:19", ports: ["55419:5432"] }
+  postgres-18: { <<: *pg, image: "postgres:18", ports: ["55418:5432"], profiles: [matrix] }
+  # PostgreSQL 19 at wal_level = replica (DA-SRC-40): the pipeline's own slot turns logical
+  # decoding on (effective_wal_level), so the source starts on it.
+  postgres-19-wal-replica:
+    <<: *pg
+    image: "postgres:19"
+    command: ["postgres", "-c", "wal_level=replica", "-c", "max_replication_slots=16",
+              "-c", "max_wal_senders=16", "-c", "logical_decoding_work_mem=64kB"]
+    ports: ["55425:5432"]
   postgres-17: { <<: *pg, image: "postgres:17", ports: ["55417:5432"], profiles: [matrix] }
   postgres-16: { <<: *pg, image: "postgres:16", ports: ["55416:5432"], profiles: [matrix] }
   postgres-15: { <<: *pg, image: "postgres:15", ports: ["55415:5432"], profiles: [matrix] }
-  postgres-14: { <<: *pg, image: "postgres:14", ports: ["55414:5432"], profiles: [matrix] }
   # TLS required on every TCP connection, throwaway certificates made at start (postgres-tls.sh,
   # which runs the anchor's command with the TLS settings added).
   postgres-tls:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     entrypoint: ["bash", "/postgres-tls.sh"]
     volumes: ["./postgres-tls.sh:/postgres-tls.sh:ro", "./.tls:/tls"]
-    ports: ["55419:5432"]
+    ports: ["55424:5432"]
   # A primary and its streaming standby (profile replica), for the failover E2E
   # (crates/data-avalanche/tests/e2e/failover.rs): the test promotes the standby, so the pair is
   # good for one run. Both on tmpfs; recreate both for the next run:
   #   docker compose -f test-infra/compose.yaml --profile replica up -d --wait --force-recreate postgres-primary postgres-replica
   postgres-primary:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     volumes: ["./postgres-primary.sh:/docker-entrypoint-initdb.d/replication.sh:ro"]
     tmpfs: [/var/lib/postgresql]
     ports: ["55420:5432"]
   postgres-replica:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     entrypoint: ["bash", "/postgres-replica.sh"]
     volumes: ["./postgres-replica.sh:/postgres-replica.sh:ro"]
@@ -58,7 +66,7 @@ services:
   # good for one run like the pair above.
   postgres-sync-primary:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=64",
               "-c", "max_wal_senders=20", "-c", "logical_decoding_work_mem=64kB",
@@ -69,7 +77,7 @@ services:
     ports: ["55422:5432"]
   postgres-sync-replica:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     entrypoint: ["bash", "/postgres-replica.sh"]
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=64",
@@ -81,18 +89,43 @@ services:
     ports: ["55423:5432"]
     depends_on: { postgres-sync-primary: { condition: service_healthy } }
 
+  mysql-97:
+    image: "mysql:9.7"
+    environment: { MYSQL_ROOT_PASSWORD: avalanche, MYSQL_DATABASE: avalanche }
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+              "--binlog-row-metadata=FULL", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+    ports: ["53397:3306"]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pavalanche"], interval: 2s, retries: 60 }
+
+  # GTID off: the file/position mode (`replication_type: binlog`) on MySQL (M7a). TLS off too
+  # (`--tls-version=`): the one MySQL server here that offers none, for `ssl_mode: prefer`'s fallback.
+  mysql-97-nogtid:
+    image: "mysql:9.7"
+    environment: { MYSQL_ROOT_PASSWORD: avalanche, MYSQL_DATABASE: avalanche }
+    # 9.x defaults enforce_gtid_consistency to ON even with gtid_mode OFF (8.4: OFF), which
+    # refuses the transactions that mix a MyISAM row with InnoDB ones (the rollback test).
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+              "--binlog-row-metadata=FULL", "--gtid-mode=OFF", "--enforce-gtid-consistency=OFF",
+              "--tls-version="]
+    ports: ["53398:3306"]
+    # Over the socket: without TLS, a TCP login's first caching_sha2_password exchange needs the
+    # server's RSA key, which mysqladmin doesn't ask for.
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-uroot", "-pavalanche"], interval: 2s, retries: 60 }
+
+  # MySQL 8.4, in the weekly matrix.
   mysql-84:
     image: "mysql:8.4"
+    profiles: [matrix]
     environment: { MYSQL_ROOT_PASSWORD: avalanche, MYSQL_DATABASE: avalanche }
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
               "--binlog-row-metadata=FULL", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     ports: ["53384:3306"]
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pavalanche"], interval: 2s, retries: 60 }
 
-  # GTID off: the file/position mode (`replication_type: binlog`) on MySQL (M7a). TLS off too
-  # (`--tls-version=`): the one server here that offers none, for `ssl_mode: prefer`'s fallback.
+  # The same on 8.4, in the weekly matrix.
   mysql-84-nogtid:
     image: "mysql:8.4"
+    profiles: [matrix]
     environment: { MYSQL_ROOT_PASSWORD: avalanche, MYSQL_DATABASE: avalanche }
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
               "--binlog-row-metadata=FULL", "--gtid-mode=OFF", "--tls-version="]
@@ -103,7 +136,7 @@ services:
 
   # TLS required on every TCP connection, throwaway certificates made at start (mysql-tls.sh).
   mysql-tls:
-    image: "mysql:8.4"
+    image: "mysql:9.7"
     environment: { MYSQL_ROOT_PASSWORD: avalanche, MYSQL_DATABASE: avalanche }
     entrypoint: ["bash", "/mysql-tls.sh"]
     volumes: ["./mysql-tls.sh:/mysql-tls.sh:ro", "./.tls:/tls"]
@@ -111,7 +144,8 @@ services:
     # mysqladmin connects over the socket, which TLS doesn't apply to.
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-uroot", "-pavalanche"], interval: 2s, retries: 60 }
 
-  mariadb-118: { <<: *mariadb, image: "mariadb:11.8", ports: ["53318:3306"] }
+  mariadb-123: { <<: *mariadb, image: "mariadb:12.3", ports: ["53323:3306"] }
+  mariadb-118: { <<: *mariadb, image: "mariadb:11.8", ports: ["53318:3306"], profiles: [matrix] }
   mariadb-114: { <<: *mariadb, image: "mariadb:11.4", ports: ["53314:3306"], profiles: [matrix] }
   mariadb-1011: { <<: *mariadb, image: "mariadb:10.11", ports: ["53311:3306"], profiles: [matrix] }
 

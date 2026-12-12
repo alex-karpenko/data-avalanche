@@ -341,7 +341,7 @@ pub(crate) fn config_text(ids: &[&str]) -> String {
     id: {id}
     source:
       host: 127.0.0.1
-      port: 55418
+      port: 55419
       db: avalanche
       user: avalanche
       password: avalanche

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entrypoint of the `mysql-tls` service: a fresh throwaway CA, server certificate (localhost
 # only, so a connection by 127.0.0.1 is a name mismatch) and client certificate (CN
-# avalanche_cert) at every start, then MySQL 8.4 with TLS required for every TCP connection. The
+# avalanche_cert) at every start, then MySQL 9.7 with TLS required for every TCP connection. The
 # CA and the client pair are copied to /tls/mysql (bind-mounted from the git-ignored
 # test-infra/.tls) for the tests; the server key stays in the container.
 set -euo pipefail

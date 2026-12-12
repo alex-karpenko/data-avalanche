@@ -9,21 +9,24 @@ use data_avalanche_core::TableRef;
 use data_avalanche_source_pg::PgConnector;
 use tokio_postgres::{Client, NoTls};
 
-/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-18` (55418). The
-/// weekly matrix sets it for PostgreSQL 14–17.
+/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-19` (55419). The
+/// weekly matrix sets it for PostgreSQL 15–18.
 pub fn port() -> u16 {
     std::env::var("DATA_AVALANCHE_PG_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(55418)
+        .unwrap_or(55419)
 }
 
 /// A superuser connection for test setup.
 pub async fn admin() -> Client {
-    let dsn = format!(
-        "host=127.0.0.1 port={} user=avalanche password=avalanche dbname=avalanche",
-        port()
-    );
+    admin_on(port()).await
+}
+
+/// A superuser connection to the server on `port`.
+pub async fn admin_on(port: u16) -> Client {
+    let dsn =
+        format!("host=127.0.0.1 port={port} user=avalanche password=avalanche dbname=avalanche");
     let (client, conn) = tokio_postgres::connect(&dsn, NoTls)
         .await
         .expect("connect to test PostgreSQL");
@@ -82,6 +85,17 @@ pub async fn fresh(admin: &Client, test: &str, ddl: &str) -> Names {
 /// A pipeline on the test server reading `include`, with more `tables` keys (YAML, indented six
 /// spaces) and more `postgres` keys (YAML flow entries).
 pub fn pipeline(n: &Names, include: &[&str], tables: &str, postgres: &str) -> Pipeline {
+    pipeline_on(port(), n, include, tables, postgres)
+}
+
+/// [`pipeline`] on the server at `port`.
+pub fn pipeline_on(
+    port: u16,
+    n: &Names,
+    include: &[&str],
+    tables: &str,
+    postgres: &str,
+) -> Pipeline {
     let include: Vec<String> = include
         .iter()
         .map(|i| format!("{}.{i}", n.schema))
@@ -107,7 +121,6 @@ pipelines:
 {tables}
     sink: {{ type: delta, bucket: lake, delta: {{}} }}
 "#,
-        port = port(),
         publication = n.publication,
         slot = n.slot,
         include = include.join(", "),

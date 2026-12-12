@@ -73,6 +73,11 @@ These take effect at the first start on the new version:
   table has one), the pipeline re-snapshots its tables as `snapshots.mode` says.
 - **A MariaDB Galera node** without `log_slave_updates = ON` is now refused, and the pipeline stops
   in `error`.
+- **A PostgreSQL 19 table with an `oid8` or `oid8[]` column** that 1.1.x already copied halts at
+  its first commit after the upgrade: 1.2.0 maps `oid8` to `decimal(20,0)`, where 1.1.x read it as a string, so the
+  table's Delta column is `string` and the new type is refused. Keep the old mapping with
+  `tables.column_type_overrides: { <schema.table.column>: string }` on that table, or drop the Delta
+  table and copy it again. See [A halted table](/data-avalanche/runbooks/halted-table/).
 
 ## Rolling back
 
