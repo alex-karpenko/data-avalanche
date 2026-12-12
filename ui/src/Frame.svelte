@@ -2,13 +2,13 @@
   // The top bar every page shares (Admin_Console §4; mockups 01 and 11): the sections, whether
   // the page is live, the config generation, and who is signed in with their role; the user menu
   // holds the theme and the console's own status.
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import { clock } from './lib/format';
   import type { State } from './lib/live.svelte';
   import { SECTIONS, type Section } from './lib/router.svelte';
   import type { Session } from './lib/session';
   import type { StatusRow } from './lib/status';
-  import { THEMES, chooseTheme, readTheme, type Theme } from './lib/theme';
+  import { THEMES, chooseTheme, markedTheme, onThemeChange, type Theme } from './lib/theme';
 
   interface Props {
     session: Session;
@@ -29,8 +29,11 @@
 
   /** The user menu is open: its status is drawn only then. */
   let open = $state(false);
-  /** The theme kept in this browser, read again as the menu opens (another tab may have chosen). */
-  let theme = $state<Theme>(readTheme());
+  /** The theme the page is drawn in (its mark): the kept choice, or one made while storage is
+   * refused. Read again as the menu opens, and followed while the Frame is mounted, so another
+   * tab's choice shows. */
+  let theme = $state<Theme>(markedTheme());
+  onMount(() => onThemeChange(() => (theme = markedTheme())));
 
   const connection = $derived.by(() => {
     if (conn === 'reconnecting' && last !== null) {
@@ -52,7 +55,7 @@
     {#if generation !== null}<span>config gen {generation}</span>{/if}
     <details class="menu" bind:open ontoggle={(e) => {
         if (!e.currentTarget.open) return;
-        theme = readTheme();
+        theme = markedTheme();
         onStatus();
       }}>
       <summary>{session.name} <b>{session.role}</b></summary>

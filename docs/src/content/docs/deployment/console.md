@@ -150,9 +150,10 @@ The user menu (a click on your name) holds the theme and shows the console's own
 | Event store | `ok` with its retention (`globals.console.events`), or `failing` with why; read again as the menu opens |
 
 **Theme**: Auto follows the system's light or dark setting; Light or Dark holds whatever the system
-says. The choice is kept in this browser (its local storage, so per browser, not per user, and
-nothing is sent to the cluster), and the sign-in page follows it too. Clearing the site's data
-returns to Auto.
+says. The choice is kept in this browser's local storage, which is per origin: per browser and per
+address the console is opened at, not per user. Every node serves the console, so another node's
+address (or another host name for the same node) starts at Auto. Nothing is sent to the cluster.
+The sign-in page follows the choice too. Clearing the site's data returns to Auto.
 
 ### The pipelines
 

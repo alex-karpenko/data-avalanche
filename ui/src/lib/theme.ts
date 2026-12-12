@@ -22,6 +22,13 @@ export function readTheme(): Theme {
   }
 }
 
+/** The theme the page is marked with, Auto when it has no mark. This is what the page shows: the
+ * kept choice, or one made while storage is refused, or one another tab made. */
+export function markedTheme(): Theme {
+  const mark = document.documentElement.getAttribute('data-theme');
+  return mark === 'light' || mark === 'dark' ? mark : 'auto';
+}
+
 /** Marks the page with the theme; Auto removes the mark, and the system decides. */
 export function applyTheme(theme: Theme): void {
   const root = document.documentElement;

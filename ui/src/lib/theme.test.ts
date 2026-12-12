@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { THEME_KEY, applyTheme, chooseTheme, followOtherTabs, onThemeChange, readTheme } from './theme';
+import { THEME_KEY, applyTheme, chooseTheme, followOtherTabs, markedTheme, onThemeChange, readTheme } from './theme';
 
 /** A file of the repository, by its path from `ui/` (where the tests run). Read from disk: Vitest
  * hands a test an empty stylesheet. */
@@ -89,6 +89,15 @@ describe('the theme', () => {
     applyTheme('light');
     await Promise.resolve();
     expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the theme the page is marked with: Auto without a mark or with one that is not a theme', () => {
+    expect(markedTheme()).toBe('auto');
+    document.documentElement.setAttribute('data-theme', 'dark');
+    expect(markedTheme()).toBe('dark');
+    document.documentElement.setAttribute('data-theme', 'purple');
+    expect(markedTheme()).toBe('auto');
+    document.documentElement.removeAttribute('data-theme');
   });
 
   it("follows a theme another tab chose", () => {

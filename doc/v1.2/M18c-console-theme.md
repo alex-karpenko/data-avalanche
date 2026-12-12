@@ -576,7 +576,8 @@ git commit -m "test(ui): the console's theme in a browser; the docs (M18c)"
 ## After the last task
 
 The whole-branch review, then the PR. CI's browser job runs every flow, `budget.spec.ts`'s
-first-page budget included: `theme.js` is one more request in the head, a `304` once cached.
+first-page budget included: `theme.js` is one more request in the head: the asset handler sends no `ETag` or
+`Last-Modified`, so the ~600-byte script is fetched whole on each page load.
 After the merge, `doc/v1.2/README.md`'s index row reads "Merged". No tracker gap is opened or
 closed: this is a feature asked for, not a gap.
 
@@ -589,3 +590,9 @@ closed: this is a feature asked for, not a gap.
 - **Task 3**: the browser E2E (`console_app::basic_sign_in_and_the_live_overview_in_a_browser`)
   ran `basic.spec.ts` 3 passed, then `theme.spec.ts` 2 passed, test result ok;
   `cargo xtask docs --check` passes.
+- **Whole-branch review** (Opus): ready to merge, 0 Critical / 0 Important / 5 Minor. Oleksii chose
+  1, 3 and 4, fixed: the menu reads the page's mark and follows it (so it shows what the page is
+  drawn in when storage is refused or another tab chose); the plan's `304` sentence; the choice is
+  kept per browser and per address. Skipped: 2 (marginal; no flash seen in Oleksii's manual test on
+  k3s) and 5 (`import.meta.url` isn't a file URL under Vitest's jsdom, measured in the plan's
+  replay). Oleksii tested the milestone by hand on the manual k3s setup (image at `ef5ffc3`): good.

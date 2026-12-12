@@ -99,6 +99,7 @@ describe('the frame', () => {
 
   it('offers Auto, Light and Dark in the user menu: the one kept is checked, a choice is kept and drawn', () => {
     localStorage.setItem('data-avalanche.theme', 'light');
+    document.documentElement.setAttribute('data-theme', 'light'); // as theme.js marks the page
     const page = render();
     const menu = page.querySelector<HTMLDetailsElement>('.who details.menu')!;
     const open = () => {
@@ -131,10 +132,46 @@ describe('the frame', () => {
     menu.dispatchEvent(new Event('toggle'));
     flushSync();
     localStorage.setItem('data-avalanche.theme', 'dark');
+    document.documentElement.setAttribute('data-theme', 'dark'); // as followOtherTabs marks it
     open();
     expect(choices().map(([, c]) => c)).toEqual([false, false, true]);
     localStorage.clear();
     document.documentElement.removeAttribute('data-theme');
+  });
+
+  it('shows the theme the page is drawn in when storage is refused, and follows another tab while open', async () => {
+    const refuse = () => {
+      throw new DOMException('refused', 'SecurityError');
+    };
+    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(refuse);
+    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(refuse);
+    try {
+      const page = render();
+      const menu = page.querySelector<HTMLDetailsElement>('.who details.menu')!;
+      const toggle = (open: boolean) => {
+        menu.open = open;
+        menu.dispatchEvent(new Event('toggle'));
+        flushSync();
+      };
+      const checked = () =>
+        [...menu.querySelectorAll<HTMLInputElement>('fieldset.theme input[type="radio"]')].map((i) => i.checked);
+      toggle(true);
+      menu.querySelector<HTMLInputElement>('input[value="dark"]')!.click();
+      flushSync();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+      toggle(false);
+      toggle(true);
+      expect(checked()).toEqual([false, false, true]);
+      document.documentElement.setAttribute('data-theme', 'light');
+      await Promise.resolve();
+      flushSync();
+      expect(checked()).toEqual([false, true, false]);
+    } finally {
+      set.mockRestore();
+      get.mockRestore();
+      document.documentElement.removeAttribute('data-theme');
+      localStorage.clear();
+    }
   });
 
   it('says how old the page is once the updates stop', () => {
