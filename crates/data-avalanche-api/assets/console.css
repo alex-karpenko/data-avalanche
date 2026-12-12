@@ -1,5 +1,8 @@
-/* The console's sign-in and error pages (Admin_Console §9; mockup 02-sign-in.html). */
+/* The console's sign-in and error pages (Admin_Console §9; mockup 02-sign-in.html). The theme
+   chosen in the app's user menu is marked `data-theme` on the page by theme.js (Admin_Console §10);
+   with none chosen (Auto) the page follows the system. */
 :root {
+  color-scheme: light dark;
   --bg-primary: #f5f5f7;
   --bg-secondary: #ffffff;
   --bg-tertiary: #e5e5e7;
@@ -15,7 +18,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme='light']) {
     --bg-primary: #1d1d1f;
     --bg-secondary: #2d2d2f;
     --bg-tertiary: #3d3d3f;
@@ -26,6 +29,21 @@
     --error-text: #ff6961;
     --warn-text: #ffb340;
   }
+}
+
+:root[data-theme='light'] { color-scheme: light; }
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-primary: #1d1d1f;
+  --bg-secondary: #2d2d2f;
+  --bg-tertiary: #3d3d3f;
+  --border: #424245;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --accent: #0a84ff;
+  --error-text: #ff6961;
+  --warn-text: #ffb340;
 }
 
 * { box-sizing: border-box; }
