@@ -36,7 +36,7 @@ image (12.3.4, measured 2026-12-12). Nothing is added to the workspace.
 - **`Configuration_Specification.md` §11.2 and `Schema_Change_Detection_and_Evolution.md` §9**
   list the MySQL source's start preconditions. Neither says a binlog must have file positions.
   Spec patch **S-M18b.1** adds one MySQL row to each: `replication_type: binlog` needs a
-  file-based binlog. Drafted with this plan for Oleksii's approval; Task 1 needs it.
+  file-based binlog. Approved with the plan (Oleksii, 2026-12-12) and applied before Task 1.
 - **Research:** `doc/research/Source_Version_Support.md` §2.3 (the InnoDB binlog's documented
   rules and what 12.3.4 does) and §6 (the spike, and what 1.2 would build).
 - **Gap:** DA-SRC-41 (tracker §83.1).
@@ -117,9 +117,9 @@ image (12.3.4, measured 2026-12-12). Nothing is added to the workspace.
   - `ci.yml`'s "MySQL source, other targets" loop gains `mariadb-123-innodb`, about a minute.
   - `weekly.yml`'s `e2e-mysql` gains `{ target: mariadb-123-innodb, service:
     mariadb-123-innodb }`.
-  - **Q-M18b-1 (Oleksii):** the E2E on every change instead (one more `e2e-mysql` matrix entry,
-    about 12 minutes of runner time)? Recommended: weekly. The feature is opt-in on the server,
-    and the source tests cover the stream on every change.
+  - **Q-M18b-1, decided (Oleksii, 2026-12-12): the E2E runs weekly.** On every change it would
+    be one more `e2e-mysql` matrix entry, about 12 minutes of runner time. The feature is opt-in
+    on the server, and the source tests cover the stream on every change.
 - **D-M18b.6 — Tests on the target.**
   - The five tests that force `replication_type: binlog` skip there through
     `no_file_positions()`. That's one more than the spike's four:
