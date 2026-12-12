@@ -14,11 +14,12 @@ on `PATH`; it fetches DuckDB itself.
 | postgres-primary, postgres-replica | postgres:19, a primary and its streaming standby (`postgres-primary.sh`, `postgres-replica.sh`), on tmpfs | 55420, 55421 | avalanche / avalanche | replica |
 | postgres-sync-primary, postgres-sync-replica | postgres:19, a primary and a standby that synchronizes its failover slots (`synchronized_standby_slots`, `sync_replication_slots`), on tmpfs | 55422, 55423 | avalanche / avalanche | replica |
 | postgres-19-wal-replica | postgres:19, wal_level = replica (DA-SRC-40) | 55425 | same | default |
-| mysql-84 | mysql:8.4 (GTID on) | 53384 | root / avalanche, db `avalanche` | default |
-| mysql-84-nogtid | mysql:8.4 (GTID off: `replication_type: binlog`; TLS off) | 53385 | same | default |
-| mysql-tls | mysql:8.4 (GTID on), TLS required (`mysql-tls.sh`) | 53386 | root / avalanche; `avalanche_cert` / `unused` with its client certificate | default |
-| mariadb-118 | mariadb:11.8 (`gtid_strict_mode=1`) | 53318 | root / avalanche | default |
-| mariadb-114, mariadb-1011 | mariadb:11.4, 10.11 | 53314, 53311 | root / avalanche | matrix |
+| mysql-97 | mysql:9.7 (GTID on) | 53397 | root / avalanche, db `avalanche` | default |
+| mysql-97-nogtid | mysql:9.7 (GTID off: `replication_type: binlog`; TLS off) | 53398 | same | default |
+| mysql-84, mysql-84-nogtid | mysql:8.4, the same two | 53384, 53385 | same | matrix |
+| mysql-tls | mysql:9.7 (GTID on), TLS required (`mysql-tls.sh`) | 53386 | root / avalanche; `avalanche_cert` / `unused` with its client certificate | default |
+| mariadb-123 | mariadb:12.3 (`gtid_strict_mode=1`) | 53323 | root / avalanche | default |
+| mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
 | rustfs (S3) | rustfs/rustfs:1.0.5 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |
 | jaeger (OTLP/HTTP collector, query API) | jaegertracing/jaeger:2.23.0 | 54318 (OTLP), 56686 (query) | — | default |
@@ -59,16 +60,17 @@ container. Nothing is committed.
 
 The MySQL source's tests (`crates/data-avalanche-source-mysql/tests`) read the target
 `DATA_AVALANCHE_MYSQL`: a server of the table above and the replication mode the tests use on it.
-`ci.yml` runs them on every change against `mysql-84` (the default), `mysql-84-nogtid`
-(file/position), `mariadb-118` (GTID) and `mariadb-118-binlog` (`mariadb-118` in file/position
-mode); `.github/workflows/weekly.yml` runs `mariadb-114` and `mariadb-1011` (GTID) every Monday:
+`ci.yml` runs them on every change against `mysql-97` (the default), `mysql-97-nogtid`
+(file/position), `mariadb-123` (GTID) and `mariadb-123-binlog` (`mariadb-123` in file/position
+mode); `.github/workflows/weekly.yml` runs `mysql-84` and `mysql-84-nogtid`, `mariadb-118` and
+`mariadb-118-binlog`, and `mariadb-114` and `mariadb-1011` (GTID) every Monday:
 
 ```sh
 docker compose -f test-infra/compose.yaml --profile matrix up -d --wait mariadb-114
 DATA_AVALANCHE_IT=1 DATA_AVALANCHE_MYSQL=mariadb-114 cargo test -p data-avalanche-source-mysql --tests
 ```
 
-The TLS tests run with the `mysql-84` target only, against `mysql-tls`. Four test binaries
+The TLS tests run with the `mysql-97` target only, against `mysql-tls`. Four test binaries
 change server-wide state or need the server to themselves, and cargo runs each alone, never
 beside the `mysql` tests: `binlog_purge` (`PURGE BINARY LOGS` removes the older binlogs of the
 target), `mariadb_compress` (turns `log_bin_compress` on, and back to the server default before
@@ -82,15 +84,15 @@ retries for up to 5 s.
 `crates/data-avalanche/tests/e2e` runs the binary as a process against one source and RustFS.
 The source is PostgreSQL (`postgres-19`, or `DATA_AVALANCHE_PG_PORT`), or with
 `DATA_AVALANCHE_E2E_SOURCE=mysql` the target `DATA_AVALANCHE_MYSQL` names (the table above, default
-`mysql-84`). A scenario of one source only skips itself on the other. `ci.yml` runs the suite on
-PostgreSQL 19 in the integration job and on `mysql-84`, `mysql-84-nogtid` and `mariadb-118` in
-its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 15–18 and on `mariadb-118-binlog`,
-`mariadb-114` and `mariadb-1011`:
+`mysql-97`). A scenario of one source only skips itself on the other. `ci.yml` runs the suite on
+PostgreSQL 19 in the integration job and on `mysql-97`, `mysql-97-nogtid` and `mariadb-123` in
+its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 15–18, on `mysql-84`, `mysql-84-nogtid`,
+`mariadb-118`, `mariadb-123-binlog`, `mariadb-114` and `mariadb-1011`:
 
 ```sh
-docker compose -f test-infra/compose.yaml up -d --wait mysql-84 rustfs
+docker compose -f test-infra/compose.yaml up -d --wait mysql-97 rustfs
 docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
-DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_E2E_SOURCE=mysql DATA_AVALANCHE_MYSQL=mysql-84 \
+DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_E2E_SOURCE=mysql DATA_AVALANCHE_MYSQL=mysql-97 \
   cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
 ```
 
@@ -107,8 +109,8 @@ DATA_AVALANCHE_UI=required DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AV
 
 On MySQL each test makes a database and a user named `e2e_<test>` (the user's binlog dump shows
 the stream is open). Two scenarios change server-wide state: the purge scenarios purge the
-target's older binlogs, and the failover scenario (on `mysql-84-nogtid`) makes its database and
-user on `mysql-84` too, which must be up. The scenarios that pause a server (`docker pause`) need
+target's older binlogs, and the failover scenario (on `mysql-97-nogtid`) makes its database and
+user on `mysql-97` too, which must be up. The scenarios that pause a server (`docker pause`) need
 the Docker CLI. The faults no server can be asked for (a corrupted compressed transaction, a
 failover behind one address) come from a test-only TCP proxy in the suite (`proxy.rs`), which
 reads the protocol in the clear: the suite's pipelines use `ssl_mode: disable`.
@@ -250,7 +252,7 @@ and `GOOGLE_SERVICE_ACCOUNT_PATH` for GCS). The binary gets the credentials from
 environment. A run writes under `data-avalanche-it/e2e-<test>/<uuid>/` and deletes it at the end.
 
 The cloud subset is the four scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
-it on GCS on every PR, on PostgreSQL 19 and MySQL 8.4; `cloud.yml`'s `e2e` runs it on S3, GCS and
+it on GCS on every PR, on PostgreSQL 19 and MySQL 9.7; `cloud.yml`'s `e2e` runs it on S3, GCS and
 Azure weekly and on manual dispatch. By hand, with the source's container up:
 
 ```sh

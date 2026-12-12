@@ -1,5 +1,5 @@
 //! The source under test (Q-M7b-1): PostgreSQL by default, MySQL or MariaDB with
-//! `DATA_AVALANCHE_E2E_SOURCE=mysql` (the server `DATA_AVALANCHE_MYSQL` names, else `mysql-84`),
+//! `DATA_AVALANCHE_E2E_SOURCE=mysql` (the server `DATA_AVALANCHE_MYSQL` names, else [`DEFAULT_TARGET`]),
 //! and an admin connection that speaks either.
 
 use mysql_async::prelude::Queryable;
@@ -25,15 +25,44 @@ pub struct Target {
     pub replication: &'static str,
     /// The compose service (its container is `data-avalanche-test-<service>-1`).
     pub service: &'static str,
+    /// The server runs with `gtid_mode = OFF`.
+    pub gtid_off: bool,
+    /// The server offers TLS.
+    pub tls: bool,
+    /// The same line's GTID server, which the file/position failover scenario fails over to.
+    pub twin: Option<&'static str>,
 }
 
-const TARGETS: [Target; 6] = [
+const TARGETS: [Target; 10] = [
+    Target {
+        name: "mysql-97",
+        port: 53397,
+        mariadb: false,
+        replication: "gtid",
+        service: "mysql-97",
+        gtid_off: false,
+        tls: true,
+        twin: None,
+    },
+    Target {
+        name: "mysql-97-nogtid",
+        port: 53398,
+        mariadb: false,
+        replication: "binlog",
+        service: "mysql-97-nogtid",
+        gtid_off: true,
+        tls: false,
+        twin: Some("mysql-97"),
+    },
     Target {
         name: "mysql-84",
         port: 53384,
         mariadb: false,
         replication: "gtid",
         service: "mysql-84",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
     Target {
         name: "mysql-84-nogtid",
@@ -41,6 +70,29 @@ const TARGETS: [Target; 6] = [
         mariadb: false,
         replication: "binlog",
         service: "mysql-84-nogtid",
+        gtid_off: true,
+        tls: false,
+        twin: Some("mysql-84"),
+    },
+    Target {
+        name: "mariadb-123",
+        port: 53323,
+        mariadb: true,
+        replication: "gtid",
+        service: "mariadb-123",
+        gtid_off: false,
+        tls: true,
+        twin: None,
+    },
+    Target {
+        name: "mariadb-123-binlog",
+        port: 53323,
+        mariadb: true,
+        replication: "binlog",
+        service: "mariadb-123",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
     Target {
         name: "mariadb-118",
@@ -48,6 +100,9 @@ const TARGETS: [Target; 6] = [
         mariadb: true,
         replication: "gtid",
         service: "mariadb-118",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
     Target {
         name: "mariadb-118-binlog",
@@ -55,6 +110,9 @@ const TARGETS: [Target; 6] = [
         mariadb: true,
         replication: "binlog",
         service: "mariadb-118",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
     Target {
         name: "mariadb-114",
@@ -62,6 +120,9 @@ const TARGETS: [Target; 6] = [
         mariadb: true,
         replication: "gtid",
         service: "mariadb-114",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
     Target {
         name: "mariadb-1011",
@@ -69,8 +130,14 @@ const TARGETS: [Target; 6] = [
         mariadb: true,
         replication: "gtid",
         service: "mariadb-1011",
+        gtid_off: false,
+        tls: true,
+        twin: None,
     },
 ];
+
+/// The default target: the newest MySQL line, on every change (P-8).
+pub const DEFAULT_TARGET: &str = "mysql-97";
 
 /// A MySQL target by name.
 ///
@@ -99,7 +166,7 @@ impl Source {
         match std::env::var("DATA_AVALANCHE_E2E_SOURCE").as_deref() {
             Err(_) | Ok("" | "postgres") => Self::Postgres { port: pg_port() },
             Ok("mysql") => Self::Mysql(target(
-                &std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| "mysql-84".into()),
+                &std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| DEFAULT_TARGET.into()),
             )),
             Ok(other) => panic!("DATA_AVALANCHE_E2E_SOURCE={other}: postgres or mysql"),
         }

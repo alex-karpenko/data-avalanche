@@ -268,13 +268,16 @@ pipelines:
         assert!(!text.contains("hunter2"), "{text}");
     }
 
-    /// A source for the live test server (`DATA_AVALANCHE_MYSQL`, default `mysql-84`): every
+    /// A source for the live test server (`DATA_AVALANCHE_MYSQL`, default `mysql-97`): every
     /// target of `tests/mysql/common.rs`.
     fn live_source() -> Source {
-        let name = std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| "mysql-84".into());
+        let name = std::env::var("DATA_AVALANCHE_MYSQL").unwrap_or_else(|_| "mysql-97".into());
         let port = match name.as_str() {
+            "mysql-97" => 53397,
+            "mysql-97-nogtid" => 53398,
             "mysql-84" => 53384,
             "mysql-84-nogtid" => 53385,
+            "mariadb-123" | "mariadb-123-binlog" => 53323,
             "mariadb-118" | "mariadb-118-binlog" => 53318,
             "mariadb-114" => 53314,
             "mariadb-1011" => 53311,

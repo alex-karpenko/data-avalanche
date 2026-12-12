@@ -77,3 +77,5 @@ Collected as the milestones land, for the release's notes. Known from the resear
   starts on it.
 - **MySQL 9.6 and later binlog a foreign key's cascaded rows** (M18a): a mirrored child table
   receives those changes, where 8.4 logs only the parent's.
+- **Tested on MySQL 9.7 and MariaDB 12.3** (M18a): the every-change servers are PostgreSQL 19,
+  MySQL 9.7 and MariaDB 12.3.

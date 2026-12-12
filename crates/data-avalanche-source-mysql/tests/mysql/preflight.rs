@@ -27,8 +27,8 @@ async fn the_test_server_passes_preflight() {
 #[tokio::test]
 async fn gtid_replication_needs_gtid_mode_on() {
     require_it!();
-    if target().name != "mysql-84-nogtid" {
-        eprintln!("skipped: needs the mysql-84-nogtid target");
+    if !(target().gtid_off && !target().tls) {
+        eprintln!("skipped: needs a MySQL target with GTIDs and TLS off (a `-nogtid` server)");
         return;
     }
     let (n, _a) = fresh("preflight_gtid_off", "").await;
@@ -141,12 +141,12 @@ async fn replication_granted_through_a_default_role_passes() {
 }
 
 /// `ssl_mode: prefer` connects without TLS to a server that offers none, and `require` is refused
-/// there (`mysql-84-nogtid` runs with TLS off).
+/// there (the `-nogtid` servers run with TLS off).
 #[tokio::test]
 async fn prefer_falls_back_to_plain_and_require_is_refused() {
     require_it!();
-    if target().name != "mysql-84-nogtid" {
-        eprintln!("skipped: needs the mysql-84-nogtid target (TLS off)");
+    if !(target().gtid_off && !target().tls) {
+        eprintln!("skipped: needs a MySQL target with GTIDs and TLS off (a `-nogtid` server)");
         return;
     }
     let (n, _a) = fresh("preflight_prefer", "").await;

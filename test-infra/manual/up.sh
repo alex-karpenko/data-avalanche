@@ -43,7 +43,7 @@ k3s_start
 "$infra/k3s.sh" "$@"
 
 step "the servers' images"
-pg=$(image_of postgres-19); my=$(image_of mysql-84); maria=$(image_of mariadb-118)
+pg=$(image_of postgres-19); my=$(image_of mysql-97); maria=$(image_of mariadb-123)
 rustfs=$(image_of rustfs); awscli=$(image_of rustfs-init)
 for i in "$pg" "$my" "$maria" "$rustfs" "$awscli"; do import_once "$i"; done
 

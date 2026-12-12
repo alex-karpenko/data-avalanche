@@ -2,13 +2,15 @@ name: weekly
 
 # The PostgreSQL source, the pipeline worker and the slice-1 E2E suite against the older supported
 # servers (P-8, Q-M5-7, Q-M5-23, roadmap §4 M6b exit): PostgreSQL 15–18, one job each, the
-# suites ci.yml runs on `postgres-19` every change, re-run through DATA_AVALANCHE_PG_PORT. The E2E suite also needs
-# RustFS and uv (its DuckDB read).
-# The MySQL source against the older MariaDB LTS servers (P-8): 11.4 and 10.11, GTID mode, through
-# DATA_AVALANCHE_MYSQL. The slice-1 E2E suite on MariaDB 11.8 in file/position mode and on 11.4
-# and 10.11 (Q-M7b-2; ci.yml runs it on MySQL 8.4 and MariaDB 11.8 per change).
+# suites ci.yml runs on `postgres-19` every change, re-run through DATA_AVALANCHE_PG_PORT. The E2E
+# suite also needs RustFS and uv (its DuckDB read).
+# The MySQL source against the older MySQL and MariaDB LTS servers (P-8): MySQL 8.4 in GTID and
+# file/position mode, MariaDB 11.8 in GTID and file/position mode, 11.4 and 10.11 in GTID mode,
+# through DATA_AVALANCHE_MYSQL. The slice-1 E2E suite on MySQL 8.4 (both modes), MariaDB 11.8
+# (GTID), MariaDB 12.3 in file/position mode, 11.4 and 10.11 (Q-M7b-2; ci.yml runs it on MySQL 9.7
+# and MariaDB 12.3 in GTID mode per change).
 # Weekly (Mondays 03:41 UTC) and on manual dispatch. The TLS tests need `postgres-tls`
-# (PostgreSQL 19) or `mysql-tls` (MySQL 8.4) and run in ci.yml only. The image is built on linux/arm64
+# (PostgreSQL 19) or `mysql-tls` (MySQL 9.7) and run in ci.yml only. The image is built on linux/arm64
 # (M11a). No secrets.
 
 on:
@@ -57,13 +59,19 @@ jobs:
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile matrix down -v
 
-  mariadb:
+  mysql:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target: [mariadb-114, mariadb-1011]
+        include:
+          - { target: mysql-84, service: mysql-84 }
+          - { target: mysql-84-nogtid, service: mysql-84-nogtid }
+          - { target: mariadb-118, service: mariadb-118 }
+          - { target: mariadb-118-binlog, service: mariadb-118 }
+          - { target: mariadb-114, service: mariadb-114 }
+          - { target: mariadb-1011, service: mariadb-1011 }
     env:
       DATA_AVALANCHE_IT: "1"
       DATA_AVALANCHE_SKIP_GCS: "1"
@@ -73,14 +81,14 @@ jobs:
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      - name: Start ${{ matrix.target }}
-        run: docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.target }}"
-      # The TLS tests skip themselves off the mysql-84 target.
+      - name: Start ${{ matrix.service }}
+        run: docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}"
+      # The TLS tests skip themselves off the mysql-97 target.
       - name: MySQL source tests
         run: cargo test --locked -p data-avalanche-source-mysql --tests
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.target }}"
+        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.service }}"
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile matrix down -v
@@ -92,7 +100,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: mariadb-118-binlog, service: mariadb-118 }
+          - { target: mysql-84, service: mysql-84 }
+          - { target: mysql-84-nogtid, service: mysql-84-nogtid }
+          - { target: mariadb-118, service: mariadb-118 }
+          - { target: mariadb-123-binlog, service: mariadb-123 }
           - { target: mariadb-114, service: mariadb-114 }
           - { target: mariadb-1011, service: mariadb-1011 }
     env:
@@ -106,15 +117,15 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Start ${{ matrix.service }}, RustFS and Jaeger
+      - name: Start ${{ matrix.service }}, mysql-84, RustFS and Jaeger
         run: |
-          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}" rustfs jaeger
+          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}" mysql-84 rustfs jaeger
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: Slice-1 E2E
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.service }}" rustfs jaeger
+        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.service }}" mysql-84 rustfs jaeger
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile matrix down -v

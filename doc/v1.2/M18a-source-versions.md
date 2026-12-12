@@ -659,3 +659,32 @@ Measured on 2026-12-12 against the new servers:
 - A local `postgres-tls` container made before this task kept PostgreSQL 18's data directory in an anonymous volume, and
   `postgres:19` refused to start on it. Removing the container (`docker rm`, volume left) and starting it again fixed it.
   CI starts clean, so only a developer's long-lived containers need this.
+
+### Task 4: MySQL 8.4 and 9.7, MariaDB 10.11-12.3
+
+Measured on 2026-12-12 against the new servers (`DATA_AVALANCHE_IT=1 cargo test -p data-avalanche-source-mysql --tests`,
+unit tests 105 and the five integration binaries per target):
+
+- `mysql-97`: `tests/mysql` 60 passed (the TLS module runs here, on `mysql-tls` at 9.7); binlog_purge, binlog_rotate,
+  mariadb_compress, row_metadata 1 each; 0 failed.
+- `mysql-97-nogtid`, `mariadb-123`, `mariadb-123-binlog`, `mysql-84-nogtid`: the same counts, 0 failed. The two preflight
+  tests run, not skip, on both `-nogtid` targets; the TLS module runs on `mysql-97` only.
+- `mariadb-118-binlog`: everything passes except `binlog_purge`, which fails on the long-lived local `mariadb-118`
+  container (created 2026-10-03): its `PURGE BINARY LOGS` is a no-op ("is not purged because it is the current active
+  binlog" on the oldest file of a 33-file index), also after a restart. The test and the server's line are unchanged by
+  this task and `mariadb-123-binlog` passes it; a developer's stale volume, not a result of the new targets.
+- Slice-1 E2E (`DATA_AVALANCHE_E2E_SOURCE=mysql`, `--test-threads=1`): 70 passed, 0 failed on each of `mysql-97-nogtid`
+  (twin `mysql-97`, failover scenario ran), `mariadb-123` and, as `weekly.yml`'s `e2e-mysql` entry, `mysql-84-nogtid`
+  (twin `mysql-84`). A first run on `mysql-97-nogtid` failed 3 crash-point scenarios ("still running after 60 s") while
+  clippy and the workspace tests ran beside it; alone, they pass.
+- Workflow commands: `ci.yml`'s loop (`mysql-97-nogtid mariadb-123 mariadb-123-binlog`) and `weekly.yml`'s `mysql` job
+  (`mysql-84-nogtid`, `mariadb-118-binlog` above) ran as the steps run them; all four workflow files parse.
+- `cargo xtask deps`: mysql 9.7 and mariadb 12.3 current in the pins; `mysql 9.7 -> 26.10`, `mysql 8.4 -> 26.10`,
+  `mariadb 12.3/11.8/11.4/10.11 -> 13.1` held with the P-8 reasons (D-M18a.6).
+- **`mysql-97-nogtid` needs `--enforce-gtid-consistency=OFF`.** The brief assumed `--gtid-mode=OFF` was enough, but 9.x
+  defaults `enforce_gtid_consistency` to ON even with `gtid_mode = OFF` (8.4: OFF), and the rollback scenario's
+  MyISAM-plus-InnoDB transaction is then refused (error 1785). The service passes the flag, with a comment.
+- A local `mysql-tls` container kept MySQL 8.4's data directory in its anonymous volume; `mysql:9.7` upgraded it in place
+  (data dictionary 80300 to 90200), so a plain `docker compose up -d` is enough.
+- The testkit's `endpoints::MYSQL_84*` and `MARIADB_118` are replaced, as the brief says; the older targets stay in both
+  target tables for the weekly runs, and `live_source` knows all of them.

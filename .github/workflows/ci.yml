@@ -128,7 +128,7 @@ jobs:
       # kernel from handing them out (an explicit bind still gets them).
       - name: Reserve the test ports
         run: |
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53386,54318,55414-55425,56443,56686,58080,59000
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53398,54318,55414-55425,56443,56686,58080,59000
       - uses: actions/checkout@v7
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
@@ -170,11 +170,11 @@ jobs:
         run: test-infra/up.sh
       - name: Integration tests
         run: cargo test --locked --workspace -- --test-threads=1
-      # The MySQL source on its other per-change targets (P-8; the run above reads mysql-84):
-      # file/position mode on MySQL 8.4, and MariaDB 11.8 in GTID and file/position mode.
+      # The MySQL source on its other per-change targets (P-8; the run above reads mysql-97):
+      # file/position mode on MySQL 9.7, and MariaDB 12.3 in GTID and file/position mode.
       - name: MySQL source, other targets
         run: |
-          for target in mysql-84-nogtid mariadb-118 mariadb-118-binlog; do
+          for target in mysql-97-nogtid mariadb-123 mariadb-123-binlog; do
             DATA_AVALANCHE_MYSQL=$target cargo test --locked -p data-avalanche-source-mysql --tests
           done
       # The PostgreSQL failover scenarios' primaries and standbys (profile replica): M12a's pair,
@@ -201,9 +201,9 @@ jobs:
         run: rm -f "$RUNNER_TEMP/gcs-key.json"
 
   # The slice-1 E2E suite on MySQL and MariaDB (Q-M7b-1, Q-M7b-2), one job per target beside the
-  # integration job: MySQL 8.4 in GTID and file/position mode, MariaDB 11.8 in GTID mode (its
-  # file/position mode, and MariaDB 11.4 and 10.11, run in weekly.yml). The failover scenario on
-  # mysql-84-nogtid fails over to mysql-84, so mysql-84 runs in every job. No secrets.
+  # integration job: MySQL 9.7 in GTID and file/position mode, MariaDB 12.3 in GTID mode (MySQL 8.4,
+  # MariaDB 12.3's file/position mode, 11.8, 11.4 and 10.11 run in weekly.yml). The failover
+  # scenario on mysql-97-nogtid fails over to mysql-97, so mysql-97 runs in every job. No secrets.
   e2e-mysql:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -211,7 +211,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [mysql-84, mysql-84-nogtid, mariadb-118]
+        target: [mysql-97, mysql-97-nogtid, mariadb-123]
     env:
       DATA_AVALANCHE_IT: "1"
       DATA_AVALANCHE_SKIP_GCS: "1"
@@ -226,15 +226,15 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       # uv runs the type scenario's DuckDB read.
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Start ${{ matrix.target }}, mysql-84, RustFS and Jaeger
+      - name: Start ${{ matrix.target }}, mysql-97, RustFS and Jaeger
         run: |
-          docker compose -f test-infra/compose.yaml up -d --wait "${{ matrix.target }}" mysql-84 rustfs jaeger
+          docker compose -f test-infra/compose.yaml up -d --wait "${{ matrix.target }}" mysql-97 rustfs jaeger
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: Slice-1 E2E
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml logs --no-color "${{ matrix.target }}" mysql-84 rustfs jaeger
+        run: docker compose -f test-infra/compose.yaml logs --no-color "${{ matrix.target }}" mysql-97 rustfs jaeger
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml down -v
@@ -242,7 +242,7 @@ jobs:
   # The cloud E2E subset (Q-M12-2, Q-M12c-4) on the real GCS bucket, per change: the four scenarios
   # test-infra/cloud-e2e.txt names (a snapshot then the stream, a crash replay, a node takeover, a
   # halted table copied again), with globals.state and the lake in the bucket
-  # (DATA_AVALANCHE_E2E_STORE=gcs), on PostgreSQL 19 and on MySQL 8.4. S3 and Azure run it weekly
+  # (DATA_AVALANCHE_E2E_STORE=gcs), on PostgreSQL 19 and on MySQL 9.7. S3 and Azure run it weekly
   # (cloud.yml). The GCS credentials as the integration job's; a fork PR skips it with a notice.
   e2e-gcs:
     runs-on: ubuntu-latest
@@ -284,7 +284,7 @@ jobs:
           fi
       - name: Start the source
         if: env.SKIP_CLOUD_E2E != '1'
-        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-84' }}
+        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-97' }}
       - name: Cloud E2E on GCS
         if: env.SKIP_CLOUD_E2E != '1'
         run: |
