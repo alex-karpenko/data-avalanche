@@ -583,3 +583,9 @@ closed: this is a feature asked for, not a gap.
 ## Deviations during execution
 
 - **Approved** with no changes (Oleksii, 2026-12-12).
+- **Task 1** (`791bc56`): the implementer's first run was a compile error, not the 404 RED; the RED
+  was measured in the plan's replay.
+- **Task 2** (`5f9500e`): as planned; Vitest 389 passed, `svelte-check` clean, the build clean.
+- **Task 3**: the browser E2E (`console_app::basic_sign_in_and_the_live_overview_in_a_browser`)
+  ran `basic.spec.ts` 3 passed, then `theme.spec.ts` 2 passed, test result ok;
+  `cargo xtask docs --check` passes.

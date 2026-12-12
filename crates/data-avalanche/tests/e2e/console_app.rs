@@ -79,6 +79,8 @@ async fn node(test: &str, api: &str, globals: &str) -> (E2e, Proc) {
 
 /// `basic`: the sign-in form and back to the page asked for; the Overview live as a pause
 /// happens, the anti-forgery token required; the sign-out; a session that no longer opens.
+/// And the theme (M18c): Auto as the system says, a choice in the user menu kept in the browser and
+/// set before the page draws, the sign-in's too.
 #[tokio::test]
 async fn basic_sign_in_and_the_live_overview_in_a_browser() {
     require_it!();
@@ -95,6 +97,7 @@ async fn basic_sign_in_and_the_live_overview_in_a_browser() {
         ("DA_PIPELINE", e.test.as_str()),
     ];
     playwright("basic.spec.ts", p.port(), &env).await;
+    playwright("theme.spec.ts", p.port(), &env).await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

@@ -139,7 +139,7 @@ sees no node actions.
 
 ### The console's status
 
-The user menu (a click on your name) shows the console's own state:
+The user menu (a click on your name) holds the theme and shows the console's own state:
 
 | | |
 |---|---|
@@ -148,6 +148,11 @@ The user menu (a click on your name) shows the console's own state:
 | Built-in history | its retention (`globals.console.history`) and when the last sample came |
 | Prometheus | `not configured`, `ok`, or `failing` with its error, and when the node last asked it; read again as the menu opens |
 | Event store | `ok` with its retention (`globals.console.events`), or `failing` with why; read again as the menu opens |
+
+**Theme**: Auto follows the system's light or dark setting; Light or Dark holds whatever the system
+says. The choice is kept in this browser (its local storage, so per browser, not per user, and
+nothing is sent to the cluster), and the sign-in page follows it too. Clearing the site's data
+returns to Auto.
 
 ### The pipelines
 
