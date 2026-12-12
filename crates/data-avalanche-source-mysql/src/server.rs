@@ -140,6 +140,19 @@ pub struct Settings {
     pub binlog_row_metadata: Option<String>,
     /// MySQL `@@gtid_mode`; `None` on MariaDB, whose GTIDs are always on.
     pub gtid_mode: Option<String>,
+    /// MariaDB's `binlog_storage_engine` (12.3+): `innodb` for the InnoDB-based binlog, empty for
+    /// the file binlog; `None` on MySQL and on MariaDB before 12.3.
+    pub binlog_storage_engine: Option<String>,
+}
+
+/// MariaDB's `binlog_storage_engine`, read from the variables table so that a server without it
+/// (before 12.3) gives NULL instead of an error.
+pub(crate) const MARIADB_BINLOG_ENGINE: &str = "(SELECT VARIABLE_VALUE FROM \
+     information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME = 'BINLOG_STORAGE_ENGINE')";
+
+/// The server writes MariaDB's InnoDB-based binlog, which has GTID positions only.
+pub(crate) fn innodb_binlog(binlog_storage_engine: Option<&str>) -> bool {
+    binlog_storage_engine.is_some_and(|e| e.eq_ignore_ascii_case("innodb"))
 }
 
 /// The pipeline-level checks on `settings` (config §11.2): `Err` refuses the pipeline, the `Ok`
@@ -179,6 +192,13 @@ pub(crate) fn check_settings(
         return Err(format!(
             "gtid_mode is {mode}; replication_type: gtid needs gtid_mode = ON (or use replication_type: binlog)"
         ));
+    }
+    if replication == ReplicationType::Binlog && innodb_binlog(s.binlog_storage_engine.as_deref()) {
+        return Err(
+            "binlog_storage_engine is innodb, which has no file positions; \
+             replication_type: binlog needs a file-based binlog (or use replication_type: gtid)"
+                .into(),
+        );
     }
     match &s.binlog_row_metadata {
         Some(m) if m.eq_ignore_ascii_case("FULL") => Ok(vec![]),
@@ -289,7 +309,39 @@ mod tests {
             gtid_mode: Flavour::of(version)
                 .eq(&Flavour::Mysql)
                 .then(|| "ON".into()),
+            binlog_storage_engine: None,
         }
+    }
+
+    /// MariaDB's InnoDB binlog has GTID positions only: file/position mode on it is refused at
+    /// start, naming the setting and the mode that works; GTID mode starts. The file binlog of
+    /// 12.3 (an empty engine) and older servers (no variable) take both modes.
+    #[test]
+    fn an_innodb_binlog_refuses_file_positions() {
+        let (maria, gtid, binlog) = (
+            Flavour::Mariadb,
+            ReplicationType::Gtid,
+            ReplicationType::Binlog,
+        );
+        let mut s = settings("12.3.4-MariaDB-ubu2404-log");
+        s.binlog_storage_engine = Some("innodb".into());
+        assert_eq!(
+            check_settings(maria, binlog, &s),
+            Err(
+                "binlog_storage_engine is innodb, which has no file positions; \
+                 replication_type: binlog needs a file-based binlog (or use \
+                 replication_type: gtid)"
+                    .into()
+            )
+        );
+        assert_eq!(check_settings(maria, gtid, &s), Ok(vec![]));
+        for engine in [Some(""), None] {
+            s.binlog_storage_engine = engine.map(Into::into);
+            assert_eq!(check_settings(maria, binlog, &s), Ok(vec![]), "{engine:?}");
+        }
+        assert!(innodb_binlog(Some("InnoDB")));
+        assert!(!innodb_binlog(Some("")));
+        assert!(!innodb_binlog(None));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-17
+updated: 2026-12-12
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -357,6 +357,10 @@ sets it; otherwise the last set position plus the sizes of the events since. Mar
 leave it 0 inside a transaction, and MySQL leaves it 0 for the events inside a compressed
 transaction payload, which all take the payload's offset (measured, S-MY10). It is totally ordered
 within one server's log, and equal only within one transaction, where the later change wins.
+On MariaDB's InnoDB binlog (`binlog_storage_engine = innodb`, `gtid` mode only) the file index is
+0 and the offset counts from the start of the connection. The order holds within one connection; a
+reconnect counts from 0 again, and since each connection starts a fresh buffer from the checkpoint,
+no buffer holds changes from two connections.
 
 ---
 
@@ -943,7 +947,7 @@ Every row written to the sink carries these metadata columns in addition to the 
 | `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot (`D` never appears in mirror mode — deletes remove the row; reserved for the future `changelog` write mode) |
 | `_ts` | `TIMESTAMP WITH TIME ZONE` | source database commit timestamp |
 | `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode |
-| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (Phase 2b); keep-last dedup key (G-13) |
+| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); keep-last dedup key (G-13) |
 | `_source_db` | `VARCHAR` | `host/database` from pipeline source config |
 | `_pipeline` | `VARCHAR` | pipeline name from config |
 

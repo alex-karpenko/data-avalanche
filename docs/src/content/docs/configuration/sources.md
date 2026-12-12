@@ -147,6 +147,8 @@ a `tables.primary_key` override.
     `BINLOG_SOURCE_CHANGED`. `re_snapshot` starts from the new server's position and copies the
     tables as `snapshots.mode` says; found at a reconnect, the pipeline runs its start again to
     do so (see [A lost position](/data-avalanche/runbooks/position-lost/#the-server-changed-binlog_source_changed)).
+  - MariaDB's InnoDB-based binlog has no file offsets, so it takes `gtid` only (see
+    [MariaDB](#mariadb)).
 
   Two cases can't be told apart. On MariaDB, a server with the same `server_id` and the same
   binlog file names, whose file has an event boundary at the checkpoint's offset. On MySQL, a copy
@@ -200,6 +202,15 @@ LTS lines; rolling releases (13.x) aren't tested and aren't refused.
 What differs:
 
 - GTIDs need `gtid_strict_mode = 1`; positions are MariaDB's `domain-server-sequence` GTIDs.
+- **The InnoDB-based binlog** (12.3, `binlog_storage_engine = innodb`) is read with
+  `replication_type: gtid`. `binlog` is refused at start.
+  - Its files have no offsets, so a change's `_seq` orders the changes read over one connection to
+    the server and starts again after a reconnect. A flush never spans a reconnect, so the last
+    change per key still wins.
+  - A halt message's `<file>:<offset>` is, on this binlog, the connection's running offset, not a
+    position in that file: don't use it with `SHOW BINLOG EVENTS`.
+  - The server tells of a purged position only when the stream opens, and `binlog_purge_action`
+    applies then.
 - `log_slave_updates` is off by default; turn it on for a server that replicates from another.
 - A Galera node (`wsrep_on = ON`) applies the other nodes' writes without a replica connection, so
   it needs `log_slave_updates = ON` too, or it is refused: its binlog would lack those writes.

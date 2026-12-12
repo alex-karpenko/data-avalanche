@@ -22,9 +22,12 @@ pub struct Target {
     pub gtid_off: bool,
     /// The server offers TLS.
     pub tls: bool,
+    /// The server writes MariaDB's InnoDB-based binlog (`binlog_storage_engine = innodb`): GTID
+    /// positions only.
+    pub innodb_binlog: bool,
 }
 
-const TARGETS: [Target; 10] = [
+const TARGETS: [Target; 11] = [
     Target {
         name: "mysql-97",
         port: 53397,
@@ -32,6 +35,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-97-nogtid",
@@ -40,6 +44,7 @@ const TARGETS: [Target; 10] = [
         replication: "binlog",
         gtid_off: true,
         tls: false,
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-84",
@@ -48,6 +53,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-84-nogtid",
@@ -56,6 +62,7 @@ const TARGETS: [Target; 10] = [
         replication: "binlog",
         gtid_off: true,
         tls: false,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-123",
@@ -64,6 +71,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-123-binlog",
@@ -72,6 +80,16 @@ const TARGETS: [Target; 10] = [
         replication: "binlog",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
+    },
+    Target {
+        name: "mariadb-123-innodb",
+        port: 53324,
+        flavour: Flavour::Mariadb,
+        replication: "gtid",
+        gtid_off: false,
+        tls: true,
+        innodb_binlog: true,
     },
     Target {
         name: "mariadb-118",
@@ -80,6 +98,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-118-binlog",
@@ -88,6 +107,7 @@ const TARGETS: [Target; 10] = [
         replication: "binlog",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-114",
@@ -96,6 +116,7 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: true,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-1011",
@@ -104,11 +125,24 @@ const TARGETS: [Target; 10] = [
         replication: "gtid",
         gtid_off: false,
         tls: false,
+        innodb_binlog: false,
     },
 ];
 
 /// The default target: the newest MySQL line, on every change (P-8).
 pub const DEFAULT_TARGET: &str = "mysql-97";
+
+/// The target has no file positions (MariaDB's InnoDB binlog): the file/position tests skip.
+pub fn no_file_positions() -> bool {
+    let t = target();
+    if t.innodb_binlog {
+        eprintln!(
+            "skipped: {} has no file positions (MariaDB's InnoDB binlog)",
+            t.name
+        );
+    }
+    t.innodb_binlog
+}
 
 /// `DATA_AVALANCHE_MYSQL`, else [`DEFAULT_TARGET`].
 pub fn target() -> Target {
@@ -253,4 +287,15 @@ pub async fn cleanup(n: &Names) {
     a.query_drop(format!("DROP DATABASE IF EXISTS {}", n.db))
         .await
         .expect("drop the test database");
+}
+
+/// The binlog file the server writes now, from its status statement (`SHOW BINARY LOGS` isn't
+/// it: MariaDB's InnoDB binlog lists the next file, preallocated in the background, after it).
+pub async fn binlog_file(a: &mut Conn) -> String {
+    let status: mysql_async::Row = a
+        .query_first(target().flavour.status_statement())
+        .await
+        .unwrap()
+        .expect("the binlog status");
+    status.get(0).expect("the binlog file")
 }

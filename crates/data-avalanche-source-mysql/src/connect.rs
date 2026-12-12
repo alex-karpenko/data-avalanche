@@ -278,6 +278,7 @@ pipelines:
             "mysql-84" => 53384,
             "mysql-84-nogtid" => 53385,
             "mariadb-123" | "mariadb-123-binlog" => 53323,
+            "mariadb-123-innodb" => 53324,
             "mariadb-118" | "mariadb-118-binlog" => 53318,
             "mariadb-114" => 53314,
             "mariadb-1011" => 53311,

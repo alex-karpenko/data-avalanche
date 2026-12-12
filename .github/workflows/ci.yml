@@ -171,10 +171,11 @@ jobs:
       - name: Integration tests
         run: cargo test --locked --workspace -- --test-threads=1
       # The MySQL source on its other per-change targets (P-8; the run above reads mysql-97):
-      # file/position mode on MySQL 9.7, and MariaDB 12.3 in GTID and file/position mode.
+      # file/position mode on MySQL 9.7, MariaDB 12.3 in GTID and file/position mode, and
+      # MariaDB 12.3's InnoDB-based binlog (binlog_storage_engine = innodb, GTID mode only).
       - name: MySQL source, other targets
         run: |
-          for target in mysql-97-nogtid mariadb-123 mariadb-123-binlog; do
+          for target in mysql-97-nogtid mariadb-123 mariadb-123-binlog mariadb-123-innodb; do
             DATA_AVALANCHE_MYSQL=$target cargo test --locked -p data-avalanche-source-mysql --tests
           done
       # The PostgreSQL failover scenarios' primaries and standbys (profile replica): M12a's pair,

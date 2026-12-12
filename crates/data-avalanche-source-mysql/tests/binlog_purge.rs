@@ -1,6 +1,8 @@
 //! A checkpoint the server purged after it was taken follows `binlog_purge_action` (G-26): at
 //! `prepare` a re-snapshot or a halt, and past `prepare`, on the server's own refusal (error
-//! 1236), an unreachable position or a halt. Its own test binary,
+//! 1236), an unreachable position or a halt. MariaDB's InnoDB binlog reports no purge before the
+//! dump (no `BINLOG_GTID_POS`): there `prepare` resumes and the dump's refusal decides. Its own
+//! test binary,
 //! which cargo never runs beside the `mysql` tests: `PURGE BINARY LOGS` removes the binlogs their
 //! streams read.
 
@@ -16,7 +18,7 @@ use data_avalanche_core::{
 use data_avalanche_testkit::require_it;
 use mysql_async::prelude::Queryable;
 
-use crate::common::{cleanup, connector, fresh, pipeline};
+use crate::common::{binlog_file, cleanup, connector, fresh, pipeline, target};
 
 /// The error `result` ends in: the open's, else the stream's first.
 async fn ended(result: Result<Box<dyn ChangeStream>, SourceError>) -> SourceError {
@@ -46,6 +48,7 @@ async fn a_purged_checkpoint_follows_the_purge_action() {
         "",
         ", binlog_purge_action: re_snapshot",
     ));
+    let innodb = target().innodb_binlog;
     let tables = halts.resolve_tables().await.unwrap().tables;
     let cp = Checkpoint {
         position: halts.position_now().await.unwrap(),
@@ -59,47 +62,62 @@ async fn a_purged_checkpoint_follows_the_purge_action() {
     a.query_drop("INSERT INTO t VALUES (1); FLUSH BINARY LOGS")
         .await
         .unwrap();
-    let newest = halts.binary_logs().await.unwrap().pop().unwrap().name;
-    // MariaDB keeps the file it just closed until its binlog checkpoint moves on.
+    let current = binlog_file(&mut a).await;
+    // MariaDB keeps the file it just closed until its binlog checkpoint moves on; the InnoDB
+    // binlog refuses the purge (error 1378) while its checkpoint holds the file.
     let mut left = vec![];
     for _ in 0..50 {
-        a.query_drop(format!("PURGE BINARY LOGS TO '{newest}'"))
+        if let Err(e) = a
+            .query_drop(format!("PURGE BINARY LOGS TO '{current}'"))
             .await
-            .unwrap();
+        {
+            assert!(innodb, "{e}");
+        }
         left = halts.binary_logs().await.unwrap();
-        if left.len() == 1 {
+        if left.first().map(|l| l.name.as_str()) == Some(current.as_str()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(left.len(), 1, "the purge left {left:?}");
+    assert_eq!(
+        left.first().map(|l| l.name.as_str()),
+        Some(current.as_str()),
+        "the purge left {left:?}"
+    );
     // At a start: `error` halts, `re_snapshot` plans a snapshot, warning of the lost checkpoint.
-    check(
-        false,
-        "prepare",
-        SourceConnector::prepare(&halts, Some(&cp), &[])
+    if innodb {
+        for c in [&halts, &recovers] {
+            let p = SourceConnector::prepare(c, Some(&cp), &[]).await.unwrap();
+            assert_eq!(p.plan, StartPlan::Resume);
+        }
+    } else {
+        check(
+            false,
+            "prepare",
+            SourceConnector::prepare(&halts, Some(&cp), &[])
+                .await
+                .unwrap_err(),
+        );
+        let p = SourceConnector::prepare(&recovers, Some(&cp), &[])
             .await
-            .unwrap_err(),
-    );
-    let p = SourceConnector::prepare(&recovers, Some(&cp), &[])
-        .await
-        .expect("a re-snapshot");
-    assert!(
-        matches!(
-            p.plan,
-            StartPlan::Snapshot {
-                reason: SnapshotReason::PositionLost,
-                ..
-            }
-        ),
-        "{:?}",
-        p.plan
-    );
-    assert!(
-        p.warnings.len() == 1 && p.warnings[0].contains(&cp.position.to_tagged()),
-        "{:?}",
-        p.warnings
-    );
+            .expect("a re-snapshot");
+        assert!(
+            matches!(
+                p.plan,
+                StartPlan::Snapshot {
+                    reason: SnapshotReason::PositionLost,
+                    ..
+                }
+            ),
+            "{:?}",
+            p.plan
+        );
+        assert!(
+            p.warnings.len() == 1 && p.warnings[0].contains(&cp.position.to_tagged()),
+            "{:?}",
+            p.warnings
+        );
+    }
     for (c, re_snapshot) in [(&halts, false), (&recovers, true)] {
         // The server's refusal, for a stream opened without the check.
         let e = ended(SourceConnector::open_stream(c, &cp, &tables).await).await;

@@ -19,6 +19,7 @@ on `PATH`; it fetches DuckDB itself.
 | mysql-84, mysql-84-nogtid | mysql:8.4, the same two | 53384, 53385 | same | matrix |
 | mysql-tls | mysql:9.7 (GTID on), TLS required (`mysql-tls.sh`) | 53386 | root / avalanche; `avalanche_cert` / `unused` with its client certificate | default |
 | mariadb-123 | mariadb:12.3 (`gtid_strict_mode=1`) | 53323 | root / avalanche | default |
+| mariadb-123-innodb | mariadb:12.3 (InnoDB binlog, 64 KiB files, `gtid_strict_mode=1`); start it: `docker compose -f test-infra/compose.yaml up -d --wait mariadb-123-innodb` | 53324 | root / avalanche | default |
 | mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
 | rustfs (S3) | rustfs/rustfs:1.0.5 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |
@@ -61,8 +62,8 @@ container. Nothing is committed.
 The MySQL source's tests (`crates/data-avalanche-source-mysql/tests`) read the target
 `DATA_AVALANCHE_MYSQL`: a server of the table above and the replication mode the tests use on it.
 `ci.yml` runs them on every change against `mysql-97` (the default), `mysql-97-nogtid`
-(file/position), `mariadb-123` (GTID) and `mariadb-123-binlog` (`mariadb-123` in file/position
-mode); `.github/workflows/weekly.yml` runs `mysql-84` and `mysql-84-nogtid`, `mariadb-118` and
+(file/position), `mariadb-123` (GTID), `mariadb-123-binlog` (`mariadb-123` in file/position
+mode) and `mariadb-123-innodb` (MariaDB 12.3's InnoDB-based binlog, GTID); `.github/workflows/weekly.yml` runs `mysql-84` and `mysql-84-nogtid`, `mariadb-118` and
 `mariadb-118-binlog`, and `mariadb-114` and `mariadb-1011` (GTID) every Monday:
 
 ```sh
@@ -87,7 +88,7 @@ The source is PostgreSQL (`postgres-19`, or `DATA_AVALANCHE_PG_PORT`), or with
 `mysql-97`). A scenario of one source only skips itself on the other. `ci.yml` runs the suite on
 PostgreSQL 19 in the integration job and on `mysql-97`, `mysql-97-nogtid` and `mariadb-123` in
 its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 15–18, on `mysql-84`, `mysql-84-nogtid`,
-`mariadb-118`, `mariadb-123-binlog`, `mariadb-114` and `mariadb-1011`:
+`mariadb-118`, `mariadb-123-binlog`, `mariadb-123-innodb`, `mariadb-114` and `mariadb-1011`:
 
 ```sh
 docker compose -f test-infra/compose.yaml up -d --wait mysql-97 rustfs

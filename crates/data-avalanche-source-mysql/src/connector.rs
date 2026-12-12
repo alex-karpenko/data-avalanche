@@ -18,8 +18,8 @@ use tokio::sync::OnceCell;
 
 use crate::connect::Connector;
 use crate::server::{
-    Coverage, Flavour, Fold, Settings, access_denied, check_coverage, check_settings,
-    grants_replication,
+    Coverage, Flavour, Fold, MARIADB_BINLOG_ENGINE, Settings, access_denied, check_coverage,
+    check_settings, grants_replication, innodb_binlog,
 };
 use crate::start::{CaughtUp, ReadAt, now_micros};
 
@@ -240,6 +240,27 @@ impl MySqlConnector {
             .map(String::as_str)
     }
 
+    /// The server writes MariaDB's InnoDB-based binlog (`binlog_storage_engine = innodb`): GTID
+    /// positions only. Read at each use, since the setting changes only with a restart, which the
+    /// stream sees as a reconnect.
+    pub async fn innodb_binlog(&self) -> Result<bool, SourceError> {
+        if self.flavour().await? == Flavour::Mysql {
+            return Ok(false);
+        }
+        let engine = self
+            .conn
+            .command("read the binlog engine", |c| {
+                Box::pin(async move {
+                    let e: Option<Option<String>> = c
+                        .query_first(format!("SELECT {MARIADB_BINLOG_ENGINE}"))
+                        .await?;
+                    Ok(e.flatten())
+                })
+            })
+            .await?;
+        Ok(innodb_binlog(engine.as_deref()))
+    }
+
     /// MySQL or MariaDB.
     pub async fn flavour(&self) -> Result<Flavour, SourceError> {
         Ok(Flavour::of(self.server_version().await?))
@@ -262,10 +283,14 @@ impl MySqlConnector {
                         Flavour::Mysql => "@@gtid_mode",
                         Flavour::Mariadb => "NULL",
                     };
+                    let engine = match flavour {
+                        Flavour::Mysql => "NULL",
+                        Flavour::Mariadb => MARIADB_BINLOG_ENGINE,
+                    };
                     let row: Option<mysql_async::Row> = c
                         .query_first(format!(
                             "SELECT VERSION(), @@log_bin, @@binlog_format, @@binlog_row_image,
-                                    @@binlog_row_metadata, {gtid_mode}"
+                                    @@binlog_row_metadata, {gtid_mode}, {engine}"
                         ))
                         .await?;
                     Ok(row.map(|r| Settings {
@@ -275,6 +300,7 @@ impl MySqlConnector {
                         binlog_row_image: r.get(3).unwrap_or_default(),
                         binlog_row_metadata: r.get::<Option<String>, _>(4).flatten(),
                         gtid_mode: r.get::<Option<String>, _>(5).flatten(),
+                        binlog_storage_engine: r.get::<Option<String>, _>(6).flatten(),
                     }))
                 })
             })

@@ -150,6 +150,7 @@ binlog_row_image = FULL
 binlog_row_metadata = FULL
 gtid_strict_mode = 1              # for replication_type: gtid
 log_slave_updates = ON            # off by default: needed when the server replicates from another
+# binlog_storage_engine = innodb (12.3): replication_type: gtid only
 ```
 
 **A user**:

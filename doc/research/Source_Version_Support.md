@@ -245,6 +245,9 @@ What the server does, measured with `--max-binlog-size=65536`:
 - **Events.** Every event's `end_log_pos` is 0. The dump opens with a rotate to the file the
   GTID is in, at position 0, then a `Gtid_list`. No rotate follows at a file's end. A format
   description appears after each server restart, also at position 0, and we already skip those.
+  *Note 2026-12-12: "no rotate follows at a file's end" held for this unloaded spike only. Under
+  load the dump sends rotates at position 0 between transactions, some re-naming the current
+  file, and dumps that start with no rotate; see `doc/v1.2/M18b-innodb-binlog.md` D-M18b.2.*
 - **Purge.** A dump from a GTID state older than the oldest file is refused with "Could not find
   GTID state requested by slave in any binlog files. Probably the slave state is too old and
   required binlog files have been purged". This is the purge error (1236) the stream already

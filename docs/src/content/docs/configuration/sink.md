@@ -101,7 +101,7 @@ Each table gets the source's columns, then six lineage columns:
 | `_op` | `I` insert, `U` update, `r` a snapshot row (a delete removes the row) |
 | `_ts` | the source transaction's commit time |
 | `_lsn` | the source transaction: its commit LSN, or its GTID, or its binlog file and offset |
-| `_seq` | the change's place in the source's order, as text that sorts the same way |
+| `_seq` | the change's place in the source's order, as text that sorts the same way (on MariaDB's InnoDB binlog, within one connection to the server: see [MariaDB](/data-avalanche/configuration/sources/#mariadb)) |
 | `_source_db` | `host/database` of the source |
 | `_pipeline` | the pipeline's name |
 

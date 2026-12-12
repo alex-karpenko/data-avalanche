@@ -145,6 +145,15 @@ services:
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-uroot", "-pavalanche"], interval: 2s, retries: 60 }
 
   mariadb-123: { <<: *mariadb, image: "mariadb:12.3", ports: ["53323:3306"] }
+  # MariaDB 12.3's InnoDB-based binlog (DA-SRC-41): GTID positions only. Its files are
+  # preallocated at max_binlog_size (1 GiB by default); 64 KiB ones cross often in a test run.
+  mariadb-123-innodb:
+    <<: *mariadb
+    image: "mariadb:12.3"
+    command: ["--server-id=1", "--log-bin", "--binlog-storage-engine=innodb", "--max-binlog-size=65536",
+              "--binlog-format=ROW", "--binlog-row-image=FULL", "--binlog-row-metadata=FULL",
+              "--gtid-strict-mode=1"]
+    ports: ["53324:3306"]
   mariadb-118: { <<: *mariadb, image: "mariadb:11.8", ports: ["53318:3306"], profiles: [matrix] }
   mariadb-114: { <<: *mariadb, image: "mariadb:11.4", ports: ["53314:3306"], profiles: [matrix] }
   mariadb-1011: { <<: *mariadb, image: "mariadb:10.11", ports: ["53311:3306"], profiles: [matrix] }

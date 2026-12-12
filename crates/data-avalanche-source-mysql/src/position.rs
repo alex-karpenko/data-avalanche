@@ -102,6 +102,9 @@ pub enum Retention {
     MysqlPurged(GtidSet),
     /// MariaDB `BINLOG_GTID_POS(<oldest file>, 4)`: the state where the oldest binlog starts.
     MariadbOldest(MariaGtidState),
+    /// MariaDB's InnoDB-based binlog: no `BINLOG_GTID_POS` (error 4247), so nothing is known
+    /// before the dump, whose own refusal (error 1236) reports a purge.
+    MariadbUnreported,
 }
 
 /// Why the server can't serve `checkpoint` any more, or `None` when it can: its file is gone, or
@@ -123,6 +126,7 @@ pub fn purged(checkpoint: &SourcePosition, retention: &Retention) -> Option<Stri
         (SourcePosition::MariaDbGtid(state), Retention::MariadbOldest(oldest)) => (!state
             .covers(oldest))
         .then(|| format!("the oldest binlog starts at {oldest}, after the position {state}")),
+        (SourcePosition::MariaDbGtid(_), Retention::MariadbUnreported) => None,
         (p, r) => Some(format!("position {p} can't be checked against {r:?}")),
     }
 }
@@ -227,6 +231,9 @@ impl MySqlConnector {
                 }
             }
             SourcePosition::MariaDbGtid(_) => {
+                if self.innodb_binlog().await? {
+                    return Ok(Retention::MariadbUnreported);
+                }
                 let logs = self.binary_logs().await?;
                 let Some(oldest) = logs.first().map(|l| l.name.clone()) else {
                     return Ok(Retention::MariadbOldest(MariaGtidState::default()));
@@ -358,6 +365,17 @@ mod tests {
             purged(&pos("binlog:b.000001:1193"), &l).unwrap(),
             "binlog b.000001 is no longer on the server (oldest: b.000002)"
         );
+    }
+
+    /// On MariaDB's InnoDB binlog the server reports no purge before the dump: the check passes
+    /// and the dump's refusal (error 1236) decides. Only a MariaDB GTID position meets it.
+    #[test]
+    fn an_innodb_binlog_leaves_the_purge_to_the_dump() {
+        assert_eq!(
+            purged(&pos("mariadb-gtid:0-1-42"), &Retention::MariadbUnreported),
+            None
+        );
+        assert!(purged(&pos("binlog:b.000001:4"), &Retention::MariadbUnreported).is_some());
     }
 
     #[test]

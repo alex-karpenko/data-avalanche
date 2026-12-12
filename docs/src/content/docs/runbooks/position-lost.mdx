@@ -173,6 +173,17 @@ needs. A pipeline stopped for longer than the server keeps its binlog
 - With `re_snapshot` it does that by itself, with a warning. Under `snapshots.mode: never` no copy
   follows: start a snapshot job.
 
+On MariaDB's InnoDB binlog the server can't tell before the stream opens. The stream's refusal
+reports the purge, and `binlog_purge_action` applies as above.
+
+A `PURGE BINARY LOGS` that cut through a transaction spanning files leaves the server unable to
+stream at all ("File './binlog-NNNNNN.ibb' not found", a MariaDB 12.3 defect). The pipeline halts
+with that message, since a re-snapshot would meet the same refusal. Measured on 12.3.4: the server
+doesn't start again either. It needs its administrator, and a pipeline can follow only once it
+streams again. Don't purge the InnoDB binlog by hand: leave it to the server's own expiry
+(`binlog_expire_logs_seconds`, `max_binlog_total_size`). Nothing measured shows a manual purge to
+any particular file to be safe.
+
 ## The server changed (`BINLOG_SOURCE_CHANGED`)
 
 With `replication_type: binlog`, a position is a file and an offset of one server. When the host
