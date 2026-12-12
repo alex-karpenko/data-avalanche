@@ -22,7 +22,7 @@ merges.
 | File | What it is | Status |
 |---|---|---|
 | [`../research/Source_Version_Support.md`](../research/Source_Version_Support.md) | What PostgreSQL 19, MySQL 9.7 LTS and 26.x, and MariaDB 12.3 LTS and 13.x changed for a CDC client, and our sources measured on each; the InnoDB binlog in GTID mode, measured with a spike | Done 2026-12-12; Q-1.2-1…6 decided (Oleksii) |
-| [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan; awaiting the PR |
+| [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan. **Merged (#55)** |
 
 ## For 1.2.0
 
