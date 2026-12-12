@@ -22,7 +22,7 @@ merges.
 | File | What it is | Status |
 |---|---|---|
 | [`../research/Source_Version_Support.md`](../research/Source_Version_Support.md) | What PostgreSQL 19, MySQL 9.7 LTS and 26.x, and MariaDB 12.3 LTS and 13.x changed for a CDC client, and our sources measured on each; the InnoDB binlog in GTID mode, measured with a spike | Done 2026-12-12; Q-1.2-1…6 decided (Oleksii) |
-| [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Planned** 2026-12-12; Tasks 1 and 2 replayed, the E2E measured on 19 and 9.7; awaiting approval (and S-M18a.1, optional) |
+| [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan; awaiting the PR |
 
 ## For 1.2.0
 
@@ -79,3 +79,12 @@ Collected as the milestones land, for the release's notes. Known from the resear
   receives those changes, where 8.4 logs only the parent's.
 - **Tested on MySQL 9.7 and MariaDB 12.3** (M18a): the every-change servers are PostgreSQL 19,
   MySQL 9.7 and MariaDB 12.3.
+- **PostgreSQL 19 at `wal_level = replica` starts a pipeline** (M18a, DA-SRC-40): the pipeline's own
+  logical slot turns logical decoding on (`effective_wal_level`). 18 and older still need
+  `wal_level = logical`.
+- **`oid8` maps to `decimal(20,0)`** (M18a, DA-TYPE-8), and `regdatabase` reads as a string, like the
+  other reg-types. A PostgreSQL 19 table with an `oid8` column that 1.1.x already copied holds it as
+  a string and halts at the first start on 1.2.0: keep the old mapping with
+  `tables.column_type_overrides: { <schema.table.column>: string }`, or drop the Delta table and copy
+  it again (`docs/src/content/docs/runbooks/upgrade.md`, "Changes that can halt a table or a
+  pipeline after an upgrade").

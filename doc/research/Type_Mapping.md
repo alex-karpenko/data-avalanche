@@ -1,8 +1,8 @@
 ---
-updated: 2026-10-14
+updated: 2026-12-12
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc]
-resolves: G-18
+resolves: [G-18, DA-TYPE-8]
 sources: []
 ---
 

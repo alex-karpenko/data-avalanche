@@ -645,6 +645,23 @@ The whole-branch review, then the PR. After the merge:
 
 ## Deviations during execution
 
+### S-M18a.1 and the Spec section
+
+The Spec section and D-M18a.2 call S-M18a.1 optional and say Task 1 changes no spec. Oleksii approved the patch
+and it was applied in `c7927ae` (config §11.2, Schema §9), after Task 1.
+
+### Task 1: PostgreSQL 19 at `wal_level = replica` (`fccb95c`)
+
+Measured: source-pg unit tests 105 passed; the new `wal_replica` test (`a_replica_wal_level_streams_on_19`) 1 passed
+on `postgres-19-wal-replica` (55425); `tests/pg` on `postgres-18` 66 passed, 5 filtered (the TLS module). The patch
+S-M18a.1 was not yet applied then, so the task touched no spec.
+
+### Task 2: `oid8` as `decimal(20,0)` (`8fa0c29`)
+
+Measured: source-pg unit tests 107 passed; the guarded integration cases (`o8`, `o8a`, `rd`) round-trip on 19, and
+`tests/pg` on 18 passes 66 with them skipped. `Type_Mapping.md` had no list of reg-types, so the `oid8` row follows
+`oid` and one sentence below the table names the reg-types, `regdatabase` included.
+
 ### Task 3: PostgreSQL 15-19, 19 on every change
 
 Measured on 2026-12-12 against the new servers:
@@ -688,3 +705,13 @@ unit tests 105 and the five integration binaries per target):
   (data dictionary 80300 to 90200), so a plain `docker compose up -d` is enough.
 - The testkit's `endpoints::MYSQL_84*` and `MARIADB_118` are replaced, as the brief says; the older targets stay in both
   target tables for the weekly runs, and `live_source` knows all of them.
+
+### Final review
+
+- The System-Overview spec patch ("MySQL (8.4 and 9.7 LTS)"), approved, applied in `274c97c`.
+- The fix wave: the upgrade runbook's `oid8` bullet (a PostgreSQL 19 table 1.1.x copied holds `oid8` as a string; the
+  first commit after the upgrade finds `decimal(20,0)` against `string` and refuses it, so the table halts; the
+  `string` override or a fresh copy fixes it) and the release-notes bullets for both behaviour changes; a unit test of
+  an array of `UInt64` into `List<Decimal128(20, 0)>`; `mariadb-1011` is `tls: false` in both target tables (measured:
+  `have_ssl = DISABLED` on 10.11.19, `YES` on 11.4.13 and 11.8.9); the E2E header names `postgres-19` (55419); the
+  preflight doc-comment fits 100 columns; the index row and these entries.

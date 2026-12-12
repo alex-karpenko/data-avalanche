@@ -60,6 +60,8 @@ A calendar version doesn't say whether a release is LTS. `VERSION()` keeps three
   PostgreSQL integration tests on a `wal_level = replica` 19.0, 64 pass and 2 fail. Both failures
   are this refusal (`preflight_accepts_the_test_server` and
   `a_managed_slot_is_a_failover_slot_from_postgresql_17`); creating the slot itself works.
+  M18a resolved it (DA-SRC-40): the check now accepts 19 at `replica`, and 18 and older still need
+  `logical`.
 - **No pgoutput or walsender change.** The release notes list no new pgoutput protocol version,
   message type or replication command.
 - **Publications.** A new `EXCEPT` clause excludes tables, which is useful with `ALL TABLES`. A

@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-13
+updated: 2026-12-12
 domain: Architecture
 tags: [v1, implementation-plan, roadmap, milestones, workspace, crates, interfaces, test-strategy, ci, risks]
 sources: []
