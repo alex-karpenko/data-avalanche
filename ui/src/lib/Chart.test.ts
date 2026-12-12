@@ -228,6 +228,19 @@ describe('a chart', () => {
     }
   });
 
+  it('draws again, paths and all, when another theme is chosen, and stops following when it goes', async () => {
+    await render({});
+    made[0].redraws.length = 0;
+    document.documentElement.setAttribute('data-theme', 'dark');
+    await Promise.resolve();
+    expect(made[0].redraws).toEqual([true]);
+    unmount(mounted!);
+    mounted = undefined;
+    document.documentElement.removeAttribute('data-theme');
+    await Promise.resolve();
+    expect(made[0].redraws).toEqual([true]);
+  });
+
   it("puts an event's label left of its line at the plot's right edge, inside the chart", async () => {
     // The fake plot is 1200 px wide from the range's start, a second a pixel.
     const t = await render({ until: 2200, marks: [{ key: 'e1', at: 2195, label: 'snapshot' }] });

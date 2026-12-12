@@ -1,5 +1,7 @@
-/* The console's colours, light and dark as the system says (Admin_Console §10). A state is
-   never told by colour alone: each carries its label. */
+/* The console's colours, light and dark as the system says, or as the theme chosen in the user
+   menu (Admin_Console §10; `/ui/assets/theme.js` marks `data-theme`). The dark colours are
+   written twice, the same: for the system's dark and for the chosen Dark. `theme.test.ts` keeps
+   them alike. A state is never told by colour alone: each carries its label. */
 :root {
   --bg: #f5f5f7;
   --bg-panel: #ffffff;
@@ -24,7 +26,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme='light']) {
     --bg: #1d1d1f;
     --bg-panel: #2a2a2c;
     --bg-bar: #333336;
@@ -38,6 +40,26 @@
     --red: #ff6961;
     --grey: #98989d;
   }
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #1d1d1f;
+  --bg-panel: #2a2a2c;
+  --bg-bar: #333336;
+  --border: #48484a;
+  --text: #f5f5f7;
+  --text-2: #a1a1a6;
+  --accent: #4da3ff;
+  --green: #4cd964;
+  --orange: #ffb340;
+  --yellow: #ffd60a;
+  --red: #ff6961;
+  --grey: #98989d;
 }
 
 * {

@@ -1,13 +1,14 @@
 <script lang="ts">
   // The top bar every page shares (Admin_Console §4; mockups 01 and 11): the sections, whether
   // the page is live, the config generation, and who is signed in with their role; the user menu
-  // holds the console's own status.
+  // holds the theme and the console's own status.
   import type { Snippet } from 'svelte';
   import { clock } from './lib/format';
   import type { State } from './lib/live.svelte';
   import { SECTIONS, type Section } from './lib/router.svelte';
   import type { Session } from './lib/session';
   import type { StatusRow } from './lib/status';
+  import { THEMES, chooseTheme, readTheme, type Theme } from './lib/theme';
 
   interface Props {
     session: Session;
@@ -28,6 +29,8 @@
 
   /** The user menu is open: its status is drawn only then. */
   let open = $state(false);
+  /** The theme kept in this browser, read again as the menu opens (another tab may have chosen). */
+  let theme = $state<Theme>(readTheme());
 
   const connection = $derived.by(() => {
     if (conn === 'reconnecting' && last !== null) {
@@ -47,10 +50,32 @@
   <div class="who">
     <span class="conn {conn}" role="status">{connection}</span>
     {#if generation !== null}<span>config gen {generation}</span>{/if}
-    <details class="menu" bind:open ontoggle={(e) => e.currentTarget.open && onStatus()}>
+    <details class="menu" bind:open ontoggle={(e) => {
+        if (!e.currentTarget.open) return;
+        theme = readTheme();
+        onStatus();
+      }}>
       <summary>{session.name} <b>{session.role}</b></summary>
       {#if open}
         <div class="status">
+          <fieldset class="theme">
+            <legend>Theme</legend>
+            {#each THEMES as t (t.id)}
+              <label>
+                <input
+                  type="radio"
+                  name="theme"
+                  value={t.id}
+                  checked={theme === t.id}
+                  onchange={() => {
+                    theme = t.id;
+                    chooseTheme(t.id);
+                  }}
+                />
+                {t.label}
+              </label>
+            {/each}
+          </fieldset>
           <h3>Console status</h3>
           <table>
             <tbody>
@@ -165,6 +190,25 @@
     border: 1px solid var(--border);
     border-radius: 6px;
     color: var(--text);
+  }
+  .theme {
+    display: flex;
+    gap: 12px;
+    margin: 0 0 10px;
+    padding: 0 0 8px;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .theme legend {
+    float: left;
+    margin-right: 4px;
+    font-weight: 600;
+  }
+  .theme label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
   }
   .status h3 {
     margin: 0 0 6px;

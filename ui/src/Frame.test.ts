@@ -97,6 +97,46 @@ describe('the frame', () => {
     expect(onStatus).toHaveBeenCalledOnce();
   });
 
+  it('offers Auto, Light and Dark in the user menu: the one kept is checked, a choice is kept and drawn', () => {
+    localStorage.setItem('data-avalanche.theme', 'light');
+    const page = render();
+    const menu = page.querySelector<HTMLDetailsElement>('.who details.menu')!;
+    const open = () => {
+      menu.open = true;
+      menu.dispatchEvent(new Event('toggle'));
+      flushSync();
+    };
+    open();
+    const choices = () =>
+      [...menu.querySelectorAll<HTMLInputElement>('fieldset.theme input[type="radio"]')].map((i) => [
+        i.closest('label')?.textContent?.trim(),
+        i.checked,
+      ]);
+    expect(menu.querySelector('fieldset.theme legend')?.textContent).toBe('Theme');
+    expect(choices()).toEqual([
+      ['Auto', false],
+      ['Light', true],
+      ['Dark', false],
+    ]);
+    menu.querySelector<HTMLInputElement>('input[value="dark"]')!.click();
+    flushSync();
+    expect(localStorage.getItem('data-avalanche.theme')).toBe('dark');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    menu.querySelector<HTMLInputElement>('input[value="auto"]')!.click();
+    flushSync();
+    expect(localStorage.getItem('data-avalanche.theme')).toBeNull();
+    expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+    // Another tab chose Dark while the menu was closed: it opens with Dark checked.
+    menu.open = false;
+    menu.dispatchEvent(new Event('toggle'));
+    flushSync();
+    localStorage.setItem('data-avalanche.theme', 'dark');
+    open();
+    expect(choices().map(([, c]) => c)).toEqual([false, false, true]);
+    localStorage.clear();
+    document.documentElement.removeAttribute('data-theme');
+  });
+
   it('says how old the page is once the updates stop', () => {
     const late = render({ state: 'reconnecting', now: NOW + 14_000 });
     expect(late.querySelector('[role="status"]')?.textContent).toBe('reconnecting · last update 14 s ago');
