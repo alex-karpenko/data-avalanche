@@ -95,7 +95,7 @@ const TEXT_OIDS: &[u32] = &[
     // xid, xid8, cid, tid, pg_lsn, txid_snapshot, pg_snapshot
     28, 5069, 29, 27, 3220, 2970, 5038,
     // reg* types
-    24, 2202, 2203, 2204, 2205, 2206, 4096, 4089, 3734, 3769, 4191,
+    24, 2202, 2203, 2204, 2205, 2206, 4096, 4089, 3734, 3769, 4191, 6490,
     // aclitem
     1033,
     // int2vector, oidvector: category `A`, but their text is space-separated, without braces
@@ -169,6 +169,7 @@ fn builtin(
         21 => p(V::Int16, Decode::Int16),
         23 => p(V::Int32, Decode::Int32),
         26 => p(V::Int64, Decode::Int64),
+        6437 => p(V::UInt64, Decode::UInt64),
         700 => p(V::Float32, Decode::Float32),
         701 => p(V::Float64, Decode::Float64),
         1700 => Some(numeric(typmod, action)),
@@ -462,6 +463,26 @@ mod tests {
 
     fn vt(oid: u32, typmod: i32) -> V {
         plan(oid, typmod, &catalog(), S).unwrap().value_type
+    }
+
+    /// PostgreSQL 19's `oid8` reads as `UInt64` (DA-TYPE-8), its array as an array of them;
+    /// `regdatabase` reads as text without a warning, like the other reg-types.
+    #[test]
+    fn oid8_is_unsigned_and_regdatabase_is_text() {
+        let action = NumericOverflowAction::Error;
+        let p = plan(6437, -1, &TypeCatalog::new(), action).unwrap();
+        assert_eq!(
+            (p.value_type, p.decode, p.read_as_text),
+            (V::UInt64, Decode::UInt64, None)
+        );
+        let types: TypeCatalog = [info(6442, "_oid8", b'b', b'A', 6437, 0, -1)]
+            .into_iter()
+            .map(|t| (t.oid, t))
+            .collect();
+        let a = plan(6442, -1, &types, action).unwrap();
+        assert_eq!(a.value_type, V::Array(Box::new(V::UInt64)));
+        let r = plan(6490, -1, &TypeCatalog::new(), action).unwrap();
+        assert_eq!((r.value_type, r.read_as_text), (V::Text, None));
     }
 
     #[test]

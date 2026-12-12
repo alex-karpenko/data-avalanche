@@ -122,6 +122,9 @@ Column type information arrives via the pgoutput **Relation** message (OID per c
 | `name` | 19 | `Text(String)` | `Utf8` | `string` | Internal PG type; max 63 bytes |
 | `bytea` | 17 | `Bytes(Vec<u8>)` | `Binary` | `binary` | |
 | `oid` | 26 | `Int64(i64)` | `Int64` | `long` | Technically u32; widened to avoid sign issues |
+| `oid8` (19+) | 6437 | `UInt64(u64)` | `Decimal128(20, 0)` | `decimal(20, 0)` | 64-bit unsigned (DA-TYPE-8); as MySQL `BIGINT UNSIGNED` |
+
+The reg-types (`regclass`, `regtype`, …, and PostgreSQL 19's `regdatabase`, 6490) are kept as text.
 
 ### Date and Time Types
 

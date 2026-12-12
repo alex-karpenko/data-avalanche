@@ -118,7 +118,7 @@ metadata:
 |---|---|
 | `uuid` | `string`, the canonical lower-case form |
 | `time` | `string`, `HH:MM:SS.ffffff` |
-| MySQL `BIGINT UNSIGNED` | `decimal(20,0)` |
+| MySQL `BIGINT UNSIGNED`, PostgreSQL `oid8` (19 and later) | `decimal(20,0)` |
 | PostgreSQL `numeric` wider than 38 digits | `string` (or a halt, `numeric_overflow_action: error`) |
 | `json`, `jsonb`, `enum`, and most types with no native mapping | `string`, the source's text |
 | PostgreSQL `±infinity` and dates outside 0001-01-01 … 9999-12-31 | clamped to that range |
