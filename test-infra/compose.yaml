@@ -20,6 +20,14 @@ x-mariadb: &mariadb
 
 services:
   postgres-18: { <<: *pg, image: "postgres:18", ports: ["55418:5432"] }
+  # PostgreSQL 19 at wal_level = replica (DA-SRC-40): the pipeline's own slot turns logical
+  # decoding on (effective_wal_level), so the source starts on it.
+  postgres-19-wal-replica:
+    <<: *pg
+    image: "postgres:19"
+    command: ["postgres", "-c", "wal_level=replica", "-c", "max_replication_slots=16",
+              "-c", "max_wal_senders=16", "-c", "logical_decoding_work_mem=64kB"]
+    ports: ["55425:5432"]
   postgres-17: { <<: *pg, image: "postgres:17", ports: ["55417:5432"], profiles: [matrix] }
   postgres-16: { <<: *pg, image: "postgres:16", ports: ["55416:5432"], profiles: [matrix] }
   postgres-15: { <<: *pg, image: "postgres:15", ports: ["55415:5432"], profiles: [matrix] }

@@ -99,7 +99,7 @@ impl PgConnector {
     }
 
     /// The pipeline-level start checks (config §11.2, `Schema_Change…` §9): the server is
-    /// PostgreSQL 14 or newer with `wal_level = logical`, the database encoding is UTF8 (D-M5.8),
+    /// PostgreSQL 14 or newer with `wal_level = logical` (or `replica` on 19 and later), the database encoding is UTF8 (D-M5.8),
     /// the server is not a standby (in recovery), and the user can read the catalogs channels A/C/D
     /// query. A user without the `REPLICATION`
     /// attribute warns: a managed service may grant replication another way.
@@ -127,7 +127,7 @@ impl PgConnector {
                 ),
             )
             .await?;
-        let (num, version, wal_level, encoding, replication, catalogs, recovery): (
+        let (num, version, wal_level_setting, encoding, replication, catalogs, recovery): (
             i32,
             String,
             String,
@@ -150,10 +150,8 @@ impl PgConnector {
                 "PostgreSQL {version}: the source needs 14 or newer"
             ));
         }
-        if wal_level != "logical" {
-            return refuse(format!(
-                "wal_level is {wal_level}; logical replication needs wal_level = logical"
-            ));
+        if let Err(m) = wal_level(num, &wal_level_setting) {
+            return refuse(m);
         }
         if encoding != "UTF8" {
             return refuse(format!(
@@ -388,6 +386,30 @@ impl PgConnector {
     }
 }
 
+/// The first PostgreSQL version whose first logical slot turns logical decoding on at
+/// `wal_level = replica` (`effective_wal_level`).
+pub(crate) const REPLICA_DECODING_VERSION: i32 = 190_000;
+
+/// `wal_level` for a logical source (DA-SRC-40): `logical` everywhere; `replica` from PostgreSQL
+/// 19, where creating a logical slot (the pipeline's own included) raises `effective_wal_level`
+/// to `logical` and dropping the last one lowers it (measured, `Source_Version_Support.md`
+/// §2.1); `minimal` never. Older servers keep the old message word for word.
+fn wal_level(server_version_num: i32, wal_level: &str) -> Result<(), String> {
+    let replica_ok = server_version_num >= REPLICA_DECODING_VERSION;
+    match wal_level {
+        "logical" => Ok(()),
+        "replica" if replica_ok => Ok(()),
+        other => Err(format!(
+            "wal_level is {other}; logical replication needs wal_level = logical{}",
+            if replica_ok {
+                ", or replica on PostgreSQL 19 and later"
+            } else {
+                ""
+            }
+        )),
+    }
+}
+
 /// A standby (in recovery) as a source (DA-SRC-17), on every version: the source reads the
 /// primary's WAL position (`pg_current_wal_lsn()`, refused during recovery) for the snapshot
 /// watermark and the lag, and a managed publication's DDL fails on a read-only server. Refused by
@@ -522,6 +544,32 @@ mod tests {
 
     use super::*;
     use crate::test_support::pipeline;
+
+    /// `logical` everywhere; `replica` from PostgreSQL 19, whose first logical slot turns logical
+    /// decoding on (DA-SRC-40); `minimal` never. Older servers keep the old message word for word.
+    #[test]
+    fn the_wal_level_is_logical_or_replica_from_19() {
+        assert_eq!(wal_level(180_000, "logical"), Ok(()));
+        assert_eq!(wal_level(190_000, "logical"), Ok(()));
+        assert_eq!(wal_level(190_000, "replica"), Ok(()));
+        assert_eq!(wal_level(200_000, "replica"), Ok(()));
+        assert_eq!(
+            wal_level(180_000, "replica"),
+            Err("wal_level is replica; logical replication needs wal_level = logical".into())
+        );
+        assert_eq!(
+            wal_level(140_000, "minimal"),
+            Err("wal_level is minimal; logical replication needs wal_level = logical".into())
+        );
+        assert_eq!(
+            wal_level(190_000, "minimal"),
+            Err(
+                "wal_level is minimal; logical replication needs wal_level = logical, \
+                 or replica on PostgreSQL 19 and later"
+                    .into()
+            )
+        );
+    }
 
     #[test]
     fn a_standby_is_refused() {

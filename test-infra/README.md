@@ -13,6 +13,7 @@ on `PATH`; it fetches DuckDB itself.
 | postgres-tls | postgres:18, TLS required (`postgres-tls.sh`) | 55419 | avalanche / avalanche; `avalanche_cert` by client certificate | default |
 | postgres-primary, postgres-replica | postgres:18, a primary and its streaming standby (`postgres-primary.sh`, `postgres-replica.sh`), on tmpfs | 55420, 55421 | avalanche / avalanche | replica |
 | postgres-sync-primary, postgres-sync-replica | postgres:18, a primary and a standby that synchronizes its failover slots (`synchronized_standby_slots`, `sync_replication_slots`), on tmpfs | 55422, 55423 | avalanche / avalanche | replica |
+| postgres-19-wal-replica | postgres:19, wal_level = replica (DA-SRC-40) | 55425 | same | default |
 | mysql-84 | mysql:8.4 (GTID on) | 53384 | root / avalanche, db `avalanche` | default |
 | mysql-84-nogtid | mysql:8.4 (GTID off: `replication_type: binlog`; TLS off) | 53385 | same | default |
 | mysql-tls | mysql:8.4 (GTID on), TLS required (`mysql-tls.sh`) | 53386 | root / avalanche; `avalanche_cert` / `unused` with its client certificate | default |

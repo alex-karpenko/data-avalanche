@@ -21,7 +21,9 @@ Tested on PostgreSQL 14 to 18.
 
 **Server settings**
 
-- `wal_level = logical`.
+- `wal_level = logical`. On PostgreSQL 19 and later `replica` is enough: the server turns logical decoding on while a
+  logical slot exists, the pipeline's own included, and off once the last is gone
+  (`effective_wal_level` shows which).
 - A free replication slot and WAL sender per pipeline (`max_replication_slots`,
   `max_wal_senders`).
 

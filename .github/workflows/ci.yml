@@ -128,7 +128,7 @@ jobs:
       # kernel from handing them out (an explicit bind still gets them).
       - name: Reserve the test ports
         run: |
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53386,54318,55414-55423,56443,56686,58080,59000
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53386,54318,55414-55425,56443,56686,58080,59000
       - uses: actions/checkout@v7
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh

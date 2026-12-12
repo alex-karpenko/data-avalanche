@@ -14,7 +14,7 @@ MariaDB, the other clouds and clusters.
 The database needs logical replication on, and a role that may replicate and read the tables:
 
 ```sql
--- postgresql.conf: wal_level = logical (a server restart applies it)
+-- postgresql.conf: wal_level = logical (replica is enough on PostgreSQL 19 and later; a server restart applies it)
 CREATE ROLE cdc LOGIN REPLICATION PASSWORD '…';
 GRANT CREATE ON DATABASE shop TO cdc;          -- the pipeline creates its publication
 GRANT USAGE ON SCHEMA public TO cdc;
