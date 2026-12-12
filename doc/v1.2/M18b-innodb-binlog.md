@@ -572,3 +572,23 @@ The whole-branch review, then the PR. After the merge:
 
 ## Deviations during execution
 
+- **S-M18b.1** approved with the plan (Oleksii, 2026-12-12) and applied in `779369d`; Q-M18b-1
+  decided the same day: the target's E2E runs weekly (`f015d16`).
+- **Task 1** (`2bb0652`): as planned. RED was the compile failure (no `binlog_storage_engine`);
+  `preflight::` 7 of 7 on `mariadb-123-innodb`, `mariadb-123`, `mariadb-123-binlog`, `mysql-97`
+  and `mysql-97-nogtid`; the source lib 106.
+- **Task 2** (`f6dd30a`): as planned. RED as briefed (no `Retention::MariadbUnreported`; the
+  order test's "invalid binlog position" on a `.ibb` file; error 4247 at `prepare`). The full
+  source suite (`--tests -- --skip tls::`) passed three times on `mariadb-123-innodb` and once on
+  each of the other four targets, the lib 108; the controller re-ran it once on the target.
+
+- **Task 3.** The E2E harness change (`e2e/source.rs`, `e2e/mysql.rs`) is the replayed one.
+  Measured here: the two purge scenarios (`mysql::a_purged_checkpoint`, `--test-threads=1`, with
+  `DATA_AVALANCHE_E2E_SOURCE=mysql`) pass 2 of 2 on `mariadb-123-innodb`, on `mariadb-123` and on
+  `mysql-97`. `ci.yml`'s loop body, run for `mariadb-123-innodb`
+  (`cargo test --locked -p data-avalanche-source-mysql --tests`), passes; the loop's four targets
+  are listed. `cargo xtask docs --check` passes; plain `cargo test --workspace`: 1921 passed.
+  The site was not built (no `docs/node_modules` in the worktree, and nothing is installed here).
+  The full slice-1 E2E on `mariadb-123-innodb` (`--test-threads=1`, `mysql-97` and RustFS up),
+  run by the controller at `974b2cf`: 70 passed, 0 failed, in 826 s. The weekly header comment
+  was re-wrapped after the task review (comment only).

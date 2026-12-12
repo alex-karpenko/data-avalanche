@@ -31,9 +31,12 @@ pub struct Target {
     pub tls: bool,
     /// The same line's GTID server, which the file/position failover scenario fails over to.
     pub twin: Option<&'static str>,
+    /// The server writes MariaDB's InnoDB-based binlog (`binlog_storage_engine = innodb`): GTID
+    /// positions only, and no purge check before the dump.
+    pub innodb_binlog: bool,
 }
 
-const TARGETS: [Target; 10] = [
+const TARGETS: [Target; 11] = [
     Target {
         name: "mysql-97",
         port: 53397,
@@ -43,6 +46,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-97-nogtid",
@@ -53,6 +57,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: true,
         tls: false,
         twin: Some("mysql-97"),
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-84",
@@ -63,6 +68,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mysql-84-nogtid",
@@ -73,6 +79,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: true,
         tls: false,
         twin: Some("mysql-84"),
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-123",
@@ -83,6 +90,18 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
+    },
+    Target {
+        name: "mariadb-123-innodb",
+        port: 53324,
+        mariadb: true,
+        replication: "gtid",
+        service: "mariadb-123-innodb",
+        gtid_off: false,
+        tls: true,
+        twin: None,
+        innodb_binlog: true,
     },
     Target {
         name: "mariadb-123-binlog",
@@ -93,6 +112,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-118",
@@ -103,6 +123,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-118-binlog",
@@ -113,6 +134,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-114",
@@ -123,6 +145,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: true,
         twin: None,
+        innodb_binlog: false,
     },
     Target {
         name: "mariadb-1011",
@@ -133,6 +156,7 @@ const TARGETS: [Target; 10] = [
         gtid_off: false,
         tls: false,
         twin: None,
+        innodb_binlog: false,
     },
 ];
 

@@ -7,8 +7,8 @@ name: weekly
 # The MySQL source against the older MySQL and MariaDB LTS servers (P-8): MySQL 8.4 in GTID and
 # file/position mode, MariaDB 11.8 in GTID and file/position mode, 11.4 and 10.11 in GTID mode,
 # through DATA_AVALANCHE_MYSQL. The slice-1 E2E suite on MySQL 8.4 (both modes), MariaDB 11.8
-# (GTID), MariaDB 12.3 in file/position mode, 11.4 and 10.11 (Q-M7b-2; ci.yml runs it on MySQL 9.7
-# and MariaDB 12.3 in GTID mode per change).
+# (GTID), MariaDB 12.3 in file/position mode and on its InnoDB-based binlog (Q-M18b-1), 11.4 and
+# 10.11 (Q-M7b-2; ci.yml runs it on MySQL 9.7 and MariaDB 12.3 in GTID mode per change).
 # Weekly (Mondays 03:41 UTC) and on manual dispatch. The TLS tests need `postgres-tls`
 # (PostgreSQL 19) or `mysql-tls` (MySQL 9.7) and run in ci.yml only. The image is built on linux/arm64
 # (M11a). No secrets.
@@ -104,6 +104,7 @@ jobs:
           - { target: mysql-84-nogtid, service: mysql-84-nogtid }
           - { target: mariadb-118, service: mariadb-118 }
           - { target: mariadb-123-binlog, service: mariadb-123 }
+          - { target: mariadb-123-innodb, service: mariadb-123-innodb }
           - { target: mariadb-114, service: mariadb-114 }
           - { target: mariadb-1011, service: mariadb-1011 }
     env:

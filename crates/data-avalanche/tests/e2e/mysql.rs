@@ -78,22 +78,35 @@ async fn a_corrupted_compressed_transaction_halts_the_pipeline() {
     e.cleanup().await;
 }
 
-/// Purges every binlog but the newest, after closing the current one: the transactions in them
-/// are gone from the server.
+/// The MySQL target under test.
+fn mysql() -> crate::source::Target {
+    match Source::from_env() {
+        Source::Mysql(t) => t,
+        Source::Postgres { .. } => panic!("a MySQL scenario"),
+    }
+}
+
+/// Purges every binlog before the one the server writes, after closing the current one: the
+/// transactions in them are gone from the server.
 async fn purge(db: &Db) {
     db.exec("FLUSH BINARY LOGS").await.expect("flushed");
-    let logs = db.text("SHOW BINARY LOGS").await.expect("the binlogs");
-    let newest = logs.last().and_then(|r| r[0].clone()).expect("a binlog");
-    // MariaDB keeps the file it just closed until its binlog checkpoint moves on.
+    let t = mysql();
+    let status = match t.mariadb {
+        true => "SHOW BINLOG STATUS",
+        false => "SHOW BINARY LOG STATUS",
+    };
+    let current = db.text(status).await.expect("the binlog status")[0][0]
+        .clone()
+        .expect("the binlog file");
+    // MariaDB keeps the file it just closed until its binlog checkpoint moves on; its InnoDB
+    // binlog refuses the purge meanwhile (error 1378), and lists the next file, preallocated,
+    // after the one it writes.
     eventually("the purge", Duration::from_secs(10), async || {
-        db.exec(&format!("PURGE BINARY LOGS TO '{newest}'"))
-            .await
-            .expect("purged");
-        db.text("SHOW BINARY LOGS")
-            .await
-            .expect("the binlogs")
-            .len()
-            == 1
+        if let Err(e) = db.exec(&format!("PURGE BINARY LOGS TO '{current}'")).await {
+            assert!(t.innodb_binlog, "{e}");
+        }
+        db.text("SHOW BINARY LOGS").await.expect("the binlogs")[0][0].as_deref()
+            == Some(current.as_str())
     })
     .await;
 }
@@ -133,11 +146,13 @@ async fn a_purged_checkpoint_re_snapshots_at_the_start() {
     p.ready().await;
     e.completed("items", Some(&first)).await;
     e.mirrored("items", COLS).await;
+    // MariaDB's InnoDB binlog reports the purge only at the dump, where the worker re-snapshots.
+    let warned = match mysql().innodb_binlog {
+        true => "the stream restarts at a new position and the tables are snapshotted again",
+        false => "binlog_purge_action is re_snapshot, so the pipeline re-snapshots",
+    };
     let log = p.log();
-    assert!(
-        log.contains("binlog_purge_action is re_snapshot, so the pipeline re-snapshots"),
-        "{log}"
-    );
+    assert!(log.contains(warned), "{log}");
     p.metric(&e.status("running")).await;
     e.exec("INSERT INTO items VALUES (4, 'd')").await;
     e.mirrored("items", COLS).await;

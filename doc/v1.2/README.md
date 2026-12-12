@@ -90,3 +90,6 @@ Collected as the milestones land, for the release's notes. Known from the resear
   `tables.column_type_overrides: { <schema.table.column>: string }`, or drop the Delta table and copy
   it again (`docs/src/content/docs/runbooks/upgrade.md`, "Changes that can halt a table or a
   pipeline after an upgrade").
+- **MariaDB's InnoDB-based binlog** (M18b, DA-SRC-41). 12.3's `binlog_storage_engine = innodb` is
+  read in GTID mode. File/position mode on it is refused at start, naming the setting. `_seq`
+  orders the changes of one connection.
