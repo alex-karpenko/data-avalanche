@@ -23,6 +23,7 @@ merges.
 |---|---|---|
 | [`../research/Source_Version_Support.md`](../research/Source_Version_Support.md) | What PostgreSQL 19, MySQL 9.7 LTS and 26.x, and MariaDB 12.3 LTS and 13.x changed for a CDC client, and our sources measured on each; the InnoDB binlog in GTID mode, measured with a spike | Done 2026-12-12; Q-1.2-1…6 decided (Oleksii) |
 | [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan. **Merged (#55)** |
+| [`M18b-innodb-binlog.md`](M18b-innodb-binlog.md) | 1.2.0: MariaDB 12.3's InnoDB-based binlog (DA-SRC-41): read in GTID mode, file/position mode refused at start (spec patch S-M18b.1); `_seq` a running offset per session; the purge left to the dump's refusal; a `mariadb-123-innodb` target (source tests every change, E2E weekly) | **Planned** 2026-12-12; the code replayed on 12.3.4; awaiting approval (and S-M18b.1) |
 
 ## For 1.2.0
 
@@ -45,7 +46,8 @@ Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12
      the docs, including MySQL 9.6's cascaded foreign-key rows.
 2. **M18b, MariaDB's InnoDB binlog** (Q-1.2-5; DA-SRC-41). After M18a, whose 12.3 target it
    builds on. What the spike measured (`Source_Version_Support.md` §6):
-   - **GTID mode is supported:** `_seq` from the opening rotate's file and the running offset;
+   - **GTID mode is supported:** `_seq` one running offset per dump session (the plan's
+     D-M18b.2: under load the dump's rotates reset a per-file offset);
      the purge check left to the dump's own refusal (1236); a refusal that isn't the purge
      message halts instead of following `binlog_purge_action`; a two-phase XA streams as one
      transaction.
