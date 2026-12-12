@@ -592,3 +592,15 @@ The whole-branch review, then the PR. After the merge:
   The full slice-1 E2E on `mariadb-123-innodb` (`--test-threads=1`, `mysql-97` and RustFS up),
   run by the controller at `974b2cf`: 70 passed, 0 failed, in 826 s. The weekly header comment
   was re-wrapped after the task review (comment only).
+
+- **Whole-branch review.** No Critical. Applied: S-M18b.2 (Data-Flow Phase 2b and Data Lineage:
+  `_seq` on the InnoDB binlog orders one connection; `d4de67f`, approved). Fixes: the runbook no
+  longer advises "purge only up to the file the server writes" (purging to the current file can
+  still cut a transaction that started in an earlier one, and a measured cut broke every dump;
+  nothing measured shows a manual purge safe; it now says to leave purging to the
+  server's expiry), the research §6 note that D-M18b.2 superseded "no rotate follows", the index
+  row, a note in `sources.md` that a halt message's `<file>:<offset>` is the connection's running
+  offset on this binlog, and a unit test pinning that a rotate keeps the running offset (the
+  rotate's offset choice and the InnoDB `_seq` are two small pure functions in `stream.rs`,
+  `rotate_at` and `binlog_seq`, with the stream calling them). The purge loops in
+  `binlog_purge.rs` and the E2E `purge` guard their first-row reads with messages.

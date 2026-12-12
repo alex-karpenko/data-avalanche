@@ -180,7 +180,9 @@ A `PURGE BINARY LOGS` that cut through a transaction spanning files leaves the s
 stream at all ("File './binlog-NNNNNN.ibb' not found", a MariaDB 12.3 defect). The pipeline halts
 with that message, since a re-snapshot would meet the same refusal. Measured on 12.3.4: the server
 doesn't start again either. It needs its administrator, and a pipeline can follow only once it
-streams again. Purge only up to the file the server writes (`SHOW BINLOG STATUS`).
+streams again. Don't purge the InnoDB binlog by hand: leave it to the server's own expiry
+(`binlog_expire_logs_seconds`, `max_binlog_total_size`). Nothing measured shows a manual purge to
+any particular file to be safe.
 
 ## The server changed (`BINLOG_SOURCE_CHANGED`)
 

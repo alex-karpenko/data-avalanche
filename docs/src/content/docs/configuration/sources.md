@@ -207,6 +207,8 @@ What differs:
   - Its files have no offsets, so a change's `_seq` orders the changes read over one connection to
     the server and starts again after a reconnect. A flush never spans a reconnect, so the last
     change per key still wins.
+  - A halt message's `<file>:<offset>` is, on this binlog, the connection's running offset, not a
+    position in that file: don't use it with `SHOW BINLOG EVENTS`.
   - The server tells of a purged position only when the stream opens, and `binlog_purge_action`
     applies then.
 - `log_slave_updates` is off by default; turn it on for a server that replicates from another.

@@ -74,12 +74,16 @@ async fn a_purged_checkpoint_follows_the_purge_action() {
             assert!(innodb, "{e}");
         }
         left = halts.binary_logs().await.unwrap();
-        if left[0].name == current {
+        if left.first().map(|l| l.name.as_str()) == Some(current.as_str()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(left[0].name, current, "the purge left {left:?}");
+    assert_eq!(
+        left.first().map(|l| l.name.as_str()),
+        Some(current.as_str()),
+        "the purge left {left:?}"
+    );
     // At a start: `error` halts, `re_snapshot` plans a snapshot, warning of the lost checkpoint.
     if innodb {
         for c in [&halts, &recovers] {

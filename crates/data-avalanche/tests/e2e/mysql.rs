@@ -95,9 +95,13 @@ async fn purge(db: &Db) {
         true => "SHOW BINLOG STATUS",
         false => "SHOW BINARY LOG STATUS",
     };
-    let current = db.text(status).await.expect("the binlog status")[0][0]
-        .clone()
-        .expect("the binlog file");
+    let current = db
+        .text(status)
+        .await
+        .expect("the binlog status")
+        .first()
+        .and_then(|row| row[0].clone())
+        .expect("the binlog status lists the file the server writes");
     // MariaDB keeps the file it just closed until its binlog checkpoint moves on; its InnoDB
     // binlog refuses the purge meanwhile (error 1378), and lists the next file, preallocated,
     // after the one it writes.
@@ -105,8 +109,9 @@ async fn purge(db: &Db) {
         if let Err(e) = db.exec(&format!("PURGE BINARY LOGS TO '{current}'")).await {
             assert!(t.innodb_binlog, "{e}");
         }
-        db.text("SHOW BINARY LOGS").await.expect("the binlogs")[0][0].as_deref()
-            == Some(current.as_str())
+        let logs = db.text("SHOW BINARY LOGS").await.expect("the binlogs");
+        let first = logs.first().expect("SHOW BINARY LOGS lists a file");
+        first[0].as_deref() == Some(current.as_str())
     })
     .await;
 }
