@@ -84,7 +84,7 @@ Collected as the milestones land, for the release's notes. Known from the resear
   `wal_level = logical`.
 - **`oid8` maps to `decimal(20,0)`** (M18a, DA-TYPE-8), and `regdatabase` reads as a string, like the
   other reg-types. A PostgreSQL 19 table with an `oid8` column that 1.1.x already copied holds it as
-  a string and halts at the first start on 1.2.0: keep the old mapping with
+  a string and halts at its first commit on 1.2.0: keep the old mapping with
   `tables.column_type_overrides: { <schema.table.column>: string }`, or drop the Delta table and copy
   it again (`docs/src/content/docs/runbooks/upgrade.md`, "Changes that can halt a table or a
   pipeline after an upgrade").
