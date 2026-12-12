@@ -582,4 +582,4 @@ closed: this is a feature asked for, not a gap.
 
 ## Deviations during execution
 
-(None yet.)
+- **Approved** with no changes (Oleksii, 2026-12-12).
