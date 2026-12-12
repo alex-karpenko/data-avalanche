@@ -13,7 +13,7 @@ use data_avalanche_source_mysql::Flavour;
 use data_avalanche_testkit::require_it;
 use mysql_async::prelude::Queryable;
 
-use crate::common::{admin_in, cleanup, connector, fresh, pipeline, target};
+use crate::common::{admin_in, binlog_file, cleanup, connector, fresh, pipeline, target};
 
 #[tokio::test]
 async fn compressed_events_decode() {
@@ -45,7 +45,7 @@ async fn compressed_events_decode() {
              ALTER TABLE t ADD COLUMN w INT"
         ))
         .await?;
-        let file = c.binary_logs().await.unwrap().pop().unwrap().name;
+        let file = binlog_file(&mut w).await;
         let kinds: Vec<String> = w
             .query_map(
                 format!("SHOW BINLOG EVENTS IN '{file}'"),

@@ -77,6 +77,22 @@ mod tests {
         })
     }
 
+    /// After a purge that cut a transaction spanning files, MariaDB 12.3's InnoDB binlog refuses
+    /// every dump with the file it lost (a server defect, `Source_Version_Support.md` §6). That is
+    /// no purge of the position: `binlog_purge_action` doesn't apply, and the pipeline halts with the
+    /// server's text instead of re-snapshotting into the same refusal.
+    #[test]
+    fn a_lost_innodb_binlog_file_is_no_purge() {
+        let m = "File './binlog-000001.ibb' not found (Errcode: 2 \"No such file or directory\")";
+        for code in [1236, 29] {
+            assert!(
+                matches!(server(code, m, Some("mariadb-gtid:0-1-5")),
+                    SourceError::Permanent(t) if t == format!("{m} (error {code})")),
+                "{code}"
+            );
+        }
+    }
+
     #[test]
     fn lock_waits_deadlocks_and_shutdowns_are_transient() {
         for code in [1040, 1053, 1205, 1213, 1317, 1927, 3169, 4031] {

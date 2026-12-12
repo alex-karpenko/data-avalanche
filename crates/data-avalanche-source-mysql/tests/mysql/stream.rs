@@ -5,14 +5,14 @@
 use std::time::Duration;
 
 use data_avalanche_core::{
-    ChangeStream, Checkpoint, ColumnValue, HaltReason, Op, SourceError, SourcePosition, StreamItem,
-    TableSchema,
+    ChangeStream, Checkpoint, ColumnValue, HaltReason, Op, SourceError, SourcePosition, SourceSeq,
+    StreamItem, TableSchema,
 };
 use data_avalanche_source_mysql::{Flavour, MySqlConnector, MySqlStream};
 use data_avalanche_testkit::require_it;
 use mysql_async::prelude::Queryable;
 
-use crate::common::{admin_in, cleanup, connector, fresh, pipeline, target};
+use crate::common::{admin_in, binlog_file, cleanup, connector, fresh, pipeline, target};
 
 /// Items until `commits` transactions committed (keep-alives left out).
 async fn items(s: &mut MySqlStream, commits: usize) -> Vec<StreamItem> {
@@ -580,11 +580,21 @@ async fn a_two_phase_xa_of_tracked_rows_halts_the_stream() {
     )
     .await
     .unwrap();
-    let e = error(&mut s).await;
-    assert!(
-        matches!(&e, SourceError::Permanent(m) if m.contains("XA PREPARE")),
-        "{e}"
-    );
+    if target().innodb_binlog {
+        // MariaDB's InnoDB binlog logs a two-phase XA at its commit, as one transaction with no
+        // XA PREPARE group (measured on 12.3.4): nothing can roll back after it is read.
+        assert_eq!(
+            changes(&items(&mut s, 1).await),
+            [(Op::Insert, Some(ColumnValue::Int32(2)))]
+        );
+        shut(s).await;
+    } else {
+        let e = error(&mut s).await;
+        assert!(
+            matches!(&e, SourceError::Permanent(m) if m.contains("XA PREPARE")),
+            "{e}"
+        );
+    }
     cleanup(&n).await;
 }
 
@@ -626,5 +636,50 @@ async fn a_row_change_logged_as_its_statement_halts_the_stream() {
     a.query_drop(format!("DROP DATABASE `{other}`"))
         .await
         .unwrap();
+    cleanup(&n).await;
+}
+
+/// A stream's changes keep their source order (`_seq`) across binlog files. On MariaDB's InnoDB
+/// binlog (64 KiB files in test-infra) the events carry no file offsets, and a rotate may name
+/// the current file again: one running offset for the session orders them.
+#[tokio::test]
+async fn changes_keep_their_order_across_binlog_files() {
+    require_it!();
+    let (n, mut a) = fresh(
+        "stream_order",
+        "CREATE TABLE t (id INT PRIMARY KEY, doc TEXT);",
+    )
+    .await;
+    let c = connector(&pipeline(&n, &["t"], "", ""));
+    let tables = c.resolve_tables().await.unwrap().tables;
+    let first = binlog_file(&mut a).await;
+    let mut s = open(&c, &tables).await;
+    for id in 0..100 {
+        a.exec_drop("INSERT INTO t VALUES (?, REPEAT('x', 1024))", (id,))
+            .await
+            .unwrap();
+        if id % 10 == 9 {
+            a.query_drop("FLUSH BINARY LOGS").await.unwrap();
+        }
+    }
+    let seqs: Vec<SourceSeq> = items(&mut s, 100)
+        .await
+        .iter()
+        .filter_map(|i| match i {
+            StreamItem::Change(e) => Some(e.change_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs.len(), 100);
+    let late: Vec<_> = seqs.windows(2).filter(|w| w[0] >= w[1]).collect();
+    assert!(late.is_empty(), "out of order: {late:?}");
+    if target().innodb_binlog {
+        assert_ne!(
+            binlog_file(&mut a).await,
+            first,
+            "the rows crossed a file boundary"
+        );
+    }
+    shut(s).await;
     cleanup(&n).await;
 }

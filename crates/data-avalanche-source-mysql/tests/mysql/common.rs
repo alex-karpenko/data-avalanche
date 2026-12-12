@@ -288,3 +288,14 @@ pub async fn cleanup(n: &Names) {
         .await
         .expect("drop the test database");
 }
+
+/// The binlog file the server writes now, from its status statement (`SHOW BINARY LOGS` isn't
+/// it: MariaDB's InnoDB binlog lists the next file, preallocated in the background, after it).
+pub async fn binlog_file(a: &mut Conn) -> String {
+    let status: mysql_async::Row = a
+        .query_first(target().flavour.status_statement())
+        .await
+        .unwrap()
+        .expect("the binlog status");
+    status.get(0).expect("the binlog file")
+}

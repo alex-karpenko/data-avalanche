@@ -10,7 +10,8 @@
 //!   next file. A row's `_lsn` is its transaction's own GTID, or in file/position mode the
 //!   transaction's start.
 //! - **Order.** Each event's end offset in its file ([`Offsets`], Q-M7-4) is the `_seq` of the
-//!   rows it holds.
+//!   rows it holds; on MariaDB's InnoDB binlog, the running offset from the dump's start
+//!   (D-M18b.2).
 //! - **Decoding.** Each tracked table decodes by the as-of-position schema: the pipeline's at
 //!   open, then each statement's channel C answer, read here and remembered for the pipeline's
 //!   `augment` of the same signal. A table map that doesn't match the schema halts the table,
@@ -235,6 +236,10 @@ pub struct MySqlStream {
     /// Catalog reads for channel C, on a connection of their own.
     catalog: MySqlConnector,
     mode: Mode,
+    /// MariaDB's InnoDB-based binlog (DA-SRC-41): its events carry no file offsets, and its
+    /// rotates (at times the current file again, at position 0) move no order. The changes' order
+    /// is the running offset from the dump's start, one series for the session.
+    innodb: bool,
     offsets: Offsets,
     position: SourcePosition,
     tables: HashMap<TableRef, Tracked>,
@@ -876,6 +881,7 @@ impl MySqlConnector {
                 .await
                 .map_err(err)?;
         }
+        let innodb = mode == Mode::MariadbGtid && self.innodb_binlog().await?;
         let file;
         let mut req = BinlogStreamRequest::new(self.mysql.server_id);
         let offsets = match (mode, from) {
@@ -926,6 +932,7 @@ impl MySqlConnector {
             events,
             catalog,
             mode,
+            innodb,
             offsets,
             position: from.clone(),
             tables: tracked,
@@ -946,6 +953,12 @@ impl MySqlConnector {
 
 impl MySqlStream {
     fn seq(&self, end: u64) -> Result<SourceSeq, SourceError> {
+        if self.innodb {
+            return Ok(SourceSeq::Binlog {
+                file_index: 0,
+                end_log_pos: end,
+            });
+        }
         SourceSeq::binlog(self.offsets.file(), end).map_err(permanent)
     }
 
@@ -1171,9 +1184,13 @@ impl MySqlStream {
                     return Err(permanent("an unreadable ROTATE event"));
                 };
                 let name = String::from_utf8_lossy(rotate_name(r.name_raw())).into_owned();
-                self.offsets
-                    .rotate(&name, r.position())
-                    .map_err(payload_invalid)?;
+                // On the InnoDB binlog the offset runs on: the rotate only names the file.
+                let at = if self.innodb {
+                    self.offsets.end()
+                } else {
+                    r.position()
+                };
+                self.offsets.rotate(&name, at).map_err(payload_invalid)?;
                 // Between transactions a file position moves to the next file. The dump's opening
                 // rotate (no `log_pos`) names the file it opened in: the position stays there.
                 let opening = log_pos == 0
