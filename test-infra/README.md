@@ -8,11 +8,11 @@ on `PATH`; it fetches DuckDB itself.
 
 | Service | Image | Host port | Credentials | Profile |
 |---|---|---|---|---|
-| postgres-18 | postgres:18 | 55418 | avalanche / avalanche, db `avalanche` | default |
-| postgres-14…17 | postgres:14…17 | 55414…55417 | same | matrix |
-| postgres-tls | postgres:18, TLS required (`postgres-tls.sh`) | 55419 | avalanche / avalanche; `avalanche_cert` by client certificate | default |
-| postgres-primary, postgres-replica | postgres:18, a primary and its streaming standby (`postgres-primary.sh`, `postgres-replica.sh`), on tmpfs | 55420, 55421 | avalanche / avalanche | replica |
-| postgres-sync-primary, postgres-sync-replica | postgres:18, a primary and a standby that synchronizes its failover slots (`synchronized_standby_slots`, `sync_replication_slots`), on tmpfs | 55422, 55423 | avalanche / avalanche | replica |
+| postgres-19 | postgres:19 | 55419 | avalanche / avalanche, db `avalanche` | default |
+| postgres-15…18 | postgres:15…18 | 55415…55418 | same | matrix |
+| postgres-tls | postgres:19, TLS required (`postgres-tls.sh`) | 55424 | avalanche / avalanche; `avalanche_cert` by client certificate | default |
+| postgres-primary, postgres-replica | postgres:19, a primary and its streaming standby (`postgres-primary.sh`, `postgres-replica.sh`), on tmpfs | 55420, 55421 | avalanche / avalanche | replica |
+| postgres-sync-primary, postgres-sync-replica | postgres:19, a primary and a standby that synchronizes its failover slots (`synchronized_standby_slots`, `sync_replication_slots`), on tmpfs | 55422, 55423 | avalanche / avalanche | replica |
 | postgres-19-wal-replica | postgres:19, wal_level = replica (DA-SRC-40) | 55425 | same | default |
 | mysql-84 | mysql:8.4 (GTID on) | 53384 | root / avalanche, db `avalanche` | default |
 | mysql-84-nogtid | mysql:8.4 (GTID off: `replication_type: binlog`; TLS off) | 53385 | same | default |
@@ -40,12 +40,12 @@ design.
 ## PostgreSQL
 
 The PostgreSQL source's tests (`crates/data-avalanche-source-pg/tests/pg`) run against
-`postgres-18`; `DATA_AVALANCHE_PG_PORT` points them at another server, and
-`.github/workflows/weekly.yml` runs them on PostgreSQL 14–17 every Monday (and on manual dispatch):
+`postgres-19`; `DATA_AVALANCHE_PG_PORT` points them at another server, and
+`.github/workflows/weekly.yml` runs them on PostgreSQL 15–18 every Monday (and on manual dispatch):
 
 ```sh
-docker compose -f test-infra/compose.yaml --profile matrix up -d --wait postgres-14
-DATA_AVALANCHE_IT=1 DATA_AVALANCHE_PG_PORT=55414 cargo test -p data-avalanche-source-pg --test pg --test slot_invalidation -- --skip tls::
+docker compose -f test-infra/compose.yaml --profile matrix up -d --wait postgres-15
+DATA_AVALANCHE_IT=1 DATA_AVALANCHE_PG_PORT=55415 cargo test -p data-avalanche-source-pg --test pg --test slot_invalidation -- --skip tls::
 ```
 
 `postgres-tls` refuses every TCP connection without TLS. At each start it makes a throwaway CA, a
@@ -80,11 +80,11 @@ retries for up to 5 s.
 ## The slice-1 E2E suite
 
 `crates/data-avalanche/tests/e2e` runs the binary as a process against one source and RustFS.
-The source is PostgreSQL (`postgres-18`, or `DATA_AVALANCHE_PG_PORT`), or with
+The source is PostgreSQL (`postgres-19`, or `DATA_AVALANCHE_PG_PORT`), or with
 `DATA_AVALANCHE_E2E_SOURCE=mysql` the target `DATA_AVALANCHE_MYSQL` names (the table above, default
 `mysql-84`). A scenario of one source only skips itself on the other. `ci.yml` runs the suite on
-PostgreSQL 18 in the integration job and on `mysql-84`, `mysql-84-nogtid` and `mariadb-118` in
-its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 14–17 and on `mariadb-118-binlog`,
+PostgreSQL 19 in the integration job and on `mysql-84`, `mysql-84-nogtid` and `mariadb-118` in
+its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 15–18 and on `mariadb-118-binlog`,
 `mariadb-114` and `mariadb-1011`:
 
 ```sh
@@ -160,11 +160,11 @@ DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_PG_REPLICA=55420:55
 ## The smoke deploy (k3s)
 
 The Helm chart's scenario (`crates/data-avalanche/tests/e2e/k3s.rs`, M11a) installs the chart
-with three pods on a one-node k3s, runs a pipeline from `postgres-18` into RustFS, and deletes the
+with three pods on a one-node k3s, runs a pipeline from `postgres-19` into RustFS, and deletes the
 pod that holds it. `test-infra/k3s.sh` starts the `k3s` service (profile `k3s`), waits for its
 node, builds the image from `deploy/docker/Dockerfile` (about 20 minutes the first time) and
 imports it; k3s writes its kubeconfig to `test-infra/.k3s/` (git-ignored). The pods reach
-`postgres-18` and `rustfs` through the chart's `hostAliases`, which the scenario sets from
+`postgres-19` and `rustfs` through the chart's `hostAliases`, which the scenario sets from
 `docker inspect`: k3s's DNS doesn't forward to Docker's.
 
 ```sh
@@ -250,7 +250,7 @@ and `GOOGLE_SERVICE_ACCOUNT_PATH` for GCS). The binary gets the credentials from
 environment. A run writes under `data-avalanche-it/e2e-<test>/<uuid>/` and deletes it at the end.
 
 The cloud subset is the four scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
-it on GCS on every PR, on PostgreSQL 18 and MySQL 8.4; `cloud.yml`'s `e2e` runs it on S3, GCS and
+it on GCS on every PR, on PostgreSQL 19 and MySQL 8.4; `cloud.yml`'s `e2e` runs it on S3, GCS and
 Azure weekly and on manual dispatch. By hand, with the source's container up:
 
 ```sh

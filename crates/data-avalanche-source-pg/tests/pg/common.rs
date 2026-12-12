@@ -9,13 +9,13 @@ use data_avalanche_core::TableRef;
 use data_avalanche_source_pg::PgConnector;
 use tokio_postgres::{Client, NoTls};
 
-/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-18` (55418). The
-/// weekly matrix sets it for PostgreSQL 14–17.
+/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-19` (55419). The
+/// weekly matrix sets it for PostgreSQL 15–18.
 pub fn port() -> u16 {
     std::env::var("DATA_AVALANCHE_PG_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(55418)
+        .unwrap_or(55419)
 }
 
 /// A superuser connection for test setup.

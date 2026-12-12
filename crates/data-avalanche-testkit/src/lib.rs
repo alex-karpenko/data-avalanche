@@ -141,8 +141,8 @@ pub fn required_env(name: &str) -> String {
 
 /// Fixed endpoints from `test-infra/compose.yaml`.
 pub mod endpoints {
-    pub const POSTGRES_18: &str =
-        "host=127.0.0.1 port=55418 user=avalanche password=avalanche dbname=avalanche";
+    pub const POSTGRES_19: &str =
+        "host=127.0.0.1 port=55419 user=avalanche password=avalanche dbname=avalanche";
     pub const MYSQL_84: &str = "mysql://root:avalanche@127.0.0.1:53384/avalanche";
     pub const MYSQL_84_NOGTID: &str = "mysql://root:avalanche@127.0.0.1:53385/avalanche";
     /// TLS required: connect with TLS (`require_ssl=true`).

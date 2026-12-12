@@ -21,12 +21,12 @@ use object_store::memory::InMemory;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls};
 
-/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-18` (55418).
+/// The PostgreSQL port under test: `DATA_AVALANCHE_PG_PORT`, else `postgres-19` (55419).
 pub fn port() -> u16 {
     std::env::var("DATA_AVALANCHE_PG_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(55418)
+        .unwrap_or(55419)
 }
 
 pub fn dsn() -> String {

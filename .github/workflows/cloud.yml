@@ -3,7 +3,7 @@ name: cloud
 # Real-cloud conformance (roadmap §5.4, P-5): the T1–T10 lease suite on real S3 and real Azure Blob,
 # through the production `open_bucket` path. GCS already runs in ci.yml. And the cloud E2E subset
 # (Q-M12-2, Q-M12c-4): the scenarios test-infra/cloud-e2e.txt names, with globals.state and the
-# lake on S3, GCS and Azure (DATA_AVALANCHE_E2E_STORE), on PostgreSQL 18 and on MySQL 8.4; ci.yml
+# lake on S3, GCS and Azure (DATA_AVALANCHE_E2E_STORE), on PostgreSQL 19 and on MySQL 8.4; ci.yml
 # runs the GCS half per change. Requirements are in test-infra/README.md, "Real S3 and Azure
 # (cloud.yml)". Credentials are injected as env vars and never printed.
 
@@ -85,7 +85,7 @@ jobs:
           printf '%s' "$GCP_SA_KEY" > "$RUNNER_TEMP/gcs-key.json"
           echo "GOOGLE_SERVICE_ACCOUNT_PATH=$RUNNER_TEMP/gcs-key.json" >> "$GITHUB_ENV"
       - name: Start the source
-        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-18' || 'mysql-84' }}
+        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-84' }}
       - name: Cloud E2E
         env:
           AWS_ACCESS_KEY_ID: ${{ matrix.store == 's3' && secrets.AWS_ACCESS_KEY_ID || '' }}

@@ -2,9 +2,9 @@ use data_avalanche_testkit::{endpoints, install_crypto_provider, require_it};
 use mysql_async::prelude::Queryable;
 
 #[tokio::test]
-async fn postgres_18_runs_with_logical_wal() {
+async fn postgres_19_runs_with_logical_wal() {
     require_it!();
-    let (client, conn) = tokio_postgres::connect(endpoints::POSTGRES_18, tokio_postgres::NoTls)
+    let (client, conn) = tokio_postgres::connect(endpoints::POSTGRES_19, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(conn);

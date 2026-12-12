@@ -271,7 +271,7 @@ pipelines:
     id: p
     source:
       host: 127.0.0.1
-      port: 55418
+      port: 55419
       db: {db}
       user: avalanche
       password: avalanche

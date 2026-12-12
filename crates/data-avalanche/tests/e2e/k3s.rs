@@ -1,7 +1,7 @@
 //! The Helm chart on Kubernetes (roadmap §4 M11a; the 3-node run moved from M8, Q-M8-4): three
 //! pods of the chart's StatefulSet find each other through the headless Service, run one
 //! pipeline end to end, and a deleted pod hands it to the others. The cluster is test-infra's
-//! `k3s` service, beside PostgreSQL 18 and RustFS on the compose network; the pods reach those by
+//! `k3s` service, beside PostgreSQL 19 and RustFS on the compose network; the pods reach those by
 //! the chart's `hostAliases`, since k3s's DNS doesn't forward to Docker's. Needs
 //! `DATA_AVALANCHE_K3S=1` and `test-infra/k3s.sh` (k3s, the image imported).
 
@@ -94,8 +94,8 @@ fn in_cluster(config: &str) -> String {
                 "{indent}memberlist: {{ node_name: \"${{POD_NAME}}\", advertise_addr: \"${{POD_IP}}\" }}"
             )
         } else if trimmed == "host: 127.0.0.1" {
-            format!("{indent}host: postgres-18")
-        } else if trimmed == "port: 55418" {
+            format!("{indent}host: postgres-19")
+        } else if trimmed == "port: 55419" {
             format!("{indent}port: 5432")
         } else {
             line.to_owned()
@@ -107,7 +107,7 @@ fn in_cluster(config: &str) -> String {
         "0.0.0.0:8080",
         "discovery: dns",
         "${POD_NAME}",
-        "host: postgres-18",
+        "host: postgres-19",
         "port: 5432",
     ] {
         assert!(out.contains(moved), "{moved} isn't in:\n{out}");
@@ -115,11 +115,11 @@ fn in_cluster(config: &str) -> String {
     out
 }
 
-/// The values the scenario adds: where postgres-18 and rustfs are, RustFS as the S3 endpoint.
+/// The values the scenario adds: where postgres-19 and rustfs are, RustFS as the S3 endpoint.
 fn addresses() -> String {
     format!(
         "hostAliases:
-  - {{ ip: \"{pg}\", hostnames: [postgres-18] }}
+  - {{ ip: \"{pg}\", hostnames: [postgres-19] }}
   - {{ ip: \"{rustfs}\", hostnames: [rustfs] }}
 env:
   - {{ name: AWS_ACCESS_KEY_ID, value: avalanche }}
@@ -129,7 +129,7 @@ env:
   - {{ name: AWS_ALLOW_HTTP, value: \"true\" }}
   - {{ name: RUST_BACKTRACE, value: \"1\" }}
 ",
-        pg = address("postgres-18"),
+        pg = address("postgres-19"),
         rustfs = address("rustfs"),
     )
 }

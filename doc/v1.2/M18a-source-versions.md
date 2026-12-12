@@ -645,4 +645,17 @@ The whole-branch review, then the PR. After the merge:
 
 ## Deviations during execution
 
-(None yet.)
+### Task 3: PostgreSQL 15-19, 19 on every change
+
+Measured on 2026-12-12 against the new servers:
+
+- Default suite (`DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 cargo test --workspace -- --test-threads=1`, `postgres-19`
+  and `postgres-tls` on 55424): 1915 passed, 0 failed (source-pg `tests/pg` 71, pipeline `tests/pg` 11, `wal_replica` 1).
+- Slice-1 E2E with the replica pairs on 19 (`DATA_AVALANCHE_PG_REPLICA=55420:55421`,
+  `DATA_AVALANCHE_PG_SYNC_REPLICA=55422:55423`): 70 passed, 0 failed, including both failover scenarios.
+- `weekly.yml`'s PostgreSQL commands on `postgres-15` and on `postgres-18`: source-pg 66 + 1, pipeline 11 + 1 + 1,
+  E2E 70 passed each, 0 failed.
+- `cargo xtask deps`: postgres 19 current, 15-18 held with the P-8 reason; `--check` passes.
+- A local `postgres-tls` container made before this task kept PostgreSQL 18's data directory in an anonymous volume, and
+  `postgres:19` refused to start on it. Removing the container (`docker rm`, volume left) and starting it again fixed it.
+  CI starts clean, so only a developer's long-lived containers need this.

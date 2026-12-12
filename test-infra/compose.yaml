@@ -19,7 +19,8 @@ x-mariadb: &mariadb
   healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
 services:
-  postgres-18: { <<: *pg, image: "postgres:18", ports: ["55418:5432"] }
+  postgres-19: { <<: *pg, image: "postgres:19", ports: ["55419:5432"] }
+  postgres-18: { <<: *pg, image: "postgres:18", ports: ["55418:5432"], profiles: [matrix] }
   # PostgreSQL 19 at wal_level = replica (DA-SRC-40): the pipeline's own slot turns logical
   # decoding on (effective_wal_level), so the source starts on it.
   postgres-19-wal-replica:
@@ -31,29 +32,28 @@ services:
   postgres-17: { <<: *pg, image: "postgres:17", ports: ["55417:5432"], profiles: [matrix] }
   postgres-16: { <<: *pg, image: "postgres:16", ports: ["55416:5432"], profiles: [matrix] }
   postgres-15: { <<: *pg, image: "postgres:15", ports: ["55415:5432"], profiles: [matrix] }
-  postgres-14: { <<: *pg, image: "postgres:14", ports: ["55414:5432"], profiles: [matrix] }
   # TLS required on every TCP connection, throwaway certificates made at start (postgres-tls.sh,
   # which runs the anchor's command with the TLS settings added).
   postgres-tls:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     entrypoint: ["bash", "/postgres-tls.sh"]
     volumes: ["./postgres-tls.sh:/postgres-tls.sh:ro", "./.tls:/tls"]
-    ports: ["55419:5432"]
+    ports: ["55424:5432"]
   # A primary and its streaming standby (profile replica), for the failover E2E
   # (crates/data-avalanche/tests/e2e/failover.rs): the test promotes the standby, so the pair is
   # good for one run. Both on tmpfs; recreate both for the next run:
   #   docker compose -f test-infra/compose.yaml --profile replica up -d --wait --force-recreate postgres-primary postgres-replica
   postgres-primary:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     volumes: ["./postgres-primary.sh:/docker-entrypoint-initdb.d/replication.sh:ro"]
     tmpfs: [/var/lib/postgresql]
     ports: ["55420:5432"]
   postgres-replica:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     entrypoint: ["bash", "/postgres-replica.sh"]
     volumes: ["./postgres-replica.sh:/postgres-replica.sh:ro"]
@@ -66,7 +66,7 @@ services:
   # good for one run like the pair above.
   postgres-sync-primary:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=64",
               "-c", "max_wal_senders=20", "-c", "logical_decoding_work_mem=64kB",
@@ -77,7 +77,7 @@ services:
     ports: ["55422:5432"]
   postgres-sync-replica:
     <<: *pg
-    image: "postgres:18"
+    image: "postgres:19"
     profiles: [replica]
     entrypoint: ["bash", "/postgres-replica.sh"]
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=64",

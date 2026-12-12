@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(config.get_application_name(), Some(APPLICATION_NAME));
         assert_eq!(config.get_dbname(), Some("avalanche"));
         assert_eq!(config.get_user(), Some("avalanche"));
-        assert_eq!(config.get_ports(), &[55418]);
+        assert_eq!(config.get_ports(), &[55419]);
         assert_eq!(
             config.get_ssl_mode(),
             tokio_postgres::config::SslMode::Disable

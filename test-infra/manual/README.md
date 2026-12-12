@@ -31,7 +31,7 @@ rebuilt image. `down.sh` deletes every server's data, the lakes and the cluster'
 | What | Where | Notes |
 |---|---|---|
 | data-avalanche | StatefulSet `data-avalanche`, 3 pods | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
-| PostgreSQL | `postgres:5432` | compose.yaml's `postgres-18` image and settings (`wal_level=logical`); user `avalanche` |
+| PostgreSQL | `postgres:5432` | compose.yaml's `postgres-19` image and settings (`wal_level=logical`); user `avalanche` |
 | MySQL | `mysql:3306` | compose.yaml's `mysql-84` (row binlog, GTID); root and the pipelines' user `cdc` |
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-118` (row binlog, `gtid_strict_mode`); root and `cdc` |
 | RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`) and the lakes (`lake/<pipeline>/`) |

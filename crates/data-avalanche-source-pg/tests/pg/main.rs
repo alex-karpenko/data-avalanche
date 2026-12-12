@@ -1,5 +1,5 @@
-//! The PostgreSQL source against a live server (`test-infra/compose.yaml`): `postgres-18` on every
-//! change, PostgreSQL 14–17 weekly (`DATA_AVALANCHE_PG_PORT`). Each test returns at once without
+//! The PostgreSQL source against a live server (`test-infra/compose.yaml`): `postgres-19` on every
+//! change, PostgreSQL 15–18 weekly (`DATA_AVALANCHE_PG_PORT`). Each test returns at once without
 //! `DATA_AVALANCHE_IT`.
 
 mod common;

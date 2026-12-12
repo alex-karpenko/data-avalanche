@@ -1,14 +1,14 @@
 name: weekly
 
 # The PostgreSQL source, the pipeline worker and the slice-1 E2E suite against the older supported
-# servers (P-8, Q-M5-7, Q-M5-23, roadmap §4 M6b exit): PostgreSQL 14–17, one job each, the
-# `postgres-18` suites of ci.yml re-run through DATA_AVALANCHE_PG_PORT. The E2E suite also needs
+# servers (P-8, Q-M5-7, Q-M5-23, roadmap §4 M6b exit): PostgreSQL 15–18, one job each, the
+# suites ci.yml runs on `postgres-19` every change, re-run through DATA_AVALANCHE_PG_PORT. The E2E suite also needs
 # RustFS and uv (its DuckDB read).
 # The MySQL source against the older MariaDB LTS servers (P-8): 11.4 and 10.11, GTID mode, through
 # DATA_AVALANCHE_MYSQL. The slice-1 E2E suite on MariaDB 11.8 in file/position mode and on 11.4
 # and 10.11 (Q-M7b-2; ci.yml runs it on MySQL 8.4 and MariaDB 11.8 per change).
 # Weekly (Mondays 03:41 UTC) and on manual dispatch. The TLS tests need `postgres-tls`
-# (PostgreSQL 18) or `mysql-tls` (MySQL 8.4) and run in ci.yml only. The image is built on linux/arm64
+# (PostgreSQL 19) or `mysql-tls` (MySQL 8.4) and run in ci.yml only. The image is built on linux/arm64
 # (M11a). No secrets.
 
 on:
@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [14, 15, 16, 17]
+        version: [15, 16, 17, 18]
     env:
       DATA_AVALANCHE_IT: "1"
       DATA_AVALANCHE_SKIP_GCS: "1"

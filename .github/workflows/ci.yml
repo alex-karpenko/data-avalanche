@@ -242,7 +242,7 @@ jobs:
   # The cloud E2E subset (Q-M12-2, Q-M12c-4) on the real GCS bucket, per change: the four scenarios
   # test-infra/cloud-e2e.txt names (a snapshot then the stream, a crash replay, a node takeover, a
   # halted table copied again), with globals.state and the lake in the bucket
-  # (DATA_AVALANCHE_E2E_STORE=gcs), on PostgreSQL 18 and on MySQL 8.4. S3 and Azure run it weekly
+  # (DATA_AVALANCHE_E2E_STORE=gcs), on PostgreSQL 19 and on MySQL 8.4. S3 and Azure run it weekly
   # (cloud.yml). The GCS credentials as the integration job's; a fork PR skips it with a notice.
   e2e-gcs:
     runs-on: ubuntu-latest
@@ -284,7 +284,7 @@ jobs:
           fi
       - name: Start the source
         if: env.SKIP_CLOUD_E2E != '1'
-        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-18' || 'mysql-84' }}
+        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-84' }}
       - name: Cloud E2E on GCS
         if: env.SKIP_CLOUD_E2E != '1'
         run: |
@@ -301,7 +301,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/gcs-key.json"
 
   # The smoke deploy (M11a): the image built from deploy/docker/Dockerfile, imported into
-  # test-infra's k3s, and the Helm chart's three pods running a pipeline from PostgreSQL 18 into
+  # test-infra's k3s, and the Helm chart's three pods running a pipeline from PostgreSQL 19 into
   # RustFS; a deleted pod hands the pipeline to the others. No secrets.
   k3s:
     runs-on: ubuntu-latest
@@ -323,9 +323,9 @@ jobs:
         with:
           version: v4.3.3
       - uses: docker/setup-buildx-action@v4
-      - name: Start PostgreSQL 18 and RustFS
+      - name: Start PostgreSQL 19 and RustFS
         run: |
-          docker compose -f test-infra/compose.yaml up -d --wait postgres-18 rustfs
+          docker compose -f test-infra/compose.yaml up -d --wait postgres-19 rustfs
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: The image
         uses: docker/build-push-action@v7

@@ -18,7 +18,7 @@ step() { printf '\n== %s\n' "$*"; }
 image_of() {
   grep -A3 "^  $1:" "$infra/compose.yaml" | grep -o 'image: *"[^"]*"' | head -1 | sed 's/image: *"//; s/"$//'
 }
-# k3s's name for an image: docker.io/library/postgres:18, docker.io/rustfs/rustfs:1.0.7.
+# k3s's name for an image: docker.io/library/postgres:19, docker.io/rustfs/rustfs:1.0.7.
 full_name() {
   case "$1" in
     */*/*) echo "$1" ;;
@@ -43,7 +43,7 @@ k3s_start
 "$infra/k3s.sh" "$@"
 
 step "the servers' images"
-pg=$(image_of postgres-18); my=$(image_of mysql-84); maria=$(image_of mariadb-118)
+pg=$(image_of postgres-19); my=$(image_of mysql-84); maria=$(image_of mariadb-118)
 rustfs=$(image_of rustfs); awscli=$(image_of rustfs-init)
 for i in "$pg" "$my" "$maria" "$rustfs" "$awscli"; do import_once "$i"; done
 

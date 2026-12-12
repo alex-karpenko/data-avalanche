@@ -17,7 +17,8 @@ that pipeline (or that table) with a message naming it; the other pipelines run.
 
 ## PostgreSQL
 
-Tested on PostgreSQL 14 to 18.
+Tested on PostgreSQL 15 to 19. PostgreSQL 14 reached its end on 2026-11-12: the source still starts on
+it, but it is no longer tested.
 
 **Server settings**
 
