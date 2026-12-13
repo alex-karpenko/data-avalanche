@@ -93,7 +93,8 @@ data-avalanche/
 │   │   ├── V1_Scope_Decisions.md               v1 decision register D-V1.1–6 + confirmed deferrals
 │   │   ├── Admin_Console.md                       the console (1.1.0)
 │   │   ├── Documentation_Site_Generator.md        the docs site and its generated pages
-│   │   └── Source_Version_Support.md              supported PostgreSQL / MySQL / MariaDB lines (1.2.0)
+│   │   ├── Source_Version_Support.md              supported PostgreSQL / MySQL / MariaDB lines (1.2.0)
+│   │   └── Sources_and_Sinks_Expansion.md         Kafka / object-store sinks, Kafka source, changelog path (Q-SS-1…11)
 │   ├── v1.0/                                      the v1 build plan (Claude authors, Oleksii approves)
 │   │   ├── README.md                              index + status, and the conventions every release follows:
 │   │   │                                          plan format, test gates, the Releases checklist
