@@ -130,13 +130,9 @@ impl SourcePosition {
         }
     }
 
+    /// The tagged text form (`pg:0/16B3748`), as [`Display`](fmt::Display) writes it.
     pub fn to_tagged(&self) -> String {
-        match self {
-            Self::Pg(v) => format!("pg:{v}"),
-            Self::MySqlGtid(v) => format!("mysql-gtid:{v}"),
-            Self::MariaDbGtid(v) => format!("mariadb-gtid:{v}"),
-            Self::BinlogFile(v) => format!("binlog:{v}"),
-        }
+        self.to_string()
     }
 
     pub fn parse_tagged(s: &str) -> Result<Self, PositionError> {
@@ -168,7 +164,12 @@ impl SourcePosition {
 
 impl fmt::Display for SourcePosition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_tagged())
+        match self {
+            Self::Pg(v) => write!(f, "pg:{v}"),
+            Self::MySqlGtid(v) => write!(f, "mysql-gtid:{v}"),
+            Self::MariaDbGtid(v) => write!(f, "mariadb-gtid:{v}"),
+            Self::BinlogFile(v) => write!(f, "binlog:{v}"),
+        }
     }
 }
 
@@ -201,6 +202,21 @@ mod tests {
 
     fn pos(s: &str) -> SourcePosition {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn display_serde_and_to_tagged_write_the_same_tagged_text() {
+        for tagged in [
+            "pg:16/B374D848",
+            &format!("mysql-gtid:{A}:1-5"),
+            "mariadb-gtid:0-1-42",
+            "binlog:mysql-bin.000003:154",
+        ] {
+            let p = pos(tagged);
+            assert_eq!(p.to_string(), tagged);
+            assert_eq!(p.to_tagged(), tagged);
+            assert_eq!(serde_json::to_string(&p).unwrap(), format!("{tagged:?}"));
+        }
     }
 
     #[test]
