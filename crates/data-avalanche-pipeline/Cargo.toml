@@ -3,6 +3,7 @@ name = "data-avalanche-pipeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "The data path between a source and a sink: accumulate, collapse, flush."
 
