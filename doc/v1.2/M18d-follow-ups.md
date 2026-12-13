@@ -62,7 +62,7 @@ added.
 - **`up.sh`'s options:** `--no-build`, `--image REPO:TAG` (also `--image=…`), `--replicas N` (also
   `--replicas=…`), `-h`/`--help`. A wrong one prints `up.sh: <why>` and
   `usage: <path> [--no-build | --image REPO:TAG] [--replicas N]` to stderr and exits 2, before
-  anything starts. `N` is 1 or more (default 3). An image with a digest (`@`) is refused; one
+  anything starts; `-h`/`--help` prints the usage to stdout and exits 0. `N` is 1 or more (default 3). An image with a digest (`@`) is refused; one
   without a tag gets `:latest`. Without `--image`, the image is `data-avalanche:k3s`, as today.
 - **Gates:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings`; the
@@ -723,9 +723,21 @@ pushed and its PR opened against `main`.
   That run was slow throughout, the document included: three more drew it in 211, 331 and 238 ms,
   with the session read at 1–2 ms in each, as D-M18d.3 measured. Review: approved, no Critical or
   Important.
-- **Task 4**: as planned. The seven refusals (`--replicas 0`, `x`, `=-1`, none; `--image` none, with
+- **Task 4** (`eae7eb9`): as planned. The seven refusals (`--replicas 0`, `x`, `=-1`, none; `--image` none, with
   a digest; `--bogus`) each printed `up.sh: <why>` and the usage line, `exit 2`, k3s not started.
   `up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1 --replicas 2` (2 min 4 s, no build, no
   pull): the StatefulSet read `2 ghcr.io/alex-karpenko/data-avalanche:1.1.1`, both pods Ready.
   `up.sh --no-build` after it (2 min 26 s): `3 data-avalanche:k3s`, three pods Ready;
   `data-avalanche:k3s` kept its Created time (2026-12-12T20:51:42Z) through both. `down.sh` after.
+- **Whole-branch review** (Opus): ready to merge with fixes, 0 Critical / 1 Important / 7 Minor.
+  Oleksii chose 1–7, fixed: an empty `--image` (`--image ""`, `--image=`) is refused, where it had
+  silently built the working tree; the header names the `--image` image and `--replicas`; an
+  `--image` value starting with `-` is refused (`--image --no-build`); an empty tag (`--image
+  foo:`) is refused; `--help` prints the usage to stdout and exits 0, against the plan's Global
+  Constraints, which said usage errors and help both exit 2; the READMEs (the wrapping, `--replicas`
+  in the "What runs" table and in test-infra's section); these notes. Skipped: 8, `E2e::on`
+  dropping the other pipelines' sources at start (beyond D-M18d.5). The refusal run (no k3s, no
+  Docker): `--image ""`, `--image=`, `--image --no-build`, `--image foo:`, `--image
+  localhost:5000/da:`, `--replicas 0`, `x`, `=-1`, none, `--image` none, a digest and `--bogus` each
+  printed `up.sh: <why>` and the usage line to stderr, `exit 2`; `--help` and `-h` printed the usage
+  to stdout, `exit 0`; no k3s container before or after.

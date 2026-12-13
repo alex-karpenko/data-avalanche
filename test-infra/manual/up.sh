@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Starts the manual-test setup (README.md): test-infra's k3s, the image built from this tree and
-# imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS, the loader and
-# the chart's three data-avalanche pods. Safe to run again: it applies what changed and rolls the
-# pods onto a rebuilt image.
+# Starts the manual-test setup (README.md): test-infra's k3s, the image built from this tree (or the
+# one --image names) and imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS,
+# the loader and the chart's data-avalanche pods (3, or --replicas). Safe to run again: it applies
+# what changed and rolls the pods onto a rebuilt or another image.
 #   test-infra/manual/up.sh                     build the image from the working tree
 #   test-infra/manual/up.sh --no-build          use the data-avalanche:k3s image already built
 #   test-infra/manual/up.sh --image REPO:TAG    use that image (pulled if Docker hasn't it), no build
@@ -12,17 +12,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 infra="$(dirname "$here")"
 repo="$(dirname "$infra")"
 ns=da-manual
-usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N]" >&2; exit 2; }
-fail() { echo "up.sh: $*" >&2; usage; }
-build=yes image="" replicas=3
+usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N]"; }
+fail() { echo "up.sh: $*" >&2; usage >&2; exit 2; }
+build=yes image="" image_given=no replicas=3
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) build=no ;;
-    --image) [ $# -ge 2 ] || fail "--image needs an image"; image="$2"; shift ;;
-    --image=*) image="${1#*=}" ;;
+    --image) [ $# -ge 2 ] || fail "--image needs an image"; image="$2" image_given=yes; shift ;;
+    --image=*) image="${1#*=}" image_given=yes ;;
     --replicas) [ $# -ge 2 ] || fail "--replicas needs a count"; replicas="$2"; shift ;;
     --replicas=*) replicas="${1#*=}" ;;
-    -h | --help) usage ;;
+    -h | --help) usage; exit 0 ;;
     *) fail "unknown option $1" ;;
   esac
   shift
@@ -30,7 +30,9 @@ done
 [[ "$replicas" =~ ^[1-9][0-9]*$ ]] || fail "--replicas takes a count of 1 or more, not '$replicas'"
 # The chart names an image by repository and tag (no digest); a reference without a tag is :latest.
 case "$image" in
-  "") da_image=data-avalanche:k3s ;;
+  "") [ "$image_given" = no ] || fail "--image needs an image"; da_image=data-avalanche:k3s ;;
+  -*) fail "--image needs an image, not the option '$image'" ;;
+  *:) fail "--image takes REPO:TAG, not an empty tag ('$image')" ;;
   *@*) fail "--image takes REPO:TAG, not a digest ('$image')" ;;
   *) da_image="$image"
      [[ "${image##*/}" == *:* ]] || da_image="$image:latest" ;;

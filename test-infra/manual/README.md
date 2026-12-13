@@ -1,9 +1,10 @@
 # The manual-test setup
 
 A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
-of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine pipelines from PostgreSQL, MySQL
-and MariaDB into Delta lakes on RustFS, and a loader that never stops writing. Everything lives
-in the namespace `da-manual`, apart from the test suites' containers and the CI smoke deploy.
+of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
+pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, and a loader that never
+stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
+containers and the CI smoke deploy.
 
 ```sh
 test-infra/manual/up.sh              # build the image from the working tree, start everything
@@ -27,14 +28,14 @@ Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20
 imports the servers' images into k3s; a later one with `--no-build` or `--image` takes a few
 minutes. `--image` takes `REPO:TAG` (no digest; no tag means `:latest`). `up.sh` is safe to run
 again: it applies what changed, rolls the data-avalanche pods onto a rebuilt image, and scales them
-to `--replicas` (3 when it's left out). `down.sh` deletes every server's data, the lakes and the cluster's state; the next
-`up.sh` starts from nothing.
+to `--replicas` (3 when it's left out). `down.sh` deletes every server's data, the lakes and the
+cluster's state; the next `up.sh` starts from nothing.
 
 ## What runs
 
 | What | Where | Notes |
 |---|---|---|
-| data-avalanche | StatefulSet `data-avalanche`, 3 pods | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
+| data-avalanche | StatefulSet `data-avalanche`, 3 pods (`--replicas`) | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
 | PostgreSQL | `postgres:5432` | compose.yaml's `postgres-19` image and settings (`wal_level=logical`); user `avalanche` |
 | MySQL | `mysql:3306` | compose.yaml's `mysql-97` (row binlog, GTID); root and the pipelines' user `cdc` |
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-123` (row binlog, `gtid_strict_mode`); root and `cdc` |
