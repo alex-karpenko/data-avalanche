@@ -54,7 +54,7 @@ impl fmt::Debug for AnchorDoc {
 }
 
 fn hex_out<S: Serializer>(key: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&key.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    s.serialize_str(&hex::encode(key))
 }
 
 fn hex_in<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
@@ -68,9 +68,7 @@ fn hex_in<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
         return Err(invalid());
     }
     let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
-    }
+    hex::decode_to_slice(&text, &mut key).map_err(|_| invalid())?;
     Ok(key)
 }
 

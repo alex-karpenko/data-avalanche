@@ -261,8 +261,7 @@ fn key_operand(c: &ReadColumn, v: &ColumnValue) -> Result<(String, Value), Strin
         ),
         // Bytes travel as hex: a parameter is a string in the connection's character set.
         (Decode::Bytes { .. }, ColumnValue::Bytes(b)) => {
-            let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
-            Ok(("UNHEX(?)".to_owned(), text_param(&hex)))
+            Ok(("UNHEX(?)".to_owned(), text_param(&hex::encode_upper(b))))
         }
         (Decode::Date, ColumnValue::Date(days)) => {
             plain(clock_param(i64::from(*days) * 86_400_000_000).ok_or_else(unusable)?)
