@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-13
 domain: Architecture
 tags: [v1.2, implementation-plan, index, sources, console]
 ---
@@ -24,7 +24,7 @@ merges.
 | [`../research/Source_Version_Support.md`](../research/Source_Version_Support.md) | What PostgreSQL 19, MySQL 9.7 LTS and 26.x, and MariaDB 12.3 LTS and 13.x changed for a CDC client, and our sources measured on each; the InnoDB binlog in GTID mode, measured with a spike | Done 2026-12-12; Q-1.2-1…6 decided (Oleksii) |
 | [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan. **Merged (#55)** |
 | [`M18b-innodb-binlog.md`](M18b-innodb-binlog.md) | 1.2.0: MariaDB 12.3's InnoDB-based binlog (DA-SRC-41): read in GTID mode, file/position mode refused at start (spec patch S-M18b.1); `_seq` a running offset per session; the purge left to the dump's refusal; a `mariadb-123-innodb` target (source tests every change, E2E weekly) | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, spec patches S-M18b.1 and S-M18b.2 applied; deviations in the plan. **Merged (#57)** |
-| [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan; awaiting the PR |
+| [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan. **Merged (#59)** |
 
 ## For 1.2.0
 
