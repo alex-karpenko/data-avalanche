@@ -124,15 +124,26 @@ fn upsert_batch(
     let text = |f: &dyn Fn(&CollapsedRow) -> String| -> ArrayRef {
         Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
     };
-    columns.push(text(&|r| r.op.lineage_code().to_string()));
+    // The batch's constants, borrowed: one value repeated, no copy of it per row.
+    let constant = |value: &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            value,
+            rows.len(),
+        )))
+    };
+    let mut op = StringBuilder::with_capacity(rows.len(), rows.len());
+    for r in rows {
+        op.append_value(r.op.lineage_code().encode_utf8(&mut [0; 4]));
+    }
+    columns.push(Arc::new(op.finish()));
     columns.push(Arc::new(
         TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.commit_ts_micros))
             .with_timezone("UTC"),
     ));
     columns.push(text(&|r| r.position.untagged()));
     columns.push(text(&|r| r.seq.lineage_text()));
-    columns.push(text(&|_| lineage.source_db.clone()));
-    columns.push(text(&|_| lineage.pipeline.clone()));
+    columns.push(constant(&lineage.source_db));
+    columns.push(constant(&lineage.pipeline));
     for &j in masked {
         let mask: BooleanArray = rows
             .iter()

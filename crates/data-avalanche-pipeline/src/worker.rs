@@ -358,7 +358,8 @@ enum Empty {
 
 /// How the halt of a table whose reposition the sink refused begins (DA-SRC-32): the start
 /// that clears the halts of tables nobody tracks keeps it while the lake holds the table
-/// (DA-SRC-37).
+/// (DA-SRC-37). The text is persisted state: recorded halts begin with it, and a start tells
+/// them by it (D-M12c.4), so changing it would clear halts recorded before the change.
 const REPOSITION_REFUSED: &str = "the source changed, and its reposition fails";
 
 fn refused_reposition(reason: &HaltReason) -> bool {
@@ -3135,6 +3136,22 @@ mod tests {
         assert_eq!(moved.committed_position, SourcePosition::Pg(Lsn(0x100)));
         let x = w.sink.table_state(&t("x")).await.unwrap().marker.unwrap();
         assert_eq!(x, old, "x's marker stays: its reposition was refused");
+    }
+
+    /// The prefix a refused reposition's halt is recorded with is persisted (D-M12c.4): halts
+    /// that earlier versions recorded must still be told apart from other sink rejections.
+    #[test]
+    fn a_recorded_refused_repositions_halt_is_told_by_its_persisted_prefix() {
+        let halt = |detail: &str| HaltReason::SinkRejected {
+            detail: detail.into(),
+        };
+        assert!(refused_reposition(&halt(
+            "the source changed, and its reposition fails: a key outside the range"
+        )));
+        assert!(!refused_reposition(&halt("a key outside the range")));
+        assert!(!refused_reposition(&HaltReason::UnsafeDdl {
+            detail: "the source changed, and its reposition fails: x".into(),
+        }));
     }
 
     /// DA-SRC-37: the halt of a refused reposition outlives the next start while the lake holds

@@ -269,10 +269,7 @@ pub fn text_of(v: &ColumnValue) -> Option<String> {
         V::UInt64(i) => i.to_string(),
         V::Numeric(d) => d.to_string(),
         V::Text(t) => t.clone(),
-        V::Bytes(b) => {
-            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            format!("\\x{hex}")
-        }
+        V::Bytes(b) => format!("\\x{}", hex::encode(b)),
         V::Date(i32::MAX) => "infinity".into(),
         V::Date(i32::MIN) => "-infinity".into(),
         V::Date(d) => date_text(i64::from(*d)),

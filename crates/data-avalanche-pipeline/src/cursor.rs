@@ -75,7 +75,7 @@ fn json(v: &V) -> Result<Value, String> {
         V::Numeric(d) => Value::String(d.to_string()),
         V::Text(s) => Value::String(s.clone()),
         V::Uuid(u) => Value::String(u.to_string()),
-        V::Bytes(b) => Value::String(b.iter().map(|x| format!("{x:02x}")).collect()),
+        V::Bytes(b) => Value::String(hex::encode(b)),
         other => return Err(format!("{other:?} can't be a key value")),
     })
 }

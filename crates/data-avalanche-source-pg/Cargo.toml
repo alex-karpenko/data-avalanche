@@ -14,6 +14,7 @@ async-trait.workspace = true
 bytes.workspace = true
 data-avalanche-config.workspace = true
 data-avalanche-core.workspace = true
+hex.workspace = true
 pgwire-replication.workspace = true
 rustls.workspace = true
 serde_json.workspace = true

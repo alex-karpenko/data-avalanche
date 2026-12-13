@@ -14,6 +14,7 @@ use data_avalanche_sink_delta::{
 };
 use data_avalanche_source_mysql::MySqlConnector;
 use data_avalanche_source_pg::PgConnector;
+use data_avalanche_storage::Backend;
 
 use crate::startup::backend;
 
@@ -21,14 +22,14 @@ use crate::startup::backend;
 ///
 /// # Errors
 /// The pipeline's sink isn't Delta.
-pub fn delta_config(globals: &Globals, p: &Pipeline) -> Result<DeltaSinkConfig, String> {
+pub fn delta_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, String> {
     let Some(d) = &p.sink.delta else {
         return Err(format!("pipeline {}: the sink isn't Delta", p.name));
     };
     Ok(DeltaSinkConfig {
         pipeline_id: p.id.clone(),
         location: DeltaLocation::Bucket {
-            backend: backend(globals),
+            backend: backend.clone(),
             bucket: p.sink.bucket.clone(),
             prefix: p.sink.prefix.clone(),
             options: vec![],
@@ -62,7 +63,9 @@ fn merge_limit(c: MergeConcurrency) -> MergeLimit {
 /// sink. Every sink MERGEs through the node's one gate.
 #[derive(Debug)]
 pub struct Factory {
-    globals: Globals,
+    /// The store `globals.cloud` (and `azure.account_name`) names: both PROC (config §1.2), so
+    /// resolved once.
+    backend: Backend,
     hooks: Arc<dyn Hooks>,
     gate: Arc<MergeGate>,
 }
@@ -85,7 +88,7 @@ impl Factory {
             }
         }
         Ok(Self {
-            globals: globals.clone(),
+            backend: backend(globals),
             hooks: hooks()?,
             gate: Arc::new(gate),
         })
@@ -107,7 +110,7 @@ impl Factory {
     /// # Errors
     /// The pipeline's sink isn't Delta.
     pub fn delta_sink(&self, p: &Pipeline) -> Result<DeltaSink, String> {
-        Ok(DeltaSink::new(delta_config(&self.globals, p)?).with_merge_gate(self.gate()))
+        Ok(DeltaSink::new(delta_config(&self.backend, p)?).with_merge_gate(self.gate()))
     }
 }
 
@@ -159,7 +162,7 @@ mod tests {
     fn the_delta_sink_takes_the_pipelines_sink_settings() {
         let c = config();
         let p = &c.pipelines["orders"];
-        let d = delta_config(&c.globals, p).unwrap();
+        let d = delta_config(&backend(&c.globals), p).unwrap();
         assert_eq!(d.pipeline_id, "orders");
         assert_eq!(
             d.location,

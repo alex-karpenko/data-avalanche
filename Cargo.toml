@@ -52,6 +52,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "env-filter"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 blake3 = { version = "1", default-features = false, features = ["std"] }
+hex = "0.4"
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
 tempfile = "3"
 async-trait = "0.1"

@@ -18,6 +18,7 @@ data-avalanche-core.workspace = true
 data-avalanche-state.workspace = true
 data-avalanche-storage.workspace = true
 getrandom.workspace = true
+hex.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
