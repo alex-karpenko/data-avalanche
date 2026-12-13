@@ -1,0 +1,443 @@
+---
+updated: 2026-12-13
+domain: Architecture
+tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, admin-console, budget]
+---
+
+# M18d — 1.1.1's Follow-ups Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** close the three follow-ups 1.1.1's verification left (`v1.1.1-release.md` §3;
+`doc/v1.2/README.md`, "For 1.2.0" item 4):
+- the `e2e_thresholds` E2E drops its PostgreSQL slot;
+- the harness's lease read (`lease_of`) reads again after a brief network error;
+- the console's first page time is measured again and explained.
+
+**Architecture:**
+- **The slot.** `observability::the_thresholds_are_exported_and_a_reload_moves_them` never
+  stopped its node or called `E2e::cleanup`. Its slot stayed until the test's next run, which
+  `E2e::new` cleans up; between releases that was weeks of WAL. The test now ends like every
+  other. `E2e` also gains a `Drop` that fails a test that ends without `cleanup()`, so the next
+  one is caught where it is written (D-M18d.1).
+- **The lease read.** `E2e::lease_of` reads through a new `read_again`: after a
+  `StoreError::Transient`, it reads again 1 s later, 4 reads at most. Any other failure fails at
+  once, as today (D-M18d.2).
+- **The first page.** `budget.spec.ts` logs where the time went, part by part, and puts that line
+  in its failure message. The 909 ms is explained from the parts; nothing in the product changes
+  (D-M18d.3).
+
+**Tech Stack:** Rust 1.100.1, tokio, the E2E suite (`crates/data-avalanche/tests/e2e`, feature
+`e2e-hooks`); Playwright 1.66.0 (`ui/e2e`). Nothing is added.
+
+**Spec:**
+- **No spec covers the test harness.** These are test and harness changes; no spec patch, and no
+  gap (tracker §83: "no gap is opened for them").
+- **The page budgets:** `doc/research/Admin_Console.md` §8 (the first page under 1 s with 50
+  pipelines, a move under 300 ms). Unchanged.
+- **Scope:** `doc/v1.2/README.md`, "For 1.2.0" item 4; `doc/v1.1/v1.1.1-release.md` §3.
+
+## Global Constraints
+
+- **The guard's message:** ``"{test}: the test ended without `cleanup()`, leaving its slot or
+  database"``. It panics only when the test isn't already panicking.
+- **The retry's values:** `READS = 4`, `READ_AGAIN_AFTER = 1 s`. Only
+  `StateError::Store(StoreError::Transient { .. })` is read again. The failure message is
+  `"{what} doesn't read, tried {reads} of {READS}: {error}"`, with `what` = `"{id}'s lease"`.
+- **The breakdown line:** `drawn in <ms> ms (the document <t>, the app ready <t>, /ui/session
+  <start>–<end>, /v1/pipelines <start>–<end> ms)`, all times from the navigation's start, in the
+  page's own clock.
+- **The budgets are unchanged:** `FIRST_PAGE_MS = 1_000`, `MOVE_MS = 300`.
+- **Gates:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings`; the
+  hermetic `cargo test --workspace`; in `ui/`, `npm run check` (it type-checks `e2e/` too). One
+  commit per task.
+
+## Review Focus
+
+1. **A test that leaves early on purpose** (a skip on the other source, a missing replica, no
+   browser) after it made its `E2e` would trip the guard. Every skip in the suite
+   (`postgres_only!`, `mysql_only!`, `require_browser!`, the replica and twin checks) returns
+   before the `E2e` exists. Task 1's full PostgreSQL run, with the browser flows, and CI's
+   MySQL/MariaDB runs pin it.
+2. **A test that already failed** must report its own failure, not the guard's. The guard is
+   silent while the thread panics (`std::thread::panicking()`); `E2e::new`'s cleanup of the
+   leftovers stays as it is.
+3. **The scenarios outside `tests/e2e`.** `tests/load` (bench, chaos, soak) shares `harness.rs`
+   through `#[path]`; all five of its scenarios clean up (`cleanup()` or `Cluster::stop`). Task 1's
+   compile of `--test load` and CI's unit-test step pin that it builds.
+4. **A lease read that waited** in `cluster::a_killed_nodes_pipelines_are_taken_over` could come
+   after the takeover: the victim's last renewal would then be the new holder's, and the test's
+   "waited ≥ LEASE" would fail for the wrong reason. Task 2 asserts the read lease still names the
+   victim, so such a run says so.
+5. **A failure that isn't a network error** (a corrupt or unreadable lease) must not be retried
+   into a 4 s delay that hides it. Task 2's `any_other_failure_isnt_read_again` pins it.
+
+## Decisions and rulings
+
+- **D-M18d.1 — A `Drop` guard on `E2e`, not a source scan.**
+  - `E2e` gets `cleaned: bool`, set at the end of `cleanup()`. `Drop` panics when it's unset and
+    the thread isn't panicking.
+  - The guard fails the test that forgot its cleanup, naming it, on its first run.
+  - Considered: a hermetic test that scans the E2E sources for `cleanup()`. Rejected: tests reach
+    `cleanup()` through helpers (`Cluster::stop`, `nodes.rs`), so a scan would need to know each
+    helper.
+  - Considered: a sweep that drops every inactive `e2e_%` slot at the suite's start. Rejected: it
+    hides the forgotten cleanup instead of failing it, and would reach slots of a concurrent run.
+- **D-M18d.2 — The harness reads again; the product's timeouts stay.**
+  - 1.1.1's `cloud.yml` failure (run 48859064906, first attempt): the harness's own read of a lease
+    on S3, through `Timeouts::COORDINATION` (2 retries within 5 s), met "error sending request"
+    three times in 3 s. The product's nodes and the job's other tests passed.
+  - `COORDINATION` is sized for a lease holder that must decide within half a lease. The harness
+    isn't a holder. It keeps the same store and reads again on its own: 4 reads 1 s apart cover a
+    brief outage of several seconds. A lasting one still fails: in about 15 s when each read
+    fails in 3 s as on S3, and at most about 35 s when each runs to `COORDINATION`'s 8 s.
+  - Only `Transient` is read again: a `Corrupt`, `UnsupportedVersion` or `Permanent` failure is a
+    finding, not a network error.
+  - `lease()` goes through `lease_of`, so both read again. The harness's other store reads are
+    left as they are: none has failed.
+- **D-M18d.3 — The first page: explained, not brought down.**
+  - **Measured again** (2026-12-13, the plan's replay on `2f5aba2`; the same x86_64 Mac and
+    containers as 1.1.1's, RustFS; PostgreSQL 19, 50 pipelines on 3 nodes): six runs drew the
+    Overview in 201, 310, 293, 215, 209 and 392 ms. CI's last 19 `integration` runs on
+    `ubuntu-latest` drew it in 222–569 ms.
+  - **Where the time goes:** the document by 2–20 ms; the app ready by 17–50 ms; the session read
+    takes 1–2 ms; then `GET /v1/pipelines` takes 139–331 ms; the page draws within 19 ms of its
+    answer. The list is 67–84 % of the time.
+  - **Why the list:** it reads three documents for each pipeline from the store (desired state,
+    lease, status), 16 pipelines at a time (`READ_AT_ONCE`): 150 reads in 4 rounds. Its time is
+    the store's latency, four times over.
+  - **The 909 ms** (1.1.1's second pass, 2026-12-11 19:18 UTC) was a single run, logged with no
+    parts. It came an hour after the test machine's Docker disk had filled: PostgreSQL 18 had
+    crashed and restarted, and about 40 GB had just been deleted from RustFS. A store answering a
+    round in about 210 ms instead of 35–83 ms makes 909 ms. The run can't be taken apart after the
+    fact; the breakdown makes the next one say where its time went.
+  - **Not brought down:** the budget holds with 2.5× margin locally and 1.75× in CI's slowest run,
+    and the time is the store's. Reading more pipelines at once (`READ_AT_ONCE`) would trade the
+    console's first page for load on every node's store at each page open; nothing measured asks
+    for it.
+
+## File map
+
+| File | Task | Change |
+|---|---|---|
+| `crates/data-avalanche/tests/e2e/harness.rs` | 1 | `E2e.cleaned`, `cleanup(mut self)`, `impl Drop for E2e` |
+| `crates/data-avalanche/tests/e2e/observability.rs` | 1 | the thresholds test stops its node and cleans up |
+| `crates/data-avalanche/tests/e2e/harness.rs` | 2 | `READS`, `READ_AGAIN_AFTER`, `read_again`; `lease_of` through it; `mod tests` |
+| `crates/data-avalanche/tests/e2e/cluster.rs` | 2 | the kill test's lease read names the victim |
+| `ui/e2e/budget.spec.ts` | 3 | the breakdown, logged and in the failure message |
+| `doc/v1.2/README.md` | 3 | item 4's result; the index row |
+
+## Verification (where the code came from)
+
+Every block below was replayed on `2f5aba2` in a scratch worktree on 2026-12-13, against
+`test-infra/up.sh`'s containers (PostgreSQL 19, RustFS):
+- **Task 1 RED:** with the guard and without the test's cleanup,
+  `observability::the_thresholds_are_exported_and_a_reload_moves_them` failed in 10.6 s with
+  ``thresholds: the test ended without `cleanup()`, leaving its slot or database``. **GREEN:** with
+  the cleanup, it passed (10.9 s), and `pg_replication_slots` held no `e2e_thresholds` after it.
+  Before the replay, postgres-19 held that slot, inactive, from an earlier run.
+- **Task 1, the whole suite** on PostgreSQL 19 with the browser flows (`DATA_AVALANCHE_UI=required`,
+  `DATA_AVALANCHE_BROWSER=1`), Tasks 1–3 applied: 73 passed (70 E2E and Task 2's 3), 0 failed, in
+  17.5 min. No test tripped the guard; the kill test passed with Task 2's assertion; the first page
+  drew in 270 ms (the document 69, the app ready 89, `/ui/session` 89–91, `/v1/pipelines`
+  107–256 ms). `--test load --no-run` builds.
+- **Task 2:** `harness::tests` 3 passed in the E2E target, with no containers. Without
+  `read_again` they fail to compile: 4 × ``error[E0425]: cannot find function `read_again` in this
+  scope``.
+- **Task 3:** the six runs above, each printing its breakdown line.
+- **Gates:** `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings` clean; in
+  `ui/`, `npm run check`: 0 errors, 0 warnings in 435 files. Nothing the hermetic
+  `cargo test --workspace` builds changes (the E2E target needs `e2e-hooks`).
+
+## Tasks
+
+### Task 1: The slot: the thresholds E2E cleans up, and an E2E that doesn't fails (D-M18d.1)
+
+**Files:**
+- Modify: `crates/data-avalanche/tests/e2e/harness.rs` (`struct E2e`, `E2e::on`, `E2e::cleanup`;
+  a new `impl Drop for E2e` after `impl E2e`)
+- Modify: `crates/data-avalanche/tests/e2e/observability.rs`
+  (`the_thresholds_are_exported_and_a_reload_moves_them`'s end)
+
+**Interfaces:**
+- Produces: `E2e::cleanup(mut self)` (signature otherwise unchanged; callers don't change).
+
+- [ ] **Step 1: Add the guard (the failing test is the thresholds E2E as it is)**
+
+In `struct E2e`, after `client`:
+
+```rust
+    /// Set by [`Self::cleanup`]; a test that ends without it fails ([`Drop`]).
+    cleaned: bool,
+```
+
+`E2e::on` builds it with `cleaned: false`. `cleanup` takes `mut self` and sets
+`self.cleaned = true;` as its last statement, after `delete_prefix`. After `impl E2e`:
+
+```rust
+/// A test that ends without [`E2e::cleanup`] fails: what it made in the source would stay until
+/// its next run, and on PostgreSQL its slot holds the server's WAL all that time. A test that
+/// failed already leaves it to its next run ([`E2e::new`] drops it).
+impl Drop for E2e {
+    fn drop(&mut self) {
+        if !self.cleaned && !std::thread::panicking() {
+            panic!(
+                "{}: the test ended without `cleanup()`, leaving its slot or database",
+                self.test
+            );
+        }
+    }
+}
+```
+
+- [ ] **Step 2: Run the thresholds E2E and see it fail**
+
+Run (containers up, `test-infra/up.sh`):
+`DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 observability::the_thresholds`
+Expected: FAIL, panicking at `harness.rs` with
+``thresholds: the test ended without `cleanup()`, leaving its slot or database``.
+
+- [ ] **Step 3: End the thresholds E2E like the others**
+
+After its last assertion (`"a threshold restarts nothing"`):
+
+```rust
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+```
+
+- [ ] **Step 4: Run it again, and check the slot is gone**
+
+Run: the command of Step 2. Expected: `1 passed`. Then
+`docker exec data-avalanche-test-postgres-19-1 sh -c 'psql -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -Atc "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '"'"'e2e_thresholds'"'"'"'`
+Expected: `0`.
+
+- [ ] **Step 5: Run the whole E2E suite on PostgreSQL, with the browser flows**
+
+Run: `DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_UI=required DATA_AVALANCHE_BROWSER=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1`
+(the app built in `ui/` first: `npm ci && npm run build`).
+Expected: every test passes; no ``ended without `cleanup()` `` in the output. Then
+`cargo test -p data-avalanche --features e2e-hooks --test load --no-run` builds (the load
+scenarios share `harness.rs`).
+
+- [ ] **Step 6: Gates and commit**
+
+```bash
+git add crates/data-avalanche/tests/e2e/harness.rs crates/data-avalanche/tests/e2e/observability.rs
+git commit -m "test(e2e): the thresholds E2E drops its slot; an E2E that ends without cleanup fails (M18d)"
+```
+
+### Task 2: The lease read reads again after a network error (D-M18d.2)
+
+**Files:**
+- Modify: `crates/data-avalanche/tests/e2e/harness.rs` (imports; `E2e::lease_of`; `READS`,
+  `READ_AGAIN_AFTER` and `read_again` before `drop_slot`; a `#[cfg(test)] mod tests` at the end)
+- Modify: `crates/data-avalanche/tests/e2e/cluster.rs` (`a_killed_nodes_pipelines_are_taken_over`)
+
+**Interfaces:**
+- Consumes: `data_avalanche_state::StateError`, `data_avalanche_storage::StoreError` (crate-root
+  re-exports).
+- Produces: `async fn read_again<T>(what: &str, pause: Duration, read: impl AsyncFnMut() -> Result<T, StateError>) -> T`
+  (private to `harness.rs`); `E2e::lease_of` unchanged in signature.
+
+- [ ] **Step 1: Write the failing tests**
+
+At the end of `harness.rs`:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn transient() -> StateError {
+        StateError::Store(StoreError::Transient {
+            key: "leases/p".into(),
+            reason: "error sending request".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_read_again() {
+        let reads = AtomicUsize::new(0);
+        let v = read_again("the lease", Duration::ZERO, async || {
+            match reads.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(transient()),
+                _ => Ok(7),
+            }
+        })
+        .await;
+        assert_eq!((v, reads.load(Ordering::SeqCst)), (7, 3));
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_lasts_fails_after_the_last_read() {
+        use futures_util::FutureExt;
+        let reads = AtomicUsize::new(0);
+        let read = read_again("the lease", Duration::ZERO, async || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(transient())
+        });
+        let why = std::panic::AssertUnwindSafe(read)
+            .catch_unwind()
+            .await
+            .expect_err("it fails");
+        let why = why.downcast_ref::<String>().expect("a message");
+        assert!(
+            why.starts_with("the lease doesn't read, tried 4 of 4: transient storage failure"),
+            "{why}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), READS);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the lease doesn't read, tried 1 of 4: leases/p: not a valid lease")]
+    async fn any_other_failure_isnt_read_again() {
+        read_again("the lease", Duration::ZERO, async || {
+            Err::<(), _>(StateError::Corrupt {
+                key: "leases/p".into(),
+                kind: "lease",
+                reason: "no holder".into(),
+            })
+        })
+        .await;
+    }
+}
+```
+
+(`tokio::spawn` can't take the `AsyncFnMut` closure's future — "implementation of `Send` is not
+general enough" — hence `catch_unwind`.)
+
+- [ ] **Step 2: Run them and see them fail**
+
+Run: `cargo test -p data-avalanche --features e2e-hooks --test e2e harness::tests`
+Expected: FAIL to compile, ``cannot find function `read_again` ``.
+
+- [ ] **Step 3: Write `read_again` and read the lease through it**
+
+Before `drop_slot`:
+
+```rust
+/// How many times [`read_again`] reads.
+const READS: usize = 4;
+/// The pause between [`read_again`]'s reads.
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(1);
+```
+
+`read_again(what, pause, read)`: calls `read`; on `Ok` returns the value; on
+`Err(StateError::Store(StoreError::Transient { .. }))` with fewer than `READS` reads made, sleeps
+`pause` and reads again; on any other error, or the last read's, panics with the message of the
+Global Constraints. Its doc comment says the harness's own reads aren't the product's
+(`cloud.yml`, 1.1.1).
+
+`lease_of`:
+
+```rust
+    pub async fn lease_of(&self, id: &str) -> Option<Versioned<LeaseDoc>> {
+        let leases = Leases::new(self.docs_at(&format!("{}/globals", self.prefix)));
+        read_again(&format!("{id}'s lease"), READ_AGAIN_AFTER, async || {
+            leases.observe(id).await
+        })
+        .await
+    }
+```
+
+- [ ] **Step 4: Run the tests and see them pass**
+
+Run: the command of Step 2. Expected: `3 passed`.
+
+- [ ] **Step 5: The kill test says when its read came late**
+
+In `a_killed_nodes_pipelines_are_taken_over`, the loop that records each victim lease's last
+renewal reads the lease into a local, asserts it still names the victim, then records it:
+
+```rust
+    // The victim is dead: each lease it held has its last renewal now, read before its takeover
+    // (a read that had to wait for the store could come after it).
+            let lease = c.e.lease_of(id).await.expect("a lease").doc;
+            assert_eq!(
+                lease.holder_node_id, victim,
+                "{id}: read after its takeover"
+            );
+            last.insert(id.clone(), lease);
+```
+
+Run: `DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 cluster::a_killed_nodes_pipelines_are_taken_over`
+Expected: `1 passed`.
+
+- [ ] **Step 6: Gates and commit**
+
+```bash
+git add crates/data-avalanche/tests/e2e/harness.rs crates/data-avalanche/tests/e2e/cluster.rs
+git commit -m "test(e2e): the harness reads a lease again after a brief network error (M18d)"
+```
+
+### Task 3: The first page, part by part, and the docs (D-M18d.3)
+
+**Files:**
+- Modify: `ui/e2e/budget.spec.ts` (the first test)
+- Modify: `doc/v1.2/README.md` (item 4; the index row)
+
+- [ ] **Step 1: Log where the time went**
+
+In `the Overview is drawn within … of asking for it`, after `const ms = …`, read the page's own
+timings and log them, replacing the `drawn in` line:
+
+```ts
+  // Where the time went, from the page's own timings: the document, the app's script, then the
+  // two reads the Overview waits on, the session's and the pipelines' (Admin_Console §8).
+  const parts = await page.evaluate(() => {
+    const at = (t: number) => Math.round(t);
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
+    const res = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+    const one = (part: string) => res.find((r) => new URL(r.name).pathname.startsWith(part));
+    const span = (part: string) => {
+      const r = one(part);
+      return r === undefined ? `${part} unseen` : `${part} ${at(r.startTime)}–${at(r.responseEnd)}`;
+    };
+    return [
+      `the document ${at(nav.responseEnd)}`,
+      `the app ready ${at(nav.domContentLoadedEventEnd)}`,
+      span('/ui/session'),
+      span('/v1/pipelines'),
+    ].join(', ');
+  });
+  console.log(`drawn in ${Math.round(ms)} ms (${parts} ms)`);
+  expect(ms, `drawn in ${Math.round(ms)} ms (${parts} ms)`).toBeLessThan(FIRST_PAGE_MS);
+```
+
+- [ ] **Step 2: Run it and read the line**
+
+Run (the app built): `DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_UI=required DATA_AVALANCHE_BROWSER=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 console_app::the_pages_are_drawn`
+Expected: `2 passed`, and a line `drawn in <ms> ms (the document …, the app ready …, /ui/session
+…–…, /v1/pipelines …–… ms)` with `/v1/pipelines` the largest part. `npm run check` in `ui/` is clean.
+
+- [ ] **Step 3: The docs**
+
+`doc/v1.2/README.md`:
+- item 4's three bullets each gain their outcome: the slot dropped and the guard; the read again
+  (4 reads, 1 s apart, transient only); the first page measured again (the six runs and CI's
+  range), the list read as most of it, the 909 ms explained as D-M18d.3 has it, and the breakdown
+  kept in the test;
+- the index row: **Done** with the tasks, as M18c's.
+
+Nothing goes to "For the 1.2.0 release notes": nothing a user runs changes.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add ui/e2e/budget.spec.ts doc/v1.2/README.md doc/v1.2/M18d-follow-ups.md
+git commit -m "test(ui): the first page's time, part by part; the M18d docs (M18d)"
+```
+
+## After the last task
+
+Pause for Oleksii. The whole-branch review and its fixes start when he asks; then the branch is
+pushed and its PR opened against `main`.
+
+## Deviations during execution
+
+(none yet)
