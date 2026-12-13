@@ -741,3 +741,8 @@ pushed and its PR opened against `main`.
   localhost:5000/da:`, `--replicas 0`, `x`, `=-1`, none, `--image` none, a digest and `--bogus` each
   printed `up.sh: <why>` and the usage line to stderr, `exit 2`; `--help` and `-h` printed the usage
   to stdout, `exit 0`; no k3s container before or after.
+- **The PR's CI** (`ce5f8e0`): green; the E2E suite 74/74 on PostgreSQL with the browser flows and on
+  each MySQL/MariaDB server, no guard message. The budget test drew the page in 560 ms (the
+  document 19, the app ready 344, `/ui/session` 344–345, `/v1/pipelines` 351–514 ms): on CI's
+  runner the app's own load, not the list, was the larger part. D-M18d.3's 67–84 % is the test
+  machine's; `doc/v1.2/README.md` item 4 says so.

@@ -74,7 +74,9 @@ Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12
      again and explained, or brought down. Done, explained: six local runs drew it in 201–392 ms,
      CI's in 222–569 ms. The `/v1/pipelines` read is 67–84 % of that. The 909 ms came an hour after
      the test machine's Docker disk had filled, with a slow store. The budget test now logs the
-     parts, so the next slow run says where it went. No product change.
+     parts, so the next slow run says where it went. No product change. That share is the test
+     machine's: on the PR's CI run (560 ms) the app's own load took 325 ms and the list 163 ms, so
+     a slow first page's breakdown shows which to look at first.
    - **The manual setup** (Oleksii, 2026-12-13): `up.sh --image` runs an image already built,
      without building one, and `--replicas` sets the count of data-avalanche pods.
 
