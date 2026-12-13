@@ -15,7 +15,7 @@ store, others) and new source types (Kafka, others). It covers:
 - the probes to run before any plan;
 - a proposed rollout.
 
-Oleksii decided §13's Q-SS-1…10 on 2026-12-13. No spec is changed here: §10 lists the spec
+Oleksii decided §13's Q-SS-1…11 on 2026-12-13. No spec is changed here: §10 lists the spec
 patches a plan would propose, and Q-SS-1's principle change still goes through a spec patch.
 
 **Scope rulings** (Oleksii, 2026-12-13):
@@ -233,7 +233,7 @@ Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What
 
 | Concern | 3.x (3.9 the last line **(to verify)**) | 4.x | Consequence |
 |---|---|---|---|
-| Metadata | ZooKeeper or KRaft (KRaft production-ready from 3.3) | KRaft only | test 3.9 in both modes, or KRaft only (Q-SS-11 below) |
+| Metadata | ZooKeeper or KRaft (KRaft production-ready from 3.3) | KRaft only | 3.9 tested in KRaft mode only (Q-SS-11) |
 | Transactions | since 0.11; no per-transaction epoch bump | KIP-890's server-side defense: the producer epoch bumps after each commit or abort (KAFKA-14562, fix 4.0.0) | on 3.x a zombie's late produce can land in the next transaction of the same producer id: our marker's `owner_epoch` and the lease stay the second fence. A 3.9 KRaft report of transactions stuck in `PrepareCommit` (KAFKA-18957) makes K2/K4 on 3.9 mandatory |
 | Client protocol floor | old clients accepted | 4.0 drops very old request versions (KIP-896) **(to verify)** | librdkafka 2.x speaks both. No impact unless pinned old |
 | Consumer groups | classic protocol | KIP-848 protocol (optional) | none: the source assigns partitions itself, with no group membership |
@@ -242,7 +242,7 @@ Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What
 
 **Testing:** 4.x on every change, 3.9 weekly, as the source versions are tested (`Source_Version_Support.md`). Probes K1–K4 and K8 run on both.
 
-**Decision Q-SS-11 (new):** 3.9 in KRaft mode only, or ZooKeeper mode too. Recommendation: KRaft only, with ZooKeeper clusters documented as "should work, untested". The client's protocol is the same in both modes.
+**Decision Q-SS-11** (Oleksii, 2026-12-13): 3.9 is tested in KRaft mode only. ZooKeeper clusters are documented as "should work, untested": the client's protocol is the same in both modes.
 
 ## 6. Object-store sink
 
@@ -484,7 +484,7 @@ The config stays backward compatible, so these are minor releases:
 | Q-SS-8 | Release grouping in §12 | **As proposed** |
 | Q-SS-9 | Sink type name for files | **`object_store`** |
 | Q-SS-10 | "jsonb" = CBOR, MessagePack or both | **CBOR**; MsgPack later if asked |
-| Q-SS-11 | Kafka 3.9: KRaft only, or ZooKeeper mode too (§5.1) | Open. Recommended: KRaft only |
+| Q-SS-11 | Kafka 3.9: KRaft only, or ZooKeeper mode too (§5.1) | **KRaft only**; ZooKeeper documented as "should work, untested" |
 
 ## 14. Pitfalls register (the cross-cutting ones, beside K-P, O-P, KS-P)
 

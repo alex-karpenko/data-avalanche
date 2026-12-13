@@ -1407,8 +1407,8 @@ beginning, and transfers it all to the sink (the doc's §7.1). Two scope rulings
 - **Iceberg** is one more sink type in this research, limited by iceberg-rust's readiness and not
   deferred to v2. The changelog shape is buildable now; the mirror shape waits for a delete-capable
   commit. The ⏭ v2 rows (§26.2) are re-triaged when an Iceberg milestone is planned.
-- **Kafka 3.x** is in scope beside 4.x: 4.x on every change, 3.9 weekly. Q-SS-11 is open: 3.9 in
-  KRaft mode only, or ZooKeeper mode too.
+- **Kafka 3.x** is in scope beside 4.x: 4.x on every change, 3.9 weekly, in KRaft mode only
+  (Q-SS-11); ZooKeeper clusters are documented as "should work, untested".
 
 ### 86.1 New gaps
 
