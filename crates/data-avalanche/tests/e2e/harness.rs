@@ -15,9 +15,9 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use data_avalanche_core::{Sink, SourcePosition, TableRef};
 use data_avalanche_sink_delta::{DeltaLocation, DeltaSink, DeltaSinkConfig};
 use data_avalanche_state::{
-    DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, TableSnapshotDoc, Versioned,
+    DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError, TableSnapshotDoc, Versioned,
 };
-use data_avalanche_storage::{ObjectStoreVersioned, colocated_state, table_root};
+use data_avalanche_storage::{ObjectStoreVersioned, StoreError, colocated_state, table_root};
 use data_avalanche_testkit::{delete_prefix, unique_prefix};
 use futures_util::TryStreamExt;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -709,10 +709,11 @@ pipelines:
 
     /// Pipeline `id`'s lease in `globals.state`.
     pub async fn lease_of(&self, id: &str) -> Option<Versioned<LeaseDoc>> {
-        Leases::new(self.docs_at(&format!("{}/globals", self.prefix)))
-            .observe(id)
-            .await
-            .expect("the lease reads")
+        let leases = Leases::new(self.docs_at(&format!("{}/globals", self.prefix)));
+        read_again(&format!("{id}'s lease"), READ_AGAIN_AFTER, async || {
+            leases.observe(id).await
+        })
+        .await
     }
 
     /// Drops the slot and publication of the pipeline whose source block took `suffix`
@@ -955,6 +956,32 @@ fn source_suffixes(pipelines: &str) -> Vec<String> {
         .skip(1)
         .map(|s| s.split_once(")@").expect("@SOURCE(<suffix>)@").0.to_owned())
         .collect()
+}
+
+/// How many times [`read_again`] reads.
+const READS: usize = 4;
+/// The pause between [`read_again`]'s reads.
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Reads `what` through `read`, again after a transient storage failure (a brief network error)
+/// up to [`READS`] reads in all, `pause` apart; any other failure, or the last read's, panics.
+/// The harness's own reads aren't the product's, which `cloud.yml` (1.1.1) exercises.
+async fn read_again<T>(
+    what: &str,
+    pause: Duration,
+    mut read: impl AsyncFnMut() -> Result<T, StateError>,
+) -> T {
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        match read().await {
+            Ok(v) => return v,
+            Err(StateError::Store(StoreError::Transient { .. })) if tried < READS => {
+                tokio::time::sleep(pause).await;
+            }
+            Err(e) => panic!("{what} doesn't read, tried {tried} of {READS}: {e}"),
+        }
+    }
 }
 
 /// Drops the slot, waiting for a walsender still holding it to go.
@@ -1370,6 +1397,60 @@ impl Drop for Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn transient() -> StateError {
+        StateError::Store(StoreError::Transient {
+            key: "leases/p".into(),
+            reason: "error sending request".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_read_again() {
+        let reads = AtomicUsize::new(0);
+        let v = read_again("the lease", Duration::ZERO, async || {
+            match reads.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(transient()),
+                _ => Ok(7),
+            }
+        })
+        .await;
+        assert_eq!((v, reads.load(Ordering::SeqCst)), (7, 3));
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_lasts_fails_after_the_last_read() {
+        use futures_util::FutureExt;
+        let reads = AtomicUsize::new(0);
+        let read = read_again("the lease", Duration::ZERO, async || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(transient())
+        });
+        let why = std::panic::AssertUnwindSafe(read)
+            .catch_unwind()
+            .await
+            .expect_err("it fails");
+        let why = why.downcast_ref::<String>().expect("a message");
+        assert!(
+            why.starts_with("the lease doesn't read, tried 4 of 4: transient storage failure"),
+            "{why}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), READS);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the lease doesn't read, tried 1 of 4: leases/p: not a valid lease")]
+    async fn any_other_failure_isnt_read_again() {
+        read_again("the lease", Duration::ZERO, async || {
+            Err::<(), _>(StateError::Corrupt {
+                key: "leases/p".into(),
+                kind: "lease",
+                reason: "no holder".into(),
+            })
+        })
+        .await;
+    }
 
     #[test]
     fn the_other_pipelines_sources_are_found() {

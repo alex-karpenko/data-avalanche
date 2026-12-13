@@ -32,11 +32,17 @@ async fn a_killed_nodes_pipelines_are_taken_over() {
     let i = c.index(&victim);
     let t = Instant::now();
     assert!(!c.nodes[i].proc.take().unwrap().kill().await.success());
-    // The victim is dead: each lease it held has its last renewal now.
+    // The victim is dead: each lease it held has its last renewal now, read before its takeover
+    // (a read that had to wait for the store could come after it).
     let mut last = BTreeMap::new();
     for (id, (holder, _)) in &before {
         if *holder == victim {
-            last.insert(id.clone(), c.e.lease_of(id).await.expect("a lease").doc);
+            let lease = c.e.lease_of(id).await.expect("a lease").doc;
+            assert_eq!(
+                lease.holder_node_id, victim,
+                "{id}: read after its takeover"
+            );
+            last.insert(id.clone(), lease);
         }
     }
     c.e.exec("INSERT INTO items VALUES (2, 'b')").await;
