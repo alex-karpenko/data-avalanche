@@ -102,10 +102,13 @@ checklist, in order:
 2. **Verify.** The hermetic suite; full integration and E2E on both sources (CI's MySQL/MariaDB
    matrix); k3s; `cloud.yml` on S3, GCS and Azure; and, when the Delta engine or a source transport
    moves, `cargo xtask bench` and `chaos` on both sources.
-3. **Bump the version** in `Cargo.toml`, in `Chart.yaml` (`version` and `appVersion`) and in the
+3. **Check the docs for consistency.** `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the
+   `doc/` indexes against the repository as it is: the version, the supported source versions, the
+   layout, the commands, the links. Fix what drifted in the same PR.
+4. **Bump the version** in `Cargo.toml`, in `Chart.yaml` (`version` and `appVersion`) and in the
    chart README's install line, then run `cargo xtask docs`.
-4. **One PR** carries the refresh, the verification notes and the bump.
-5. **After the merge, tag `v<version>`.** `release.yml` re-runs `cargo xtask deps --check` and
+5. **One PR** carries the refresh, the verification notes, the consistency fixes and the bump.
+6. **After the merge, tag `v<version>`.** `release.yml` re-runs `cargo xtask deps --check` and
    `cargo xtask audit --check` and refuses a tag that fails either.
 
 ## Commit conventions for implementation work
