@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-10
+updated: 2026-12-13
 domain: Architecture
 tags: [sink, multi-sink, delta-lake, delta-rs, iceberg, merge, upsert, capabilities, configuration, arrow]
 resolves: [DA-SINK-1, DA-X-5, DA-X-3, DA-SINK-12]
@@ -159,6 +159,9 @@ The last row is the main Delta risk and is measurable (§10, probe P6).
 **Pros:** no single-crate hostage (DA-SINK-1 becomes a per-sink capability, not a system blocker);
 forces a clean sink-neutral contract (DA-X-3 fixed by construction); opens later sinks (Iceberg
 changelog, Paimon, Lance, Kafka) without touching capture/decode/accumulate.
+(2026-12-13: that holds for mirror-shaped sinks only, a Kafka upsert topic among them. An
+event sink, Debezium on Kafka or change files, needs a changelog path beside the collapsing
+buffer: `Sources_and_Sinks_Expansion.md` §3.)
 
 **Cons:** every sink-touching design (types, schema evolution, partitioning, fencing, maintenance,
 observability, config) now has a per-sink column; the test matrix multiplies; arrow-version alignment
