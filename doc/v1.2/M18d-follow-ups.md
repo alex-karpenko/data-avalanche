@@ -598,4 +598,5 @@ pushed and its PR opened against `main`.
 
 ## Deviations during execution
 
-(none yet)
+- **Approved** (Oleksii, 2026-12-13): Tasks 1–3 with no product change for the first page
+  (D-M18d.3); then Task 4, which he added the same day.
