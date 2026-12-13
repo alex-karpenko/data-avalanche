@@ -3,13 +3,39 @@
 # imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS, the loader and
 # the chart's three data-avalanche pods. Safe to run again: it applies what changed and rolls the
 # pods onto a rebuilt image.
-#   test-infra/manual/up.sh               build the image from the working tree
-#   test-infra/manual/up.sh --no-build    use the data-avalanche:k3s image already built
+#   test-infra/manual/up.sh                     build the image from the working tree
+#   test-infra/manual/up.sh --no-build          use the data-avalanche:k3s image already built
+#   test-infra/manual/up.sh --image REPO:TAG    use that image (pulled if Docker hasn't it), no build
+#   test-infra/manual/up.sh --replicas N        N data-avalanche pods instead of 3
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 infra="$(dirname "$here")"
 repo="$(dirname "$infra")"
 ns=da-manual
+usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N]" >&2; exit 2; }
+fail() { echo "up.sh: $*" >&2; usage; }
+build=yes image="" replicas=3
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-build) build=no ;;
+    --image) [ $# -ge 2 ] || fail "--image needs an image"; image="$2"; shift ;;
+    --image=*) image="${1#*=}" ;;
+    --replicas) [ $# -ge 2 ] || fail "--replicas needs a count"; replicas="$2"; shift ;;
+    --replicas=*) replicas="${1#*=}" ;;
+    -h | --help) usage ;;
+    *) fail "unknown option $1" ;;
+  esac
+  shift
+done
+[[ "$replicas" =~ ^[1-9][0-9]*$ ]] || fail "--replicas takes a count of 1 or more, not '$replicas'"
+# The chart names an image by repository and tag (no digest); a reference without a tag is :latest.
+case "$image" in
+  "") da_image=data-avalanche:k3s ;;
+  *@*) fail "--image takes REPO:TAG, not a digest ('$image')" ;;
+  *) da_image="$image"
+     [[ "${image##*/}" == *:* ]] || da_image="$image:latest" ;;
+esac
+da_repo="${da_image%:*}" da_tag="${da_image##*:}"
 export KUBECONFIG="$infra/.k3s/kubeconfig.yaml"
 k3s() { docker compose -f "$infra/compose.yaml" --profile k3s "$@"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -37,10 +63,17 @@ import_once() {
   import "$1"
 }
 
-step "k3s and the data-avalanche image"
+step "k3s and the data-avalanche image ($da_image)"
 . "$here/k3s-start.sh"
 k3s_start
-"$infra/k3s.sh" "$@"
+if [ -n "$image" ]; then
+  echo "importing $da_image"
+  import "$da_image"
+elif [ "$build" = yes ]; then
+  "$infra/k3s.sh"
+else
+  "$infra/k3s.sh" --no-build
+fi
 
 step "the servers' images"
 pg=$(image_of postgres-19); my=$(image_of mysql-97); maria=$(image_of mariadb-123)
@@ -74,10 +107,12 @@ kubectl -n "$ns" wait --for=condition=complete job/rustfs-bucket --timeout=5m
 # The loader is ready once every database and table exists: the pipelines start on them.
 kubectl -n "$ns" rollout status deployment/loader --timeout=5m
 
-step "data-avalanche (three pods)"
+step "data-avalanche ($replicas pods of $da_image)"
 helm upgrade --install data-avalanche "$repo/deploy/helm/data-avalanche" -n "$ns" \
   -f "$here/values.yaml" --set-file config="$here/config.yaml" \
-  --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' data-avalanche:k3s)" \
+  --set "replicaCount=$replicas" \
+  --set-string "image.repository=$da_repo" --set-string "image.tag=$da_tag" \
+  --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' "$da_image")" \
   --wait --timeout 10m >/dev/null
 kubectl -n "$ns" get pods
 

@@ -715,10 +715,17 @@ pushed and its PR opened against `main`.
   slots and 0 publications, and `cluster::` passed 7/7 with 0 slots after. Review: approved, no
   Critical or Important.
 - **Task 2** (`e8649bf`): as planned. `harness::tests` 4 passed;
-  `cluster::a_killed_nodes_pipelines_are_taken_over` passed. The implementer didn't run the RED itself; it was accepted because the plan's replay
-  measured it (4 × `error[E0425]: cannot find function read_again`). Review: approved, no Critical
-  or Important.
-- **Task 3**: as planned. The run drew the Overview as `drawn in 429 ms (the document 92, the app
-  ready 166, /ui/session 165–277, /v1/pipelines 279–414 ms)`, 2 passed; `npm run check` clean. The
-  list read is 135 ms of it, but the session read took 112 ms here, not 1–2 ms; the run
-  was still well inside the budget, and the cause isn't investigated.
+  `cluster::a_killed_nodes_pipelines_are_taken_over` passed. The implementer didn't run the RED
+  itself; it was accepted because the plan's replay measured it (4 × `error[E0425]: cannot find
+  function read_again`). Review: approved, no Critical or Important.
+- **Task 3** (`e79b7a7`): as planned. Its run drew the Overview in 429 ms (the document 92, the app
+  ready 166, `/ui/session` 165–277, `/v1/pipelines` 279–414 ms), 2 passed; `npm run check` clean.
+  That run was slow throughout, the document included: three more drew it in 211, 331 and 238 ms,
+  with the session read at 1–2 ms in each, as D-M18d.3 measured. Review: approved, no Critical or
+  Important.
+- **Task 4**: as planned. The seven refusals (`--replicas 0`, `x`, `=-1`, none; `--image` none, with
+  a digest; `--bogus`) each printed `up.sh: <why>` and the usage line, `exit 2`, k3s not started.
+  `up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1 --replicas 2` (2 min 4 s, no build, no
+  pull): the StatefulSet read `2 ghcr.io/alex-karpenko/data-avalanche:1.1.1`, both pods Ready.
+  `up.sh --no-build` after it (2 min 26 s): `3 data-avalanche:k3s`, three pods Ready;
+  `data-avalanche:k3s` kept its Created time (2026-12-12T20:51:42Z) through both. `down.sh` after.
