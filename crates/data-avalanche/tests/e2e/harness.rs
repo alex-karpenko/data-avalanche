@@ -122,6 +122,8 @@ pub struct E2e {
     pub db: Db,
     /// How the tests reach each node's API.
     client: Client,
+    /// Set by [`Self::cleanup`]; a test that ends without it fails ([`Drop`]).
+    cleaned: bool,
 }
 
 /// How a test reaches a node's API: plain HTTP, or TLS trusting one certificate.
@@ -195,6 +197,7 @@ impl E2e {
             template: String::new(),
             db,
             client: Client::default(),
+            cleaned: false,
         };
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
@@ -898,7 +901,7 @@ pipelines:
     }
 
     /// Drops what the test made in the source, and the prefix.
-    pub async fn cleanup(self) {
+    pub async fn cleanup(mut self) {
         let s = &self.schema;
         match self.source {
             Source::Postgres { .. } => {
@@ -919,6 +922,21 @@ pipelines:
                 .expect("cleanup"),
         }
         delete_prefix(self.store.objects().as_ref(), &self.prefix).await;
+        self.cleaned = true;
+    }
+}
+
+/// A test that ends without [`E2e::cleanup`] fails: what it made in the source would stay until
+/// its next run, and on PostgreSQL its slot holds the server's WAL all that time. A test that
+/// failed already leaves it to its next run ([`E2e::new`] drops it).
+impl Drop for E2e {
+    fn drop(&mut self) {
+        if !self.cleaned && !std::thread::panicking() {
+            panic!(
+                "{}: the test ended without `cleanup()`, leaving its slot or database",
+                self.test
+            );
+        }
     }
 }
 

@@ -476,4 +476,6 @@ async fn the_thresholds_are_exported_and_a_reload_moves_them() {
         !p.log().contains("restarted for a reload"),
         "a threshold restarts nothing"
     );
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
 }
