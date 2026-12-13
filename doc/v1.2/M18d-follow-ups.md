@@ -12,7 +12,10 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
 `doc/v1.2/README.md`, "For 1.2.0" item 4):
 - the `e2e_thresholds` E2E drops its PostgreSQL slot;
 - the harness's lease read (`lease_of`) reads again after a brief network error;
-- the console's first page time is measured again and explained.
+- the console's first page time is measured again and explained;
+- and two options for the manual-test setup's `up.sh` (Oleksii, 2026-12-13): `--image` to run an
+  image already built instead of building one, and `--replicas` for another count of
+  data-avalanche pods than 3.
 
 **Architecture:**
 - **The slot.** `observability::the_thresholds_are_exported_and_a_reload_moves_them` never
@@ -26,16 +29,22 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
 - **The first page.** `budget.spec.ts` logs where the time went, part by part, and puts that line
   in its failure message. The 909 ms is explained from the parts; nothing in the product changes
   (D-M18d.3).
+- **The manual setup.** `test-infra/manual/up.sh` parses its options first. `--image REPO:TAG`
+  imports that image into k3s (Docker pulls it when it hasn't it) and skips `k3s.sh`'s build;
+  `--replicas N` reaches the chart as `replicaCount`. `k3s.sh`, which CI's smoke deploy runs, is
+  unchanged (D-M18d.4).
 
 **Tech Stack:** Rust 1.100.1, tokio, the E2E suite (`crates/data-avalanche/tests/e2e`, feature
-`e2e-hooks`); Playwright 1.66.0 (`ui/e2e`). Nothing is added.
+`e2e-hooks`); Playwright 1.66.0 (`ui/e2e`); bash, k3s and Helm (`test-infra/manual`). Nothing is
+added.
 
 **Spec:**
 - **No spec covers the test harness.** These are test and harness changes; no spec patch, and no
   gap (tracker §83: "no gap is opened for them").
 - **The page budgets:** `doc/research/Admin_Console.md` §8 (the first page under 1 s with 50
   pipelines, a move under 300 ms). Unchanged.
-- **Scope:** `doc/v1.2/README.md`, "For 1.2.0" item 4; `doc/v1.1/v1.1.1-release.md` §3.
+- **Scope:** `doc/v1.2/README.md`, "For 1.2.0" item 4; `doc/v1.1/v1.1.1-release.md` §3; the
+  manual setup's two options (Oleksii, 2026-12-13).
 
 ## Global Constraints
 
@@ -48,6 +57,11 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
   <start>–<end>, /v1/pipelines <start>–<end> ms)`, all times from the navigation's start, in the
   page's own clock.
 - **The budgets are unchanged:** `FIRST_PAGE_MS = 1_000`, `MOVE_MS = 300`.
+- **`up.sh`'s options:** `--no-build`, `--image REPO:TAG` (also `--image=…`), `--replicas N` (also
+  `--replicas=…`), `-h`/`--help`. A wrong one prints `up.sh: <why>` and
+  `usage: <path> [--no-build | --image REPO:TAG] [--replicas N]` to stderr and exits 2, before
+  anything starts. `N` is 1 or more (default 3). An image with a digest (`@`) is refused; one
+  without a tag gets `:latest`. Without `--image`, the image is `data-avalanche:k3s`, as today.
 - **Gates:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings`; the
   hermetic `cargo test --workspace`; in `ui/`, `npm run check` (it type-checks `e2e/` too). One
@@ -72,6 +86,10 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
    victim, so such a run says so.
 5. **A failure that isn't a network error** (a corrupt or unreadable lease) must not be retried
    into a 4 s delay that hides it. Task 2's `any_other_failure_isnt_read_again` pins it.
+6. **`up.sh` run again with other options** (another image, fewer pods, back to the built one).
+   The pods must roll onto the image asked for and scale to the count asked for; the image's
+   annotation is the image's Docker id, so a re-tagged image rolls them too. Task 4's two runs, the
+   second over the first, pin it.
 
 ## Decisions and rulings
 
@@ -117,6 +135,17 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
     console's first page for load on every node's store at each page open; nothing measured asks
     for it.
 
+- **D-M18d.4 — `up.sh`'s options are its own; `k3s.sh` stays as CI runs it.**
+  - `up.sh` used to pass its arguments to `k3s.sh` (`--no-build`). It now parses them itself and
+    calls `k3s.sh` (or `k3s.sh --no-build`) only without `--image`.
+  - With `--image`, `up.sh` imports the image with its own `import` (the servers' images go the
+    same way), and the chart gets `image.repository` and `image.tag` from it. `pullPolicy: Never`
+    (`values.yaml`) stays: the image is in k3s's containerd, so a later run works offline.
+  - The chart names an image as `repository:tag` (`statefulset.yaml`), so a digest is refused.
+    The split takes the tag after the last `:` of the last path segment, so a registry port
+    (`localhost:5000/da:dev`) isn't taken for a tag.
+  - `--image` with `--no-build` is accepted: neither builds.
+
 ## File map
 
 | File | Task | Change |
@@ -127,6 +156,8 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
 | `crates/data-avalanche/tests/e2e/cluster.rs` | 2 | the kill test's lease read names the victim |
 | `ui/e2e/budget.spec.ts` | 3 | the breakdown, logged and in the failure message |
 | `doc/v1.2/README.md` | 3 | item 4's result; the index row |
+| `test-infra/manual/up.sh` | 4 | the options; the image and the count it deploys |
+| `test-infra/manual/README.md`, `test-infra/manual/values.yaml` | 4 | the options, documented |
 
 ## Verification (where the code came from)
 
@@ -146,6 +177,16 @@ Every block below was replayed on `2f5aba2` in a scratch worktree on 2026-12-13,
   `read_again` they fail to compile: 4 × ``error[E0425]: cannot find function `read_again` in this
   scope``.
 - **Task 3:** the six runs above, each printing its breakdown line.
+- **Task 4** (on the test machine's k3s, 2026-12-13):
+  - `bash -n` passes. `--replicas 0`, `--replicas x`, `--replicas=-1`, `--replicas` with no
+    count, `--image` with no image, `--image foo@sha256:abc` and `--bogus` each print their
+    reason and the usage line, and exit 2 before k3s starts.
+  - `up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1 --replicas 2` (the released image;
+    the manual config and chart are unchanged since `v1.1.1`): up in 2 min 30 s, with no build
+    (`data-avalanche:k3s` kept its 2026-12-12 date). The StatefulSet: 2 replicas of that image,
+    both pods Ready, one ring; their leases held 4 and 5 of the 9 pipelines, no `ERROR` logged.
+  - Then `up.sh --no-build` over it: 3 replicas of `data-avalanche:k3s`, Ready in 2 min 41 s.
+  - `down.sh` after.
 - **Gates:** `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings` clean; in
   `ui/`, `npm run check`: 0 errors, 0 warnings in 435 files. Nothing the hermetic
@@ -431,6 +472,123 @@ Nothing goes to "For the 1.2.0 release notes": nothing a user runs changes.
 ```bash
 git add ui/e2e/budget.spec.ts doc/v1.2/README.md doc/v1.2/M18d-follow-ups.md
 git commit -m "test(ui): the first page's time, part by part; the M18d docs (M18d)"
+```
+
+### Task 4: The manual setup's `--image` and `--replicas` (D-M18d.4)
+
+**Files:**
+- Modify: `test-infra/manual/up.sh` (its header; the options, after `ns=da-manual`; the image
+  step; the Helm step)
+- Modify: `test-infra/manual/README.md` (the opening paragraph, the commands, the paragraph after
+  them)
+- Modify: `test-infra/manual/values.yaml` (its header comment)
+
+**Interfaces:**
+- Consumes: `up.sh`'s own `import` (Docker pulls an image it hasn't, then it goes into k3s's
+  containerd), `k3s.sh [--no-build]`, the chart's `replicaCount`, `image.repository`, `image.tag`.
+
+- [ ] **Step 1: The options, and their refusals first**
+
+The header's usage lines:
+
+```bash
+#   test-infra/manual/up.sh                     build the image from the working tree
+#   test-infra/manual/up.sh --no-build          use the data-avalanche:k3s image already built
+#   test-infra/manual/up.sh --image REPO:TAG    use that image (pulled if Docker hasn't it), no build
+#   test-infra/manual/up.sh --replicas N        N data-avalanche pods instead of 3
+```
+
+After `ns=da-manual`:
+
+```bash
+usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N]" >&2; exit 2; }
+fail() { echo "up.sh: $*" >&2; usage; }
+build=yes image="" replicas=3
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-build) build=no ;;
+    --image) [ $# -ge 2 ] || fail "--image needs an image"; image="$2"; shift ;;
+    --image=*) image="${1#*=}" ;;
+    --replicas) [ $# -ge 2 ] || fail "--replicas needs a count"; replicas="$2"; shift ;;
+    --replicas=*) replicas="${1#*=}" ;;
+    -h | --help) usage ;;
+    *) fail "unknown option $1" ;;
+  esac
+  shift
+done
+[[ "$replicas" =~ ^[1-9][0-9]*$ ]] || fail "--replicas takes a count of 1 or more, not '$replicas'"
+# The chart names an image by repository and tag (no digest); a reference without a tag is :latest.
+case "$image" in
+  "") da_image=data-avalanche:k3s ;;
+  *@*) fail "--image takes REPO:TAG, not a digest ('$image')" ;;
+  *) da_image="$image"
+     [[ "${image##*/}" == *:* ]] || da_image="$image:latest" ;;
+esac
+da_repo="${da_image%:*}" da_tag="${da_image##*:}"
+```
+
+Run each, from the repository's root (bash, or zsh with `${=a}`):
+`for a in "--replicas 0" "--replicas x" "--replicas=-1" "--replicas" "--image" "--image foo@sha256:abc" "--bogus"; do test-infra/manual/up.sh $a; echo "exit $?"; done`
+Expected: each prints `up.sh: <its reason>` and the usage line, and `exit 2`; k3s isn't started.
+
+- [ ] **Step 2: The image and the count it deploys**
+
+The image step becomes:
+
+```bash
+step "k3s and the data-avalanche image ($da_image)"
+. "$here/k3s-start.sh"
+k3s_start
+if [ -n "$image" ]; then
+  echo "importing $da_image"
+  import "$da_image"
+elif [ "$build" = yes ]; then
+  "$infra/k3s.sh"
+else
+  "$infra/k3s.sh" --no-build
+fi
+```
+
+The Helm step's title becomes `"data-avalanche ($replicas pods of $da_image)"`, and its
+`helm upgrade` gains, before the annotation, which now inspects `"$da_image"`:
+
+```bash
+  --set "replicaCount=$replicas" \
+  --set-string "image.repository=$da_repo" --set-string "image.tag=$da_tag" \
+  --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' "$da_image")" \
+```
+
+- [ ] **Step 3: Run it with an image and two pods, then as before**
+
+Run: `test-infra/manual/up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1 --replicas 2`
+Expected: no `docker build` of data-avalanche; `exit 0`;
+`kubectl -n da-manual get sts data-avalanche -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}'`
+prints `2 ghcr.io/alex-karpenko/data-avalanche:1.1.1`, and both pods are Ready.
+
+Then: `test-infra/manual/up.sh --no-build`. Expected: `3 data-avalanche:k3s`, three pods Ready.
+Then `test-infra/manual/down.sh`.
+
+- [ ] **Step 4: The docs**
+
+`README.md`: the opening paragraph says three pods "(or `--replicas`)" and the image built from
+the working tree "(or `--image`)"; the commands gain
+
+```sh
+test-infra/manual/up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1
+                                     # use that image instead, pulled if Docker hasn't it; no build
+test-infra/manual/up.sh --replicas 5 # five data-avalanche pods instead of three (with any of the above)
+```
+
+and the paragraph after them says a later run with `--no-build` or `--image` takes a few minutes;
+that `--image` takes `REPO:TAG` (no digest; no tag means `:latest`); and that a run again also
+scales the pods to `--replicas` (3 when it's left out). `values.yaml`'s header says its three pods
+and its image are up.sh's unless `--replicas` and `--image` set others.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add test-infra/manual/up.sh test-infra/manual/README.md test-infra/manual/values.yaml
+git commit -m "test(manual): up.sh --image runs an image already built; --replicas sets the pods' count (M18d)"
 ```
 
 ## After the last task
