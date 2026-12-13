@@ -596,12 +596,16 @@ pub(crate) fn session_json(sign_in: &SignIn, v: Verified) -> Value {
     })
 }
 
-/// The pages' stylesheet and scripts, built into the binary.
+/// The pages' stylesheet and scripts, built into the binary; `theme.js` is the app's too.
 async fn asset(Path(file): Path<String>) -> Response {
     let (text, kind) = match file.as_str() {
         "console.css" => (
             include_str!("../assets/console.css"),
             "text/css; charset=utf-8",
+        ),
+        "theme.js" => (
+            include_str!("../assets/theme.js"),
+            "text/javascript; charset=utf-8",
         ),
         "sign-in.js" => (
             include_str!("../assets/sign-in.js"),
@@ -1479,6 +1483,31 @@ mod tests {
         for other in ["/ui/assets/other.js", "/ui/assets/..%2Fsrc%2Flib.rs"] {
             assert_eq!(request(addr, "GET", other, &[], "").await.0, 404, "{other}");
         }
+    }
+
+    /// Admin_Console §10: the theme chosen in the app is set before a page draws, by a script
+    /// from the console's own origin that the server's pages load ahead of their stylesheet.
+    #[tokio::test]
+    async fn the_theme_script_is_served_and_every_server_page_loads_it_first() {
+        let addr = node(&basic_api("s3cret"), &sessions(HOUR)).await;
+        let (code, head, js) = request(addr, "GET", "/ui/assets/theme.js", &[], "").await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            header_of(&head, "content-type"),
+            ["text/javascript; charset=utf-8"]
+        );
+        assert_eq!(header_of(&head, "cache-control"), ["no-cache"]);
+        assert!(js.contains("data-avalanche.theme"), "{js}");
+        let (code, _, page) = request(addr, "GET", "/ui/sign-in", &[], "").await;
+        assert_eq!(code, 200);
+        let script = page.find(r#"<script src="/ui/assets/theme.js"></script>"#);
+        let style = page.find(r#"<link rel="stylesheet" href="/ui/assets/console.css">"#);
+        assert!(
+            matches!((script, style), (Some(j), Some(c)) if j < c && page[..j].contains("<head>")),
+            "{page}"
+        );
+        let (_, _, css) = request(addr, "GET", "/ui/assets/console.css", &[], "").await;
+        assert!(css.contains(":root[data-theme='dark']"), "the chosen dark");
     }
 
     /// The built app of the tests below: its page, and a file it loads.

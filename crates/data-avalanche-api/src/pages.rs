@@ -1,7 +1,8 @@
 //! The console's own pages (Admin_Console §9; mockup `02-sign-in.html`), rendered by the server:
 //! the sign-in, the 401 and 403 pages, and the landing page until the console's app is built
-//! (M15). They are captioned in words, not status codes. Each loads `/ui/assets/console.css`, and
-//! the oauth2 sign-in `/ui/assets/sign-in.js`: the Content-Security-Policy runs nothing inline.
+//! (M15). They are captioned in words, not status codes. Each loads `/ui/assets/theme.js` (the theme
+//! chosen in the app, set before the page draws) and `/ui/assets/console.css`, and the oauth2
+//! sign-in `/ui/assets/sign-in.js`: the Content-Security-Policy runs nothing inline.
 
 use std::fmt::Write as _;
 
@@ -52,6 +53,7 @@ fn page_with(frame: &Frame, title: &str, card: &str, head: &str, script: Option<
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · data-avalanche</title>
+<script src="/ui/assets/theme.js"></script>
 <link rel="stylesheet" href="/ui/assets/console.css">
 {head}</head>
 <body>

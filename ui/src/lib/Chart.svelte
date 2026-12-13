@@ -20,6 +20,7 @@
     type Placed,
     type Unit,
   } from './series';
+  import { onThemeChange } from './theme';
 
   interface Props {
     label: string;
@@ -112,10 +113,9 @@
   onMount(() => {
     let gone = false;
     let resize: ResizeObserver | undefined;
-    // The system switching between light and dark changes the colours: draw again, the line too.
-    const scheme = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
-    const repaint = () => plot?.redraw(true);
-    scheme?.addEventListener('change', repaint);
+    // The system switching between light and dark, or another theme chosen, changes the colours:
+    // draw again, the line too.
+    const stopFollowing = onThemeChange(() => plot?.redraw(true));
     void import('uplot').then(({ default: UPlot }) => {
       if (gone) return;
       plot = new UPlot(
@@ -138,7 +138,7 @@
     });
     return () => {
       gone = true;
-      scheme?.removeEventListener('change', repaint);
+      stopFollowing();
       resize?.disconnect();
       plot?.destroy();
       plot = null;

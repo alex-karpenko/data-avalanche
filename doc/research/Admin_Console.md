@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-04
+updated: 2026-12-12
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -541,7 +541,9 @@ All Claude's calls, "follow best practices" (Oleksii):
   metadata if it doesn't already. While a console is connected, the serving node follows its peers'
   live changes and merges them into the one stream the page reads (Claude's call; the mechanism is
   the builder's).
-- **Light and dark** themes following the system setting.
+- **Light and dark** themes: Auto follows the system setting; Light or Dark can be chosen in the
+  user menu, kept in the browser's local storage (per browser and per address, no API) and set before the page
+  draws by `/ui/assets/theme.js`, the sign-in pages too (1.2.0, M18c).
 - **Tests:** Vitest for components; Playwright for real flows against the E2E cluster, including
   every sign-in mode, the 401/403 pages, the actions' attribution, the §8 budgets, and a cluster
   with the console disabled serving none of it.
