@@ -710,3 +710,15 @@ pushed and its PR opened against `main`.
   `--test load` builds. Review: approved, no Critical or Important.
 - **Task 1b added** (Oleksii, 2026-12-13): Task 1's full run left the budget test's 49 slots
   (D-M18d.5).
+- **Task 1b** (`dd6beab`): as D-M18d.5. RED: Task 1's run left 49 `e2e_console_app_budget_p*`
+  slots; GREEN: the hermetic `the_other_pipelines_sources_are_found` passed, the budget test left 0
+  slots and 0 publications, and `cluster::` passed 7/7 with 0 slots after. Review: approved, no
+  Critical or Important.
+- **Task 2** (`e8649bf`): as planned. `harness::tests` 4 passed;
+  `cluster::a_killed_nodes_pipelines_are_taken_over` passed. The implementer didn't run the RED itself; it was accepted because the plan's replay
+  measured it (4 × `error[E0425]: cannot find function read_again`). Review: approved, no Critical
+  or Important.
+- **Task 3**: as planned. The run drew the Overview as `drawn in 429 ms (the document 92, the app
+  ready 166, /ui/session 165–277, /v1/pipelines 279–414 ms)`, 2 passed; `npm run check` clean. The
+  list read is 135 ms of it, but the session read took 112 ms here, not 1–2 ms; the run
+  was still well inside the budget, and the cause isn't investigated.

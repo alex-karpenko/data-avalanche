@@ -23,8 +23,26 @@ test(`the Overview is drawn within ${FIRST_PAGE_MS} ms of asking for it`, async 
     { polling: 'raf' },
   );
   const ms = Number(await drawn.jsonValue());
-  console.log(`drawn in ${Math.round(ms)} ms`);
-  expect(ms).toBeLessThan(FIRST_PAGE_MS);
+  // Where the time went, from the page's own timings: the document, the app's script, then the
+  // two reads the Overview waits on, the session's and the pipelines' (Admin_Console §8).
+  const parts = await page.evaluate(() => {
+    const at = (t: number) => Math.round(t);
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
+    const res = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+    const one = (part: string) => res.find((r) => new URL(r.name).pathname.startsWith(part));
+    const span = (part: string) => {
+      const r = one(part);
+      return r === undefined ? `${part} unseen` : `${part} ${at(r.startTime)}–${at(r.responseEnd)}`;
+    };
+    return [
+      `the document ${at(nav.responseEnd)}`,
+      `the app ready ${at(nav.domContentLoadedEventEnd)}`,
+      span('/ui/session'),
+      span('/v1/pipelines'),
+    ].join(', ');
+  });
+  console.log(`drawn in ${Math.round(ms)} ms (${parts} ms)`);
+  expect(ms, `drawn in ${Math.round(ms)} ms (${parts} ms)`).toBeLessThan(FIRST_PAGE_MS);
 });
 
 /** Clicks `link` in the page, or goes Back without one, and times until `ready` matches `n`

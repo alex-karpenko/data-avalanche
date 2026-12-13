@@ -25,7 +25,7 @@ merges.
 | [`M18a-source-versions.md`](M18a-source-versions.md) | 1.2.0: PostgreSQL 15–19 (19 on every change; 14 starts, untested), MySQL 8.4 and 9.7 LTS, MariaDB 10.11–12.3 LTS; PostgreSQL 19 at `wal_level = replica` (DA-SRC-40); `oid8` as `decimal(20,0)` (DA-TYPE-8); the targets keyed by property, the workflows' matrices, P-8 and the docs | **Approved** 2026-12-12; **Done**: 4 tasks, whole-branch review and its fixes, spec patch S-M18a.1 and the System-Overview patch applied; deviations in the plan. **Merged (#55)** |
 | [`M18b-innodb-binlog.md`](M18b-innodb-binlog.md) | 1.2.0: MariaDB 12.3's InnoDB-based binlog (DA-SRC-41): read in GTID mode, file/position mode refused at start (spec patch S-M18b.1); `_seq` a running offset per session; the purge left to the dump's refusal; a `mariadb-123-innodb` target (source tests every change, E2E weekly) | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, spec patches S-M18b.1 and S-M18b.2 applied; deviations in the plan. **Merged (#57)** |
 | [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan. **Merged (#59)** |
-| [`M18d-follow-ups.md`](M18d-follow-ups.md) | 1.2.0: 1.1.1's follow-ups — the `e2e_thresholds` E2E drops its slot, and an E2E that ends without `cleanup()` fails; the harness reads a lease again after a brief network error; the first page measured again, part by part, and its 909 ms explained (the pipelines list is most of it); the manual setup's `up.sh --image` and `--replicas` | **Approved** 2026-12-13 |
+| [`M18d-follow-ups.md`](M18d-follow-ups.md) | 1.2.0: 1.1.1's follow-ups — the `e2e_thresholds` E2E drops its slot, and an E2E that ends without `cleanup()` fails; the harness reads a lease again after a brief network error; the first page measured again, part by part, and its 909 ms explained (the pipelines list is most of it); the manual setup's `up.sh --image` and `--replicas` | **Approved** 2026-12-13; Tasks 1, 1b, 2 and 3 done; Task 4 (the manual setup) next |
 
 ## For 1.2.0
 
@@ -65,11 +65,16 @@ Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12
    - `Admin_Console.md`'s "Light and dark themes following the system setting" gains the choice.
 4. **M18d, 1.1.1's follow-ups** (`v1.1.1-release.md` §3).
    - **The slot:** the `e2e_thresholds` E2E drops its PostgreSQL slot. It held 5.7 GB of WAL on
-     the test machine.
+     the test machine. Done: the E2E drops it, and an E2E that ends without `cleanup()` fails on a
+     `Drop` guard. `cleanup()` also drops the slots and publications of the test's other
+     pipelines (the budget test left 49).
    - **The retry:** the harness's lease read (`lease_of`) retries a brief network error, which
-     failed `cloud.yml`'s first attempt.
+     failed `cloud.yml`'s first attempt. Done: 4 reads, 1 s apart, on a transient error only.
    - **The first page:** its 909 ms against the 1 s budget, 481 ms the run before, is measured
-     again and explained, or brought down.
+     again and explained, or brought down. Done, explained: six local runs drew it in 201–392 ms,
+     CI's in 222–569 ms. The `/v1/pipelines` read is 67–84 % of that. The 909 ms came an hour after
+     the test machine's Docker disk had filled, with a slow store. The budget test now logs the
+     parts, so the next slow run says where it went. No product change.
    - **The manual setup** (Oleksii, 2026-12-13): `up.sh --image` runs an image already built,
      without building one, and `--replicas` sets the count of data-avalanche pods.
 
