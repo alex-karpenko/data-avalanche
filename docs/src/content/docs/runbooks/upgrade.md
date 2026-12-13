@@ -5,10 +5,11 @@ sidebar:
   order: 8
 ---
 
-:::caution[No compatibility promise before 1.0]
-Until 1.0 a release may change the config, the state it writes to object storage, or its metrics.
-Read the release notes of every version between yours and the target before upgrading, and keep
-the old version's image and chart at hand.
+:::caution[Read every release's notes]
+A release may still change the config, the state it writes to object storage, the management API
+or its metrics: data-avalanche makes no compatibility promise across versions yet. Read the release
+notes of every version between yours and the target, and the sections below for each, before
+upgrading, and keep the old version's image and chart at hand.
 :::
 
 ## Before
