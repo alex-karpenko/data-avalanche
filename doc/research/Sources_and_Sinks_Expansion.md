@@ -15,8 +15,13 @@ store, others) and new source types (Kafka, others). It covers:
 - the probes to run before any plan;
 - a proposed rollout.
 
-The doc proposes and decides nothing. The decisions are §13's Q-SS-n, for Oleksii. No spec is
-changed here: §10 lists the spec patches that a plan would propose.
+Oleksii decided §13's Q-SS-1…10 on 2026-12-13. No spec is changed here: §10 lists the spec
+patches a plan would propose, and Q-SS-1's principle change still goes through a spec patch.
+
+**Scope rulings** (Oleksii, 2026-12-13):
+- **Iceberg is one more sink type** in this research. It isn't held back as "v2"; what limits it
+  is the crate's readiness (§8.1).
+- **Kafka 3.x is in scope** beside 4.x (§5.1).
 
 **What the terms mean** (Oleksii, 2026-12-13):
 - `jsonl`: one JSON object per line.
@@ -45,7 +50,7 @@ changed here: §10 lists the spec patches that a plan would propose.
 4. **An object-store sink can only append.** Files can't delete rows.
    - **Exactly-once** works this way: the file is named by the first transaction after the marker (that name is deterministic under replay), written by a plain PUT, then the marker document is updated by compare-and-swap in the pipeline state.
    - **The catch:** a reader that lists the prefix can briefly see a file that a retry will overwrite.
-   - For readers who need full transactional (ACID) guarantees, the answer is **Delta in changelog mode**. It is cheap once the changelog path exists.
+   - For readers who need full transactional (ACID) guarantees, the answer is **Delta or Iceberg in changelog mode**. Both are cheap once the changelog path exists: Iceberg's append commit works on the crate today (§8.1).
 5. **A Kafka source fits `SourceConnector` only partly.**
    - It has no keyset snapshot (`read_chunk`), no `fetch_rows`, no catalog, and no server-side acknowledgment.
    - It needs a `SourceCapabilities` declaration, as sinks already have; a new position dialect (per-partition offsets, partially ordered like GTID sets); and a decoder from Debezium/Avro/JSON into `CdcEvent`.
@@ -57,6 +62,10 @@ changed here: §10 lists the spec patches that a plan would propose.
 7. **Serialization should be a shared crate.** It turns Arrow change batches into bytes, and both new sinks (and the Kafka source, in reverse) use it.
    - It has two axes: the **envelope** (`debezium`, `row`) × the **encoding** (`json`, `jsonl`, `jsona`, `cbor`/`msgpack`, `avro`, `protobuf`, `parquet`, `csv`).
    - `arrow-json` and `parquet` (already in the tree) and `arrow-avro` (arrow 59 line, with Confluent framing) cover most of it **(to verify)**.
+
+8. **Iceberg and the Kafka lines.**
+   - **Iceberg** is a sink like the others here. Its changelog (append) shape is buildable on the crate now; its mirror shape waits for a delete-capable commit, and its arrow line must match the workspace's (§8.1).
+   - **Kafka 3.x and 4.x** are both in scope. 3.x lacks KIP-890's per-transaction epoch bump, so our own fence stays a second check there; 4.x on every change, 3.9 weekly (§5.1).
 
 ## 2. Where the code stands (what the new work plugs into)
 
@@ -85,7 +94,7 @@ changed here: §10 lists the spec patches that a plan would propose.
 
 | Shape | What the target holds | Fits | Path |
 |---|---|---|---|
-| **Mirror** (today) | The current state of each row | Delta, Iceberg (v2), PG/MySQL targets, ClickHouse, Elasticsearch, Redis, **Kafka upsert topic** (key = PK, value = row, tombstone = delete) | collapsed `TableChangeSet` → `Sink::commit` |
+| **Mirror** (today) | The current state of each row | Delta, Iceberg (mirror once the crate can delete, §8.1), PG/MySQL targets, ClickHouse, Elasticsearch, Redis, **Kafka upsert topic** (key = PK, value = row, tombstone = delete) | collapsed `TableChangeSet` → `Sink::commit` |
 | **Changelog** (new) | Every change, in source order, with op (+ before) | Kafka (Debezium), object-store files, Delta/Iceberg append, message buses | **new** `TableChangeLog` → `Sink::append` |
 
 ### 3.2 Proposed changelog path (shape, not final code)
@@ -218,6 +227,23 @@ sink:
 - **K-P11 Debezium semantics people expect:** heartbeat messages, the transaction topic, `ts_ms` meaning, snapshot `"last"` markers. Choose explicitly what we emit.
 - **K-P12 Throughput.** One transactional producer per pipeline serializes flushes; produce latency adds to lag. librdkafka batching (`linger.ms`) must be tuned against our flush cadence.
 
+### 5.1 Kafka 3.x and 4.x
+
+Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What differs for us:
+
+| Concern | 3.x (3.9 the last line **(to verify)**) | 4.x | Consequence |
+|---|---|---|---|
+| Metadata | ZooKeeper or KRaft (KRaft production-ready from 3.3) | KRaft only | test 3.9 in both modes, or KRaft only (Q-SS-11 below) |
+| Transactions | since 0.11; no per-transaction epoch bump | KIP-890's server-side defense: the producer epoch bumps after each commit or abort (KAFKA-14562, fix 4.0.0) | on 3.x a zombie's late produce can land in the next transaction of the same producer id: our marker's `owner_epoch` and the lease stay the second fence. A 3.9 KRaft report of transactions stuck in `PrepareCommit` (KAFKA-18957) makes K2/K4 on 3.9 mandatory |
+| Client protocol floor | old clients accepted | 4.0 drops very old request versions (KIP-896) **(to verify)** | librdkafka 2.x speaks both. No impact unless pinned old |
+| Consumer groups | classic protocol | KIP-848 protocol (optional) | none: the source assigns partitions itself, with no group membership |
+| Topic ids (KIP-516) | yes (2.8+) | yes | `ServerIdentity::Kafka`'s topic ids work on both |
+| 2PC (KIP-939) | no | 4.1+, opt-in | not needed: our marker lives in the same Kafka transaction |
+
+**Testing:** 4.x on every change, 3.9 weekly, as the source versions are tested (`Source_Version_Support.md`). Probes K1–K4 and K8 run on both.
+
+**Decision Q-SS-11 (new):** 3.9 in KRaft mode only, or ZooKeeper mode too. Recommendation: KRaft only, with ZooKeeper clusters documented as "should work, untested". The client's protocol is the same in both modes.
+
 ## 6. Object-store sink
 
 **Configuration sketch:**
@@ -265,7 +291,8 @@ sink:
 | `preflight` | brokers reachable, the cluster id, topics exist, ACLs (describe/read), registry reachable |
 | `resolve_tables` | topics by `include` regex → `TableRef` (by naming template, e.g. `prefix.schema.table`). Schema from the registry's latest version, the embedded JSON schema, or declared `tables.columns` |
 | `prepare` | Checkpoint = stored offsets. None stored → `initial`: earliest (a compacted topic is a snapshot), or `never`: latest. A partition added since → its earliest |
-| `read_chunk`, `fetch_rows`, `describe_tables`, `in_flight` | **unsupported**, declared in `SourceCapabilities`. Snapshot jobs and `re_query` are refused at config or start (new V-rules) |
+| `read_chunk`, `fetch_rows`, `in_flight` | **unsupported**, declared in `SourceCapabilities`. `re_query` is refused at config or start (new V-rule). A snapshot (the first start, or a job) is a re-read from the earliest offset instead (§7.1) |
+| `describe_tables` | the job's topics, by name, with their schemas (registry or declared) |
 | `open_stream` | consumer with manual `assign` + `seek` (**no consumer-group rebalancing**: our lease assigns the pipeline), `read_committed` |
 | `next` | decode message → `CdcEvent` (Debezium envelope → op, before, after; row envelope → upsert, or delete on a tombstone). Each poll batch is synthesized as a `Begin … Commit`, with commit position = offsets after it |
 | `acknowledge` | optional `commit_offsets` to a group id, only so lag tools see progress. Our state stays the truth |
@@ -288,9 +315,24 @@ sink:
 - **KS-P3 Schemaless JSON.** Types are guessed per message, so declared schemas or the registry are required. Inference is refused.
 - **KS-P4 Debezium decode is the inverse of the Hop-3c table.** Every semantic type must be decoded: base64 decimals, `VariableScaleDecimal`, `ZonedTimestamp`, and placeholder values (→ `Unchanged`). Reuse the codec crate in reverse.
 - **KS-P5 The registry decides the key.** The `tables.primary_key` override is needed for row-envelope topics.
-- **KS-P6 Debezium snapshot on-demand signals and our on-demand snapshot API don't map.** Our API is refused for Kafka sources, or redefined as "re-read from the earliest offset and truncate the target" (Q-SS-7).
+- **KS-P6 Debezium's own snapshot signals are a producer-side feature.** They don't reach us; our on-demand snapshot is the re-read of §7.1 (Q-SS-7).
 - **KS-P7 Exactly-once into Delta works naturally.** Offsets are deterministic positions, MERGE is idempotent, and the marker's pointwise `covers` is the guard.
 - **KS-P8 Producer-side aborted transactions** are skipped by `read_committed`. A hung producer stalls us (K-P3 from the other side): watch the last stable offset vs the high watermark and warn.
+
+### 7.1 The snapshot: a re-read from the beginning (Q-SS-7, decided)
+
+A snapshot of a Kafka-sourced table means re-reading every message its topic still holds, from the earliest retained offset, and transferring all of it to the sink (Oleksii, 2026-12-13). It applies to the first start (`snapshots.mode: initial`) and to an on-demand snapshot job.
+
+**How a job would run:**
+- The job takes its tables' partitions and their **high watermarks at the job's start**. A second consumer reads from each partition's earliest offset up to that mark, then the job is done. The live stream goes on meanwhile.
+- **Mirror sinks:** the job's events and the stream's are both collapsed keep-last by `_seq`. For the same key in the same partition, the job's (older) offsets always lose to the stream's (newer), so the stream's state wins. This holds only within a partition (KS-P1).
+- **Append sinks:** the job's events are emitted with their original ops, flagged as snapshot output. Like a snapshot set today, the per-transaction guard never drops them, because the marker already covers those offsets.
+- **The job's position** is per-partition progress, kept in the job's state document as chunk cursors are today. A restarted job resumes from it.
+
+**What "everything not expired" leaves out:**
+- **Delete-retention topics:** messages past `retention.ms` are gone. A mirror target keeps rows whose last change expired, and rows deleted before the retained window are still deleted. Offer the job's existing `truncate` option (DA-SNAP-15): truncate, then re-read, gives "exactly what the topic still holds".
+- **Compacted topics** hold the latest message per key plus recent tombstones, which is a full snapshot. Tombstones older than `delete.retention.ms` are gone, so the truncate option matters there too.
+- **The logs say** how far back the re-read started (earliest offset and timestamp per partition), so the operator can see what the window covered.
 
 ## 8. Other sinks, ranked
 
@@ -299,7 +341,7 @@ sink:
 | 1 | **Delta changelog (append)** | changelog | history tables, audit; cheapest ACID event log | `txn` + `commitInfo` as today | deltalake (have) | S, once §3 exists |
 | 2 | **PostgreSQL / MySQL target** | mirror | DB→DB replication, migration, cross-engine copies | best of all: marker table in the **same DB transaction**, so exactly-once and cross-table atomicity; `evolve` = ALTER | tokio-postgres / mysql_async (have) | M. FK order (per-table commits) → document "no FKs or deferrable" |
 | 3 | **ClickHouse** | mirror (ReplacingMergeTree(`_seq`, `_is_deleted`)) | real-time analytics | idempotent by version; `insert_deduplication_token` for retries; dedup only on merge/`FINAL` | `clickhouse` (official) | M |
-| 4 | **Iceberg** (v2 backlog) | mirror / changelog | already designed | changelog via `fast_append` works today (G2 probe); mirror waits for RowDelta (DA-SINK-1i): re-check iceberg-rust | iceberg-rust | M–L |
+| 4 | **Iceberg** | mirror / changelog | already designed (Multi_Sink §7.1, config §9.4.2, catalogs) | changelog via `fast_append` works today (G2 probe); mirror waits on the crate (§8.1) | iceberg-rust | M (changelog) / L (mirror) |
 | 5 | **Elasticsearch / OpenSearch** | mirror | search | `_id` = PK, `version_type=external` with `_seq` → idempotent **and** out-of-order safe | `opensearch` / reqwest bulk | M |
 | 6 | **NATS JetStream** | changelog | lightweight bus | `Nats-Msg-Id` dedup window → idempotent within the window | `async-nats` (official) | S–M |
 | 7 | **Google Pub/Sub, AWS Kinesis / SQS FIFO / EventBridge, Pulsar, Redis Streams** | changelog | cloud buses | mostly at-least-once (SQS FIFO 5-min dedup; Pulsar has transactions) | aws-sdk-*, google-cloud-pubsub, pulsar | M each; do after Kafka proves the event path |
@@ -308,6 +350,14 @@ sink:
 | 10 | **Snowflake** (Snowpipe Streaming) | mirror | warehouses | channel offset tokens | no Rust SDK (REST) | L. Same advice |
 | 11 | **Redis** (hash per key) | mirror | caches | idempotent by key | `redis` | S |
 | – | Hudi, Paimon, Lance, DuckLake | – | – | no mature Rust writers (Multi_Sink §5) | – | watch |
+
+### 8.1 Iceberg: a sink type like the others, gated by the crate
+
+Iceberg is in this research as one more sink (Oleksii, 2026-12-13), not deferred to v2. The design exists: Multi_Sink §7.1, the config's `sink.iceberg` block and catalogs, and the probes G1–G5. What limits each shape is iceberg-rust's readiness:
+- **Changelog (append): buildable now.** `fast_append` plus a `cdc.*` snapshot summary as the marker passed probe G2, and the fence pins the commit to the fenced base (DA-X-11, G2b). It needs the changelog path (§3) and a catalog (Glue, HMS or REST), which is the bulk of the work.
+- **Mirror: waits for a delete-capable commit** (DA-SINK-1i). As of 2026-12-13, iceberg-rust's releases still show no public row-delta transaction **(to verify)**. A PR proposing `transaction/row_delta.rs` (#2219) exists, merge status unknown. iceberg-go 0.6 and iceberg-cpp have one. Re-probe G2c against the newest release before planning.
+- **Arrow line:** iceberg-rust 0.11 is on arrow 58 and the workspace on 59 (tracker §66). One arrow major workspace-wide is the rule, so Iceberg ships only on a release that matches deltalake's arrow, or with the Delta sink behind its own feature in a separate binary.
+- **Bookkeeping:** the tracker's ⏭ v2 rows (§26.2) and D-V1.4 are re-triaged when an Iceberg milestone is planned, not here.
 
 **Fan-out:** one source → several sinks avoids a second PG slot or binlog dump per target.
 - It needs per-sink markers, and the checkpoint becomes the laggard across sinks.
@@ -359,7 +409,7 @@ sink:
   - GSSAPI (Kerberos) needs libsasl2, so leave it out of the default image.
   - Image size and build time go up. The Helm chart adds values for secrets mounts.
 - **test-infra:**
-  - In compose: Kafka 4.x (KRaft) and Redpanda, plus a Schema Registry (Confluent or Karapace/Apicurio).
+  - In compose: Kafka 4.x and 3.9 (KRaft), and Redpanda, plus a Schema Registry (Confluent or Karapace/Apicurio).
   - Golden Debezium fixtures, generated once by a probe running real Debezium 3.x against our compose PG/MySQL.
   - New gates: `DATA_AVALANCHE_KAFKA`, `DATA_AVALANCHE_E2E_SINK`.
 - **CI:** new matrix legs; E2E for each sink × source; the weekly job covers broker versions.
@@ -383,19 +433,20 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 
 | ID | Probe |
 |---|---|
-| K1 | rdkafka transactional produce → read_committed consume (Kafka 4.x KRaft, Redpanda) |
-| K2 | Zombie fencing: two producers, one `transactional.id`; the old one gets `ProducerFenced`; mid-transaction crash → abort |
+| K1 | rdkafka transactional produce → read_committed consume (Kafka 4.x and 3.9 KRaft, Redpanda) |
+| K2 | Zombie fencing: two producers, one `transactional.id`; the old one gets `ProducerFenced`; mid-transaction crash → abort; on 3.9 (no KIP-890 epoch bump) and 4.x |
 | K3 | Markers in a compacted topic in the same transaction; read back at start; cost with 1,000 tables |
 | K4 | Transaction timeout vs a large flush; LSO stall measured |
 | K5 | Message-size limits and compression; oversize error surfaced |
 | K6 | Schema Registry: register, compatibility (BACKWARD add/drop/widen), Confluent framing via `arrow-avro` |
 | K7 | **Debezium parity:** our encoder vs real Debezium 3.x output for every type in the compose PG/MySQL fixtures; a Kafka Connect JDBC sink rebuilds the table from our topic |
-| K8 | Consumer: assign+seek, `OffsetOutOfRange`, topic re-create (topic id), partition added |
+| K8 | Consumer: assign+seek, `OffsetOutOfRange`, topic re-create (topic id), partition added; the §7.1 re-read job beside the live stream |
 | K9 | Replay determinism of a transaction's event order (pgoutput, binlog), the basis of the split-slice skip |
 | K10 | MSK IAM / OAUTHBEARER callback; Event Hubs transactions (cloud, weekly) |
 | O1 | Object sink: deterministic overwrite + marker CAS under crash, on RustFS/Azurite/GCS |
 | O2 | Writers cover every logical type (parquet, arrow-json, arrow-avro, CBOR) |
 | O3 | Readers: DuckDB and Spark read the Hive layout across an added column |
+| I1 | Iceberg: re-run G2/G2b on the newest iceberg-rust; G2c (a delete-capable commit) for mirror; its arrow line against the workspace's |
 
 ## 12. Proposed rollout (each release by `doc/v1.0/README.md`, a milestone per PR)
 
@@ -416,22 +467,24 @@ The config stays backward compatible, so these are minor releases:
   - **M21b:** consumer, offsets, positions.
   - **M21c:** Debezium / row decode, registry.
   - **M21d:** E2E Debezium → Delta.
-- **Later (separate research each):** PG/MySQL target sink, ClickHouse, SQL Server source, MongoDB source, Iceberg (v2), fan-out.
+- **Iceberg:** changelog mode can follow M19b, once a catalog milestone is planned and the arrow lines match (§8.1); mirror when the crate can delete.
+- **Later (separate research each):** PG/MySQL target sink, ClickHouse, SQL Server source, MongoDB source, fan-out.
 
-## 13. Open decisions (Q-SS-n, for Oleksii)
+## 13. Decisions (Oleksii, 2026-12-13)
 
-| ID | Question | Recommendation |
+| ID | Question | Decision |
 |---|---|---|
-| Q-SS-1 | Append sinks: exactly-once (per-transaction guard + atomic marker) as the default, at-least-once as an opt-out? | Yes. A spec principle change in Data-Flow Phase 4 |
-| Q-SS-2 | Kafka client: `rdkafka` (C, mature, transactions) vs a pure-Rust client | rdkafka, behind a feature; revisit pure Rust yearly |
-| Q-SS-3 | Debezium level: shaped vs consumer-compatible (golden tests vs real Debezium) | Consumer-compatible for PG and MySQL, JSON and Avro |
-| Q-SS-4 | Object sink: plain prefix (brief orphan visibility) vs per-table manifest | Plain prefix; ACID users → Delta changelog |
-| Q-SS-5 | Parquet (and jsona) as Kafka message encodings | Refuse Parquet on Kafka; allow jsonl/jsona batch messages as an opt-in |
-| Q-SS-6 | Fan-out (one source → many sinks) | Defer; Kafka-in-the-middle covers it |
-| Q-SS-7 | Kafka source: what the on-demand snapshot means | Refuse in the first release |
-| Q-SS-8 | Release grouping in §12 | As proposed |
-| Q-SS-9 | Sink type name for files | `object_store` (matches the crate and backends) |
-| Q-SS-10 | "jsonb" = CBOR, MessagePack or both | CBOR (lossless tags, RFC standard); MsgPack later if asked |
+| Q-SS-1 | Append sinks: exactly-once (per-transaction guard + atomic marker) as the default, at-least-once as an opt-out? | **Yes.** Still a spec principle change in Data-Flow Phase 4, applied by a spec patch when planned |
+| Q-SS-2 | Kafka client: `rdkafka` (C, mature, transactions) vs a pure-Rust client | **rdkafka**, behind a feature; revisit pure Rust yearly |
+| Q-SS-3 | Debezium level: shaped vs consumer-compatible (golden tests vs real Debezium) | **Consumer-compatible** for PG and MySQL, JSON and Avro |
+| Q-SS-4 | Object sink: plain prefix (brief orphan visibility) vs per-table manifest | **Plain prefix**; ACID users → Delta or Iceberg changelog |
+| Q-SS-5 | Parquet (and jsona) as Kafka message encodings | **Parquet refused on Kafka**; jsonl/jsona batch messages as an opt-in |
+| Q-SS-6 | Fan-out (one source → many sinks) | **Deferred**; Kafka in the middle covers it |
+| Q-SS-7 | Kafka source: what a snapshot means | **Re-read every message the topics still hold, from the beginning**, and transfer it all to the sink (§7.1) |
+| Q-SS-8 | Release grouping in §12 | **As proposed** |
+| Q-SS-9 | Sink type name for files | **`object_store`** |
+| Q-SS-10 | "jsonb" = CBOR, MessagePack or both | **CBOR**; MsgPack later if asked |
+| Q-SS-11 | Kafka 3.9: KRaft only, or ZooKeeper mode too (§5.1) | Open. Recommended: KRaft only |
 
 ## 14. Pitfalls register (the cross-cutting ones, beside K-P, O-P, KS-P)
 
@@ -458,6 +511,12 @@ The config stays backward compatible, so these are minor releases:
 - KIP-939, 2PC participation: <https://cwiki.apache.org/confluence/spaces/KAFKA/pages/255071659/KIP-939+Support+Participation+in+2PC>
 - The Debezium event envelope and the `ExtractNewRecordState` flattening: <https://docs.confluent.io/cloud/current/connectors/transforms/extractnewrecordstate.html>,
   Flink's Debezium format: <https://nightlies.apache.org/flink/flink-docs-master/docs/connectors/table/formats/debezium/>
+- KIP-890, transactions server-side defense: <https://cwiki.apache.org/confluence/display/KAFKA/KIP-890:+Transactions+Server-Side+Defense>;
+  its epoch bump, fixed in 4.0.0: <https://issues.apache.org/jira/browse/KAFKA-14562>; the 4.4 transaction protocol:
+  <https://kafka.apache.org/44/operations/transaction-protocol/>
+- KAFKA-18957, transactions stuck in `PrepareCommit` on 3.9 KRaft: <https://www.mail-archive.com/dev@kafka.apache.org/msg148194.html>
+- iceberg-rust releases: <https://iceberg.apache.org/blog/category/release/>; iceberg-go 0.6's row-level mutation API:
+  <https://iceberg.apache.org/blog/apache-iceberg-go-0.6.0-release/>
 - Debezium's type handling modes (`decimal.handling.mode`, `time.precision.mode`, the
   unavailable-value placeholder): <https://docs.confluent.io/platform/current/connect/debezium-connect-mysql/mysql_source_connector_config.html>
 

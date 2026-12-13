@@ -1401,13 +1401,22 @@ Nothing is decided and no spec is changed. The doc's §13 lists Q-SS-1…10 for 
 lists the probes (K1–K10, O1–O3) to run before any plan. These gaps are the expansion's, beyond
 v1's scope: the v1 open count stays 0.
 
+**Decided the same day** (Oleksii, 2026-12-13): Q-SS-1…10 as the doc recommended, except
+Q-SS-7. A Kafka source's snapshot re-reads every message its topics still hold, from the
+beginning, and transfers it all to the sink (the doc's §7.1). Two scope rulings:
+- **Iceberg** is one more sink type in this research, limited by iceberg-rust's readiness and not
+  deferred to v2. The changelog shape is buildable now; the mirror shape waits for a delete-capable
+  commit. The ⏭ v2 rows (§26.2) are re-triaged when an Iceberg milestone is planned.
+- **Kafka 3.x** is in scope beside 4.x: 4.x on every change, 3.9 weekly. Q-SS-11 is open: 3.9 in
+  KRaft mode only, or ZooKeeper mode too.
+
 ### 86.1 New gaps
 
 | ID | Title | Sev | Status | Note |
 |---|---|---|---|---|
 | DA-SINK-15 | The buffer collapses changes on arrival, so no event sink gets every change or its before-image | 🟡 | 🆕 🟥 | `pipeline/src/buffer.rs` keeps the latest image per key; the before-image is dropped there. Needed: an append-only event buffer, a `TableChangeLog` boundary type and `Sink::append`, chosen by `write_mode` (`Sources_and_Sinks_Expansion.md` §3). PK-less tables become possible in changelog mode |
 | DA-SINK-16 | Append sinks aren't idempotent under replay | 🟡 | 🆕 🟥 | The position guard is an optimization for MERGE and correctness for an append. Proposed: a per-transaction guard (drop the transactions the marker covers; a split slice records the events emitted) and data plus marker committed atomically. A spec principle change (Data-Flow Phase 4, Q-SS-1); slice replay determinism is probe K9 (§3.2) |
-| DA-SINK-17 | Kafka sink: transactions, the fence, the marker topic, consumers' isolation, message size | 🟡 | 🆕 🟥 | `transactional.id` per pipeline (a new owner's `init_transactions` fences the old one), markers in a compacted topic in the same transaction, `read_committed` consumers, transaction timeout and LSO stalls, `max.message.bytes`, the murmur2 partitioner. Probes K1–K6 (§5) |
+| DA-SINK-17 | Kafka sink: transactions, the fence, the marker topic, consumers' isolation, message size | 🟡 | 🆕 🟥 | `transactional.id` per pipeline (a new owner's `init_transactions` fences the old one), markers in a compacted topic in the same transaction, `read_committed` consumers, transaction timeout and LSO stalls, `max.message.bytes`, the murmur2 partitioner; on 3.x no KIP-890 epoch bump, so the marker's `owner_epoch` stays a second fence. Probes K1–K6 on 4.x and 3.9 (§5, §5.1) |
 | DA-SINK-18 | Object-store sink: the commit protocol, and files visible before their marker | 🟢 | 🆕 🟥 | A deterministic name (the first transaction after the marker) overwritten by a replay, then a marker CAS in state. A reader may list a file a retry will replace (Q-SS-4); small files vs checkpoint lag. Probe O1 (§6) |
 | DA-SINK-19 | Serialization: Debezium compatibility and the Hop 3c type mapping | 🟢 | 🆕 🟥 | A `data-avalanche-codec` crate (envelopes `debezium`, `row` × encodings json/jsonl/jsona/cbor/msgpack/avro/protobuf/parquet/csv). JSON can't carry NaN, 64-bit unsigned or exact decimals as numbers. Consumer compatibility needs golden tests against real Debezium 3.x (Q-SS-3, probe K7) (§4) |
 | DA-SRC-42 | Kafka source: no keyset snapshot, row fetch or catalog | 🟢 | 🆕 🟥 | `SourceConnector` is database-shaped. Proposed: `SourceCapabilities`, with snapshot jobs and `re_query` refused; the snapshot is the topic read from its earliest offset; schemas from the registry or declared (§7, Q-SS-7) |
