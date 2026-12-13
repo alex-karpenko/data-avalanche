@@ -1,8 +1,8 @@
 ---
 title: Clustering Architecture Research
 status: Research / Design proposal (input for further elaboration)
-updated: 2026-11-06
-domain: Architecture / Distributed Systems
+updated: 2026-12-13
+domain: Clustering
 tags: [clustering, gossip, swim, memberlist, consistent-hashing, lease, split-brain, rebalancing, config-propagation]
 closes_or_advances: [G-8, G-9, G-2, G-17, G-23, G-36, "OQ-CL1", "OQ-CL3", "OQ-CL4", "OQ-API3", "OQ-P3", "5.1", "5.2"]
 sources: [SWIM (Cornell), memberlist crate, Grafana Loki/Mimir hash rings, Quickwit Scuttlebutt, Akka Cluster Sharding, Consistent Hashing, hashring crate, S3 conditional writes]
