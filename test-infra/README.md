@@ -182,10 +182,11 @@ fuller than the default thresholds (10–15%) allow, which taints the node and s
 
 ## The manual-test setup (k3s)
 
-A whole cluster to try by hand through the web console: the chart's three pods on the same k3s,
-in the namespace `da-manual`, with PostgreSQL, MySQL, MariaDB and RustFS beside them, nine
-pipelines and a loader that keeps writing. `test-infra/manual/up.sh` starts it,
-`test-infra/manual/down.sh` destroys it; [`manual/README.md`](manual/README.md) has the rest.
+A whole cluster to try by hand through the web console: the chart's three pods (or
+`up.sh --replicas`) on the same k3s, in the namespace `da-manual`, with PostgreSQL, MySQL, MariaDB
+and RustFS beside them, nine pipelines and a loader that keeps writing. `test-infra/manual/up.sh`
+starts it, `test-infra/manual/down.sh` destroys it; [`manual/README.md`](manual/README.md) has the
+rest.
 
 ## GCS: a real bucket, not an emulator
 

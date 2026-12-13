@@ -1,13 +1,17 @@
 # The manual-test setup
 
-A whole data-avalanche cluster to try by hand through the web console: three pods of the Helm chart
-on test-infra's k3s, the image built from the working tree, nine pipelines from PostgreSQL, MySQL
-and MariaDB into Delta lakes on RustFS, and a loader that never stops writing. Everything lives
-in the namespace `da-manual`, apart from the test suites' containers and the CI smoke deploy.
+A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
+of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
+pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, and a loader that never
+stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
+containers and the CI smoke deploy.
 
 ```sh
 test-infra/manual/up.sh              # build the image from the working tree, start everything
 test-infra/manual/up.sh --no-build   # use the data-avalanche:k3s image already built
+test-infra/manual/up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1
+                                     # use that image instead, pulled if Docker hasn't it; no build
+test-infra/manual/up.sh --replicas 5 # five data-avalanche pods instead of three (with any of the above)
 test-infra/manual/down.sh            # delete everything, stop k3s
 test-infra/manual/down.sh --keep-k3s # delete everything, leave k3s running
 ```
@@ -21,16 +25,17 @@ kubectl -n da-manual port-forward svc/data-avalanche 8080:8080
 ```
 
 Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20 minutes) and
-imports the servers' images into k3s; a later one with `--no-build` takes a few minutes.
-`up.sh` is safe to run again: it applies what changed and rolls the data-avalanche pods onto a
-rebuilt image. `down.sh` deletes every server's data, the lakes and the cluster's state; the next
-`up.sh` starts from nothing.
+imports the servers' images into k3s; a later one with `--no-build` or `--image` takes a few
+minutes. `--image` takes `REPO:TAG` (no digest; no tag means `:latest`). `up.sh` is safe to run
+again: it applies what changed, rolls the data-avalanche pods onto a rebuilt image, and scales them
+to `--replicas` (3 when it's left out). `down.sh` deletes every server's data, the lakes and the
+cluster's state; the next `up.sh` starts from nothing.
 
 ## What runs
 
 | What | Where | Notes |
 |---|---|---|
-| data-avalanche | StatefulSet `data-avalanche`, 3 pods | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
+| data-avalanche | StatefulSet `data-avalanche`, 3 pods (`--replicas`) | The chart with `values.yaml` and `config.yaml`; the console on, `basic` sign-in |
 | PostgreSQL | `postgres:5432` | compose.yaml's `postgres-19` image and settings (`wal_level=logical`); user `avalanche` |
 | MySQL | `mysql:3306` | compose.yaml's `mysql-97` (row binlog, GTID); root and the pipelines' user `cdc` |
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-123` (row binlog, `gtid_strict_mode`); root and `cdc` |

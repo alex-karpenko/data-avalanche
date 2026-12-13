@@ -1,4 +1,5 @@
-# The chart's values for the manual-test setup (up.sh): three pods of the image up.sh imported, the
+# The chart's values for the manual-test setup (up.sh): three pods of the image up.sh imported (up.sh
+# sets other pods' count and image when --replicas and --image say so), the
 # API's Service a ClusterIP reached by port-forward, RustFS in the namespace as the S3 endpoint,
 # the console's session key from the Secret up.sh makes.
 replicaCount: 3
