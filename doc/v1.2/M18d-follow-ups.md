@@ -22,7 +22,9 @@ tags: [v1.2, implementation-plan, m18d, e2e, harness, replication-slot, lease, a
   stopped its node or called `E2e::cleanup`. Its slot stayed until the test's next run, which
   `E2e::new` cleans up; between releases that was weeks of WAL. The test now ends like every
   other. `E2e` also gains a `Drop` that fails a test that ends without `cleanup()`, so the next
-  one is caught where it is written (D-M18d.1).
+  one is caught where it is written (D-M18d.1). And `cleanup()` drops the test's other pipelines'
+  slots and publications too, those its config named with `@SOURCE(<suffix>)@`: the budget test
+  left 49 (D-M18d.5, found after Task 1).
 - **The lease read.** `E2e::lease_of` reads through a new `read_again`: after a
   `StoreError::Transient`, it reads again 1 s later, 4 reads at most. Any other failure fails at
   once, as today (D-M18d.2).
@@ -146,12 +148,27 @@ added.
     (`localhost:5000/da:dev`) isn't taken for a tag.
   - `--image` with `--no-build` is accepted: neither builds.
 
+- **D-M18d.5 — `cleanup()` drops every source the test's config made** (found after Task 1;
+  Oleksii, 2026-12-13).
+  - After Task 1's full run, postgres-19 held 49 inactive slots, `e2e_console_app_budget_p01`–`p49`:
+    `console_app::the_pages_are_drawn_within_their_budgets` runs 49 more pipelines, each with
+    `@SOURCE(_pNN)@`, and drops their slots at its start, never at its end. `cleanup()` drops only
+    the test's own slot, and `Cluster::stop` the spares' (`SPARES`). They were `lost` (the
+    server's WAL limit had invalidated them), so they held nothing; on a server without one, each
+    would hold WAL until the next run.
+  - `E2e` records the suffixes of `Options::pipelines`' `@SOURCE(<suffix>)@` (`sources`), and
+    `cleanup()` calls `drop_source` for each, before its own slot. Every multi-pipeline test is
+    covered, with no code of its own. `Cluster::stop`'s drop of `SPARES` stays: `d` can come from
+    a config written later, and a slot already dropped drops again as a no-op.
+  - The guard can't see this: the test did call `cleanup()`.
+
 ## File map
 
 | File | Task | Change |
 |---|---|---|
 | `crates/data-avalanche/tests/e2e/harness.rs` | 1 | `E2e.cleaned`, `cleanup(mut self)`, `impl Drop for E2e` |
 | `crates/data-avalanche/tests/e2e/observability.rs` | 1 | the thresholds test stops its node and cleans up |
+| `crates/data-avalanche/tests/e2e/harness.rs` | 1b | `E2e.sources`, `source_suffixes`; `cleanup()` drops them; `mod tests` |
 | `crates/data-avalanche/tests/e2e/harness.rs` | 2 | `READS`, `READ_AGAIN_AFTER`, `read_again`; `lease_of` through it; `mod tests` |
 | `crates/data-avalanche/tests/e2e/cluster.rs` | 2 | the kill test's lease read names the victim |
 | `ui/e2e/budget.spec.ts` | 3 | the breakdown, logged and in the failure message |
@@ -173,6 +190,10 @@ Every block below was replayed on `2f5aba2` in a scratch worktree on 2026-12-13,
   17.5 min. No test tripped the guard; the kill test passed with Task 2's assertion; the first page
   drew in 270 ms (the document 69, the app ready 89, `/ui/session` 89–91, `/v1/pipelines`
   107–256 ms). `--test load --no-run` builds.
+- **Task 1b** (2026-12-13, on Task 1's `6360738`): RED is Task 1's own full run, which left the
+  49 `e2e_console_app_budget_p*` slots. With the change, `harness::tests::the_other_pipelines_sources_are_found`
+  passed, and the budget test passed (drawn in 232 ms) leaving 0 slots and 0 publications on
+  postgres-19.
 - **Task 2:** `harness::tests` 3 passed in the E2E target, with no containers. Without
   `read_again` they fail to compile: 4 × ``error[E0425]: cannot find function `read_again` in this
   scope``.
@@ -270,11 +291,101 @@ git add crates/data-avalanche/tests/e2e/harness.rs crates/data-avalanche/tests/e
 git commit -m "test(e2e): the thresholds E2E drops its slot; an E2E that ends without cleanup fails (M18d)"
 ```
 
+### Task 1b: The test's other pipelines' sources are dropped too (D-M18d.5)
+
+**Files:**
+- Modify: `crates/data-avalanche/tests/e2e/harness.rs` (`struct E2e`, `E2e::on`,
+  `E2e::cleanup`; a new `source_suffixes` before `drop_slot`; a new `#[cfg(test)] mod tests` at
+  the end of the file)
+
+**Interfaces:**
+- Consumes: `E2e::drop_source(&self, suffix: &str)` (exists: drops slot and publication
+  `<schema><suffix>` on PostgreSQL; nothing on MySQL).
+- Produces: `fn source_suffixes(pipelines: &str) -> Vec<String>` (private); `mod tests` in
+  `harness.rs`, which Task 2 adds to.
+
+- [ ] **Step 1: The failing run is Task 1's**
+
+After Task 1's full run, `SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE
+'e2e\_console\_app\_budget\_p%'` on postgres-19 (the query of Task 1's Step 4) reads `49`.
+
+- [ ] **Step 2: Write the hermetic test**
+
+At the end of `harness.rs`:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_other_pipelines_sources_are_found() {
+        let pipelines = "  b:\n    id: b\n@SOURCE(_b)@\n  p07:\n    id: p07\n@SOURCE(_p07)@\n";
+        assert_eq!(source_suffixes(pipelines), ["_b", "_p07"]);
+        assert!(source_suffixes("").is_empty());
+    }
+}
+```
+
+Run: `cargo test -p data-avalanche --features e2e-hooks --test e2e harness::tests`
+Expected: FAIL to compile, ``cannot find function `source_suffixes` ``.
+
+- [ ] **Step 3: Record the sources, drop them at cleanup**
+
+Before `drop_slot`:
+
+```rust
+/// The suffixes of `pipelines`' `@SOURCE(<suffix>)@` lines, in order: each names a source of its
+/// own, whose slot and publication are `<schema><suffix>` ([`E2e::drop_source`]).
+fn source_suffixes(pipelines: &str) -> Vec<String> {
+    pipelines
+        .split("@SOURCE(")
+        .skip(1)
+        .map(|s| s.split_once(")@").expect("@SOURCE(<suffix>)@").0.to_owned())
+        .collect()
+}
+```
+
+In `struct E2e`, after `cleaned`:
+
+```rust
+    /// The suffixes of [`Options::pipelines`]' `@SOURCE(<suffix>)@`: the test's other sources,
+    /// which [`Self::cleanup`] drops too.
+    sources: Vec<String>,
+```
+
+`E2e::on` builds it with `sources: source_suffixes(o.pipelines)`. In `cleanup`'s PostgreSQL arm,
+first: `for suffix in &self.sources { self.drop_source(suffix).await; }`, then the test's own slot
+as before.
+
+- [ ] **Step 4: Run it, and the budget test**
+
+Run: the command of Step 2. Expected: `1 passed`.
+Run (the app built, `ui/node_modules` reachable):
+`DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_UI=required DATA_AVALANCHE_BROWSER=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 console_app::the_pages_are_drawn`
+Expected: `1 passed`; then `SELECT count(*) FROM pg_replication_slots` and
+`SELECT count(*) FROM pg_publication` on postgres-19 read `0` and `0`.
+
+- [ ] **Step 5: The cluster scenarios, and gates**
+
+Run: `DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1 cluster::`
+Expected: every test passes (`Cluster::stop` drops `b` and `c`, then `cleanup()` drops them
+again as a no-op). Then the slots' count reads `0`. Gates as Task 1's;
+`--test load --no-run` builds.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add crates/data-avalanche/tests/e2e/harness.rs
+git commit -m "test(e2e): cleanup drops the slots of the test's other pipelines too (M18d)"
+```
+
 ### Task 2: The lease read reads again after a network error (D-M18d.2)
 
 **Files:**
 - Modify: `crates/data-avalanche/tests/e2e/harness.rs` (imports; `E2e::lease_of`; `READS`,
-  `READ_AGAIN_AFTER` and `read_again` before `drop_slot`; a `#[cfg(test)] mod tests` at the end)
+  `READ_AGAIN_AFTER` and `read_again` before `drop_slot`; three tests in the `mod tests` Task 1b
+  made)
 - Modify: `crates/data-avalanche/tests/e2e/cluster.rs` (`a_killed_nodes_pipelines_are_taken_over`)
 
 **Interfaces:**
@@ -285,15 +396,10 @@ git commit -m "test(e2e): the thresholds E2E drops its slot; an E2E that ends wi
 
 - [ ] **Step 1: Write the failing tests**
 
-At the end of `harness.rs`:
+In `harness.rs`'s `mod tests` (Task 1b's), with `use std::sync::atomic::{AtomicUsize, Ordering};`
+added to its imports:
 
 ```rust
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
     fn transient() -> StateError {
         StateError::Store(StoreError::Transient {
             key: "leases/p".into(),
@@ -346,7 +452,6 @@ mod tests {
         })
         .await;
     }
-}
 ```
 
 (`tokio::spawn` can't take the `AsyncFnMut` closure's future — "implementation of `Send` is not
@@ -388,7 +493,7 @@ Global Constraints. Its doc comment says the harness's own reads aren't the prod
 
 - [ ] **Step 4: Run the tests and see them pass**
 
-Run: the command of Step 2. Expected: `3 passed`.
+Run: the command of Step 2. Expected: `4 passed` (Task 1b's and these three).
 
 - [ ] **Step 5: The kill test says when its read came late**
 
@@ -600,3 +705,8 @@ pushed and its PR opened against `main`.
 
 - **Approved** (Oleksii, 2026-12-13): Tasks 1–3 with no product change for the first page
   (D-M18d.3); then Task 4, which he added the same day.
+- **Task 1** (`6360738`): as planned. RED: the thresholds E2E failed on the guard; GREEN: passed,
+  its slot gone. The full PostgreSQL suite with the browser flows: 70 passed, no guard message;
+  `--test load` builds. Review: approved, no Critical or Important.
+- **Task 1b added** (Oleksii, 2026-12-13): Task 1's full run left the budget test's 49 slots
+  (D-M18d.5).
