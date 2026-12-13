@@ -124,6 +124,9 @@ pub struct E2e {
     client: Client,
     /// Set by [`Self::cleanup`]; a test that ends without it fails ([`Drop`]).
     cleaned: bool,
+    /// The suffixes of [`Options::pipelines`]' `@SOURCE(<suffix>)@`: the test's other sources,
+    /// which [`Self::cleanup`] drops too.
+    sources: Vec<String>,
 }
 
 /// How a test reaches a node's API: plain HTTP, or TLS trusting one certificate.
@@ -198,6 +201,7 @@ impl E2e {
             db,
             client: Client::default(),
             cleaned: false,
+            sources: source_suffixes(o.pipelines),
         };
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
@@ -905,6 +909,9 @@ pipelines:
         let s = &self.schema;
         match self.source {
             Source::Postgres { .. } => {
+                for suffix in &self.sources {
+                    self.drop_source(suffix).await;
+                }
                 drop_slot(&self.db, s).await;
                 self.db
                     .exec(&format!(
@@ -938,6 +945,16 @@ impl Drop for E2e {
             );
         }
     }
+}
+
+/// The suffixes of `pipelines`' `@SOURCE(<suffix>)@` lines, in order: each names a source of its
+/// own, whose slot and publication are `<schema><suffix>` ([`E2e::drop_source`]).
+fn source_suffixes(pipelines: &str) -> Vec<String> {
+    pipelines
+        .split("@SOURCE(")
+        .skip(1)
+        .map(|s| s.split_once(")@").expect("@SOURCE(<suffix>)@").0.to_owned())
+        .collect()
 }
 
 /// Drops the slot, waiting for a walsender still holding it to go.
@@ -1347,5 +1364,17 @@ impl Drop for Proc {
         if std::thread::panicking() {
             eprintln!("---- data-avalanche log ----\n{}", self.log());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_other_pipelines_sources_are_found() {
+        let pipelines = "  b:\n    id: b\n@SOURCE(_b)@\n  p07:\n    id: p07\n@SOURCE(_p07)@\n";
+        assert_eq!(source_suffixes(pipelines), ["_b", "_p07"]);
+        assert!(source_suffixes("").is_empty());
     }
 }
