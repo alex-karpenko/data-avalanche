@@ -12,15 +12,17 @@ are upserts by primary key, deletes remove the row, and every flush commits all 
 in one Delta transaction.
 
 :::caution[Not ready for production]
-data-avalanche is under active development and has not been run against production databases or
-workloads. Until it has been, treat every version as experimental:
+data-avalanche has not been run against production databases or workloads. Until it has been,
+treat every version as experimental:
 
-- **Breaking changes without migration.** The config format, the state kept in object storage and
-  the management API can change between versions; an upgrade may mean starting the pipelines
-  afresh.
-- **Tested on containers and emulators, not at scale.** The test suites run against local database
-  containers and storage emulators. Large tables, long outages, real network faults and every
-  cloud's quirks haven't been exercised, and a bug can leave the lake out of step with the source.
+- **Breaking changes are possible between versions.** A release's notes say when the config, the
+  state kept in object storage or the management API changed, and the
+  [upgrade runbook](/data-avalanche/runbooks/upgrade/) gives the steps (some upgrades need every
+  node stopped, or a table copied again).
+- **Tested, but not in production.** The suites run against database containers and storage
+  emulators, a weekly run against real S3, GCS and Azure buckets, and load, chaos and soak runs on
+  a single machine and a small Kubernetes cluster. Production sizes, long outages and real network
+  faults haven't been exercised, and a bug can leave the lake out of step with the source.
 - **It holds resources on your source.** On PostgreSQL it creates a replication slot and a
   publication; a stopped or stuck pipeline keeps the slot, and the slot keeps WAL on the primary's
   disk until the pipeline resumes or the slot is dropped.
