@@ -41,6 +41,7 @@ Work style: **plan-driven, test-first implementation**, with the design kept ali
 ```
 data-avalanche/
 ├── CLAUDE.md                                     ← this file
+├── README.md, LICENSE-MIT, LICENSE-APACHE          the repo's front page; dual-licensed MIT OR Apache-2.0
 ├── Cargo.toml, Cargo.lock, rust-toolchain.toml   Cargo workspace (members crates/*, xtask), toolchain 1.100.1
 ├── dependency-exceptions.yaml, .cargo/audit.toml  the release gates' holds (xtask deps / audit)
 ├── crates/                                       the application (roadmap §2)
@@ -272,6 +273,11 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   the rest (`cargo xtask audit`); `release.yml` also refuses a tag while `cargo xtask audit --check`
   fails.
   The checklist is `doc/v1.0/README.md` (Releases).
+- **Every release checks its docs for consistency.** Before a release's version bump, check
+  `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the `doc/` indexes (the newest
+  `doc/v1.<n>/README.md`, the gap tracker's counts) against the repository as it is: the
+  current version, the supported source versions, the layout, the commands, the links. Fix
+  what drifted in the release's PR (a `CLAUDE.md` fix included).
 - **One milestone, one branch, one PR.** Every milestone's planning and implementation happen on
   one branch cut from the current `origin/main` (`git fetch` first), named
   `feat/claude/m<n>-<topic>`. The branch ends as one PR against `main`. The flow, with its pauses:

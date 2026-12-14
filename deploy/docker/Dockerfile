@@ -30,6 +30,7 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="data-avalanche" \
       org.opencontainers.image.description="Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake" \
       org.opencontainers.image.source="https://github.com/alex-karpenko/data-avalanche" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
 COPY --from=build /data-avalanche /usr/local/bin/data-avalanche
 EXPOSE 8080/tcp 7946/udp

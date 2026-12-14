@@ -3,6 +3,7 @@ name = "data-avalanche-cluster"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Pipeline ownership for data-avalanche: the lease and its renewer, the pipeline controller and the cluster reconciler."
 
