@@ -1,0 +1,61 @@
+---
+updated: 2026-12-14
+domain: Architecture
+tags: [v1.3, implementation-plan, index, changelog, object-store, serialization]
+resolves: []
+---
+
+# v1.3 planning artifacts
+
+This folder holds the plans for building 1.3.0. 1.3.0 is a minor release: the changelog path (an
+append-only delivery beside today's mirror), Delta in changelog mode, the serialization crate, and
+the object-store sink. The research behind it is `doc/research/Sources_and_Sinks_Expansion.md`;
+its decisions are Q-SS-1…11 (Oleksii, 2026-12-13). When a plan and a spec disagree, the spec wins:
+stop and raise it.
+
+The plans follow `doc/v1.0/README.md`. How they are written and run, the test gates, the release
+checklist (its docs-consistency step included) and the commit conventions all apply unchanged.
+1.3.0 is one release built as several milestones, each on its own branch with its own PR, and
+nothing is tagged until the last one merges.
+
+## Index
+
+| File | What it is | Status |
+|---|---|---|
+| [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided |
+| [`../../prototypes/stream-capability/`](../../prototypes/stream-capability/README.md) | Probes K9 (replay order) and O2 (writer type coverage) | **Done** 2026-12-14: K9 ✅ on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3; O2 ✅ Parquet, Avro, CBOR, ⚠️ arrow-json (NaN/infinity → null; decimals as bare numbers) |
+| `M19a-changelog-core.md` | The changelog core | Next: the plan |
+| `M19b-delta-changelog.md` | Delta in changelog mode | Planned |
+| `M19c-codec.md` | `data-avalanche-codec` | Planned |
+| `M19d-object-store-sink.md` | The object-store sink | Planned; probes O1 and O3 first |
+
+## For 1.3.0
+
+Built as four plans, each on its own branch with its own PR (Q-SS-8), then the release record:
+
+1. **M19a, the changelog core** (DA-SINK-15, DA-SINK-16).
+   - An append-only event buffer beside the collapsing one, chosen by `sink.write_mode`.
+   - `TableChangeLog` and `Sink::append`.
+   - Exactly-once for append sinks (Q-SS-1): the per-transaction guard and an atomic data + marker
+     commit. A spec change: Data-Flow Phases 3 and 4.
+   - Split slices record the row events they emitted; a replay skips that many. K9 measured the
+     replay order; the count is of row changes, never of messages.
+   - Tables without a primary key in changelog mode; `write_mode: changelog` for a sink that
+     declares it (V-089).
+2. **M19b, Delta in changelog mode.** An append-only Delta table; proves the path end to end.
+3. **M19c, the serialization crate** (DA-SINK-19).
+   - `row` and `debezium` envelopes; json, jsonl, jsona, CBOR, Avro, Parquet and csv (Q-SS-5,
+     Q-SS-10).
+   - Hop 3c in `Type_Mapping.md`.
+   - Golden tests against real Debezium for PostgreSQL and MySQL, JSON and Avro (Q-SS-3).
+   - From O2: JSON's decimals as strings and NaN/infinity handled explicitly (arrow-json writes
+     numbers and nulls).
+4. **M19d, the object-store sink** (DA-SINK-18, the config shape of DA-CFG-11).
+   - `sink.type: object_store` (Q-SS-9), a Hive-style layout, a plain prefix (Q-SS-4).
+   - A deterministic file name, then the marker's compare-and-swap.
+   - Probes O1 (the commit protocol under crashes, on the emulators) and O3 (DuckDB and Spark on
+     the layout) before its plan.
+5. **The release** (`v1.3.0-release.md`), by `doc/v1.0/README.md`'s checklist:
+   - the dependency refresh, `object_store` 0.14.2 → 0.14.3 among it;
+   - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
+   - the verification, the bump and the tag.

@@ -1,0 +1,76 @@
+[package]
+name = "stream-capability"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_Expansion.md §11): K9 replay order, O2 writer type coverage"
+
+# Same convention as the other prototypes: the probe code is gated behind features and OFF by
+# default, so a plain `cargo test` stays instant and green.
+#
+#   cargo test --features o2 --test probe_o2 -- --nocapture            # hermetic
+#   test-infra/up.sh                                                     # then, for K9:
+#   cargo test --features k9 --test probe_k9_pg    -- --nocapture --test-threads=1
+#   cargo test --features k9 --test probe_k9_mysql -- --nocapture --test-threads=1
+#
+# The arrow line is the workspace's (59, as deltalake 1.1 resolves it): a writer that needs
+# another arrow major can't go into the workspace (Multi_Sink §6.6).
+
+[dependencies]
+
+[features]
+o2 = ["dep:arrow-cast", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:parquet", "dep:arrow-json", "dep:arrow-avro", "dep:ciborium", "dep:bytes"]
+k9 = ["dep:tokio-postgres", "dep:mysql_async", "dep:tokio", "dep:anyhow", "dep:futures"]
+
+[dependencies.arrow-array]
+version = "59"
+# Named time zones ("UTC", which the core writes) need chrono-tz: without it arrow-json refuses
+# to write a `Timestamp(µs, "UTC")` column (measured, O2).
+features = ["chrono-tz"]
+optional = true
+[dependencies.arrow-cast]
+version = "59"
+optional = true
+[dependencies.arrow-schema]
+version = "59"
+optional = true
+[dependencies.arrow-buffer]
+version = "59"
+optional = true
+[dependencies.parquet]
+version = "59"
+default-features = false
+features = ["arrow", "zstd", "snap"]
+optional = true
+[dependencies.arrow-json]
+version = "59"
+optional = true
+[dependencies.arrow-avro]
+version = "59"
+optional = true
+[dependencies.ciborium]
+version = "0.2"
+optional = true
+[dependencies.bytes]
+version = "1"
+optional = true
+
+[dependencies.tokio-postgres]
+version = "0.7"
+optional = true
+[dependencies.mysql_async]
+version = "0.37"
+default-features = false
+features = ["default-rustls", "binlog"]
+optional = true
+[dependencies.tokio]
+version = "1"
+features = ["macros", "rt-multi-thread", "time"]
+optional = true
+[dependencies.anyhow]
+version = "1"
+optional = true
+[dependencies.futures]
+version = "0.3"
+optional = true

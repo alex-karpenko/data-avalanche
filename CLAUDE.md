@@ -113,7 +113,8 @@ data-avalanche/
     ├── cluster-capability/                        gossip gate: memberlist failed (C13), foca 2.0 passed F1–F8
     ├── iceberg-capability/                        iceberg-rust gates (append-only finding, G2/G2b/G2c probes)
     ├── delta-capability/                          delta-rs 1.0 gates P1–P10 (MERGE, fence, cost, types, P8 clouds)
-    └── source-capability/                         PG pgoutput + MySQL/MariaDB binlog client gates S-PG*/S-MY* (local containers)
+    ├── source-capability/                         PG pgoutput + MySQL/MariaDB binlog client gates S-PG*/S-MY* (local containers)
+    └── stream-capability/                         1.3.0's changelog path: K9 replay order, O2 writer type coverage
 ```
 
 The prototypes are frozen evidence (excluded from the workspace, their own lockfiles); the
@@ -187,7 +188,8 @@ sources: [source name, ...]     # from Sources_Index_v3.md (omit if none)
 - **Design decisions** live in research docs: `D-<n>` / `D-<gap>.<n>` (e.g. `D-13.1`), multi-sink
   `D-MS.<n>`, v1 scope `D-V1.<n>`, revisions `R-<n>`.
 - Probe IDs: lease `T1–T10`, iceberg `G1–G5` (+ `G2b`, `G2c`), delta `P1–P10`, source `S-PG0–8` / `S-MY0–9`,
-  cluster `F1–F8` (foca) / `C*` (memberlist).
+  cluster `F1–F8` (foca) / `C*` (memberlist), streams `K1–K10` (Kafka, replay) / `O1–O3` (object store, writers) /
+  `I1` (Iceberg).
 
 When closing a gap, mark it ✅ and add a one-line rationale pointing at the doc/section (or probe)
 that closes it. **Do not delete resolved gaps** — they are the audit trail. An upstream claim (epic

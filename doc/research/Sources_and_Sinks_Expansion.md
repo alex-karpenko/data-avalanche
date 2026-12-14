@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-13
+updated: 2026-12-14
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -108,7 +108,7 @@ patches a plan would propose, and Q-SS-1's principle change still goes through a
 - **The per-transaction guard (correctness for append sinks):**
   - Inside `append`, drop every transaction where `stored_marker.covers(txn_commit_pos)`.
   - It works because the buffer only ever hands over complete transactions. It works for every dialect: PG commit LSNs arrive in commit order, GTIDs are a set check, binlog positions are ordered, and Kafka offsets are compared pointwise.
-  - **A split slice** (Large_Transaction) is emitted before its source commit. The marker records `(txn_start, events_emitted)`. A replay of the same transaction skips its first `events_emitted` events. This relies on the source replaying a transaction's events in the same order: true for pgoutput and binlog **(to verify in a probe)**. Without this, changelog sinks would have to refuse splitting.
+  - **A split slice** (Large_Transaction) is emitted before its source commit. The marker records `(txn_start, events_emitted)`. A replay of the same transaction skips its first `events_emitted` events. This relies on the source replaying a transaction's events in the same order: **measured true** for pgoutput and the MySQL/MariaDB file binlog (K9, §11.1). The count is of row changes only: a replay's stream may carry schema messages the first read didn't.
 - **Atomic data + marker, per sink:**
   - **Kafka:** marker records go to a control topic, in the same transaction as the data.
   - **Object store:** a deterministic object name, then a marker CAS.
@@ -447,6 +447,16 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | O2 | Writers cover every logical type (parquet, arrow-json, arrow-avro, CBOR) |
 | O3 | Readers: DuckDB and Spark read the Hive layout across an added column |
 | I1 | Iceberg: re-run G2/G2b on the newest iceberg-rust; G2c (a delete-capable commit) for mirror; its arrow line against the workspace's |
+
+### 11.1 Results (2026-12-14, `prototypes/stream-capability/`)
+
+| Probe | Result |
+|---|---|
+| K9 | ✅ PostgreSQL 19 (pgoutput v1, with spill to disk), MySQL 9.7 and MariaDB 12.3 (file binlog): a transaction's row events are the same, in the same order, on a second read and on a replay from an earlier transaction's end. **Count row changes, not messages:** PostgreSQL re-sends a table's Relation message in a new decoding session, so the replay held one more message than the first read's suffix. MariaDB's InnoDB binlog was not probed |
+| O2 | ✅ Parquet: every type exact. ✅ Avro (`arrow-avro` 59): container files and Confluent-framed rows carry every value; int16 comes back as int, list elements unnamed, UTC as `+00:00`. ✅ CBOR (`ciborium`): `u64::MAX`, 38-digit decimals (tag 4 + bignum), NaN and infinity, RFC 3339 time. ⚠️ `arrow-json` 59: NaN and ±infinity written as `null`, silently; decimals and `u64::MAX` as bare JSON numbers (exact with the schema, rounded by readers that parse doubles); bytes and uuids as hex. The codec needs its own JSON encoder for the `row` envelope (§4); arrow-json needs arrow's `chrono-tz` for `"UTC"` timestamps (the workspace has it) |
+
+O1, O3 and the Kafka probes are still to run (O1 and O3 before M19d's plan; K1–K8 and K10 in
+1.4.0).
 
 ## 12. Proposed rollout (each release by `doc/v1.0/README.md`, a milestone per PR)
 
