@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-13
+updated: 2026-12-14
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1424,6 +1424,25 @@ beginning, and transfers it all to the sink (the doc's §7.1). Two scope rulings
 | DA-DEP-7 | librdkafka: a C build in the image and CI, and a second TLS stack | 🟢 | 🆕 🟥 | A static librdkafka (cmake, zstd/lz4, OpenSSL) in the distroless image; OpenSSL beside rustls in `cargo audit`; GSSAPI left out of the default image (§10, Q-SS-2) |
 | DA-CFG-11 | Config shape for bucketless sinks and a non-database source | 🟢 | 🆕 🟥 | `sink.bucket` is required and state co-locates under it; a Kafka sink has no bucket, so it needs an explicit `state.bucket`. A Kafka source has brokers, topics and a registry, not `host`/`port`/`db` (§2, §10) |
 
+## 87. 1.3.0 — probes K9 and O2 (2026-12-14)
+
+1.3.0's index is `doc/v1.3/README.md`. The first two probes of the research's §11 ran
+(`prototypes/stream-capability/`, test-infra containers):
+- **K9, replay order:** ✅ on PostgreSQL 19 (pgoutput v1, a transaction spilled to disk), MySQL 9.7
+  and MariaDB 12.3 (file binlog). A transaction's row events are the same, in the same order, on a
+  second read and on a replay from an earlier transaction's end. PostgreSQL re-sends a table's
+  Relation message in a new decoding session, so a split slice must count row changes, never
+  messages. **DA-SINK-16 advances:** the split-slice skip rests on measured ground; the guard and
+  the atomic commit are M19a's.
+- **O2, writers:** ✅ Parquet exact for every type the pipeline builds; ✅ `arrow-avro` 59
+  (container files, Confluent-framed rows) keeps every value under Avro's type model; ✅ CBOR
+  (`ciborium`) keeps what JSON loses. ⚠️ `arrow-json` 59 writes NaN and ±infinity as `null`
+  without an error, and decimals and `u64::MAX` as bare numbers. **DA-SINK-19 advances:** the
+  codec needs its own JSON encoder for the `row` envelope (M19c).
+
+Both rows stay 🟥 until their milestones land. Not probed: MariaDB's InnoDB binlog (K9); O1 and O3
+run before M19d's plan.
+
 ---
 
 ### Counts (by status)
@@ -1435,7 +1454,7 @@ beginning, and transfers it all to the sink (the doc's §7.1). Two scope rulings
 > M7a's plan (§32), 2026-10-16 for M7a's exit (§33), 2026-10-17 for M7b's plan (§34),
 > 2026-10-20 for M7b's exit (§35), 2026-10-21 for M8a's plan (§36), 2026-10-22 for M8a's exit (§37),
 > 2026-10-22 for M8b's plan (§38), 2026-10-23 for M8b's exit (§39), 2026-10-23 for M9a's plan
-> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change), and 2026-12-02 for M16d's amendment (§74, no change), and 2026-12-02 for 1.1.0's refresh (§75), and 2026-12-04 for M17a's exit and M17b's plan (§78), and 2026-12-05 for M17b's exit and M17c's plan (§79), and 2026-12-05 for M17c's exit and M17d's plan (§80), and 2026-12-13 for the sources and sinks research (§86, 9 rows beyond v1's scope).
+> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change), and 2026-12-02 for M16d's amendment (§74, no change), and 2026-12-02 for 1.1.0's refresh (§75), and 2026-12-04 for M17a's exit and M17b's plan (§78), and 2026-12-05 for M17b's exit and M17c's plan (§79), and 2026-12-05 for M17c's exit and M17d's plan (§80), and 2026-12-13 for the sources and sinks research (§86, 9 rows beyond v1's scope), and 2026-12-14 for 1.3.0's probes K9 and O2 (§87, no change).
 
 | Status | Count (v1 scope) | Notes |
 |---|---|---|
