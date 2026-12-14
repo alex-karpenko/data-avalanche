@@ -187,7 +187,8 @@ Nothing is added to the workspace.
 
 ### Questions for Oleksii
 
-- **Q-M19a-1 — Tables without a primary key: defer them out of M19a?** The 1.3.0 index lists
+- **Q-M19a-1 — Tables without a primary key: defer them out of M19a?** **Decided (Oleksii,
+  2026-12-14): deferred**, to their own milestone after M19b. The 1.3.0 index lists
   them under M19a, and DA-SINK-15 calls them "possible" in changelog mode. Supporting them is more
   than lifting one check:
   - `TableSchema::new` refuses an empty identifier (`HaltReason::NoIdentifier`), and every buffer
@@ -1013,4 +1014,5 @@ The whole-branch review, then the PR. After the merge:
 
 ## Deviations during execution
 
-(none yet)
+- **Approval (Oleksii, 2026-12-14):** the plan, S-M19a.1 and S-M19a.2 (applied in `b1f330b`), and
+  Q-M19a-1 (keyless tables deferred).
