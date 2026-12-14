@@ -68,13 +68,17 @@ This folder holds the plan for **building** v1. The design it implements is in `
 | `DATA_AVALANCHE_GCS_BUCKET` + `GOOGLE_SERVICE_ACCOUNT_PATH` | Real-GCS integration tests (P-10); required whenever `DATA_AVALANCHE_IT` is set |
 | `DATA_AVALANCHE_SKIP_GCS` (non-empty) | Explicit opt-out of the GCS tests (CI sets it for fork PRs) |
 | `DATA_AVALANCHE_CLOUD=s3\|azure` (from M2) | Real S3 / Azure conformance runs (`cloud.yml`) |
-| `DATA_AVALANCHE_MYSQL=<target>` (from M7a) | The MySQL or MariaDB server and position mode of the MySQL source's integration tests, and of the E2E suite on MySQL (`test-infra/README.md`; default `mysql-84`) |
+| `DATA_AVALANCHE_MYSQL=<target>` (from M7a) | The MySQL or MariaDB server and position mode of the MySQL source's integration tests, and of the E2E suite on MySQL (`test-infra/README.md`; default `mysql-97` since 1.2.0 M18a) |
 | `DATA_AVALANCHE_E2E_SOURCE=postgres\|mysql` (from M7b) | The source the slice-1 E2E suite runs on (default `postgres`; `mysql` reads `DATA_AVALANCHE_MYSQL`) |
+| `DATA_AVALANCHE_PG_PORT=<port>` (from M5) | The PostgreSQL server of the PostgreSQL source's integration tests and of the E2E suite (default `postgres-19`, 55419, since 1.2.0 M18a; `weekly.yml` runs 15–18) |
 | `DATA_AVALANCHE_PG_REPLICA=<primary port>:<replica port>` (from M12a) | The PostgreSQL failover E2E scenario on `test-infra`'s `replica` profile (`55420:55421`); unset, it is skipped |
+| `DATA_AVALANCHE_PG_SYNC_REPLICA=<primary port>:<replica port>` | The slot-sync failover E2E scenario on the `replica` profile's slot-sync pair (DA-SRC-33); unset, it is skipped |
 | `DATA_AVALANCHE_E2E_STORE=rustfs\|azurite\|s3\|gcs\|azure` (from M12c) | The store of an E2E run's state and lake (default `rustfs`); the cloud subset (`test-infra/cloud-e2e.txt`) on a real cloud |
 | `DATA_AVALANCHE_LOAD` (non-empty, from M12c) | Enables the acceptance runs (`--test load`), with `DATA_AVALANCHE_IT`; `cargo xtask bench\|chaos\|soak` sets both |
 | `DATA_AVALANCHE_UI=required` (from 1.1.0 M15) | The API crate's build fails unless `ui/dist` holds the console's app (`npm ci && npm run build` in `ui/`); unset, a build without it serves the "isn't built" page. CI and the image set it |
 | `DATA_AVALANCHE_BROWSER` (non-empty, from 1.1.0 M15) | The console's flows in Chromium (`console_app.rs`, Playwright from `ui/`), with `DATA_AVALANCHE_IT`; needs the app built in and `npx playwright install chromium` in `ui/` |
+| `DATA_AVALANCHE_K3S` (non-empty) | The Helm chart's smoke deploy on k3s (`--test e2e`, `k3s.rs`), with `DATA_AVALANCHE_IT`, after `test-infra/k3s.sh` |
+| `DATA_AVALANCHE_BLESS` (non-empty) | The OpenAPI test rewrites `crates/data-avalanche-api/openapi.json` instead of failing on a difference; check the diff |
 
 CI secrets and variables are listed in `test-infra/README.md` ("CI requirements") and in the comments
 of `.github/workflows/ci.yml`.
@@ -99,10 +103,13 @@ checklist, in order:
 2. **Verify.** The hermetic suite; full integration and E2E on both sources (CI's MySQL/MariaDB
    matrix); k3s; `cloud.yml` on S3, GCS and Azure; and, when the Delta engine or a source transport
    moves, `cargo xtask bench` and `chaos` on both sources.
-3. **Bump the version** in `Cargo.toml`, in `Chart.yaml` (`version` and `appVersion`) and in the
+3. **Check the docs for consistency.** `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the
+   `doc/` indexes against the repository as it is: the version, the supported source versions, the
+   layout, the commands, the links. Fix what drifted in the same PR.
+4. **Bump the version** in `Cargo.toml`, in `Chart.yaml` (`version` and `appVersion`) and in the
    chart README's install line, then run `cargo xtask docs`.
-4. **One PR** carries the refresh, the verification notes and the bump.
-5. **After the merge, tag `v<version>`.** `release.yml` re-runs `cargo xtask audit --check` and
+5. **One PR** carries the refresh, the verification notes, the consistency fixes and the bump.
+6. **After the merge, tag `v<version>`.** `release.yml` re-runs `cargo xtask audit --check` and
    refuses a tag that fails it. It doesn't re-run the dependency check: a dependency released
    between the refresh and the tag waits for the next release.
 
