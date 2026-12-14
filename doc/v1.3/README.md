@@ -24,7 +24,7 @@ nothing is tagged until the last one merges.
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided |
 | [`../../prototypes/stream-capability/`](../../prototypes/stream-capability/README.md) | Probes K9 (replay order) and O2 (writer type coverage) | **Done** 2026-12-14: K9 ✅ on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3; O2 ✅ Parquet, Avro, CBOR, ⚠️ arrow-json (NaN/infinity → null; decimals as bare numbers) |
-| `M19a-changelog-core.md` | The changelog core | Next: the plan |
+| [`M19a-changelog-core.md`](M19a-changelog-core.md) | The changelog core | **Plan, for approval** (2026-12-14): 5 tasks; spec patches S-M19a.1/2 drafted; Q-M19a-1 open |
 | `M19b-delta-changelog.md` | Delta in changelog mode | Planned |
 | `M19c-codec.md` | `data-avalanche-codec` | Planned |
 | `M19d-object-store-sink.md` | The object-store sink | Planned; probes O1 and O3 first |
