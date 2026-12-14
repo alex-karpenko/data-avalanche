@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-14
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -485,7 +485,30 @@ TableChangeSet {
 
 A key appears in at most one of `upserts`/`deletes`; a PK-changing UPDATE is two keys
 (delete(old) + upsert(new)). A DELETE is a delete only — **mirror semantics**, never a `D` data row.
-Collapse is format-independent: every sink receives an already-collapsed change set.
+Collapse is format-independent: every **mirror** sink receives an already-collapsed change set.
+
+**Changelog (`write_mode: changelog`).** The accumulator keeps every event of a table, in source
+order, uncollapsed, and hands the sink a `TableChangeLog`:
+
+```
+TableChangeLog {
+    table, schema, identifier,      // as TableChangeSet's
+    events:     Vec<RecordBatch>,   // every change, in source order: the source columns
+                                    // (nullable), the lineage columns, `__data_avalanche_before`
+                                    // (the before-image the source sent, a struct; NULL if none),
+                                    // unchanged masks
+    txns:       Vec<LogTxn>,        // per transaction: commit position (None: a slice's open
+                                    // transaction), index of its first event here, events
+    position:   PositionRange,
+    split:      Option<SplitInfo>,
+    snapshot:   bool,
+    reposition: bool,
+}
+```
+
+An event's values are the after-image (`I`, `U`, `r`), the before-image (`D`), or NULL (`T`, a
+truncate). An unchanged (TOAST) value takes the before-image's where the source sent it, else it
+stays masked. A TRUNCATE is an event in order, not a barrier.
 
 **TRUNCATE barrier.** A TRUNCATE of a tracked table (PG `T` message; MySQL `QUERY_EVENT` classifier) is
 sequenced like DDL: seal and flush the table's pre-truncate batch, then emit a change set with
@@ -497,7 +520,10 @@ single source transaction exceeds it, the writer flushes **partial-transaction**
 instead of waiting for the source `COMMIT`, but **pins the durable resume checkpoint at the
 transaction's START** — `cdc.committed_position` does not advance past the txn until its `XID`/commit is
 seen. A crash mid-split replays the whole transaction; already-flushed slices re-write as idempotent
-upserts (no loss, no duplicate). What the transaction writes after its last slice goes out with the
+upserts (no loss, no duplicate). In changelog mode a re-written slice would duplicate its events,
+so the sink's marker also records how many of the open transaction's row events (changes and
+truncates, never protocol messages) the table holds (`txn_events`). The replay of that
+transaction skips that many: a transaction's row events replay in the same order (probe K9). What the transaction writes after its last slice goes out with the
 next regular flush, whose range ends at the commit. Default `null` = unlimited = strict atomic visibility (a sub-threshold
 txn flushes as one commit). An absolute `sink.max_transaction_buffer_bytes` ceiling (default ~1 GiB)
 halts the pipeline (never OOMs the worker) if an unsplittable txn exceeds it. See
@@ -507,7 +533,8 @@ halts the pipeline (never OOMs the worker) if an unsplittable txn exceeds it. Se
 
 ## Phase 4 — Sink Commit
 
-When the accumulator triggers a flush, it hands each table's `TableChangeSet` to the pipeline's sink
+When the accumulator triggers a flush, it hands each table's `TableChangeSet` (mirror) or `TableChangeLog`
+(changelog) to the pipeline's sink
 (`sink.type`). The sink is a trait with per-format realizations; everything upstream is identical for
 every sink. See `research/Multi_Sink_Architecture_and_Delta_Lake.md` §6–§7.
 
@@ -518,10 +545,13 @@ For every `TableChangeSet` the sink must:
 1. **Commit atomically per table** — upserts and deletes land as one visible table version; a
    `truncate` clear precedes them in the same flush. Cross-table atomicity is not provided
    (per-table commits).
-2. **Be idempotent under replay** — applying the same change set twice yields the same table content
-   (PK-upsert semantics). Idempotency is the correctness basis; the position guard is an optimization.
+2. **Be idempotent under replay.** Mirror (`commit`): applying the same change set twice yields the
+   same table content (PK-upsert semantics); idempotency is the correctness basis, and the position
+   guard is an optimization. Changelog (`append`): an append isn't idempotent, so the
+   per-transaction guard below is the correctness basis, and the events and the marker land in one
+   atomic commit.
 3. **Fence zombies** — each commit carries a `CommitMarker { owner_epoch, committed_position,
-   pipeline_id }`; the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
+   pipeline_id, txn_events }`; the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
    greater than `owner_epoch` (clustering sink-side fence, `Clustering_Architecture_Research.md` §5.5).
 4. **Read markers from the latest commit authored by this application** — foreign commits (external
    compaction/OPTIMIZE, expire) carry no marker; reading "the latest commit" would silently disarm the
@@ -538,7 +568,7 @@ the pipeline; lease lost). `cost` is the files the commit rewrote and the table'
 far as the sink counts them. On request, a sink also reads a table's facts: its version, files,
 their size and its rows (Delta: from the files' statistics), for the table's page.
 
-**Position guard (optimization, not correctness):** before committing a table, the sink reads that
+**Position guard (mirror: an optimization, not correctness):** before committing a table, the sink reads that
 table's own `committed_position` marker — an **engine-tagged** value (PG LSN, or **canonical GTID-set**
 string). If `committed_position.covers(flush.last_change_for_table)` (PG: `≥`; MySQL: GTID **subset**)
 the table is already committed and is skipped. `last_change_for_table` is the commit position of the
@@ -564,6 +594,16 @@ starts. The pipeline **resume checkpoint** persisted to state storage is the
 **laggard** across all tracked tables (PG `min` / MySQL set-intersection); tables ahead skip via the
 guard or are absorbed by idempotency. The epoch rejects a zombie writer; the position skips done work.
 See `research/Delivery_Guarantee_and_Position_Guard.md` (G-14).
+
+**Changelog guard (correctness, Q-SS-1).** `append` guards per transaction, after the fence: a
+transaction whose commit position the stored marker covers is dropped; a slice's open transaction
+is dropped once the stored position is strictly past its start; and when the stored marker pins a
+transaction (`txn_events > 0`) and the log reads from at or before its position, the first
+transaction it doesn't cover is that one, and its first `txn_events` events are dropped. Snapshot
+logs and repositions are never guarded. A log with nothing left is `SkippedCovered`. The stored
+marker becomes the union of the prior one and the log's end (a reposition: its own), with the
+log's `txn_events` when that union is the log's end. A sink that doesn't declare `changelog`
+refuses the pipeline at start (Phase 0).
 
 ### Iceberg realization (`sink.type: iceberg`)
 
@@ -944,7 +984,7 @@ Every row written to the sink carries these metadata columns in addition to the 
 
 | Column | Type | Content |
 |---|---|---|
-| `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot (`D` never appears in mirror mode — deletes remove the row; reserved for the future `changelog` write mode) |
+| `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot; in `changelog` mode also `D` delete (its values the before-image) and `T` truncate (no values). In mirror mode a delete removes the row. |
 | `_ts` | `TIMESTAMP WITH TIME ZONE` | source database commit timestamp |
 | `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode |
 | `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); keep-last dedup key (G-13) |

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-14
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -843,7 +843,7 @@ The pipeline's target table format and storage location. Common fields plus exac
 ```yaml
 sink:
   type: delta                 # REQUIRED — iceberg | delta; no default (V-091)
-  write_mode: mirror          # mirror (v1) | changelog (reserved, V-089)
+  write_mode: mirror          # mirror | changelog (if the sink declares it, V-089)
   bucket: lake-bucket
   prefix: orders
   flush: { seconds: 30, rows: 100000, bytes: 512MiB }
@@ -854,7 +854,7 @@ sink:
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
 | `type` | enum `iceberg`\|`delta` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** only `delta` is implemented. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
-| `write_mode` | enum `mirror`\|`changelog` | no | `mirror` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` (append-only `_op` log; PK-less tables allowed) is **reserved** — error in v1 (V-089). A sink that does not declare the mode refuses the pipeline at start (§11.2). |
+| `write_mode` | enum `mirror`\|`changelog` | no | `mirror` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). Tables need an identifier, as in mirror. |
 | `bucket` | string | yes (resolvable) | — | PR | Object-storage bucket (Azure: container). |
 | `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. |
 | `flush` | object | no | (below) | R | Flush triggers (§9.4.1). |
@@ -1365,7 +1365,7 @@ errors.
 | V-022 | `tables.snapshots.mode` (and overrides values) | ∈ {never, initial, always, dump_always, dump_initial}. | error | pipeline |
 | V-023 | `sink.iceberg.strategy` | ∈ {mor, cow}. | error | pipeline |
 | V-083 | `sink.type` | ∈ {iceberg, delta} **and** compiled into this binary (Cargo feature `sink-iceberg` / `sink-delta`). **v1:** `iceberg` is a known value this version does not implement; it passes V-083 and the pipeline is refused at start instead (§11.2, D-V1.4), so one Iceberg pipeline never rejects the whole config (§11). | error | pipeline |
-| V-089 | `sink.write_mode` | ∈ {mirror, changelog}; `changelog` is reserved → `error` in v1 (D-MS.5). | error | pipeline |
+| V-089 | `sink.write_mode` | ∈ {mirror, changelog}. A sink that doesn't declare the mode refuses the pipeline at start (§11.2). | error | pipeline |
 | V-092 | `sink.delta.column_mapping` | ∈ {none, name}; `name` → `error` in v1 (delta-rs refuses ADD COLUMN under column mapping; R-1). | error | pipeline |
 | V-088 | `sink.delta.catalog.type` | ∈ {none, glue, unity, hive}; anything but `none` is reserved → `error` in v1 (D-MS.12). | error | pipeline |
 | V-025 | `sink.iceberg.catalog.hive.auth` / `sink.iceberg.catalog.rest.auth` | hive ∈ {none,ldap,kerberos}; rest ∈ {none,bearer,oauth2,sigv4}. | error | pipeline |
@@ -1790,6 +1790,8 @@ Every deviation, so nothing is silent:
     execution): §9.2.1 `source_change_action` (P-2) reworded, the slot confirmed exactly at the
     checkpoint with no lake marker past it (it said "at least"); with Data-Flow's P-5 reworded
     the same way and P-6 added (a reconnect to the same system on a later timeline reruns Phase 0).
+33. **M19a planning (2026-12-14, S-M19a.2)** — `sink.write_mode: changelog` is valid; the sink's
+    capabilities decide at start (Q-SS-1). V-089 checks the value only.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
@@ -1801,7 +1803,7 @@ rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
 
 Reserved names for designed-but-not-built (or not-yet-designed) surface, so the schema can grow
 without churn. Fields that exist in this spec but reject some values in v1 (`lock_backend:
-kubernetes` V-075, `sink.write_mode: changelog` V-089, `sink.delta.catalog.type ≠ none` V-088,
+kubernetes` V-075, `sink.delta.catalog.type ≠ none` V-088,
 `sink.delta.column_mapping: name` V-092) are not repeated here.
 
 | Future field(s) | Section it will extend | Gap / decision |
