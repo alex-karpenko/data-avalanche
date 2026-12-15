@@ -416,14 +416,14 @@ async fn highest_marker<'a>(
 }
 
 /// Commits a change set or log with no row to `table`: a truncate or a reposition, under the key
-/// the sink table records, else `identifier`. Neither carries a row, so the key only has to pass the
-/// sink's check that it is the table's own, which a key spelled or chosen otherwise than the
+/// the sink table records, else `identifier`. Neither carries a row, so the key only has to pass
+/// the sink's check that it is the table's own, which a key spelled or chosen otherwise than the
 /// sink table's would fail for good: a wiped state's (DA-SRC-32), or one whose case alone changed
 /// where names fold (DA-SRC-25). A truncate reaches here only when the sink table records the
 /// session's key or none (the truncate loop halts any other), so for a truncate the recorded key
-/// is defence in depth. A table the lake doesn't hold, or a reposition of one without a
-/// marker, has nothing to commit. `Ok(false)` when there was no key to commit under: a
-/// reposition of a table that records none, which the pipeline neither resolves nor caches.
+/// is defence in depth. A table the lake doesn't hold, or a reposition of one without a marker,
+/// has nothing to commit. `Ok(false)` when there was no key to commit under: a reposition of a
+/// table that records none, which the pipeline neither resolves nor caches.
 async fn commit_empty(
     core: &Core,
     tuning: &Tuning,

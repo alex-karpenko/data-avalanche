@@ -533,10 +533,10 @@ impl Accumulator {
     }
 
     /// Flushes a slice of the open transaction together with everything already complete
-    /// (Large_Transaction §1). The change sets and logs are marked [`SplitInfo`] and end at the frontier —
-    /// the transaction's start — which is also the returned checkpoint: until the source commit,
-    /// a restart replays the whole transaction. The transaction stays open; what it writes after
-    /// its last slice goes out with the next regular flush.
+    /// (Large_Transaction §1). The change sets and logs are marked [`SplitInfo`] and end at the
+    /// frontier — the transaction's start — which is also the returned checkpoint: until the
+    /// source commit, a restart replays the whole transaction. The transaction stays open; what
+    /// it writes after its last slice goes out with the next regular flush.
     pub fn split(&mut self) -> Result<Flush, AccumulatorError> {
         let Some(txn) = &mut self.txn else {
             return Err(protocol("a split outside a transaction".into()));
