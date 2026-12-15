@@ -13,11 +13,83 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use data_avalanche_core::{
-    CdcEvent, PositionRange, SourcePosition, SplitInfo, TableChangeSet, TableRef, TableSchema,
-    TransactionBoundary,
+    CdcEvent, PositionRange, SourcePosition, SourceSeq, SplitInfo, TableChangeLog, TableChangeSet,
+    TableChanges, TableRef, TableSchema, TransactionBoundary, WriteMode,
 };
 
+use crate::log_buffer::TableLog;
 use crate::{AccumulatorError, FlushPolicy, FlushReason, Lineage, TableBuffer, TxnLimits};
+
+/// One table's buffer: the mirror's collapse or the changelog's event log.
+#[derive(Debug)]
+enum Buffer {
+    Collapse(TableBuffer),
+    Log(TableLog),
+}
+
+impl Buffer {
+    fn open_events(&self) -> u64 {
+        match self {
+            Self::Collapse(b) => b.open_events(),
+            Self::Log(b) => b.open_events(),
+        }
+    }
+
+    fn committed_events(&self) -> u64 {
+        match self {
+            Self::Collapse(b) => b.committed_events(),
+            Self::Log(b) => b.committed_events(),
+        }
+    }
+
+    fn open_bytes(&self) -> usize {
+        match self {
+            Self::Collapse(b) => b.open_bytes(),
+            Self::Log(b) => b.open_bytes(),
+        }
+    }
+
+    fn committed_bytes(&self) -> usize {
+        match self {
+            Self::Collapse(b) => b.committed_bytes(),
+            Self::Log(b) => b.committed_bytes(),
+        }
+    }
+
+    fn apply(&mut self, event: &CdcEvent) -> Result<(), AccumulatorError> {
+        match self {
+            Self::Collapse(b) => b.apply(event),
+            Self::Log(b) => b.apply(event),
+        }
+    }
+
+    fn discard_open(&mut self) {
+        match self {
+            Self::Collapse(b) => b.discard_open(),
+            Self::Log(b) => b.discard_open(),
+        }
+    }
+
+    /// `at` and `committed` only matter to a log (its transactions' stamps and boundaries).
+    fn commit_txn(&mut self, at: &SourcePosition, committed: bool) {
+        match self {
+            Self::Collapse(b) => b.commit_txn(),
+            Self::Log(b) => b.commit_txn(at, committed),
+        }
+    }
+
+    fn flush(
+        &mut self,
+        lineage: &Lineage,
+        position: PositionRange,
+        split: Option<SplitInfo>,
+    ) -> TableChanges {
+        match self {
+            Self::Collapse(b) => TableChanges::Set(b.flush(lineage, position, split)),
+            Self::Log(b) => TableChanges::Log(b.flush(lineage, position, split)),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct OpenTxn {
@@ -28,21 +100,36 @@ struct OpenTxn {
     slices: u32,
 }
 
-/// The change sets of one flush.
+/// The changes of one flush: change sets (a mirror's) or change logs (a changelog's), one per
+/// table with buffered changes; tables without any are left out.
 #[derive(Debug)]
 pub struct Flush {
-    /// One per table with buffered changes; tables without any are left out.
     pub change_sets: Vec<TableChangeSet>,
+    pub logs: Vec<TableChangeLog>,
     /// Where the pipeline resumes once every change set is committed.
     pub checkpoint: SourcePosition,
 }
 
+impl Flush {
+    /// The changes in commit order (the sets, then the logs) with the checkpoint they reach.
+    pub fn into_changes(self) -> (Vec<TableChanges>, SourcePosition) {
+        let changes = self
+            .change_sets
+            .into_iter()
+            .map(TableChanges::Set)
+            .chain(self.logs.into_iter().map(TableChanges::Log))
+            .collect();
+        (changes, self.checkpoint)
+    }
+}
+
 #[derive(Debug)]
 pub struct Accumulator {
+    mode: WriteMode,
     lineage: Lineage,
     policy: FlushPolicy,
     limits: TxnLimits,
-    tables: BTreeMap<TableRef, TableBuffer>,
+    tables: BTreeMap<TableRef, Buffer>,
     /// Halted tables: their events are dropped.
     halted: BTreeSet<TableRef>,
     /// Per table with changes no flush has taken: the commit position of the last transaction
@@ -57,8 +144,14 @@ pub struct Accumulator {
 
 impl Accumulator {
     /// `resume_from` is the checkpoint the pipeline restarts at.
-    pub fn new(lineage: Lineage, policy: FlushPolicy, resume_from: SourcePosition) -> Self {
+    pub fn new(
+        lineage: Lineage,
+        policy: FlushPolicy,
+        resume_from: SourcePosition,
+        mode: WriteMode,
+    ) -> Self {
         Self {
+            mode,
             lineage,
             policy,
             limits: TxnLimits::default(),
@@ -88,11 +181,11 @@ impl Accumulator {
     }
 
     fn open_events(&self) -> u64 {
-        self.tables.values().map(TableBuffer::open_events).sum()
+        self.tables.values().map(Buffer::open_events).sum()
     }
 
     fn open_bytes(&self) -> usize {
-        self.tables.values().map(TableBuffer::open_bytes).sum()
+        self.tables.values().map(Buffer::open_bytes).sum()
     }
 
     /// Bytes buffered and not flushed yet: the committed transactions' and the open one's.
@@ -126,11 +219,17 @@ impl Accumulator {
         if self.tables.contains_key(&table) {
             return Err(protocol(format!("table {table} is already tracked")));
         }
-        let buffer =
-            TableBuffer::new(schema, delete_extra).map_err(|reason| AccumulatorError::Halt {
-                table: table.clone(),
-                reason,
-            })?;
+        let buffer = match self.mode {
+            WriteMode::Mirror => {
+                Buffer::Collapse(TableBuffer::new(schema, delete_extra).map_err(|reason| {
+                    AccumulatorError::Halt {
+                        table: table.clone(),
+                        reason,
+                    }
+                })?)
+            }
+            WriteMode::Changelog => Buffer::Log(TableLog::new(schema)),
+        };
         self.halted.remove(&table);
         self.tables.insert(table, buffer);
         Ok(())
@@ -210,7 +309,7 @@ impl Accumulator {
         }
         // Past the ceiling with something to split: an empty open transaction always takes the
         // event, so a retry after the split makes progress whatever the limit.
-        let open_bytes: usize = self.tables.values().map(TableBuffer::open_bytes).sum();
+        let open_bytes: usize = self.tables.values().map(Buffer::open_bytes).sum();
         if self.limits.batch_rows.is_some()
             && open_bytes > 0
             && open_bytes as u64 >= self.limits.buffer_bytes
@@ -234,10 +333,17 @@ impl Accumulator {
         Ok(())
     }
 
-    /// A TRUNCATE of `tables` in the open transaction (Data-Flow §TRUNCATE barrier). When one of them
-    /// has committed changes, nothing is applied and the result is
-    /// [`AccumulatorError::FlushRequired`]: flush, commit the change sets, then truncate again.
-    pub fn truncate(&mut self, tables: &[TableRef], now: Instant) -> Result<(), AccumulatorError> {
+    /// A TRUNCATE of `tables` in the open transaction (Data-Flow §TRUNCATE barrier). When one of
+    /// them is a mirror's with committed changes, nothing is applied and the result is
+    /// [`AccumulatorError::FlushRequired`]: flush, commit the change sets, then truncate again. A
+    /// changelog's table logs the truncate as an event (`seq`, `commit_ts_micros`), no barrier.
+    pub fn truncate(
+        &mut self,
+        tables: &[TableRef],
+        seq: SourceSeq,
+        commit_ts_micros: i64,
+        now: Instant,
+    ) -> Result<(), AccumulatorError> {
         if self.txn.is_none() {
             return Err(protocol("a TRUNCATE outside a transaction".into()));
         }
@@ -247,13 +353,19 @@ impl Accumulator {
                 .tables
                 .get(t)
                 .ok_or_else(|| AccumulatorError::UnknownTable { table: t.clone() })?;
-            if b.committed_events() > 0 {
+            if matches!(b, Buffer::Collapse(_)) && b.committed_events() > 0 {
                 return Err(AccumulatorError::FlushRequired { table: t.clone() });
             }
             buffers.push(t.clone());
         }
         for t in &buffers {
-            let r = self.tables.get_mut(t).expect("checked above").truncate();
+            let r = match self.tables.get_mut(t).expect("checked above") {
+                Buffer::Collapse(b) => b.truncate(),
+                Buffer::Log(b) => {
+                    b.truncate(seq, commit_ts_micros);
+                    Ok(())
+                }
+            };
             self.halting(r)?;
         }
         let txn = self.txn.as_mut().expect("checked above");
@@ -274,11 +386,14 @@ impl Accumulator {
         if self.halted.contains(&table) {
             return Ok(());
         }
-        let r = self
+        let r = match self
             .tables
             .get_mut(&table)
             .ok_or(AccumulatorError::UnknownTable { table })?
-            .set_schema(schema, delete_extra);
+        {
+            Buffer::Collapse(b) => b.set_schema(schema, delete_extra),
+            Buffer::Log(b) => b.set_schema(schema),
+        };
         self.halting(r)
     }
 
@@ -298,7 +413,7 @@ impl Accumulator {
         }
         self.advance(&boundary.commit_pos)?;
         let txn = self.txn.take().expect("checked above");
-        self.commit_open(&boundary.commit_pos);
+        self.commit_open(&boundary.commit_pos, true);
         let since = txn.first_event_at.unwrap_or(now);
         self.flushable_since = Some(self.flushable_since.map_or(since, |s| s.min(since)));
         Ok(())
@@ -351,15 +466,11 @@ impl Accumulator {
         {
             return Some(FlushReason::Age);
         }
-        let events: u64 = self
-            .tables
-            .values()
-            .map(TableBuffer::committed_events)
-            .sum();
+        let events: u64 = self.tables.values().map(Buffer::committed_events).sum();
         if p.rows.is_some_and(|r| events >= r) {
             return Some(FlushReason::Rows);
         }
-        let bytes: usize = self.tables.values().map(TableBuffer::committed_bytes).sum();
+        let bytes: usize = self.tables.values().map(Buffer::committed_bytes).sum();
         if p.bytes.is_some_and(|b| bytes as u64 >= b) {
             return Some(FlushReason::Bytes);
         }
@@ -368,43 +479,49 @@ impl Accumulator {
 
     /// Moves every buffer's open transaction to its committed layer; a table it wrote has its
     /// last change at `at`.
-    fn commit_open(&mut self, at: &SourcePosition) {
+    fn commit_open(&mut self, at: &SourcePosition, committed: bool) {
         for (table, buffer) in &mut self.tables {
             if buffer.open_events() > 0 {
                 self.last_change.insert(table.clone(), at.clone());
             }
-            buffer.commit_txn();
+            buffer.commit_txn(at, committed);
         }
     }
 
     /// Takes the committed layers of the tables that have changes as change sets.
-    fn take(&mut self, split: Option<SplitInfo>) -> Vec<TableChangeSet> {
+    fn take(&mut self, split: Option<SplitInfo>) -> (Vec<TableChangeSet>, Vec<TableChangeLog>) {
         let (start, end) = (&self.checkpoint, &self.frontier);
-        self.tables
+        let (mut sets, mut logs) = (Vec::new(), Vec::new());
+        for (table, b) in self
+            .tables
             .iter_mut()
             .filter(|(_, b)| b.committed_events() > 0)
-            .map(|(table, b)| {
-                let position = PositionRange {
-                    start: start.clone(),
-                    end: end.clone(),
-                    last_change: self
-                        .last_change
-                        .remove(table)
-                        .unwrap_or_else(|| end.clone()),
-                };
-                b.flush(&self.lineage, position, split.clone())
-            })
-            .collect()
+        {
+            let position = PositionRange {
+                start: start.clone(),
+                end: end.clone(),
+                last_change: self
+                    .last_change
+                    .remove(table)
+                    .unwrap_or_else(|| end.clone()),
+            };
+            match b.flush(&self.lineage, position, split.clone()) {
+                TableChanges::Set(s) => sets.push(s),
+                TableChanges::Log(l) => logs.push(l),
+            }
+        }
+        (sets, logs)
     }
 
     /// Takes every complete transaction as change sets covering `checkpoint..=frontier`; an open
     /// transaction stays buffered.
     pub fn flush(&mut self) -> Flush {
-        let change_sets = self.take(None);
+        let (change_sets, logs) = self.take(None);
         self.checkpoint = self.frontier.clone();
         self.flushable_since = None;
         Flush {
             change_sets,
+            logs,
             checkpoint: self.checkpoint.clone(),
         }
     }
@@ -425,12 +542,13 @@ impl Accumulator {
             slice: txn.slices,
         };
         let start = split.txn_start.clone();
-        self.commit_open(&start);
-        let change_sets = self.take(Some(split));
+        self.commit_open(&start, false);
+        let (change_sets, logs) = self.take(Some(split));
         self.checkpoint = self.frontier.clone();
         self.flushable_since = None;
         Ok(Flush {
             change_sets,
+            logs,
             checkpoint: self.checkpoint.clone(),
         })
     }
@@ -474,7 +592,7 @@ mod tests {
             source_db: "db".into(),
             pipeline: "p".into(),
         };
-        let mut a = Accumulator::new(lineage, policy, lsn(100));
+        let mut a = Accumulator::new(lineage, policy, lsn(100), WriteMode::Mirror);
         a.add_table(schema("a"), &[]).unwrap();
         a.add_table(schema("b"), &[]).unwrap();
         a
@@ -756,7 +874,9 @@ mod tests {
         txn(&mut a, 1, 200, &[("a", 1), ("b", 1)], t0);
         a.begin(2).unwrap();
         a.apply(&insert("b", 2, 1, 2), t0).unwrap();
-        let err = a.truncate(&[table("b"), table("a")], t0).unwrap_err();
+        let err = a
+            .truncate(&[table("b"), table("a")], SourceSeq::Pg(Lsn(0)), 0, t0)
+            .unwrap_err();
         assert!(
             matches!(err, AccumulatorError::FlushRequired { .. }),
             "{err}"
@@ -765,7 +885,8 @@ mod tests {
         let sealed = a.flush();
         assert_eq!(sealed.checkpoint, lsn(200));
         assert!(sealed.change_sets.iter().all(|cs| !cs.truncate));
-        a.truncate(&[table("b"), table("a")], t0).unwrap();
+        a.truncate(&[table("b"), table("a")], SourceSeq::Pg(Lsn(0)), 0, t0)
+            .unwrap();
         a.apply(&insert("a", 2, 2, 3), t0).unwrap();
         a.commit(&boundary(2, 300), t0).unwrap();
         let f = a.flush();
@@ -826,12 +947,13 @@ mod tests {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
         assert!(matches!(
-            a.truncate(&[table("a")], t0),
+            a.truncate(&[table("a")], SourceSeq::Pg(Lsn(0)), 0, t0),
             Err(AccumulatorError::Protocol { .. })
         ));
         a.halt_table(&table("a"));
         a.begin(1).unwrap();
-        a.truncate(&[table("a"), table("b")], t0).unwrap();
+        a.truncate(&[table("a"), table("b")], SourceSeq::Pg(Lsn(0)), 0, t0)
+            .unwrap();
         a.commit(&boundary(1, 200), t0).unwrap();
         let f = a.flush();
         assert_eq!(f.change_sets.len(), 1);

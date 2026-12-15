@@ -13,7 +13,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, Decimal, Op, Row,
     Sink, SourcePosition, SourceSeq, TableChangeSet, TableRef, TableSchema, TableSpec,
-    TransactionBoundary,
+    TransactionBoundary, WriteMode,
 };
 use data_avalanche_pipeline::{Accumulator, FlushPolicy, Lineage};
 use data_avalanche_sink_delta::{
@@ -157,7 +157,7 @@ fn change_set(variant: i64) -> TableChangeSet {
     };
     let start = SourcePosition::Pg(Lsn(variant as u64 * 100));
     let pos = SourcePosition::Pg(Lsn(variant as u64 * 100 + 50));
-    let mut acc = Accumulator::new(lineage, never, start);
+    let mut acc = Accumulator::new(lineage, never, start, WriteMode::Mirror);
     acc.add_table(schema(), &[]).unwrap();
     let now = Instant::now();
     acc.begin(1).unwrap();

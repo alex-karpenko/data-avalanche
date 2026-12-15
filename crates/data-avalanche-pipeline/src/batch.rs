@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
+use arrow_array::new_null_array;
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
@@ -11,9 +12,10 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
-    BEFORE_IMAGE_COLUMN, ColumnValue, TRUNCATE_OP, TableSchema, delete_schema, log_schema,
-    row_bytes, unchanged_mask_field, upsert_schema,
+    BEFORE_IMAGE_COLUMN, ColumnValue, LINEAGE_COLUMNS, SourcePosition, SourceSeq, TRUNCATE_OP,
+    TableSchema, delete_schema, log_schema, row_bytes, unchanged_mask_field, upsert_schema,
 };
 
 use crate::buffer::{CollapsedRow, RowKind};
@@ -114,6 +116,49 @@ fn runs<T>(
 
 fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
     rows.iter().map(|r| &r.values[column]).collect()
+}
+
+/// The lowest change sequence of the source's dialect: any stream change of a key sorts after it.
+pub(crate) fn first_seq(at: &SourcePosition) -> SourceSeq {
+    match at {
+        SourcePosition::Pg(_) => SourceSeq::Pg(Lsn(0)),
+        _ => SourceSeq::Binlog {
+            file_index: 0,
+            end_log_pos: 0,
+        },
+    }
+}
+
+/// A TRUNCATE as one event row of the change log (D-M19a.8): `_op` `T`, `_lsn` the commit it
+/// happened at, `_seq` below any stream change, every table column NULL.
+pub(crate) fn truncate_event(
+    upsert: &SchemaRef,
+    lineage: &Lineage,
+    at: &SourcePosition,
+    ts_micros: i64,
+) -> RecordBatch {
+    let fields = log_schema(upsert);
+    let mut lineage_columns = Vec::new();
+    push_lineage(
+        &mut lineage_columns,
+        1,
+        std::iter::once(TRUNCATE_OP.to_owned()),
+        std::iter::once(ts_micros),
+        std::iter::once(at.untagged()),
+        std::iter::once(first_seq(at).lineage_text()),
+        lineage,
+    );
+    let columns: Vec<ArrayRef> = fields
+        .fields()
+        .iter()
+        .map(
+            |f| match LINEAGE_COLUMNS.iter().position(|c| c == f.name()) {
+                Some(i) => lineage_columns[i].clone(),
+                None => new_null_array(f.data_type(), 1),
+            },
+        )
+        .collect();
+    RecordBatch::try_new(fields, columns).expect("built to the schema")
 }
 
 /// Appends the six lineage columns (`LINEAGE_COLUMNS` order) of `len` rows: `_op`, `_ts` (UTC),

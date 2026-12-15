@@ -289,7 +289,8 @@ impl<'c> Session<'c> {
             .collect();
         let recorded = core.docs.halts().await?.tables;
         let s = &core.settings;
-        let mut acc = Accumulator::new(s.lineage.clone(), s.flush, checkpoint.clone());
+        let mut acc =
+            Accumulator::new(s.lineage.clone(), s.flush, checkpoint.clone(), s.write_mode);
         acc.set_txn_limits(s.limits);
         let mut halts = vec![];
         let mut schemas = BTreeMap::new();
@@ -725,9 +726,12 @@ impl<'c> Session<'c> {
                 }
                 self.apply(&e, now)?;
             }
-            StreamItem::Truncate { tables, .. } => loop {
+            StreamItem::Truncate { tables, seq } => loop {
                 self.snaps.truncated(&tables);
-                match self.acc.truncate(&tables, now) {
+                match self
+                    .acc
+                    .truncate(&tables, seq, self.open_since.unwrap_or_default(), now)
+                {
                     Err(AccumulatorError::FlushRequired { .. }) => self.flush()?,
                     Err(AccumulatorError::Halt { table, reason }) => self.halt(table, reason)?,
                     r => break self.absorb(r)?,
@@ -1282,20 +1286,20 @@ impl<'c> Session<'c> {
     }
 
     fn flush(&mut self) -> Result<(), WorkerError> {
-        let f = self.acc.flush();
-        self.submit(f.change_sets, f.checkpoint)
+        let (changes, checkpoint) = self.acc.flush().into_changes();
+        self.submit(changes, checkpoint)
     }
 
     fn split(&mut self) -> Result<(), WorkerError> {
-        let f = self.acc.split()?;
-        self.submit(f.change_sets, f.checkpoint)
+        let (changes, checkpoint) = self.acc.split()?.into_changes();
+        self.submit(changes, checkpoint)
     }
 
     /// Hands a flush to the writer, with the halts since the last one and the schema changes its
     /// checkpoint covers; queued while the buffer is full.
     fn submit(
         &mut self,
-        change_sets: Vec<data_avalanche_core::TableChangeSet>,
+        changes: Vec<data_avalanche_core::TableChanges>,
         checkpoint: SourcePosition,
     ) -> Result<(), WorkerError> {
         let mut schemas = vec![];
@@ -1308,7 +1312,7 @@ impl<'c> Session<'c> {
             }
         }
         self.pending_schemas = rest;
-        if change_sets.is_empty()
+        if changes.is_empty()
             && checkpoint == self.submitted
             && self.halts.is_empty()
             && schemas.is_empty()
@@ -1316,16 +1320,16 @@ impl<'c> Session<'c> {
         {
             return Ok(());
         }
-        let rows: usize = change_sets
+        let rows: u64 = changes
             .iter()
-            .map(|cs| cs.upsert_rows() + cs.delete_rows())
+            .map(data_avalanche_core::TableChanges::rows)
             .sum();
         let cap = self
             .core
             .settings
             .buffer_rows
             .min(Semaphore::MAX_PERMITS as u64);
-        let need = u32::try_from((rows as u64).min(cap)).unwrap_or(u32::MAX);
+        let need = u32::try_from(rows.min(cap)).unwrap_or(u32::MAX);
         self.handed += 1;
         if let Some(since) = self.unflushed_since.take() {
             self.unsynced.push_back((self.handed, since));
@@ -1334,7 +1338,7 @@ impl<'c> Session<'c> {
         self.unflushed_since = self.open_since;
         let job = Job {
             pipeline: self.core.settings.lineage.pipeline.clone(),
-            change_sets,
+            changes,
             checkpoint: checkpoint.clone(),
             halts: std::mem::take(&mut self.halts),
             snapshots: self.snaps.take_docs(self.handed),
@@ -1454,6 +1458,7 @@ impl<'c> Session<'c> {
 mod tests {
     use std::time::Duration;
 
+    use arrow_array::cast::AsArray;
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError};
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
@@ -1928,6 +1933,49 @@ mod tests {
             Some(2),
             "the barrier's flush, then the drain's"
         );
+    }
+
+    /// The changelog appends every change, a truncate included, and needs no barrier: one
+    /// append at the end.
+    #[tokio::test]
+    async fn a_changelog_pipeline_appends_every_change_in_order() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let p = pipeline("", "write_mode: changelog, flush: { seconds: 3600 }", "");
+        let (end, _) = session(&w, &p, &["a"], async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(1, "x"))
+                    .insert(&t("a"), row(2, "x"))
+                    .update(&t("a"), row(1, "y")),
+            );
+            w.source.commit(
+                FakeTxn::new()
+                    .delete(&t("a"), row(2, "x"))
+                    .truncate(&[t("a")])
+                    .insert(&t("a"), row(3, "x")),
+            );
+            let end = w.source.wal_end();
+            wait_until("both are read", || {
+                status.borrow().read.as_ref() == Some(&end)
+            })
+            .await;
+        })
+        .await;
+        end.unwrap();
+        let ops: Vec<String> = w
+            .sink
+            .log(&t("a"))
+            .iter()
+            .flat_map(|b| {
+                let ops = b.column_by_name("_op").unwrap().as_string::<i32>();
+                (0..b.num_rows())
+                    .map(|i| ops.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ops, ["I", "I", "U", "D", "T", "I"]);
+        assert_eq!(w.sink.version(&t("a")), Some(1), "one append, no barrier");
     }
 
     #[tokio::test]

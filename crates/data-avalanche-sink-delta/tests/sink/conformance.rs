@@ -9,7 +9,7 @@ use std::time::Instant;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnValue, CommitMarker, CommitOutcome, Op, Row, Sink, SourcePosition, SourceSeq,
-    TransactionBoundary,
+    TransactionBoundary, WriteMode,
 };
 use data_avalanche_pipeline::{
     Accumulator, AccumulatorError, Flush, FlushPolicy, FlushReason, Lineage, TxnLimits,
@@ -107,7 +107,12 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
         source_db: "db".into(),
         pipeline: "p".into(),
     };
-    let mut acc = Accumulator::new(lineage, never, SourcePosition::Pg(Lsn(0)));
+    let mut acc = Accumulator::new(
+        lineage,
+        never,
+        SourcePosition::Pg(Lsn(0)),
+        WriteMode::Mirror,
+    );
     acc.set_txn_limits(TxnLimits {
         batch_rows: split_rows,
         buffer_bytes: 1 << 30,
@@ -173,7 +178,7 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
                 Action::Truncate => {
                     db.clear();
                     loop {
-                        match acc.truncate(&[items()], now) {
+                        match acc.truncate(&[items()], SourceSeq::Pg(Lsn(0)), 0, now) {
                             Ok(()) => break,
                             Err(AccumulatorError::FlushRequired { .. }) => {
                                 both.commit(acc.flush()).await

@@ -11,15 +11,17 @@ use std::time::Instant;
 
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
-    Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, PositionRange, SchemaHint,
-    Sink, SinkError, SinkKind, SnapshotReason, SourceConnector, SourceError, SourcePosition,
-    StartPlan, TableChangeSet, TableRef, TableSchema, TableSpec,
+    Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn, PositionRange,
+    SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector, SourceError,
+    SourcePosition, StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef, TableSchema,
+    TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
 use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 
+use crate::batch;
 use crate::decide::{Decision, Facts, Plan, decide};
 use crate::jobs::{Jobs, Taken};
 use crate::schema_change::{Planned, missing_columns, soft_dropped};
@@ -444,22 +446,49 @@ async fn commit_empty(
     if identifier.is_empty() {
         return Ok(false);
     }
-    let cs = TableChangeSet {
-        table: table.clone(),
-        schema: columns,
-        identifier,
-        truncate: kind == Empty::Truncate,
-        upserts: vec![],
-        deletes: vec![],
-        position: PositionRange {
-            start: at.clone(),
-            end: at.clone(),
-            last_change: at.clone(),
-        },
-        split: None,
-        // A truncate is never skipped as covered: the job asked for it now.
-        snapshot: kind == Empty::Truncate,
-        reposition: kind == Empty::Reposition,
+    let changes = match core.settings.write_mode {
+        WriteMode::Mirror => TableChanges::Set(TableChangeSet {
+            table: table.clone(),
+            schema: columns,
+            identifier,
+            truncate: kind == Empty::Truncate,
+            upserts: vec![],
+            deletes: vec![],
+            position: PositionRange {
+                start: at.clone(),
+                end: at.clone(),
+                last_change: at.clone(),
+            },
+            split: None,
+            // A truncate is never skipped as covered: the job asked for it now.
+            snapshot: kind == Empty::Truncate,
+            reposition: kind == Empty::Reposition,
+        }),
+        // A changelog records a truncate as one event (D-M19a.8), a reposition as a bare marker.
+        WriteMode::Changelog => {
+            let mut log = TableChangeLog::marker_only(
+                table.clone(),
+                columns,
+                identifier,
+                at.clone(),
+                kind == Empty::Reposition,
+            );
+            if kind == Empty::Truncate {
+                log.events = vec![batch::truncate_event(
+                    &log.schema,
+                    &core.settings.lineage,
+                    at,
+                    Timestamp::now().as_microsecond(),
+                )];
+                log.txns = vec![LogTxn {
+                    commit: Some(at.clone()),
+                    first_event: 0,
+                    events: 1,
+                }];
+                log.snapshot = true;
+            }
+            TableChanges::Log(log)
+        }
     };
     let marker = CommitMarker {
         owner_epoch: core.owner_epoch,
@@ -470,7 +499,12 @@ async fn commit_empty(
     let committed = sink_retry(
         tuning,
         || core.may_write(),
-        || core.sink.commit(cs.clone(), marker.clone()),
+        || async {
+            match changes.clone() {
+                TableChanges::Set(cs) => core.sink.commit(cs, marker.clone()).await,
+                TableChanges::Log(log) => core.sink.append(log, marker.clone()).await,
+            }
+        },
     )
     .await?;
     match committed {
@@ -2050,6 +2084,20 @@ mod tests {
         core.settings.sink_kind = SinkKind::Iceberg;
         match start(&mut core, None).await {
             Err(WorkerError::Refused(why)) => assert!(why.contains("v2"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changelog_pipeline_is_refused_by_a_sink_that_doesnt_append() {
+        let w = World::new(&["a"]);
+        let (mut core, _control, _status) = w.core(&mode("mode: never"), &[]);
+        core.settings.write_mode = WriteMode::Changelog;
+        core.sink = Arc::new(w.sink.clone().mirror_only());
+        match start(&mut core, None).await {
+            Err(WorkerError::Refused(why)) => {
+                assert!(why.contains("write mode Changelog"), "{why}");
+            }
             other => panic!("{other:?}"),
         }
     }
