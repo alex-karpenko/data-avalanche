@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-13
+updated: 2026-12-15
 domain: Architecture
 tags: [v1.2, implementation-plan, index, sources, console]
 ---
@@ -26,7 +26,8 @@ merges.
 | [`M18b-innodb-binlog.md`](M18b-innodb-binlog.md) | 1.2.0: MariaDB 12.3's InnoDB-based binlog (DA-SRC-41): read in GTID mode, file/position mode refused at start (spec patch S-M18b.1); `_seq` a running offset per session; the purge left to the dump's refusal; a `mariadb-123-innodb` target (source tests every change, E2E weekly) | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, spec patches S-M18b.1 and S-M18b.2 applied; deviations in the plan. **Merged (#57)** |
 | [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan. **Merged (#59)** |
 | [`M18d-follow-ups.md`](M18d-follow-ups.md) | 1.2.0: 1.1.1's follow-ups — the `e2e_thresholds` E2E drops its slot, and an E2E that ends without `cleanup()` fails; the harness reads a lease again after a brief network error; the first page measured again, part by part, and its 909 ms explained (the pipelines list is most of it); the manual setup's `up.sh --image` and `--replicas` | **Approved** 2026-12-13; **Done**: Tasks 1, 1b, 2, 3 and 4, whole-branch review and its fixes; deviations in the plan. **Merged (#61)** |
-| [`v1.2.0-release.md`](v1.2.0-release.md) | The `1.2.0` release by `doc/v1.0/README.md`'s checklist: the refresh (14 crates, svelte 5.61; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 still held), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on the new servers), the bump | Done 2026-12-13; CI, `cloud.yml` and the `release.yml` dry run green; awaiting the merge, then the tag |
+| [`v1.2.0-release.md`](v1.2.0-release.md) | The `1.2.0` release by `doc/v1.0/README.md`'s checklist: the refresh (14 crates, svelte 5.61; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 still held), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on the new servers), the bump | Done 2026-12-13 (#63). **Released**: `v1.2.0` on `a0bfca5` |
+| [`M18e-mirror-slice-guard.md`](M18e-mirror-slice-guard.md) | 1.2.1: a split slice is skipped only once its transaction has landed, by identity, not by frontiers a keep-alive moves (DA-SINK-20); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21 on `main`); built on `release/1.2.x`, forward-ported to `main` | Plan: awaiting approval; spec patches S-M18e.1/2 drafted |
 
 ## For 1.2.0
 
@@ -82,6 +83,19 @@ Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12
      without building one, and `--replicas` sets the count of data-avalanche pods.
 
 Order: M18a first, then M18b; M18c and M18d go anywhere between them.
+
+## For 1.2.1
+
+A patch release from `v1.2.0` on `release/1.2.x` (Oleksii, 2026-12-15), since `main` carries 1.3.0
+work:
+1. **M18e, the mirror's slice guard** (DA-SINK-20; `M18e-mirror-slice-guard.md`). With
+   `sink.max_transaction_batch_rows` set, a replay could skip a slice of a large transaction that
+   never committed, after a keep-alive moved the table's marker, and lose its rows. 1.2.1 judges a
+   slice by its transaction's identity. Also cherry-picks `3e80303` (a time-of-day bug in a test).
+2. **`v1.2.1-release.md`**: the refresh, the verification, the bump; `v1.2.1` tagged on
+   `release/1.2.x`.
+3. **The forward-port to `main`**: the same rule, and PostgreSQL's strict "landed" for M19a's
+   changelog guard (DA-SINK-21).
 
 ## For the 1.2.0 release notes
 
