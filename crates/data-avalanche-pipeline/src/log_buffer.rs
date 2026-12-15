@@ -427,10 +427,7 @@ mod tests {
             }]
         );
         let b = one(&out);
-        assert_eq!(
-            b.schema().fields()[..log_schema(&out.schema).fields().len()],
-            log_schema(&out.schema).fields()[..]
-        );
+        assert_eq!(b.schema().fields(), log_schema(&out.schema).fields());
         assert_eq!(ops(b), ["I", "U", "U", "D"]);
         assert_eq!(
             docs(b.column_by_name("doc").unwrap()),
@@ -481,6 +478,7 @@ mod tests {
         .unwrap();
         log.commit_txn(&at(1000), &at(1000), true);
         let out = flush(&mut log);
+        out.validate().unwrap();
         let b = one(&out);
         assert_eq!(
             docs(b.column_by_name("doc").unwrap()),
@@ -491,7 +489,9 @@ mod tests {
             .unwrap()
             .as_boolean();
         assert_eq!(
-            (0..2).map(|i| Some(mask.value(i))).collect::<Vec<_>>(),
+            (0..2)
+                .map(|i| mask.is_valid(i).then(|| mask.value(i)))
+                .collect::<Vec<_>>(),
             [Some(false), Some(true)]
         );
     }
@@ -580,5 +580,190 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A column of text values, row by row.
+    fn texts(b: &RecordBatch, column: &str) -> Vec<Option<String>> {
+        docs(b.column_by_name(column).unwrap())
+    }
+
+    /// A truncate's lineage (D-M19a.6): `_lsn` the commit's position, `_ts` the transaction's
+    /// commit time, `_seq` its own sequence.
+    #[test]
+    fn a_truncates_lineage_is_its_commit_its_time_and_its_sequence() {
+        let mut log = TableLog::new(table());
+        log.truncate(SourceSeq::Pg(Lsn(5)), 43);
+        log.commit_txn(&at(1100), &at(1100), true);
+        let out = flush(&mut log);
+        out.validate().unwrap();
+        let b = one(&out);
+        assert_eq!(ops(b), [TRUNCATE_OP]);
+        assert_eq!(texts(b, "_lsn"), [Some(at(1100).untagged())]);
+        assert_eq!(
+            texts(b, "_seq"),
+            [Some(SourceSeq::Pg(Lsn(5)).lineage_text())]
+        );
+        let ts = b
+            .column_by_name("_ts")
+            .unwrap()
+            .as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+        assert_eq!(ts.value(0), 43);
+    }
+
+    /// In a slice, a truncate takes a sibling row event's position (the transaction's
+    /// `source_pos`), else the slice's `txn_start`.
+    #[test]
+    fn a_truncate_in_a_slice_takes_a_siblings_position_else_the_start() {
+        let mut log = TableLog::new(table());
+        log.truncate(SourceSeq::Pg(Lsn(5)), 43);
+        log.apply(&insert(1, "a", 6)).unwrap();
+        log.commit_txn(&at(1000), &at(900), false);
+        let with_sibling = flush(&mut log);
+        assert_eq!(
+            texts(one(&with_sibling), "_lsn"),
+            [Some(at(1000).untagged()), Some(at(1000).untagged())]
+        );
+        log.truncate(SourceSeq::Pg(Lsn(7)), 43);
+        log.commit_txn(&at(1000), &at(900), false);
+        let alone = flush(&mut log);
+        assert_eq!(texts(one(&alone), "_lsn"), [Some(at(900).untagged())]);
+        assert_eq!(alone.txns[0].first_event, 2);
+    }
+
+    /// `docs` with `n int` after it.
+    fn with_n(n: V) -> TableSchema {
+        TableSchema::new(
+            TableRef::new("public", "docs"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Text, "text"),
+                ColumnSchema::new("n", n, "int"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_same_shape_schema_change_needs_no_flush() {
+        let mut log = TableLog::new(table());
+        log.apply(&insert(1, "a", 1)).unwrap();
+        log.commit_txn(&at(1000), &at(1000), true);
+        let renamed_type = TableSchema::new(
+            TableRef::new("public", "docs"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Text, "varchar(10)"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        log.set_schema(renamed_type.clone()).unwrap();
+        assert_eq!(log.committed_events(), 1);
+        assert_eq!(log.schema(), &renamed_type);
+        flush(&mut log).validate().unwrap();
+    }
+
+    #[test]
+    fn a_changed_identifier_halts_the_table() {
+        let mut log = TableLog::new(table());
+        log.apply(&insert(1, "a", 1)).unwrap();
+        let rekeyed = TableSchema::new(
+            TableRef::new("public", "docs"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Text, "text").not_null(),
+            ],
+            vec!["id".into(), "doc".into()],
+        )
+        .unwrap();
+        assert!(matches!(
+            log.set_schema(rekeyed),
+            Err(AccumulatorError::Halt {
+                reason: HaltReason::UnsafeDdl { detail },
+                ..
+            }) if detail == "the identifier changed"
+        ));
+    }
+
+    #[test]
+    fn a_buffered_value_that_doesnt_fit_the_new_type_halts_the_table() {
+        let mut log = TableLog::new(table());
+        log.apply(&insert(1, "a", 1)).unwrap();
+        let retyped = TableSchema::new(
+            TableRef::new("public", "docs"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Int64, "bigint"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        match log.set_schema(retyped) {
+            Err(AccumulatorError::Halt {
+                reason: HaltReason::SchemaMismatch { column, detail },
+                ..
+            }) => assert_eq!(
+                (column.as_str(), detail.as_str()),
+                ("doc", "a buffered value doesn't fit the new column type")
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The open events, before-images included, are carried by column name: a reordered column
+    /// moves, a new one is NULL, a widened one is widened.
+    #[test]
+    fn a_schema_change_carries_the_open_events_and_their_before_images_by_name() {
+        let mut log = TableLog::new(with_n(V::Int32));
+        let image = |doc: &str, n: i32| {
+            Row(vec![
+                ("id".into(), ColumnValue::Int64(1)),
+                ("doc".into(), text(doc)),
+                ("n".into(), ColumnValue::Int32(n)),
+            ])
+        };
+        log.apply(&event(
+            Op::Update,
+            Some(image("a", 5)),
+            Some(image("b", 7)),
+            1,
+        ))
+        .unwrap();
+        let reshaped = TableSchema::new(
+            TableRef::new("public", "docs"),
+            vec![
+                ColumnSchema::new("n", V::Int64, "bigint"),
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Text, "text"),
+                ColumnSchema::new("extra", V::Text, "text"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        log.set_schema(reshaped).unwrap();
+        let e = &log.open[0];
+        assert_eq!(
+            e.values,
+            [
+                ColumnValue::Int64(7),
+                ColumnValue::Int64(1),
+                text("b"),
+                ColumnValue::Null
+            ]
+        );
+        assert_eq!(
+            e.before.as_deref(),
+            Some(
+                &[
+                    ColumnValue::Int64(5),
+                    ColumnValue::Int64(1),
+                    text("a"),
+                    ColumnValue::Null
+                ][..]
+            )
+        );
+        log.commit_txn(&at(1000), &at(1000), true);
+        flush(&mut log).validate().unwrap();
     }
 }
