@@ -4,18 +4,23 @@
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
+use arrow_array::new_null_array;
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
-    StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
-    ColumnValue, TableSchema, delete_schema, row_bytes, unchanged_mask_field, upsert_schema,
+    BEFORE_IMAGE_COLUMN, ColumnValue, LINEAGE_COLUMNS, SourcePosition, SourceSeq, TRUNCATE_OP,
+    TableSchema, UNCHANGED_MASK_PREFIX, delete_schema, log_schema, row_bytes, unchanged_mask_field,
+    upsert_schema,
 };
 
 use crate::buffer::{CollapsedRow, RowKind};
+use crate::log_buffer::{LogOp, LoggedEvent};
 
 /// A batch rolls over before its rows reach this many bytes. One value is at most 1 GiB (the
 /// PostgreSQL and MySQL limits), so a column of one batch stays under the 2 GiB of Arrow's `i32`
@@ -61,7 +66,7 @@ pub(crate) fn build(
         );
         Arc::new(Schema::new(f))
     };
-    let upsert_batches = chunks(&upserts, max_batch_bytes)
+    let upsert_batches = runs(&upserts, |r| row_bytes(&r.values), max_batch_bytes)
         .map(|rows| upsert_batch(&upsert_fields, schema, rows, &masked, lineage))
         .collect();
 
@@ -70,7 +75,7 @@ pub(crate) fn build(
         .map(|&j| schema.columns()[j].name.clone())
         .collect();
     let delete_fields = delete_schema(schema, &extra).expect("delete columns are in the table");
-    let delete_batches = chunks(&deletes, max_batch_bytes)
+    let delete_batches = runs(&deletes, |r| row_bytes(&r.values), max_batch_bytes)
         .map(|rows| {
             let columns = delete_columns
                 .iter()
@@ -83,24 +88,28 @@ pub(crate) fn build(
     (upsert_batches, delete_batches)
 }
 
-/// Consecutive runs of rows under `max_bytes` each (a single larger row is a run of its own).
-fn chunks(rows: &[CollapsedRow], max_bytes: usize) -> impl Iterator<Item = &[CollapsedRow]> {
+/// Consecutive runs of `items` under `max_bytes` each (a single larger item is a run of its own).
+fn runs<T>(
+    items: &[T],
+    bytes: impl Fn(&T) -> usize,
+    max_bytes: usize,
+) -> impl Iterator<Item = &[T]> {
     let mut start = 0;
     std::iter::from_fn(move || {
-        if start == rows.len() {
+        if start == items.len() {
             return None;
         }
         let mut end = start;
-        let mut bytes = 0;
-        while end < rows.len() {
-            let b = row_bytes(&rows[end].values);
-            if end > start && bytes + b > max_bytes {
+        let mut total = 0;
+        while end < items.len() {
+            let b = bytes(&items[end]);
+            if end > start && total + b > max_bytes {
                 break;
             }
-            bytes += b;
+            total += b;
             end += 1;
         }
-        let run = &rows[start..end];
+        let run = &items[start..end];
         start = end;
         Some(run)
     })
@@ -108,6 +117,108 @@ fn chunks(rows: &[CollapsedRow], max_bytes: usize) -> impl Iterator<Item = &[Col
 
 fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
     rows.iter().map(|r| &r.values[column]).collect()
+}
+
+/// The lowest change sequence of the source's dialect: any stream change of a key sorts after it.
+pub(crate) fn first_seq(at: &SourcePosition) -> SourceSeq {
+    match at {
+        SourcePosition::Pg(_) => SourceSeq::Pg(Lsn(0)),
+        _ => SourceSeq::Binlog {
+            file_index: 0,
+            end_log_pos: 0,
+        },
+    }
+}
+
+/// The upsert schema of a changelog table as the sink reports it: its columns without the
+/// before-image and the unchanged masks, which [`log_schema`] adds again.
+pub(crate) fn log_upsert_schema(table: &SchemaRef) -> SchemaRef {
+    let fields: Vec<_> = table
+        .fields()
+        .iter()
+        .filter(|f| f.name() != BEFORE_IMAGE_COLUMN && !f.name().starts_with(UNCHANGED_MASK_PREFIX))
+        .cloned()
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, table.metadata().clone()))
+}
+
+/// A TRUNCATE as one event row of the change log (D-M19a.6): `_op` `T`, `_lsn` the commit it
+/// happened at, `_seq` below any stream change, every table column NULL. An error when a lineage
+/// column of `upsert` has another type than the pipeline writes.
+pub(crate) fn truncate_event(
+    upsert: &SchemaRef,
+    lineage: &Lineage,
+    at: &SourcePosition,
+    ts_micros: i64,
+) -> Result<RecordBatch, ArrowError> {
+    let fields = log_schema(upsert);
+    let mut lineage_columns = Vec::new();
+    push_lineage(
+        &mut lineage_columns,
+        1,
+        std::iter::once(TRUNCATE_OP.to_owned()),
+        std::iter::once(ts_micros),
+        std::iter::once(at.untagged()),
+        std::iter::once(first_seq(at).lineage_text()),
+        lineage,
+    );
+    let columns: Vec<ArrayRef> = fields
+        .fields()
+        .iter()
+        .map(
+            |f| match LINEAGE_COLUMNS.iter().position(|c| c == f.name()) {
+                Some(i) => lineage_columns[i].clone(),
+                None => new_null_array(f.data_type(), 1),
+            },
+        )
+        .collect();
+    RecordBatch::try_new(fields, columns)
+}
+
+/// Appends the six lineage columns (`LINEAGE_COLUMNS` order) of `len` rows: `_op`, `_ts` (UTC),
+/// `_lsn` and `_seq` from per-row iterators, then the batch's two constants.
+fn push_lineage(
+    columns: &mut Vec<ArrayRef>,
+    len: usize,
+    ops: impl Iterator<Item = String>,
+    ts_micros: impl Iterator<Item = i64>,
+    lsns: impl Iterator<Item = String>,
+    seqs: impl Iterator<Item = String>,
+    lineage: &Lineage,
+) {
+    // The batch's constants, borrowed: one value repeated, no copy of it per row.
+    let constant = |value: &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            value, len,
+        )))
+    };
+    let mut op = StringBuilder::with_capacity(len, len);
+    for code in ops {
+        op.append_value(code);
+    }
+    columns.push(Arc::new(op.finish()));
+    columns.push(Arc::new(
+        TimestampMicrosecondArray::from_iter_values(ts_micros).with_timezone("UTC"),
+    ));
+    columns.push(Arc::new(StringArray::from_iter_values(lsns)));
+    columns.push(Arc::new(StringArray::from_iter_values(seqs)));
+    columns.push(constant(&lineage.source_db));
+    columns.push(constant(&lineage.pipeline));
+}
+
+/// Appends one unchanged mask per masked column: true where the row's value is unchanged.
+fn push_masks<'a>(
+    columns: &mut Vec<ArrayRef>,
+    masked: &[usize],
+    rows: impl Iterator<Item = &'a [ColumnValue]> + Clone,
+) {
+    for &j in masked {
+        let mask: BooleanArray = rows
+            .clone()
+            .map(|v| Some(matches!(v[j], ColumnValue::Unchanged)))
+            .collect();
+        columns.push(Arc::new(mask));
+    }
 }
 
 fn upsert_batch(
@@ -121,36 +232,121 @@ fn upsert_batch(
     let mut columns: Vec<ArrayRef> = (0..n)
         .map(|j| array(fields.field(j).data_type(), &cells(rows, j)))
         .collect();
-    let text = |f: &dyn Fn(&CollapsedRow) -> String| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
-    };
-    // The batch's constants, borrowed: one value repeated, no copy of it per row.
-    let constant = |value: &str| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-            value,
-            rows.len(),
-        )))
-    };
-    let mut op = StringBuilder::with_capacity(rows.len(), rows.len());
-    for r in rows {
-        op.append_value(r.op.lineage_code().encode_utf8(&mut [0; 4]));
-    }
-    columns.push(Arc::new(op.finish()));
-    columns.push(Arc::new(
-        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.commit_ts_micros))
-            .with_timezone("UTC"),
-    ));
-    columns.push(text(&|r| r.position.untagged()));
-    columns.push(text(&|r| r.seq.lineage_text()));
-    columns.push(constant(&lineage.source_db));
-    columns.push(constant(&lineage.pipeline));
-    for &j in masked {
-        let mask: BooleanArray = rows
+    push_lineage(
+        &mut columns,
+        rows.len(),
+        rows.iter()
+            .map(|r| r.op.lineage_code().encode_utf8(&mut [0; 4]).to_owned()),
+        rows.iter().map(|r| r.commit_ts_micros),
+        rows.iter().map(|r| r.position.untagged()),
+        rows.iter().map(|r| r.seq.lineage_text()),
+        lineage,
+    );
+    push_masks(
+        &mut columns,
+        masked,
+        rows.iter().map(|r| r.values.as_slice()),
+    );
+    RecordBatch::try_new(fields.clone(), columns).expect("built to the schema")
+}
+
+/// The events of a changelog flush as Arrow batches, in order: the table's [`log_schema`] plus an
+/// unchanged mask for each column some event holds unchanged (every batch carries them).
+pub(crate) fn build_log(
+    schema: &TableSchema,
+    events: &[LoggedEvent],
+    lineage: &Lineage,
+    max_batch_bytes: usize,
+) -> Vec<RecordBatch> {
+    let n = schema.columns().len();
+    let masked: Vec<usize> = (0..n)
+        .filter(|&j| {
+            events
+                .iter()
+                .any(|e| matches!(e.values[j], ColumnValue::Unchanged))
+        })
+        .collect();
+    let fields = {
+        let mut f: Vec<Field> = log_schema(&upsert_schema(schema))
+            .fields()
             .iter()
-            .map(|r| Some(matches!(r.values[j], ColumnValue::Unchanged)))
+            .map(|f| f.as_ref().clone())
             .collect();
-        columns.push(Arc::new(mask));
-    }
+        f.extend(
+            masked
+                .iter()
+                .map(|&j| unchanged_mask_field(&schema.columns()[j].name)),
+        );
+        Arc::new(Schema::new(f))
+    };
+    runs(events, crate::log_buffer::event_bytes, max_batch_bytes)
+        .map(|run| log_batch(&fields, n, run, &masked, lineage))
+        .collect()
+}
+
+fn log_batch(
+    fields: &SchemaRef,
+    n: usize,
+    events: &[LoggedEvent],
+    masked: &[usize],
+    lineage: &Lineage,
+) -> RecordBatch {
+    static NULL: ColumnValue = ColumnValue::Null;
+    let cells = |j: usize| -> Vec<&ColumnValue> { events.iter().map(|e| &e.values[j]).collect() };
+    let mut columns: Vec<ArrayRef> = (0..n)
+        .map(|j| array(fields.field(j).data_type(), &cells(j)))
+        .collect();
+    push_lineage(
+        &mut columns,
+        events.len(),
+        events.iter().map(|e| match e.op {
+            LogOp::Row(o) => o.lineage_code().encode_utf8(&mut [0; 4]).to_owned(),
+            LogOp::Truncate => TRUNCATE_OP.to_owned(),
+        }),
+        events.iter().map(|e| e.commit_ts_micros),
+        events.iter().map(|e| {
+            e.position
+                .as_ref()
+                .expect("stamped at the commit")
+                .untagged()
+        }),
+        events.iter().map(|e| e.seq.lineage_text()),
+        lineage,
+    );
+    let DataType::Struct(children) = fields
+        .field_with_name(BEFORE_IMAGE_COLUMN)
+        .expect("the log schema's before-image")
+        .data_type()
+    else {
+        unreachable!("the before-image is a struct")
+    };
+    let image: Vec<ArrayRef> = children
+        .iter()
+        .enumerate()
+        .map(|(j, f)| {
+            let cells: Vec<&ColumnValue> = events
+                .iter()
+                .map(|e| e.before.as_ref().map_or(&NULL, |b| &b[j]))
+                .collect();
+            array(f.data_type(), &cells)
+        })
+        .collect();
+    let valid = NullBuffer::from(
+        events
+            .iter()
+            .map(|e| e.before.is_some())
+            .collect::<Vec<_>>(),
+    );
+    columns.push(Arc::new(StructArray::new(
+        children.clone(),
+        image,
+        Some(valid),
+    )));
+    push_masks(
+        &mut columns,
+        masked,
+        events.iter().map(|e| e.values.as_slice()),
+    );
     RecordBatch::try_new(fields.clone(), columns).expect("built to the schema")
 }
 
@@ -576,5 +772,42 @@ mod tests {
     #[test]
     fn no_rows_no_batches() {
         assert_eq!(built(vec![], MAX_BATCH_BYTES), (vec![], vec![]));
+    }
+
+    /// A sink table's before-image and masks aren't upsert columns; the rest stays in order.
+    #[test]
+    fn a_log_tables_upsert_schema_leaves_out_the_before_image_and_the_masks() {
+        let upsert = upsert_schema(&schema());
+        let mut held = log_schema(&upsert).fields().to_vec();
+        held.push(Arc::new(unchanged_mask_field("doc")));
+        let got = log_upsert_schema(&Arc::new(Schema::new(held)));
+        let names = |s: &SchemaRef| -> Vec<String> {
+            s.fields().iter().map(|f| f.name().clone()).collect()
+        };
+        assert_eq!(names(&got), names(&upsert));
+    }
+
+    /// A lineage column of another type than the pipeline writes is an error, not a panic.
+    #[test]
+    fn a_truncate_event_that_doesnt_fit_its_schema_is_an_error() {
+        let at = SourcePosition::Pg(Lsn(0x500));
+        let upsert = upsert_schema(&schema());
+        let event = truncate_event(&upsert, &lineage(), &at, 7).unwrap();
+        assert_eq!(event.num_rows(), 1);
+        let fields: Vec<Field> = upsert
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "_op" => f.as_ref().clone().with_data_type(DataType::LargeUtf8),
+                _ => f.as_ref().clone(),
+            })
+            .collect();
+        let odd = Arc::new(Schema::new(fields));
+        let err = truncate_event(&odd, &lineage(), &at, 7).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected LargeUtf8 but found Utf8"),
+            "{err}"
+        );
     }
 }

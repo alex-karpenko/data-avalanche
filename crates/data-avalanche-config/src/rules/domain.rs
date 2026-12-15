@@ -458,15 +458,9 @@ fn partition_field(f: &RawPartitionField, at: &At, ctx: &mut Ctx) {
 }
 
 fn sink(s: &RawSink, at: &At, ctx: &mut Ctx, cross_field: bool) {
-    // V-089
-    if let Some((WriteMode::Changelog, loc)) = val(ctx, &s.write_mode, &at.key("write_mode")) {
-        ctx.error(
-            "V-089",
-            &at.key("write_mode"),
-            loc,
-            "write_mode changelog is reserved and not available in v1; use mirror",
-        );
-    }
+    // V-089: the value only; a sink that doesn't append refuses changelog at start (its
+    // capabilities), not here (S-M19a.2)
+    val(ctx, &s.write_mode, &at.key("write_mode"));
     // V-109
     let rows_at = at.key("max_transaction_batch_rows");
     if let Some(Some(l)) = &s.max_transaction_batch_rows

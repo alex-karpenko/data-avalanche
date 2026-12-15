@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-14
+updated: 2026-12-15
 domain: Architecture
 tags: [v1.3, implementation-plan, index, changelog, object-store, serialization]
 resolves: []
@@ -24,7 +24,7 @@ nothing is tagged until the last one merges.
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided |
 | [`../../prototypes/stream-capability/`](../../prototypes/stream-capability/README.md) | Probes K9 (replay order) and O2 (writer type coverage) | **Done** 2026-12-14: K9 ✅ on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3; O2 ✅ Parquet, Avro, CBOR, ⚠️ arrow-json (NaN/infinity → null; decimals as bare numbers) |
-| `M19a-changelog-core.md` | The changelog core | Next: the plan |
+| [`M19a-changelog-core.md`](M19a-changelog-core.md) | The changelog core | Built and reviewed; PR open (plan approved 2026-12-14: 5 tasks; S-M19a.1/2 applied; keyless tables deferred, Q-M19a-1; the final review's guard defects fixed by S-M19a.3, 2026-12-15) |
 | `M19b-delta-changelog.md` | Delta in changelog mode | Planned |
 | `M19c-codec.md` | `data-avalanche-codec` | Planned |
 | `M19d-object-store-sink.md` | The object-store sink | Planned; probes O1 and O3 first |
@@ -40,8 +40,9 @@ Built as four plans, each on its own branch with its own PR (Q-SS-8), then the r
      commit. A spec change: Data-Flow Phases 3 and 4.
    - Split slices record the row events they emitted; a replay skips that many. K9 measured the
      replay order; the count is of row changes, never of messages.
-   - Tables without a primary key in changelog mode; `write_mode: changelog` for a sink that
-     declares it (V-089).
+   - `write_mode: changelog` for a sink that declares it (V-089).
+   - Tables without a primary key in changelog mode: deferred to their own milestone after M19b
+     (Q-M19a-1, Oleksii, 2026-12-14).
 2. **M19b, Delta in changelog mode.** An append-only Delta table; proves the path end to end.
 3. **M19c, the serialization crate** (DA-SINK-19).
    - `row` and `debezium` envelopes; json, jsonl, jsona, CBOR, Avro, Parquet and csv (Q-SS-5,

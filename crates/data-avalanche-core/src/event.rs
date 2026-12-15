@@ -83,8 +83,8 @@ pub enum Op {
 }
 
 impl Op {
-    /// The `_op` lineage value. `D` never reaches a mirror table (deletes remove rows); it is kept
-    /// for the reserved `changelog` mode.
+    /// The `_op` lineage value. `D` never reaches a mirror table (deletes remove rows); a
+    /// `changelog` pipeline appends it, with the deleted row's before-image (D-M19a.2).
     pub fn lineage_code(self) -> char {
         match self {
             Self::Insert => 'I',

@@ -125,5 +125,6 @@ pub(crate) fn marker(epoch: u64, cs: &TableChangeSet) -> CommitMarker {
         owner_epoch: epoch,
         committed_position: cs.position.end.clone(),
         pipeline_id: "p".into(),
+        pin: None,
     }
 }

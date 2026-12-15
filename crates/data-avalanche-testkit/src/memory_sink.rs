@@ -14,9 +14,9 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
-    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeSet,
-    TableFacts, TableRef, TableSpec, TransformKind, UNCHANGED_MASK_PREFIX, WriteMode,
-    added_column_field,
+    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeLog,
+    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin, UNCHANGED_MASK_PREFIX,
+    WriteMode, added_column_field,
 };
 use tokio::sync::watch;
 
@@ -27,6 +27,8 @@ struct MemTable {
     /// Keyed by the identifier columns in arrow-row form; a row holds one single-value array per
     /// column of `schema`.
     rows: BTreeMap<OwnedRow, Vec<ArrayRef>>,
+    /// Every appended event batch, in order (a changelog table).
+    log: Vec<RecordBatch>,
     marker: Option<CommitMarker>,
     version: u64,
 }
@@ -64,16 +66,16 @@ impl MemTable {
         Ok(rows.iter().map(|r| r.owned()).collect())
     }
 
-    /// Every column of the change set exists in the table with the same type; the table may have
-    /// more (soft-dropped columns, written NULL).
-    fn check_schema(&self, cs: &TableChangeSet) -> Result<(), SinkError> {
-        if cs.identifier != self.identifier {
+    /// The identifier is the table's, and every column of `schema` exists in the table with the
+    /// same type; the table may have more (soft-dropped columns, written NULL).
+    fn check_columns(&self, identifier: &[String], schema: &Schema) -> Result<(), SinkError> {
+        if identifier != self.identifier {
             return Err(permanent(format!(
                 "the change set is keyed by {:?}, the table by {:?}",
-                cs.identifier, self.identifier
+                identifier, self.identifier
             )));
         }
-        for f in cs.schema.fields() {
+        for f in schema.fields() {
             match self.schema.field_with_name(f.name()) {
                 Ok(t) if t.data_type() == f.data_type() => {}
                 Ok(t) => {
@@ -165,6 +167,13 @@ fn permanent(reason: String) -> SinkError {
     SinkError::Permanent { reason }
 }
 
+fn pin_text(pin: Option<&TxnPin>) -> String {
+    match pin {
+        Some(p) => format!("{} events of transaction {}", p.events, p.txn),
+        None => "nothing".into(),
+    }
+}
+
 /// The sink call a [`MemorySink::fail`] fault fires in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkOp {
@@ -213,7 +222,7 @@ impl MemorySink {
     pub fn new() -> Self {
         Self {
             capabilities: SinkCapabilities {
-                write_modes: [WriteMode::Mirror].into(),
+                write_modes: [WriteMode::Mirror, WriteMode::Changelog].into(),
                 schema_ops: [SchemaOp::AddColumn].into(),
                 partition_transforms: [
                     TransformKind::Identity,
@@ -230,6 +239,12 @@ impl MemorySink {
             faults: Arc::default(),
             held: Arc::new(watch::Sender::new(false)),
         }
+    }
+
+    /// The same sink declaring the mirror write mode only (a sink without changelog support).
+    pub fn mirror_only(mut self) -> Self {
+        self.capabilities.write_modes = [WriteMode::Mirror].into();
+        self
     }
 
     /// The next `times` calls of `op` (for `table`, or any table) fail with `error()` and change
@@ -329,6 +344,14 @@ impl MemorySink {
         self.tables().get(table).map(MemTable::content)
     }
 
+    /// Every event appended to the table, in order; empty when the table is absent.
+    pub fn log(&self, table: &TableRef) -> Vec<RecordBatch> {
+        self.tables()
+            .get(table)
+            .map(|t| t.log.clone())
+            .unwrap_or_default()
+    }
+
     /// The number of commits that wrote the table (skipped and fenced ones don't count).
     pub fn version(&self, table: &TableRef) -> Option<u64> {
         self.tables().get(table).map(|t| t.version)
@@ -388,6 +411,7 @@ impl Sink for MemorySink {
                 schema: spec.schema.clone(),
                 identifier: spec.identifier.clone(),
                 rows: BTreeMap::new(),
+                log: Vec::new(),
                 marker: None,
                 version: 0,
             });
@@ -486,7 +510,7 @@ impl Sink for MemorySink {
                 return Ok(CommitOutcome::SkippedCovered);
             }
         }
-        t.check_schema(&cs)?;
+        t.check_columns(&cs.identifier, &cs.schema)?;
         t.apply(&cs)?;
         t.version += 1;
         // The stored position is the union of the prior one and this commit's (Data-Flow Phase 4),
@@ -507,19 +531,88 @@ impl Sink for MemorySink {
             cost: CommitCost::default(),
         })
     }
+
+    async fn append(
+        &self,
+        log: TableChangeLog,
+        marker: CommitMarker,
+    ) -> Result<CommitOutcome, SinkError> {
+        let mut held = self.held.subscribe();
+        let _ = held.wait_for(|h| !h).await;
+        self.fault(SinkOp::Commit, &log.table)?;
+        log.validate()?;
+        if marker.committed_position != log.position.end {
+            return Err(permanent(format!(
+                "the marker's position {} isn't the log's end {}",
+                marker.committed_position, log.position.end
+            )));
+        }
+        if marker.pin != log.pin() {
+            return Err(permanent(format!(
+                "the marker pins {}, the log {}",
+                pin_text(marker.pin.as_ref()),
+                pin_text(log.pin().as_ref())
+            )));
+        }
+        let mut tables = self.tables();
+        let t = tables
+            .get_mut(&log.table)
+            .ok_or_else(|| SinkError::NoTable {
+                table: log.table.clone(),
+            })?;
+        let log = match &t.marker {
+            Some(stored) => {
+                if stored.fences(&marker) {
+                    return Ok(CommitOutcome::Fenced {
+                        current_epoch: stored.owner_epoch,
+                    });
+                }
+                let log = log.after(stored)?;
+                if log.events.is_empty() && !log.reposition {
+                    return Ok(CommitOutcome::SkippedCovered);
+                }
+                log
+            }
+            None => log,
+        };
+        t.check_columns(&log.identifier, &log.schema)?;
+        t.log.extend(log.events.iter().cloned());
+        t.version += 1;
+        // The stored position is the union of the prior one and this append's, or a
+        // reposition's own. The pin is this log's, which the check above matched: its open
+        // transaction when it ends in a slice, else none (a reposition's is none), whatever the
+        // prior marker pinned (S-M19a.3).
+        let committed_position = match &t.marker {
+            Some(stored) if !log.reposition => stored
+                .committed_position
+                .union(&marker.committed_position)?,
+            _ => marker.committed_position.clone(),
+        };
+        let pin = if log.reposition { None } else { marker.pin };
+        t.marker = Some(CommitMarker {
+            committed_position,
+            pin,
+            ..marker
+        });
+        Ok(CommitOutcome::Committed {
+            version: t.version,
+            cost: CommitCost::default(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray};
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValueType as V, CommitMarker, CommitOutcome, EvolveOutcome,
+        ColumnSchema, ColumnValueType as V, CommitMarker, CommitOutcome, EvolveOutcome, LogTxn,
         PositionRange, SchemaChange, SchemaDelta, SinkError, SourcePosition, SplitInfo,
-        TableChangeSet, TableRef, TableSchema, TableSpec, unchanged_mask_field,
+        TableChangeLog, TableChangeSet, TableRef, TableSchema, TableSpec, log_schema,
+        unchanged_mask_field,
     };
 
     use super::*;
@@ -590,6 +683,7 @@ mod tests {
             owner_epoch: epoch,
             committed_position: SourcePosition::Pg(Lsn(end)),
             pipeline_id: "p".into(),
+            pin: None,
         }
     }
 
@@ -1007,5 +1101,230 @@ mod tests {
         let dup = cs(10, vec![upserts(&[(1, None)], None)], vec![deletes(&[1])]);
         let err = sink.commit(dup, marker(1, 10)).await.unwrap_err();
         assert!(matches!(err, SinkError::InvalidChangeSet(_)), "{err}");
+    }
+
+    // ---- appends (D-M19a.4) ----
+
+    fn lsn(n: u64) -> SourcePosition {
+        SourcePosition::Pg(Lsn(n))
+    }
+
+    /// A batch of `I` events, one per id, null before-images, for `schema`'s log schema.
+    fn events_of(schema: &SchemaRef, ids: &[i64]) -> RecordBatch {
+        let log = log_schema(schema);
+        let n = ids.len();
+        let columns: Vec<ArrayRef> = log
+            .fields()
+            .iter()
+            .map(|f| -> ArrayRef {
+                match f.data_type() {
+                    DataType::Int64 => Arc::new(Int64Array::from(ids.to_vec())),
+                    DataType::Utf8 => Arc::new(StringArray::from(vec![Some("x"); n])),
+                    DataType::Struct(children) => {
+                        Arc::new(StructArray::new_null(children.clone(), n))
+                    }
+                    other => panic!("unexpected {other}"),
+                }
+            })
+            .collect();
+        RecordBatch::try_new(log, columns).unwrap()
+    }
+
+    fn events(ids: &[i64]) -> RecordBatch {
+        events_of(&data_schema(), ids)
+    }
+
+    /// A committed transaction, its identity its commit LSN.
+    fn txn(commit: u64, first_event: u64, n: u64) -> LogTxn {
+        LogTxn {
+            txn: lsn(commit),
+            commit: Some(lsn(commit)),
+            first_event,
+            events: n,
+        }
+    }
+
+    fn pin(txn: u64, events: u64) -> Option<TxnPin> {
+        Some(TxnPin {
+            txn: lsn(txn),
+            events,
+        })
+    }
+
+    /// A log with one transaction per `(id, commit)`.
+    fn log(start: u64, end: u64, txns: &[(i64, u64)]) -> TableChangeLog {
+        let ids: Vec<i64> = txns.iter().map(|t| t.0).collect();
+        TableChangeLog {
+            table: TableRef::new("public", "t"),
+            schema: data_schema(),
+            identifier: vec!["id".into()],
+            events: vec![events(&ids)],
+            txns: txns.iter().map(|t| txn(t.1, 0, 1)).collect(),
+            position: PositionRange {
+                start: lsn(start),
+                end: lsn(end),
+                last_change: lsn(end),
+            },
+            split: None,
+            snapshot: false,
+            reposition: false,
+        }
+    }
+
+    /// A slice of the open transaction `id` (its commit LSN) that began at `txn_start`.
+    fn slice(txn_start: u64, id: u64, first_event: u64, ids: &[i64]) -> TableChangeLog {
+        let mut l = log(txn_start, txn_start, &[]);
+        l.events = vec![events(ids)];
+        l.txns = vec![LogTxn {
+            txn: lsn(id),
+            commit: None,
+            first_event,
+            events: ids.len() as u64,
+        }];
+        l.split = Some(SplitInfo {
+            txn_start: lsn(txn_start),
+            slice: 1,
+        });
+        l
+    }
+
+    async fn append(sink: &MemorySink, l: TableChangeLog, epoch: u64) -> CommitOutcome {
+        let m = CommitMarker {
+            committed_position: l.position.end.clone(),
+            pin: l.pin(),
+            ..marker(epoch, 0)
+        };
+        sink.append(l, m).await.unwrap()
+    }
+
+    fn appended(sink: &MemorySink) -> Vec<i64> {
+        sink.log(&TableRef::new("public", "t"))
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn stored(sink: &MemorySink) -> (SourcePosition, Option<TxnPin>) {
+        let m = sink.marker(&TableRef::new("public", "t")).unwrap();
+        (m.committed_position, m.pin)
+    }
+
+    #[tokio::test]
+    async fn an_append_keeps_every_event_and_a_replay_adds_none() {
+        let sink = sink().await;
+        let l = log(10, 40, &[(1, 20), (1, 30), (2, 40)]);
+        assert!(matches!(
+            append(&sink, l.clone(), 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(append(&sink, l, 1).await, CommitOutcome::SkippedCovered);
+        assert_eq!(appended(&sink), [1, 1, 2]);
+        assert_eq!(stored(&sink), (lsn(40), None));
+    }
+
+    #[tokio::test]
+    async fn a_split_transaction_is_appended_once_across_slices_and_a_replay() {
+        let sink = sink().await;
+        append(&sink, slice(20, 30, 0, &[1, 2]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(30, 2)));
+        append(&sink, slice(20, 30, 2, &[3]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(30, 3)));
+
+        // The replay reads the whole transaction (4 events) again, committing at 30.
+        let mut whole = log(20, 30, &[]);
+        whole.events = vec![events(&[1, 2, 3, 4])];
+        whole.txns = vec![txn(30, 0, 4)];
+        assert!(matches!(
+            append(&sink, whole, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(appended(&sink), [1, 2, 3, 4]);
+        assert_eq!(stored(&sink), (lsn(30), None));
+    }
+
+    #[tokio::test]
+    async fn a_pin_trims_only_its_own_transaction_and_a_later_log_clears_it() {
+        let sink = sink().await;
+        append(&sink, slice(20, 30, 0, &[1, 2]), 1).await;
+        // Transaction 30 wrote nothing more here; the flush with its commit starts at 20 and
+        // holds transaction 40 only.
+        let mut next = log(20, 40, &[]);
+        next.events = vec![events(&[7, 8])];
+        next.txns = vec![txn(40, 0, 2)];
+        assert!(matches!(
+            append(&sink, next, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(appended(&sink), [1, 2, 7, 8]);
+        assert_eq!(stored(&sink), (lsn(40), None));
+    }
+
+    #[tokio::test]
+    async fn an_append_is_fenced_and_checked_like_a_commit() {
+        let sink = sink().await;
+        append(&sink, log(10, 20, &[(1, 20)]), 2).await;
+        let m = |l: &TableChangeLog, epoch| CommitMarker {
+            committed_position: l.position.end.clone(),
+            pin: l.pin(),
+            ..marker(epoch, 0)
+        };
+
+        let next = log(20, 30, &[(2, 30)]);
+        assert_eq!(
+            sink.append(next.clone(), m(&next, 1)).await.unwrap(),
+            CommitOutcome::Fenced { current_epoch: 2 }
+        );
+
+        let bad = CommitMarker {
+            pin: pin(30, 5),
+            ..m(&next, 2)
+        };
+        let err = sink.append(next, bad).await.unwrap_err();
+        assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "sink failure: the marker pins 5 events of transaction pg:0/1E, the log nothing"
+        );
+
+        let wide: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("doc", DataType::Utf8, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]));
+        let mut l = log(20, 30, &[]);
+        l.schema = wide.clone();
+        l.events = vec![events_of(&wide, &[2])];
+        l.txns = vec![txn(30, 0, 1)];
+        let err = sink.append(l.clone(), m(&l, 2)).await.unwrap_err();
+        assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
+        assert!(err.to_string().contains("extra"), "{err}");
+        assert_eq!(appended(&sink), [1]);
+    }
+
+    #[tokio::test]
+    async fn an_appended_reposition_replaces_the_marker() {
+        let sink = sink().await;
+        append(&sink, log(10, 40, &[(1, 40)]), 1).await;
+        let back = TableChangeLog::marker_only(
+            TableRef::new("public", "t"),
+            data_schema(),
+            vec!["id".into()],
+            lsn(10),
+            true,
+        );
+        assert!(matches!(
+            append(&sink, back, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(stored(&sink), (lsn(10), None));
+        assert_eq!(appended(&sink), [1]);
     }
 }

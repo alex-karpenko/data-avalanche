@@ -13,7 +13,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, Decimal, Op, Row,
     Sink, SourcePosition, SourceSeq, TableChangeSet, TableRef, TableSchema, TableSpec,
-    TransactionBoundary,
+    TransactionBoundary, WriteMode,
 };
 use data_avalanche_pipeline::{Accumulator, FlushPolicy, Lineage};
 use data_avalanche_sink_delta::{
@@ -157,10 +157,10 @@ fn change_set(variant: i64) -> TableChangeSet {
     };
     let start = SourcePosition::Pg(Lsn(variant as u64 * 100));
     let pos = SourcePosition::Pg(Lsn(variant as u64 * 100 + 50));
-    let mut acc = Accumulator::new(lineage, never, start);
+    let mut acc = Accumulator::new(lineage, never, start, WriteMode::Mirror);
     acc.add_table(schema(), &[]).unwrap();
     let now = Instant::now();
-    acc.begin(1).unwrap();
+    acc.begin(1, pos.clone()).unwrap();
     for (i, after) in images(variant).into_iter().enumerate() {
         let op = if variant == 0 { Op::Insert } else { Op::Update };
         let e = CdcEvent {
@@ -235,6 +235,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             owner_epoch: 1,
             committed_position: cs.position.end.clone(),
             pipeline_id: "p".into(),
+            pin: None,
         };
         sink.commit(cs.clone(), marker.clone()).await.unwrap();
         reference.commit(cs, marker).await.unwrap();

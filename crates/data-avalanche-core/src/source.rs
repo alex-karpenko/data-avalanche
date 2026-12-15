@@ -304,6 +304,10 @@ pub enum StreamItem {
     Begin {
         xid: u64,
         commit_ts_micros: i64,
+        /// The transaction's identity (Data-Flow, S-M19a.3), the `source_pos` of its events:
+        /// PostgreSQL its commit LSN (`Begin.final_lsn`), MySQL and MariaDB with GTIDs its GTID,
+        /// file/position mode its start position.
+        txn: SourcePosition,
     },
     Change(CdcEvent),
     Truncate {
@@ -789,6 +793,7 @@ mod tests {
                 StreamItem::Begin {
                     xid: 7,
                     commit_ts_micros: 1,
+                    txn: SourcePosition::Pg(Lsn(0x40)),
                 },
                 StreamItem::Change(CdcEvent {
                     op: Op::Insert,

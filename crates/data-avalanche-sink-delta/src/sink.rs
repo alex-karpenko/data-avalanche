@@ -245,6 +245,7 @@ impl DeltaSink {
                 owner_epoch: epoch.unwrap_or(marker.owner_epoch),
                 committed_position: position.clone(),
                 pipeline_id: pipeline.clone(),
+                pin: None,
             };
             if stored_marker.covers(cs)? {
                 return Ok(Step::Done(CommitOutcome::SkippedCovered));
@@ -390,6 +391,7 @@ impl Sink for DeltaSink {
                         owner_epoch,
                         committed_position,
                         pipeline_id: pipeline.clone(),
+                        pin: None,
                     }),
             })
         })

@@ -662,7 +662,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.write_mode",
         Value("mirror"),
-        "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog` is reserved.",
+        "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start.",
     ),
     f(
         "pipelines.*.sink.bucket",

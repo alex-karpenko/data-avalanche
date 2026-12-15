@@ -754,7 +754,10 @@ pub fn cases() -> Vec<Case> {
         case("V-088", Silent, "no catalog", || {
             pg_delta().set("/pipelines/p/sink/delta/catalog/type", json!("none"))
         }),
-        case("V-089", Error, "changelog", || {
+        case("V-089", Error, "append", || {
+            pg_delta().set("/pipelines/p/sink/write_mode", json!("append"))
+        }),
+        case("V-089", Silent, "changelog", || {
             pg_delta().set("/pipelines/p/sink/write_mode", json!("changelog"))
         }),
         case("V-089", Silent, "mirror", || {

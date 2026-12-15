@@ -9,7 +9,7 @@ use std::time::Instant;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnValue, CommitMarker, CommitOutcome, Op, Row, Sink, SourcePosition, SourceSeq,
-    TransactionBoundary,
+    TransactionBoundary, WriteMode,
 };
 use data_avalanche_pipeline::{
     Accumulator, AccumulatorError, Flush, FlushPolicy, FlushReason, Lineage, TxnLimits,
@@ -72,6 +72,7 @@ impl Both {
                 owner_epoch: 1,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
+                pin: None,
             };
             let m = self
                 .memory
@@ -106,7 +107,12 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
         source_db: "db".into(),
         pipeline: "p".into(),
     };
-    let mut acc = Accumulator::new(lineage, never, SourcePosition::Pg(Lsn(0)));
+    let mut acc = Accumulator::new(
+        lineage,
+        never,
+        SourcePosition::Pg(Lsn(0)),
+        WriteMode::Mirror,
+    );
     acc.set_txn_limits(TxnLimits {
         batch_rows: split_rows,
         buffer_bytes: 1 << 30,
@@ -118,7 +124,7 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
         let xid = i as u64 + 1;
         let pos = SourcePosition::Pg(Lsn(100 * xid));
         let mut seq = 100 * i as u64;
-        acc.begin(xid).unwrap();
+        acc.begin(xid, pos.clone()).unwrap();
         for a in actions {
             let mut event = |op, before, after| {
                 seq += 1;
@@ -172,7 +178,7 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
                 Action::Truncate => {
                     db.clear();
                     loop {
-                        match acc.truncate(&[items()], now) {
+                        match acc.truncate(&[items()], SourceSeq::Pg(Lsn(0)), 0, now) {
                             Ok(()) => break,
                             Err(AccumulatorError::FlushRequired { .. }) => {
                                 both.commit(acc.flush()).await

@@ -17,10 +17,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
-    CdcEvent, Chunk, HaltReason, KeysetCursor, Op, SourceConnector, SourceError, SourcePosition,
-    SourceSeq, TableRef, TableSchema, TransactionBoundary,
+    CdcEvent, Chunk, HaltReason, KeysetCursor, Op, SourceConnector, SourceError, TableRef,
+    TableSchema, TransactionBoundary,
 };
 use data_avalanche_state::{SnapshotStatus, TableSnapshotDoc};
 use jiff::Timestamp;
@@ -327,17 +326,6 @@ fn micros_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
-/// The lowest change sequence of the source's dialect: any stream change of a key sorts after it.
-fn first_seq(at: &SourcePosition) -> SourceSeq {
-    match at {
-        SourcePosition::Pg(_) => SourceSeq::Pg(Lsn(0)),
-        _ => SourceSeq::Binlog {
-            file_index: 0,
-            end_log_pos: 0,
-        },
-    }
-}
-
 impl Session<'_> {
     /// Starts the chunk reads that may start: one per table, `parallelism` at a time, none while
     /// the buffer is full, none for a table an in-flight transaction writes. A table's wait for
@@ -594,7 +582,7 @@ impl Session<'_> {
                 batch_rows: None,
                 buffer_bytes: u64::MAX,
             });
-            self.acc.begin(0)?;
+            self.acc.begin(0, at.clone())?;
             let mut applied = Ok(());
             for row in kept {
                 let e = CdcEvent {
@@ -603,7 +591,7 @@ impl Session<'_> {
                     before: None,
                     after: Some(row),
                     source_pos: at.clone(),
-                    change_seq: first_seq(&at),
+                    change_seq: crate::batch::first_seq(&at),
                     xid: 0,
                     commit_ts_micros: read_at_micros,
                 };
@@ -621,15 +609,11 @@ impl Session<'_> {
             };
             self.acc.commit(&b, Instant::now())?;
             let f = self.acc.flush();
-            let sets = f
-                .change_sets
-                .into_iter()
-                .map(|mut cs| {
-                    cs.snapshot = true;
-                    cs
-                })
-                .collect();
-            self.submit(sets, f.checkpoint)?;
+            let (mut changes, checkpoint) = f.into_changes();
+            for c in &mut changes {
+                c.set_snapshot();
+            }
+            self.submit(changes, checkpoint)?;
         }
         if self.core.hooks.at(&HookPoint::ChunkEmitted {
             table: table.clone(),

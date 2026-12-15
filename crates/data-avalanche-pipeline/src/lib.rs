@@ -15,6 +15,7 @@ mod decide;
 pub mod error;
 pub mod hooks;
 mod jobs;
+pub mod log_buffer;
 pub mod observe;
 pub mod policy;
 mod reconcile;
@@ -34,6 +35,7 @@ pub use batch::{Lineage, MAX_BATCH_BYTES};
 pub use buffer::{CollapsedRow, RowKind, TableBuffer};
 pub use error::{AccumulatorError, Recovery, WorkerError};
 pub use hooks::{CommitGuard, HookAction, HookPoint, Hooks, NoHooks, Unguarded};
+pub use log_buffer::{LogOp, LoggedEvent, TableLog};
 pub use observe::{NoObserver, Observer};
 pub use policy::{FlushPolicy, FlushReason, TxnLimits};
 pub use status::{

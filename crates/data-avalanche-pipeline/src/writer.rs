@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use data_avalanche_core::{
     Checkpoint, CommitMarker, CommitOutcome, HaltReason, ServerIdentity, Sink, SinkError,
-    SourcePosition, TableChangeSet, TableRef, TableSchema,
+    SourcePosition, TableChanges, TableRef, TableSchema,
 };
 use data_avalanche_state::{PipelineDocs, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -32,7 +32,7 @@ use crate::{CommitGuard, HookAction, HookPoint, Hooks, Observer, TableCommit, Wo
 pub(crate) struct Job {
     /// The pipeline's name, as the flush's span names it.
     pub pipeline: String,
-    pub change_sets: Vec<TableChangeSet>,
+    pub changes: Vec<TableChanges>,
     pub checkpoint: SourcePosition,
     /// Halts the event loop found since the last job, recorded before the checkpoint.
     pub halts: Vec<TableHalt>,
@@ -109,8 +109,8 @@ pub(crate) async fn run(
             parent: None,
             "pipeline.flush",
             pipeline = %job.pipeline,
-            change_sets = job.change_sets.len(),
-            rows = job.change_sets.iter().map(rows_of).sum::<u64>(),
+            change_sets = job.changes.len(),
+            rows = job.changes.iter().map(TableChanges::rows).sum::<u64>(),
             checkpoint = %job.checkpoint,
         );
         if let Err(e) = w.job(job).instrument(span).await {
@@ -155,7 +155,7 @@ impl Writer {
 
     async fn job(&mut self, job: Job) -> Result<(), WorkerError> {
         let started = Instant::now();
-        let rows = job.change_sets.iter().map(rows_of).sum();
+        let rows = job.changes.iter().map(TableChanges::rows).sum();
         // A table the sink refused keeps that halt, its reason and its `at`: a halt the session
         // sends after it (one whose flush the sink refused, final review M1) would claim the
         // sink holds the refused rows.
@@ -164,13 +164,13 @@ impl Writer {
             .into_iter()
             .filter(|h| !self.rejected.contains(&h.table))
             .collect();
-        for cs in job.change_sets {
-            if self.rejected.contains(&cs.table) {
+        for changes in job.changes {
+            if self.rejected.contains(changes.table()) {
                 continue;
             }
-            let table = cs.table.clone();
-            let at = cs.position.start.clone();
-            match self.commit(cs).await? {
+            let table = changes.table().clone();
+            let at = changes.position().start.clone();
+            match self.commit(changes).await? {
                 Some(detail) => {
                     let halt = TableHalt {
                         copy: self.ctx.copies.contains(&table),
@@ -211,29 +211,36 @@ impl Writer {
         Ok(())
     }
 
-    /// Commits one change set, retrying a transient failure. `Some(detail)` when the sink refused
-    /// it as permanent: the table halts. Its span records the attempts and how it ended.
-    async fn commit(&mut self, cs: TableChangeSet) -> Result<Option<String>, WorkerError> {
-        let rows = rows_of(&cs);
+    /// Commits one change set or appends one log, retrying a transient failure. `Some(detail)`
+    /// when the sink refused it as permanent: the table halts. Its span records the attempts and
+    /// how it ended.
+    async fn commit(&mut self, changes: TableChanges) -> Result<Option<String>, WorkerError> {
+        let rows = changes.rows();
         let span = tracing::info_span!(
             "sink.commit",
-            table = %cs.table,
+            table = %changes.table(),
             rows,
             attempts = Empty,
             outcome = Empty,
         );
-        self.attempts(cs, rows).instrument(span).await
+        self.attempts(changes, rows).instrument(span).await
     }
 
     async fn attempts(
         &mut self,
-        cs: TableChangeSet,
+        changes: TableChanges,
         rows: u64,
     ) -> Result<Option<String>, WorkerError> {
+        let table = changes.table().clone();
+        let snapshot = changes.snapshot();
         let marker = CommitMarker {
             owner_epoch: self.ctx.owner_epoch,
-            committed_position: cs.position.end.clone(),
+            committed_position: changes.position().end.clone(),
             pipeline_id: self.ctx.pipeline_id.clone(),
+            pin: match &changes {
+                TableChanges::Set(_) => None,
+                TableChanges::Log(l) => l.pin(),
+            },
         };
         let observer = Arc::clone(&self.ctx.observer);
         let span = tracing::Span::current();
@@ -245,22 +252,25 @@ impl Writer {
                 return Err(WorkerError::LeaseLost);
             }
             span.record("attempts", attempt + 1);
-            let outcome = self.ctx.sink.commit(cs.clone(), marker.clone()).await;
+            let outcome = match changes.clone() {
+                TableChanges::Set(cs) => self.ctx.sink.commit(cs, marker.clone()).await,
+                TableChanges::Log(log) => self.ctx.sink.append(log, marker.clone()).await,
+            };
             if outcome.is_err() {
                 observer.commit_failed();
             }
             match outcome {
                 Ok(CommitOutcome::Committed { version, cost }) => {
                     let _ = self.events.send(WriterEvent::Committed(TableCommit {
-                        table: cs.table.clone(),
+                        table: table.clone(),
                         rows,
-                        snapshot: cs.snapshot,
+                        snapshot,
                         version,
                         cost,
                         at: jiff::Timestamp::now(),
                         took: at.elapsed(),
                     }));
-                    observer.committed(&cs.table, rows, cost, at.elapsed());
+                    observer.committed(&table, rows, cost, at.elapsed());
                     span.record("outcome", "committed");
                     self.degraded(None);
                     return Ok(None);
@@ -273,12 +283,12 @@ impl Writer {
                 Ok(CommitOutcome::Fenced { current_epoch }) => {
                     span.record("outcome", "fenced");
                     return Err(WorkerError::Fenced {
-                        table: cs.table,
+                        table,
                         current_epoch,
                     });
                 }
                 Err(SinkError::Transient { reason }) => {
-                    self.degraded(Some(format!("table {}: {reason}", cs.table)));
+                    self.degraded(Some(format!("table {table}: {reason}")));
                     tokio::time::sleep(self.ctx.backoff.delay(attempt)).await;
                     attempt += 1;
                 }
@@ -339,11 +349,6 @@ impl Writer {
     }
 }
 
-/// A change set's rows: its upserts and its deletes.
-fn rows_of(cs: &TableChangeSet) -> u64 {
-    (cs.upsert_rows() + cs.delete_rows()) as u64
-}
-
 /// One state document a job writes.
 #[derive(Clone, Copy)]
 enum Write<'a> {
@@ -359,7 +364,9 @@ mod tests {
     use std::time::Duration;
 
     use data_avalanche_core::position::Lsn;
-    use data_avalanche_core::{SinkTableState, TableSpec};
+    use data_avalanche_core::{
+        CdcEvent, Op, SinkTableState, SourceSeq, TableSpec, TransactionBoundary, TxnPin,
+    };
     use data_avalanche_state::{PositionDoc, SLOT_KEY, SnapshotCursor, SnapshotStatus};
     use data_avalanche_testkit::{MemorySink, SinkOp};
     use tokio::sync::mpsc;
@@ -367,7 +374,8 @@ mod tests {
     use super::*;
     use crate::NoHooks;
     use crate::test_support::{
-        CrashAt, Ears, FlakyStore, Heard, Spans, Switch, accumulator, docs, lsn, schema, txn,
+        CrashAt, Ears, FlakyStore, Heard, Spans, Switch, accumulator, docs, log_accumulator, lsn,
+        row, schema, txn,
     };
 
     const FAST: Backoff = Backoff {
@@ -479,10 +487,11 @@ mod tests {
     }
 
     fn job(flush: crate::Flush) -> Job {
+        let (changes, checkpoint) = flush.into_changes();
         Job {
             pipeline: "p".into(),
-            change_sets: flush.change_sets,
-            checkpoint: flush.checkpoint,
+            changes,
+            checkpoint,
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
@@ -557,7 +566,7 @@ mod tests {
         let at = SourcePosition::parse_tagged("mariadb-gtid:0-7-42").unwrap();
         let j = Job {
             pipeline: "p".into(),
-            change_sets: vec![],
+            changes: vec![],
             checkpoint: at.clone(),
             halts: vec![],
             snapshots: vec![],
@@ -654,6 +663,7 @@ mod tests {
         let f = acc.flush();
         let again = job(crate::Flush {
             change_sets: f.change_sets.clone(),
+            logs: vec![],
             checkpoint: f.checkpoint.clone(),
         });
         r.run(vec![job(f), again], Arc::new(NoHooks)).await;
@@ -963,5 +973,227 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(r.checkpoint().await, None);
+    }
+
+    /// The `(_op, id)` of every event appended to `public.<t>`, in order.
+    fn appended(r: &Rig, t: &str) -> Vec<(String, i64)> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        r.sink
+            .log(&TableRef::new("public", t))
+            .iter()
+            .flat_map(|b| {
+                let ops = b.column_by_name("_op").unwrap().as_string::<i32>();
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                (0..b.num_rows())
+                    .map(|i| (ops.value(i).to_owned(), ids.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Inserts of `public.a` with the given ids into the open transaction `xid`.
+    fn inserts(
+        acc: &mut crate::Accumulator,
+        xid: u64,
+        pos: u64,
+        ids: std::ops::RangeInclusive<i64>,
+    ) {
+        for id in ids {
+            let e = CdcEvent {
+                op: Op::Insert,
+                table: TableRef::new("public", "a"),
+                before: None,
+                after: Some(row(id, "x")),
+                source_pos: lsn(pos),
+                change_seq: SourceSeq::Pg(Lsn(pos - 100 + id as u64)),
+                xid,
+                commit_ts_micros: 1,
+            };
+            acc.apply(&e, Instant::now()).expect("a valid event");
+        }
+    }
+
+    /// Q-SS-1: a change log replayed after a crash between the append and the checkpoint adds
+    /// nothing; one that reads further adds only the transactions the marker doesn't cover.
+    #[tokio::test]
+    async fn a_change_log_is_appended_exactly_once_across_a_replay() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x"), ("a", 2, "x")]);
+        txn(&mut acc, 2, 300, &[("a", 1, "y")]);
+        let first = acc.flush();
+        // The restart reads again from the checkpoint before the crash, and further.
+        let mut again = log_accumulator(&["a"], 100);
+        txn(&mut again, 1, 200, &[("a", 1, "x"), ("a", 2, "x")]);
+        txn(&mut again, 2, 300, &[("a", 1, "y")]);
+        txn(&mut again, 3, 400, &[("a", 3, "z")]);
+        let replay = again.flush();
+        assert!(first.change_sets.is_empty() && first.logs.len() == 1);
+        r.run(vec![job(first), job(replay)], Arc::new(NoHooks))
+            .await;
+        assert_eq!(
+            appended(&r, "a"),
+            [
+                ("I".into(), 1),
+                ("I".into(), 2),
+                ("I".into(), 1),
+                ("I".into(), 3)
+            ]
+        );
+        let marker = r.state("a").await.marker.unwrap();
+        assert_eq!(marker.committed_position, lsn(400));
+        assert_eq!(marker.pin, None);
+        assert_eq!(r.checkpoint().await, Some(Lsn(400)));
+    }
+
+    /// A split transaction's slice is appended once: the replay of the whole transaction after
+    /// a crash skips the events the slice appended (the marker's pin, probe K9).
+    #[tokio::test]
+    async fn a_split_transaction_is_appended_once_across_a_replay() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x")]);
+        acc.begin(2, lsn(300)).unwrap();
+        inserts(&mut acc, 2, 300, 10..=12);
+        let slice = acc.split().unwrap();
+        let pin = Some(TxnPin {
+            txn: lsn(300),
+            events: 3,
+        });
+        assert_eq!(slice.logs[0].pin(), pin);
+        r.run(vec![job(slice)], Arc::new(NoHooks)).await;
+        assert_eq!(r.state("a").await.marker.unwrap().pin, pin);
+        // Crash: the restart reads transaction 2 again from the slice's checkpoint, whole.
+        assert_eq!(r.checkpoint().await, Some(Lsn(200)));
+        let mut again = log_accumulator(&["a"], 200);
+        again.begin(2, lsn(300)).unwrap();
+        inserts(&mut again, 2, 300, 10..=14);
+        again
+            .commit(
+                &TransactionBoundary {
+                    xid: 2,
+                    commit_pos: lsn(300),
+                    commit_ts_micros: 1,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        r.run(vec![job(again.flush())], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [1, 10, 11, 12, 13, 14]);
+        let marker = r.state("a").await.marker.unwrap();
+        assert_eq!((marker.committed_position, marker.pin), (lsn(300), None));
+    }
+
+    /// The commit of transaction 2, whose rest wrote only `b`, is flushed together with
+    /// transaction 3 of `a`, so `a`'s log still starts at transaction 2's start. The pin a's slice
+    /// left names transaction 2: it never trims transaction 3 (S-M19a.3, final review C1).
+    #[tokio::test]
+    async fn a_stale_pin_never_trims_another_transaction_in_the_commit_flush() {
+        let r = rig(&["a", "b"]).await;
+        let mut acc = log_accumulator(&["a", "b"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x")]);
+        acc.begin(2, lsn(300)).unwrap();
+        inserts(&mut acc, 2, 300, 10..=12);
+        let slice = acc.split().unwrap();
+        let e = CdcEvent {
+            op: Op::Insert,
+            table: TableRef::new("public", "b"),
+            before: None,
+            after: Some(row(99, "b")),
+            source_pos: lsn(300),
+            change_seq: SourceSeq::Pg(Lsn(250)),
+            xid: 2,
+            commit_ts_micros: 1,
+        };
+        acc.apply(&e, Instant::now()).unwrap();
+        acc.commit(
+            &TransactionBoundary {
+                xid: 2,
+                commit_pos: lsn(300),
+                commit_ts_micros: 1,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        txn(
+            &mut acc,
+            3,
+            400,
+            &[("a", 20, "z"), ("a", 21, "z"), ("a", 22, "z")],
+        );
+        let rest = acc.flush();
+        r.run(vec![job(slice), job(rest)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [1, 10, 11, 12, 20, 21, 22]);
+    }
+
+    /// The slice's `txn_start` was a frontier a keep-alive had moved (150). A crash before that
+    /// checkpoint is durable replays from 100, where no keep-alive comes, so the replay's slice
+    /// starts earlier than the stored position: its transaction still never landed, and only
+    /// the pinned events are skipped (S-M19a.3, final review C2).
+    #[tokio::test]
+    async fn a_slice_whose_start_a_keepalive_moved_is_replayed_whole() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        acc.keepalive(&lsn(150), Instant::now()).unwrap();
+        acc.begin(2, lsn(300)).unwrap();
+        inserts(&mut acc, 2, 300, 10..=12);
+        let slice = acc.split().unwrap();
+        r.run(vec![job(slice)], Arc::new(NoHooks)).await;
+        let mut again = log_accumulator(&["a"], 100);
+        again.begin(2, lsn(300)).unwrap();
+        inserts(&mut again, 2, 300, 10..=14);
+        let s2 = again.split().unwrap();
+        inserts(&mut again, 2, 300, 15..=16);
+        again
+            .commit(
+                &TransactionBoundary {
+                    xid: 2,
+                    commit_pos: lsn(300),
+                    commit_ts_micros: 1,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let tail = again.flush();
+        r.run(vec![job(s2), job(tail)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [10, 11, 12, 13, 14, 15, 16]);
+    }
+
+    /// A regular flush ends at a keep-alive (250) and the marker stores it; a crash before the
+    /// checkpoint replays from 100, and the replay splits transaction 2 at its start 200. The
+    /// stored position is past that start, but transaction 2 (commit 300) never landed: its
+    /// slice is appended (S-M19a.3, final review C2).
+    #[tokio::test]
+    async fn a_marker_a_keepalive_moved_never_drops_a_later_slice() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x")]);
+        acc.keepalive(&lsn(250), Instant::now()).unwrap();
+        let f = acc.flush();
+        r.run(vec![job(f)], Arc::new(NoHooks)).await;
+        let mut again = log_accumulator(&["a"], 100);
+        txn(&mut again, 1, 200, &[("a", 1, "x")]);
+        again.begin(2, lsn(300)).unwrap();
+        inserts(&mut again, 2, 300, 10..=12);
+        let s = again.split().unwrap();
+        inserts(&mut again, 2, 300, 13..=13);
+        again
+            .commit(
+                &TransactionBoundary {
+                    xid: 2,
+                    commit_pos: lsn(300),
+                    commit_ts_micros: 1,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let tail = again.flush();
+        r.run(vec![job(s), job(tail)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [1, 10, 11, 12, 13]);
     }
 }

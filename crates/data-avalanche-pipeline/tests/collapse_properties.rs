@@ -12,6 +12,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue, ColumnValueType, CommitMarker, CommitOutcome, Op, Row,
     Sink, SourcePosition, SourceSeq, TableRef, TableSchema, TableSpec, TransactionBoundary,
+    WriteMode,
 };
 use data_avalanche_pipeline::{
     Accumulator, AccumulatorError, Flush, FlushPolicy, FlushReason, Lineage, TxnLimits,
@@ -77,7 +78,7 @@ fn stream() -> impl Strategy<Value = Vec<Vec<Action>>> {
 
 #[derive(Debug, Clone)]
 enum Item {
-    Begin(u64),
+    Begin(u64, SourcePosition),
     Event(CdcEvent),
     Truncate(TableRef),
     Commit(TransactionBoundary),
@@ -126,7 +127,7 @@ fn source(txns: &[Vec<Action>]) -> (Vec<Vec<Item>>, Tables) {
     let mut out = Vec::new();
     for (i, actions) in txns.iter().enumerate() {
         let xid = i as u64 + 1;
-        let mut items = vec![Item::Begin(xid)];
+        let mut items = vec![Item::Begin(xid, commit_pos(i))];
         let mut seq = 100 * i as u64;
         let mut event = |op, t: usize, before, after| {
             seq += 1;
@@ -263,7 +264,7 @@ impl Run<'_> {
             source_db: "db".into(),
             pipeline: "p".into(),
         };
-        let mut acc = Accumulator::new(lineage, never, resume_from.clone());
+        let mut acc = Accumulator::new(lineage, never, resume_from.clone(), WriteMode::Mirror);
         acc.set_txn_limits(TxnLimits {
             batch_rows: schedule.split_rows,
             buffer_bytes: 1 << 30,
@@ -292,6 +293,7 @@ impl Run<'_> {
                 owner_epoch: 1,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
+                pin: None,
             };
             let outcome = self.sink.commit(cs, marker).await.unwrap();
             assert!(!matches!(outcome, CommitOutcome::Fenced { .. }));
@@ -307,7 +309,7 @@ impl Run<'_> {
         for (i, items) in txns.iter().enumerate() {
             for item in items {
                 match item {
-                    Item::Begin(xid) => self.acc.begin(*xid).unwrap(),
+                    Item::Begin(xid, txn) => self.acc.begin(*xid, txn.clone()).unwrap(),
                     Item::Event(e) => {
                         loop {
                             match self.acc.apply(e, self.now) {
@@ -325,7 +327,12 @@ impl Run<'_> {
                         }
                     }
                     Item::Truncate(t) => loop {
-                        match self.acc.truncate(std::slice::from_ref(t), self.now) {
+                        match self.acc.truncate(
+                            std::slice::from_ref(t),
+                            SourceSeq::Pg(Lsn(0)),
+                            0,
+                            self.now,
+                        ) {
                             Ok(()) => break,
                             Err(AccumulatorError::FlushRequired { .. }) => {
                                 let f = self.acc.flush();

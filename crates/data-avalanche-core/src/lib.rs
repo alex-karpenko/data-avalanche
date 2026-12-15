@@ -6,6 +6,7 @@
 //! - errors are `thiserror` types named after what failed (`DecimalError`, `PositionError`), and
 //!   `FromStr::Err` is that type.
 
+pub mod change_log;
 pub mod change_set;
 pub mod classify;
 pub mod columnar;
@@ -20,6 +21,9 @@ pub mod source;
 pub mod table;
 pub mod value;
 
+pub use change_log::{
+    BEFORE_IMAGE_COLUMN, LogTxn, TRUNCATE_OP, TableChangeLog, TableChanges, log_schema,
+};
 pub use change_set::{ChangeSetError, PositionRange, SplitInfo, TableChangeSet};
 pub use classify::{DeltaClass, SchemaChange, SchemaDelta, classify};
 pub use columnar::{
@@ -35,7 +39,7 @@ pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_
 pub use sink::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, PartitionField, PartitionTransform,
     SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableFacts, TableSpec,
-    TransformKind, WriteMode,
+    TransformKind, TxnPin, WriteMode,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,

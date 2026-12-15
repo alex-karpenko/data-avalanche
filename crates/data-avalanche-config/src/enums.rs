@@ -119,7 +119,7 @@ config_enum!(
     SinkType, rule = "V-083", { Iceberg => "iceberg", Delta => "delta" }
 );
 config_enum!(
-    /// `changelog` is reserved: V-089 rejects it in v1.
+    /// `changelog` runs on a sink that declares it (`SinkCapabilities::write_modes`), checked at start.
     WriteMode, rule = "V-089", { Mirror => "mirror", Changelog => "changelog" }
 );
 config_enum!(IcebergStrategy, rule = "V-023", { Mor => "mor", Cow => "cow" });

@@ -13,6 +13,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue, ColumnValueType as V, CommitCost, Op, Row, SchemaChange,
     Sink, SourcePosition, SourceSeq, TableRef, TableSchema, TableSpec, TransactionBoundary,
+    WriteMode,
 };
 use data_avalanche_state::{DocStore, PipelineDocs, SlotDoc, SnapshotStatus, TableSnapshotDoc};
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
@@ -325,6 +326,15 @@ pub(crate) fn row(id: i64, doc: &str) -> Row {
 
 /// An accumulator over `public.<names>` resuming at `from`, flushing at every boundary.
 pub(crate) fn accumulator(names: &[&str], from: u64) -> Accumulator {
+    accumulator_in(WriteMode::Mirror, names, from)
+}
+
+/// The same in `write_mode: changelog`.
+pub(crate) fn log_accumulator(names: &[&str], from: u64) -> Accumulator {
+    accumulator_in(WriteMode::Changelog, names, from)
+}
+
+fn accumulator_in(mode: WriteMode, names: &[&str], from: u64) -> Accumulator {
     let lineage = Lineage {
         source_db: "db".into(),
         pipeline: "p".into(),
@@ -334,7 +344,7 @@ pub(crate) fn accumulator(names: &[&str], from: u64) -> Accumulator {
         rows: None,
         bytes: None,
     };
-    let mut a = Accumulator::new(lineage, policy, lsn(from));
+    let mut a = Accumulator::new(lineage, policy, lsn(from), mode);
     for n in names {
         a.add_table(schema(n), &[]).expect("a new table");
     }
@@ -344,7 +354,7 @@ pub(crate) fn accumulator(names: &[&str], from: u64) -> Accumulator {
 /// One committed transaction of inserts, each `(table, id, doc)`, at `pos`.
 pub(crate) fn txn(a: &mut Accumulator, xid: u64, pos: u64, rows: &[(&str, i64, &str)]) {
     let now = Instant::now();
-    a.begin(xid).expect("no open transaction");
+    a.begin(xid, lsn(pos)).expect("no open transaction");
     for (i, (t, id, doc)) in rows.iter().enumerate() {
         let e = CdcEvent {
             op: Op::Insert,
