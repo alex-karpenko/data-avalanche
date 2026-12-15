@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-14
+updated: 2026-12-15
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -497,8 +497,9 @@ TableChangeLog {
                                     // (nullable), the lineage columns, `__data_avalanche_before`
                                     // (the before-image the source sent, a struct; NULL if none),
                                     // unchanged masks
-    txns:       Vec<LogTxn>,        // per transaction: commit position (None: a slice's open
-                                    // transaction), index of its first event here, events
+    txns:       Vec<LogTxn>,        // per transaction: its identity, its commit position (None: a
+                                    // slice's open transaction), index of its first event here,
+                                    // events
     position:   PositionRange,
     split:      Option<SplitInfo>,
     snapshot:   bool,
@@ -521,10 +522,11 @@ instead of waiting for the source `COMMIT`, but **pins the durable resume checkp
 transaction's START** — `cdc.committed_position` does not advance past the txn until its `XID`/commit is
 seen. A crash mid-split replays the whole transaction; already-flushed slices re-write as idempotent
 upserts (no loss, no duplicate). In changelog mode a re-written slice would duplicate its events,
-so the sink's marker also records how many of the open transaction's row events (changes and
-truncates, never protocol messages) the table holds (`txn_events`). The replay of that
-transaction skips that many: a transaction's row events replay in the same order (probe K9). What the transaction writes after its last slice goes out with the
-next regular flush, whose range ends at the commit. Default `null` = unlimited = strict atomic visibility (a sub-threshold
+so the sink's marker also **pins** the open transaction: its identity and how many of its row
+events (changes and truncates, never protocol messages) the table holds (`pin`). A replay of that
+transaction, and of no other, skips that many: a transaction's row events replay in the same
+order (probe K9). What the transaction writes after its last slice goes out with a later regular
+flush. Default `null` = unlimited = strict atomic visibility (a sub-threshold
 txn flushes as one commit). An absolute `sink.max_transaction_buffer_bytes` ceiling (default ~1 GiB)
 halts the pipeline (never OOMs the worker) if an unsplittable txn exceeds it. See
 `research/Large_Transaction_Handling.md` (G-29).
@@ -551,7 +553,7 @@ For every `TableChangeSet` the sink must:
    per-transaction guard below is the correctness basis, and the events and the marker land in one
    atomic commit.
 3. **Fence zombies** — each commit carries a `CommitMarker { owner_epoch, committed_position,
-   pipeline_id, txn_events }`; the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
+   pipeline_id, pin }` (`pin: Option<{ txn, events }>`, changelog only); the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
    greater than `owner_epoch` (clustering sink-side fence, `Clustering_Architecture_Research.md` §5.5).
 4. **Read markers from the latest commit authored by this application** — foreign commits (external
    compaction/OPTIMIZE, expire) carry no marker; reading "the latest commit" would silently disarm the
@@ -595,15 +597,28 @@ starts. The pipeline **resume checkpoint** persisted to state storage is the
 guard or are absorbed by idempotency. The epoch rejects a zombie writer; the position skips done work.
 See `research/Delivery_Guarantee_and_Position_Guard.md` (G-14).
 
-**Changelog guard (correctness, Q-SS-1).** `append` guards per transaction, after the fence: a
-transaction whose commit position the stored marker covers is dropped; a slice's open transaction
-is dropped once the stored position is strictly past its start; and when the stored marker pins a
-transaction (`txn_events > 0`) and the log reads from at or before its position, the first
-transaction it doesn't cover is that one, and its first `txn_events` events are dropped. Snapshot
-logs and repositions are never guarded. A log with nothing left is `SkippedCovered`. The stored
-marker becomes the union of the prior one and the log's end (a reposition: its own), with the
-log's `txn_events` when that union is the log's end. A sink that doesn't declare `changelog`
-refuses the pipeline at start (Phase 0).
+**A transaction's identity, and when it has landed.** Every event carries its transaction's
+identity (`CdcEvent.source_pos`), known from the transaction's first message: PostgreSQL its
+commit LSN (`Begin.final_lsn`); MySQL and MariaDB with GTIDs its GTID; file/position mode its
+start position. A stored position has **landed** a transaction when it covers the identity (PG
+`≥`, GTID set membership), or, in file/position mode, when it is strictly past the start (positions
+are contiguous, and a stored position never falls inside a transaction). A slice's `txn_start` is
+not an identity: it is the accumulator's frontier, which a keep-alive may have moved, and a replay
+from an earlier checkpoint may see other keep-alives or none. This rests on the property the
+committed-transaction guard already uses: a position the stream has passed covers every
+transaction delivered before it and none delivered after it.
+
+**Changelog guard (correctness, Q-SS-1).** `append` guards per transaction, after the fence:
+- a transaction the stored position has landed is dropped, a slice's open transaction included;
+- when the stored marker pins a transaction (`pin = { txn, events }`) and the log holds that
+  transaction, its first `events` row events, counted from the transaction's first, are dropped.
+  No other transaction is trimmed, whatever the log's range.
+
+Snapshot logs and repositions are never guarded. A log with nothing left is `SkippedCovered` and
+changes nothing. Otherwise the stored position becomes the union of the prior one and the log's
+end (a reposition: its own), and the pin becomes the log's open transaction, with its row events
+up to the log's end, when the log ends in a slice, and none otherwise. A sink that doesn't declare
+`changelog` refuses the pipeline at start (Phase 0).
 
 ### Iceberg realization (`sink.type: iceberg`)
 
