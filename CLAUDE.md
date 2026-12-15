@@ -38,87 +38,20 @@ Work style: **plan-driven, test-first implementation**, with the design kept ali
 
 ## Repository layout
 
-```
-data-avalanche/
-├── CLAUDE.md                                     ← this file
-├── README.md, LICENSE-MIT, LICENSE-APACHE          the repo's front page; dual-licensed MIT OR Apache-2.0
-├── Cargo.toml, Cargo.lock, rust-toolchain.toml   Cargo workspace (members crates/*, xtask), toolchain 1.100.1
-├── dependency-exceptions.yaml, .cargo/audit.toml  the release gates' holds (xtask deps / audit)
-├── crates/                                       the application (roadmap §2)
-│   ├── data-avalanche/                           the binary: the process, its CLI; the E2E suite (--test e2e,
-│   │                                             feature e2e-hooks) and the acceptance runs (--test load)
-│   ├── data-avalanche-core/                      domain types: values, events, positions, tables (no I/O)
-│   ├── data-avalanche-config/                    YAML config: parse, resolve, merge, V-rules, reload diff
-│   ├── data-avalanche-storage/                   object_store backends, path rules, conditional writes
-│   ├── data-avalanche-state/                     per-pipeline state documents, leases, config generations
-│   ├── data-avalanche-cluster/                   gossip (foca), hash ring, lease, reconciler
-│   ├── data-avalanche-pipeline/                  the data path: per-table buffers, collapse, flush
-│   ├── data-avalanche-source-pg/                 PostgreSQL source (our pgoutput decoder)
-│   ├── data-avalanche-source-mysql/              MySQL and MariaDB source (binlog)
-│   ├── data-avalanche-sink-delta/                the Delta Lake sink
-│   ├── data-avalanche-api/                       management API (openapi.json checked in) + embedded console
-│   ├── data-avalanche-telemetry/                 metrics, tracing, logs
-│   └── data-avalanche-testkit/                   integration-test helpers (gates, emulator stores)
-├── xtask/                                        cargo xtask docs | deps | audit | bench | chaos | soak
-├── ui/                                           admin console (Svelte + Vite; Vitest, Playwright e2e)
-├── docs/                                         user documentation site (Astro Starlight; GitHub Pages)
-├── deploy/                                       docker, helm (the chart), grafana, prometheus
-├── test-infra/                                   compose.yaml (PostgreSQL 15–19 + replica pairs, MySQL 8.4/9.7,
-│                                                 MariaDB 10.11–12.3, RustFS, Azurite, Jaeger), up.sh/down.sh,
-│                                                 k3s.sh (smoke deploy), manual/ (a k3s cluster by hand), README
-├── .github/workflows/                            ci.yml (pull requests); cloud.yml (real S3/GCS/Azure, weekly
-│                                                 + dispatch); weekly.yml (older servers); docs.yml; release.yml (tags v*)
-├── doc/
-│   ├── specs/                                     source of truth (Oleksii owns)
-│   │   ├── System-Overview.md                     top-level requirements (incl. Sinks block)
-│   │   ├── Data-Flow.md                           pipeline phases, TableChangeSet, sink contract + realizations
-│   │   ├── Configuration_Specification.md         YAML config model, validation rules V-001…V-118
-│   │   └── Schema_Change_Detection_and_Evolution.md   DDL detection & per-sink evolution
-│   ├── research/                                  Claude authors, Oleksii reviews
-│   │   ├── Multi_Sink_Architecture_and_Delta_Lake.md   sink abstraction, Delta sink, D-MS.1–16
-│   │   ├── Type_Mapping.md                        DB → ColumnValue → Arrow → sink (Hop 3a Iceberg / 3b Delta)
-│   │   ├── Clustering_Architecture_Research.md    two-plane cluster, lease, fencing (D-1…D-11)
-│   │   ├── Catalog_Auth_Research.md               Iceberg catalog authentication
-│   │   ├── Snapshot_Resumability_and_Consistency.md   incremental chunked snapshot
-│   │   ├── Ghost_Row_Dedup_and_Primary_Keys.md    keying, collapse, PK policy
-│   │   ├── Delivery_Guarantee_and_Position_Guard.md   SourcePosition, committed_position
-│   │   ├── Pipeline_Lifecycle_State_Machine.md    pause/stop/resume/restart/flush
-│   │   ├── Postgres_Slot_and_Publication_Lifecycle.md
-│   │   ├── MySQL_DDL_Classifier.md
-│   │   ├── Iceberg_Partitioning_and_Layout_Evolution.md
-│   │   ├── Iceberg_Maintenance.md
-│   │   ├── Large_Transaction_Handling.md
-│   │   ├── Observability_Metrics_and_Tracing.md
-│   │   ├── API_RBAC_and_Versioning.md
-│   │   ├── Operational_and_Scope_Gaps_Batch.md
-│   │   ├── V1_Scope_Decisions.md               v1 decision register D-V1.1–6 + confirmed deferrals
-│   │   ├── Admin_Console.md                       the console (1.1.0)
-│   │   ├── Documentation_Site_Generator.md        the docs site and its generated pages
-│   │   ├── Source_Version_Support.md              supported PostgreSQL / MySQL / MariaDB lines (1.2.0)
-│   │   └── Sources_and_Sinks_Expansion.md         Kafka / object-store sinks, Kafka source, changelog path (Q-SS-1…11)
-│   ├── v1.0/                                      the v1 build plan (Claude authors, Oleksii approves)
-│   │   ├── README.md                              index + status, and the conventions every release follows:
-│   │   │                                          plan format, test gates, the Releases checklist
-│   │   ├── 00-roadmap.md                          milestones M0–M12, cross-crate interfaces, decisions
-│   │   └── M<n>-<topic>.md                        one detailed, test-first task plan per milestone
-│   ├── v1.1/, v1.2/, …                            one folder per later release: README.md (index + status),
-│   │                                              M<n>-<topic>.md plans, v1.<n>.0-release.md (the release record)
-│   ├── analysis/
-│   │   ├── CDC_Design_Gap_Analysis_v1.md          **current** living gap tracker (DA-* IDs)
-│   │   └── CDC_Gap_Analysis_Report.md             legacy tracker (v13.13, G-* IDs) — frozen audit trail
-│   └── sources/
-│       └── Sources_Index_v3.md                    50-source external index (read-only)
-└── prototypes/                                    capability probes (standalone crates, not the app)
-    ├── lease-conformance/                         storage CAS lease T1–T10 on real S3/GCS/Azure
-    ├── cluster-capability/                        gossip gate: memberlist failed (C13), foca 2.0 passed F1–F8
-    ├── iceberg-capability/                        iceberg-rust gates (append-only finding, G2/G2b/G2c probes)
-    ├── delta-capability/                          delta-rs 1.0 gates P1–P10 (MERGE, fence, cost, types, P8 clouds)
-    ├── source-capability/                         PG pgoutput + MySQL/MariaDB binlog client gates S-PG*/S-MY* (local containers)
-    └── stream-capability/                         1.3.0's changelog path: K9 replay order, O2 writer type coverage
-```
-
-The prototypes are frozen evidence (excluded from the workspace, their own lockfiles); the
-application lives in `crates/`.
+A Cargo workspace (`crates/*`, `xtask`); `ls` and each crate's `Cargo.toml` `description` say
+what is where. What the tree doesn't say:
+- `crates/data-avalanche/` holds the E2E suite (`--test e2e`, feature `e2e-hooks`) and the
+  acceptance runs (`--test load`); `crates/data-avalanche-api/openapi.json` is checked in.
+- `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`. `dependency-exceptions.yaml`
+  and `.cargo/audit.toml` are the release gates' holds.
+- `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Jaeger),
+  `up.sh`/`down.sh`, `k3s.sh`, `manual/`. `.github/workflows/`: `ci.yml` (PRs), `cloud.yml` (real
+  clouds), `weekly.yml` (older servers), `docs.yml`, `release.yml` (tags `v*`).
+- `doc/`: `specs/` (source of truth), `research/`, `v1.<n>/` (one folder per release: plans,
+  index, release record; `v1.0/README.md` holds the conventions), `analysis/` (the gap trackers),
+  `sources/` (read-only). Authority per folder is the table below.
+- `prototypes/`: capability probes, frozen evidence: standalone crates excluded from the
+  workspace, with their own lockfiles. Their READMEs hold the results (probe IDs below).
 
 ---
 
