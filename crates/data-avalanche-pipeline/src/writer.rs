@@ -211,8 +211,8 @@ impl Writer {
         Ok(())
     }
 
-    /// Commits one change set, retrying a transient failure. `Some(detail)` when the sink refused
-    /// it as permanent: the table halts. Its span records the attempts and how it ended.
+    /// Commits one change set or appends one log, retrying a transient failure. `Some(detail)`
+    /// when the sink refused it as permanent: the table halts. Its span records the attempts and how it ended.
     async fn commit(&mut self, changes: TableChanges) -> Result<Option<String>, WorkerError> {
         let rows = changes.rows();
         let span = tracing::info_span!(

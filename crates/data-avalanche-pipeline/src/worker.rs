@@ -11,10 +11,10 @@ use std::time::Instant;
 
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
-    Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn, PositionRange,
-    SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector, SourceError,
-    SourcePosition, StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef, TableSchema,
-    TableSpec, WriteMode,
+    ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
+    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector,
+    SourceError, SourcePosition, StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef,
+    TableSchema, TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -415,8 +415,8 @@ async fn highest_marker<'a>(
     Ok(highest)
 }
 
-/// Commits a change set with no row to `table`: a truncate or a reposition, under the key the
-/// sink table records, else `identifier`. Neither carries a row, so the key only has to pass the
+/// Commits a change set or log with no row to `table`: a truncate or a reposition, under the key
+/// the sink table records, else `identifier`. Neither carries a row, so the key only has to pass the
 /// sink's check that it is the table's own, which a key spelled or chosen otherwise than the
 /// sink table's would fail for good: a wiped state's (DA-SRC-32), or one whose case alone changed
 /// where names fold (DA-SRC-25). A truncate reaches here only when the sink table records the
@@ -464,22 +464,31 @@ async fn commit_empty(
             snapshot: kind == Empty::Truncate,
             reposition: kind == Empty::Reposition,
         }),
-        // A changelog records a truncate as one event (D-M19a.8), a reposition as a bare marker.
+        // A changelog records a truncate as one event (D-M19a.6), a reposition as a bare marker.
+        // The log's upsert schema is the sink table's without the before-image and the masks,
+        // which the log's own schema adds again.
         WriteMode::Changelog => {
             let mut log = TableChangeLog::marker_only(
                 table.clone(),
-                columns,
+                batch::log_upsert_schema(&columns),
                 identifier,
                 at.clone(),
                 kind == Empty::Reposition,
             );
             if kind == Empty::Truncate {
-                log.events = vec![batch::truncate_event(
+                let event = batch::truncate_event(
                     &log.schema,
                     &core.settings.lineage,
                     at,
                     Timestamp::now().as_microsecond(),
-                )];
+                )
+                .map_err(|e| {
+                    WorkerError::Sink(SinkError::InvalidChangeSet(ChangeSetError {
+                        table: table.clone(),
+                        detail: format!("the truncate event doesn't fit the sink table: {e}"),
+                    }))
+                })?;
+                log.events = vec![event];
                 log.txns = vec![LogTxn {
                     txn: at.clone(),
                     commit: Some(at.clone()),
@@ -1352,10 +1361,14 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::{DataType, Schema};
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SchemaChange, SchemaDelta,
-        ServerIdentity, SourcePosition, upsert_schema,
+        BEFORE_IMAGE_COLUMN, ColumnSchema, ColumnValue, ColumnValueType as V, Row, SchemaChange,
+        SchemaDelta, ServerIdentity, SourcePosition, TRUNCATE_OP, log_schema, unchanged_mask_field,
+        upsert_schema,
     };
     use data_avalanche_state::{PositionDoc, SlotDoc};
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
@@ -2087,6 +2100,94 @@ mod tests {
             Err(WorkerError::Refused(why)) => assert!(why.contains("v2"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A changelog's job truncate (`commit_empty`) appends one `T` event under the sink table's
+    /// upsert columns, also when the table holds the before-image and a mask (whole-branch
+    /// review I2): neither is nested in the event's before-image. It is a snapshot log, never
+    /// skipped as covered, and stores `(at, no pin)`. A reposition appends nothing and replaces
+    /// the marker.
+    #[tokio::test]
+    async fn a_changelog_truncate_appends_one_event_and_a_reposition_only_the_marker() {
+        let w = World::new(&["a"]);
+        let (mut core, _control, _status) = w.core(&mode("mode: never"), &["a"]);
+        core.settings.write_mode = WriteMode::Changelog;
+        let upsert = upsert_schema(&schema("a"));
+        let mut held = log_schema(&upsert).fields().to_vec();
+        held.push(Arc::new(unchanged_mask_field("doc")));
+        let spec = TableSpec {
+            table: t("a"),
+            schema: Arc::new(Schema::new(held)),
+            identifier: vec!["id".into()],
+            partition_by: vec![],
+        };
+        w.sink.ensure_table(&spec).await.unwrap();
+        let at = SourcePosition::Pg(Lsn(0x500));
+        let (a, key) = (t("a"), ["id".to_owned()]);
+        for _ in 0..2 {
+            let empty = commit_empty(&core, &core.tuning, &a, &key, &at, Empty::Truncate);
+            assert!(empty.await.unwrap());
+        }
+        let log = w.sink.log(&t("a"));
+        assert_eq!(
+            log.len(),
+            2,
+            "the second truncate at the same position isn't skipped"
+        );
+        let names =
+            |s: &Schema| -> Vec<String> { s.fields().iter().map(|f| f.name().clone()).collect() };
+        for b in &log {
+            assert_eq!(b.num_rows(), 1);
+            assert_eq!(
+                names(&b.schema()),
+                [
+                    "id",
+                    "doc",
+                    "_op",
+                    "_ts",
+                    "_lsn",
+                    "_seq",
+                    "_source_db",
+                    "_pipeline",
+                    BEFORE_IMAGE_COLUMN
+                ]
+            );
+            let DataType::Struct(image) = b
+                .schema()
+                .field_with_name(BEFORE_IMAGE_COLUMN)
+                .unwrap()
+                .data_type()
+                .clone()
+            else {
+                panic!("the before-image is a struct")
+            };
+            assert_eq!(names(&Schema::new(image)), ["id", "doc"]);
+            let text = |c: &str| {
+                b.column_by_name(c)
+                    .unwrap()
+                    .as_string::<i32>()
+                    .value(0)
+                    .to_owned()
+            };
+            assert_eq!(
+                (text("_op"), text("_lsn")),
+                (TRUNCATE_OP.to_owned(), "0/500".to_owned())
+            );
+            assert!(b.column_by_name("id").unwrap().is_null(0));
+        }
+        let m = w.sink.marker(&t("a")).unwrap();
+        assert_eq!((m.committed_position, m.pin), (at, None));
+
+        let back = SourcePosition::Pg(Lsn(0x100));
+        let empty = commit_empty(&core, &core.tuning, &a, &key, &back, Empty::Reposition);
+        assert!(empty.await.unwrap());
+        assert_eq!(
+            w.sink.log(&t("a")).len(),
+            2,
+            "a reposition appends no event"
+        );
+        let m = w.sink.marker(&t("a")).unwrap();
+        assert_eq!((m.committed_position, m.pin), (back, None));
     }
 
     #[tokio::test]

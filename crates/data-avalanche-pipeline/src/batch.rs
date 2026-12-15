@@ -11,11 +11,12 @@ use arrow_array::{
     StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     BEFORE_IMAGE_COLUMN, ColumnValue, LINEAGE_COLUMNS, SourcePosition, SourceSeq, TRUNCATE_OP,
-    TableSchema, delete_schema, log_schema, row_bytes, unchanged_mask_field, upsert_schema,
+    TableSchema, UNCHANGED_MASK_PREFIX, delete_schema, log_schema, row_bytes, unchanged_mask_field,
+    upsert_schema,
 };
 
 use crate::buffer::{CollapsedRow, RowKind};
@@ -129,14 +130,27 @@ pub(crate) fn first_seq(at: &SourcePosition) -> SourceSeq {
     }
 }
 
-/// A TRUNCATE as one event row of the change log (D-M19a.8): `_op` `T`, `_lsn` the commit it
-/// happened at, `_seq` below any stream change, every table column NULL.
+/// The upsert schema of a changelog table as the sink reports it: its columns without the
+/// before-image and the unchanged masks, which [`log_schema`] adds again.
+pub(crate) fn log_upsert_schema(table: &SchemaRef) -> SchemaRef {
+    let fields: Vec<_> = table
+        .fields()
+        .iter()
+        .filter(|f| f.name() != BEFORE_IMAGE_COLUMN && !f.name().starts_with(UNCHANGED_MASK_PREFIX))
+        .cloned()
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, table.metadata().clone()))
+}
+
+/// A TRUNCATE as one event row of the change log (D-M19a.6): `_op` `T`, `_lsn` the commit it
+/// happened at, `_seq` below any stream change, every table column NULL. An error when a lineage
+/// column of `upsert` has another type than the pipeline writes.
 pub(crate) fn truncate_event(
     upsert: &SchemaRef,
     lineage: &Lineage,
     at: &SourcePosition,
     ts_micros: i64,
-) -> RecordBatch {
+) -> Result<RecordBatch, ArrowError> {
     let fields = log_schema(upsert);
     let mut lineage_columns = Vec::new();
     push_lineage(
@@ -158,7 +172,7 @@ pub(crate) fn truncate_event(
             },
         )
         .collect();
-    RecordBatch::try_new(fields, columns).expect("built to the schema")
+    RecordBatch::try_new(fields, columns)
 }
 
 /// Appends the six lineage columns (`LINEAGE_COLUMNS` order) of `len` rows: `_op`, `_ts` (UTC),
@@ -758,5 +772,42 @@ mod tests {
     #[test]
     fn no_rows_no_batches() {
         assert_eq!(built(vec![], MAX_BATCH_BYTES), (vec![], vec![]));
+    }
+
+    /// A sink table's before-image and masks aren't upsert columns; the rest stays in order.
+    #[test]
+    fn a_log_tables_upsert_schema_leaves_out_the_before_image_and_the_masks() {
+        let upsert = upsert_schema(&schema());
+        let mut held = log_schema(&upsert).fields().to_vec();
+        held.push(Arc::new(unchanged_mask_field("doc")));
+        let got = log_upsert_schema(&Arc::new(Schema::new(held)));
+        let names = |s: &SchemaRef| -> Vec<String> {
+            s.fields().iter().map(|f| f.name().clone()).collect()
+        };
+        assert_eq!(names(&got), names(&upsert));
+    }
+
+    /// A lineage column of another type than the pipeline writes is an error, not a panic.
+    #[test]
+    fn a_truncate_event_that_doesnt_fit_its_schema_is_an_error() {
+        let at = SourcePosition::Pg(Lsn(0x500));
+        let upsert = upsert_schema(&schema());
+        let event = truncate_event(&upsert, &lineage(), &at, 7).unwrap();
+        assert_eq!(event.num_rows(), 1);
+        let fields: Vec<Field> = upsert
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "_op" => f.as_ref().clone().with_data_type(DataType::LargeUtf8),
+                _ => f.as_ref().clone(),
+            })
+            .collect();
+        let odd = Arc::new(Schema::new(fields));
+        let err = truncate_event(&odd, &lineage(), &at, 7).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected LargeUtf8 but found Utf8"),
+            "{err}"
+        );
     }
 }

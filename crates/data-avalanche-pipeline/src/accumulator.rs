@@ -109,7 +109,7 @@ struct OpenTxn {
 pub struct Flush {
     pub change_sets: Vec<TableChangeSet>,
     pub logs: Vec<TableChangeLog>,
-    /// Where the pipeline resumes once every change set is committed.
+    /// Where the pipeline resumes once every change set and log is committed.
     pub checkpoint: SourcePosition,
 }
 
@@ -494,7 +494,7 @@ impl Accumulator {
         }
     }
 
-    /// Takes the committed layers of the tables that have changes as change sets.
+    /// Takes the committed layers of the tables that have changes as change sets or logs.
     fn take(&mut self, split: Option<SplitInfo>) -> (Vec<TableChangeSet>, Vec<TableChangeLog>) {
         let (start, end) = (&self.checkpoint, &self.frontier);
         let (mut sets, mut logs) = (Vec::new(), Vec::new());
@@ -519,8 +519,8 @@ impl Accumulator {
         (sets, logs)
     }
 
-    /// Takes every complete transaction as change sets covering `checkpoint..=frontier`; an open
-    /// transaction stays buffered.
+    /// Takes every complete transaction as change sets or logs covering `checkpoint..=frontier`;
+    /// an open transaction stays buffered.
     pub fn flush(&mut self) -> Flush {
         let (change_sets, logs) = self.take(None);
         self.checkpoint = self.frontier.clone();
@@ -533,7 +533,7 @@ impl Accumulator {
     }
 
     /// Flushes a slice of the open transaction together with everything already complete
-    /// (Large_Transaction §1). The change sets are marked [`SplitInfo`] and end at the frontier —
+    /// (Large_Transaction §1). The change sets and logs are marked [`SplitInfo`] and end at the frontier —
     /// the transaction's start — which is also the returned checkpoint: until the source commit,
     /// a restart replays the whole transaction. The transaction stays open; what it writes after
     /// its last slice goes out with the next regular flush.
