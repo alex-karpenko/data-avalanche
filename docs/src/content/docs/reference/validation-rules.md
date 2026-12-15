@@ -95,7 +95,7 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-086"></span>V-086 | error | `tables.partitioning transforms` | Each transform supported by the pipeline's sink (Delta v1: identity only). Active once tables.partitioning is promoted from §16. |
 | <span id="v-087"></span>V-087 | error | `tables.column_type_overrides values` | Logical type mappable by the pipeline's sink. |
 | <span id="v-088"></span>V-088 | error | `sink.delta.catalog.type` | ∈ {none, glue, unity, hive}; anything but none is reserved → error in v1 (D-MS.12). |
-| <span id="v-089"></span>V-089 | error | `sink.write_mode` | ∈ {mirror, changelog}; changelog is reserved → error in v1 (D-MS.5). |
+| <span id="v-089"></span>V-089 | error | `sink.write_mode` | ∈ {mirror, changelog}; a sink whose capabilities lack changelog refuses the pipeline at start (S-M19a.2). |
 | <span id="v-091"></span>V-091 | error | `sink.type` | Present after merge (pipeline or defaults). No implicit default. |
 | <span id="v-092"></span>V-092 | error | `sink.delta.column_mapping` | ∈ {none, name}; name → error in v1 (delta-rs refuses ADD COLUMN under column mapping; R-1). |
 | <span id="v-093"></span>V-093 | error | `sink.delta.table_properties keys` | Only allow-listed delta.* keys; delta.columnMapping.mode / delta.enableDeletionVectors / delta.appendOnly are managed by the sink and … |

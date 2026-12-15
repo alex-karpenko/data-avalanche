@@ -770,7 +770,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.write_mode"#,
-        r#"∈ {mirror, changelog}; changelog is reserved → error in v1 (D-MS.5)."#,
+        r#"∈ {mirror, changelog}; a sink whose capabilities lack changelog refuses the pipeline at start (S-M19a.2)."#,
     ),
     rule(
         "V-091",

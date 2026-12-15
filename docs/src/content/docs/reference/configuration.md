@@ -351,7 +351,7 @@ The table format and where the tables are written.
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `type` | `iceberg` \| `delta` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The table format: `delta`. Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
-| `write_mode` | `mirror` \| `changelog` | `mirror` | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog` is reserved. |
+| `write_mode` | `mirror` \| `changelog` | `mirror` | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. |
 | `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) | The bucket (Azure: container) of the pipeline's tables. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |
