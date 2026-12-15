@@ -465,6 +465,7 @@ async fn commit_empty(
         owner_epoch: core.owner_epoch,
         committed_position: at.clone(),
         pipeline_id: core.settings.pipeline_id.clone(),
+        txn_events: 0,
     };
     let committed = sink_retry(
         tuning,
@@ -3604,6 +3605,7 @@ mod tests {
                 owner_epoch: core.owner_epoch,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: core.settings.pipeline_id.clone(),
+                txn_events: 0,
             };
             w.sink.commit(cs, marker).await.unwrap();
         }

@@ -234,6 +234,7 @@ impl Writer {
             owner_epoch: self.ctx.owner_epoch,
             committed_position: cs.position.end.clone(),
             pipeline_id: self.ctx.pipeline_id.clone(),
+            txn_events: 0,
         };
         let observer = Arc::clone(&self.ctx.observer);
         let span = tracing::Span::current();

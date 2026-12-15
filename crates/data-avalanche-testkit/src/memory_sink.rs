@@ -590,6 +590,7 @@ mod tests {
             owner_epoch: epoch,
             committed_position: SourcePosition::Pg(Lsn(end)),
             pipeline_id: "p".into(),
+            txn_events: 0,
         }
     }
 

@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::{
     ChangeSetError, HaltReason, LINEAGE_COLUMNS, PositionError, SchemaDelta, SourcePosition,
-    TableChangeSet, TableRef, TableSchema, upsert_schema,
+    TableChangeLog, TableChangeSet, TableRef, TableSchema, upsert_schema,
 };
 
 /// The table format a sink writes (`sink.type`). The text is what pipeline state records as
@@ -165,6 +165,10 @@ pub struct CommitMarker {
     pub owner_epoch: u64,
     pub committed_position: SourcePosition,
     pub pipeline_id: String,
+    /// A changelog sink's split slices (S-M19a.1): the events of the transaction starting at
+    /// `committed_position` that the table already holds, which a replay of that transaction
+    /// skips. 0 otherwise, and always for a mirror sink.
+    pub txn_events: u64,
 }
 
 impl CommitMarker {
@@ -360,6 +364,31 @@ pub trait Sink: Send + Sync {
         cs: TableChangeSet,
         marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError>;
+    /// Appends one change log, in this order:
+    /// 1. [`TableChangeLog::validate`] ([`SinkError::InvalidChangeSet`]);
+    /// 2. refuse a marker whose `committed_position` isn't `log.position.end` or whose
+    ///    `txn_events` isn't [`TableChangeLog::txn_events`];
+    /// 3. [`SinkError::NoTable`] when the table is absent;
+    /// 4. the fence, then [`TableChangeLog::after`] against the stored marker; a log with no
+    ///    events left that isn't a reposition is [`CommitOutcome::SkippedCovered`];
+    /// 5. the identifier and the source columns must match the table;
+    /// 6. append and store the marker as one atomic step: the union of the prior stored position
+    ///    and the new one (a reposition stores its own), with `txn_events` as the log's.
+    ///
+    /// A sink that declares no `WriteMode::Changelog` keeps this default, which refuses.
+    async fn append(
+        &self,
+        log: TableChangeLog,
+        marker: CommitMarker,
+    ) -> Result<CommitOutcome, SinkError> {
+        let _ = marker;
+        Err(SinkError::Permanent {
+            reason: format!(
+                "table {}: this sink doesn't append (write_mode changelog)",
+                log.table
+            ),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +414,7 @@ mod tests {
             owner_epoch: epoch,
             committed_position: SourcePosition::Pg(Lsn(lsn)),
             pipeline_id: "p".into(),
+            txn_events: 0,
         }
     }
 

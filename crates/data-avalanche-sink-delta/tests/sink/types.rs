@@ -235,6 +235,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             owner_epoch: 1,
             committed_position: cs.position.end.clone(),
             pipeline_id: "p".into(),
+            txn_events: 0,
         };
         sink.commit(cs.clone(), marker.clone()).await.unwrap();
         reference.commit(cs, marker).await.unwrap();

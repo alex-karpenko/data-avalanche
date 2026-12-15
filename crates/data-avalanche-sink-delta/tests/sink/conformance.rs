@@ -72,6 +72,7 @@ impl Both {
                 owner_epoch: 1,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
+                txn_events: 0,
             };
             let m = self
                 .memory
