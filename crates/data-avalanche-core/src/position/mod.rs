@@ -85,6 +85,19 @@ impl SourcePosition {
         }
     }
 
+    /// True when the stored position `self` has landed the transaction whose identity is `txn`
+    /// (Data-Flow, S-M19a.3): PostgreSQL and GTIDs as [`Self::covers`] (the commit LSN reached,
+    /// the GTID in the set); file/position mode strictly past `txn`, the transaction's start, as a
+    /// stored position never falls inside a transaction.
+    pub fn landed(&self, txn: &Self) -> Result<bool, PositionError> {
+        match (self, txn) {
+            (Self::BinlogFile(a), Self::BinlogFile(b)) => {
+                Ok(Self::binlog_order(a, b)? == Ordering::Greater)
+            }
+            _ => self.covers(txn),
+        }
+    }
+
     pub fn union(&self, other: &Self) -> Result<Self, PositionError> {
         match (self, other) {
             (Self::Pg(a), Self::Pg(b)) => Ok(Self::Pg(*a.max(b))),
@@ -283,6 +296,63 @@ mod tests {
                 .covers(&pos("binlog:b.000001:900"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn landed_is_covers_for_pg_and_gtids_and_strictly_past_for_a_binlog_file() {
+        // PostgreSQL: the identity is the commit LSN, landed at or past it.
+        assert!(pos("pg:0/30").landed(&pos("pg:0/30")).unwrap());
+        assert!(pos("pg:0/40").landed(&pos("pg:0/30")).unwrap());
+        assert!(!pos("pg:0/20").landed(&pos("pg:0/30")).unwrap());
+        // MySQL GTIDs: set membership, whatever else the set holds.
+        let mysql = |s: &str| pos(&format!("mysql-gtid:{A}:{s}"));
+        assert!(mysql("1-9").landed(&mysql("5")).unwrap());
+        assert!(!mysql("1-4:6-9").landed(&mysql("5")).unwrap());
+        // MariaDB GTIDs: the domain's sequence reached.
+        assert!(
+            pos("mariadb-gtid:0-1-9")
+                .landed(&pos("mariadb-gtid:0-1-9"))
+                .unwrap()
+        );
+        assert!(
+            !pos("mariadb-gtid:0-1-8,1-1-50")
+                .landed(&pos("mariadb-gtid:0-1-9"))
+                .unwrap()
+        );
+        // File/position mode: the identity is the transaction's start, landed strictly past it.
+        assert!(
+            pos("binlog:b.000001:500")
+                .landed(&pos("binlog:b.000001:400"))
+                .unwrap()
+        );
+        assert!(
+            !pos("binlog:b.000001:400")
+                .landed(&pos("binlog:b.000001:400"))
+                .unwrap()
+        );
+        assert!(
+            !pos("binlog:b.000001:300")
+                .landed(&pos("binlog:b.000001:400"))
+                .unwrap()
+        );
+        assert!(
+            pos("binlog:b.000002:4")
+                .landed(&pos("binlog:b.000001:900"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn landed_refuses_another_dialect_as_covers_does() {
+        let (stored, txn) = (pos("pg:0/10"), pos("mariadb-gtid:0-1-1"));
+        assert_eq!(
+            stored.landed(&txn).unwrap_err(),
+            stored.covers(&txn).unwrap_err()
+        );
+        assert!(matches!(
+            pos("binlog:a.000001:4").landed(&pos("binlog:b.000001:4")),
+            Err(PositionError::DifferentBinlogSeries { .. })
+        ));
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn stream() -> impl Strategy<Value = Vec<Vec<Action>>> {
 
 #[derive(Debug, Clone)]
 enum Item {
-    Begin(u64),
+    Begin(u64, SourcePosition),
     Event(CdcEvent),
     Truncate(TableRef),
     Commit(TransactionBoundary),
@@ -127,7 +127,7 @@ fn source(txns: &[Vec<Action>]) -> (Vec<Vec<Item>>, Tables) {
     let mut out = Vec::new();
     for (i, actions) in txns.iter().enumerate() {
         let xid = i as u64 + 1;
-        let mut items = vec![Item::Begin(xid)];
+        let mut items = vec![Item::Begin(xid, commit_pos(i))];
         let mut seq = 100 * i as u64;
         let mut event = |op, t: usize, before, after| {
             seq += 1;
@@ -293,7 +293,7 @@ impl Run<'_> {
                 owner_epoch: 1,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
-                txn_events: 0,
+                pin: None,
             };
             let outcome = self.sink.commit(cs, marker).await.unwrap();
             assert!(!matches!(outcome, CommitOutcome::Fenced { .. }));
@@ -309,7 +309,7 @@ impl Run<'_> {
         for (i, items) in txns.iter().enumerate() {
             for item in items {
                 match item {
-                    Item::Begin(xid) => self.acc.begin(*xid).unwrap(),
+                    Item::Begin(xid, txn) => self.acc.begin(*xid, txn.clone()).unwrap(),
                     Item::Event(e) => {
                         loop {
                             match self.acc.apply(e, self.now) {

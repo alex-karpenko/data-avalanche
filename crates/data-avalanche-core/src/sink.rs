@@ -159,16 +159,26 @@ impl TableSpec {
     }
 }
 
+/// A changelog table's pin on a split transaction (Data-Flow, S-M19a.3): the transaction still
+/// open at the source when its slice was appended, and how many of its row events (changes and
+/// truncates) the table holds. A replay of that transaction, and of no other, skips them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnPin {
+    /// The transaction's identity ([`LogTxn::txn`](crate::LogTxn::txn)).
+    pub txn: SourcePosition,
+    /// Its row events the table holds, counted from its first.
+    pub events: u64,
+}
+
 /// Written atomically with every commit, read back by `table_state` (Delivery §3, Clustering §19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitMarker {
     pub owner_epoch: u64,
     pub committed_position: SourcePosition,
     pub pipeline_id: String,
-    /// A changelog sink's split slices (S-M19a.1): the events of the transaction starting at
-    /// `committed_position` that the table already holds, which a replay of that transaction
-    /// skips. 0 otherwise, and always for a mirror sink.
-    pub txn_events: u64,
+    /// A changelog table's split transaction (S-M19a.3): set when the last append ended in a
+    /// slice. `None` otherwise, and always for a mirror sink.
+    pub pin: Option<TxnPin>,
 }
 
 impl CommitMarker {
@@ -364,16 +374,21 @@ pub trait Sink: Send + Sync {
         cs: TableChangeSet,
         marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError>;
-    /// Appends one change log, in this order:
+    /// Appends one change log (Data-Flow, the changelog guard, S-M19a.3), in this order:
     /// 1. [`TableChangeLog::validate`] ([`SinkError::InvalidChangeSet`]);
-    /// 2. refuse a marker whose `committed_position` isn't `log.position.end` or whose
-    ///    `txn_events` isn't [`TableChangeLog::txn_events`];
+    /// 2. refuse as [`SinkError::Permanent`] a marker whose `committed_position` isn't
+    ///    `log.position.end` or whose `pin` isn't [`TableChangeLog::pin`]: a caller's bug;
     /// 3. [`SinkError::NoTable`] when the table is absent;
-    /// 4. the fence, then [`TableChangeLog::after`] against the stored marker; a log with no
-    ///    events left that isn't a reposition is [`CommitOutcome::SkippedCovered`];
+    /// 4. the fence, then [`TableChangeLog::after`] against the stored marker (a transaction the
+    ///    stored position has landed is dropped; the stored pin trims only its own transaction);
+    ///    a log with no events left that isn't a reposition is [`CommitOutcome::SkippedCovered`]
+    ///    and changes nothing, the stored marker included;
     /// 5. the identifier and the source columns must match the table;
-    /// 6. append and store the marker as one atomic step: the union of the prior stored position
-    ///    and the new one (a reposition stores its own), with `txn_events` as the log's.
+    /// 6. append the events left and store the marker as one atomic step:
+    ///    - its `committed_position` is the union of the prior stored position and
+    ///      `log.position.end`; a reposition stores its own position;
+    ///    - its `pin` is the log's ([`TableChangeLog::pin`]) when the log ends in a slice, and
+    ///      `None` otherwise (a reposition's is `None`), whatever the prior marker pinned.
     ///
     /// A sink that declares no `WriteMode::Changelog` keeps this default, which refuses.
     async fn append(
@@ -414,7 +429,7 @@ mod tests {
             owner_epoch: epoch,
             committed_position: SourcePosition::Pg(Lsn(lsn)),
             pipeline_id: "p".into(),
-            txn_events: 0,
+            pin: None,
         }
     }
 

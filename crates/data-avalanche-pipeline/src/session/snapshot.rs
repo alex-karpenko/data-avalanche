@@ -582,7 +582,7 @@ impl Session<'_> {
                 batch_rows: None,
                 buffer_bytes: u64::MAX,
             });
-            self.acc.begin(0)?;
+            self.acc.begin(0, at.clone())?;
             let mut applied = Ok(());
             for row in kept {
                 let e = CdcEvent {

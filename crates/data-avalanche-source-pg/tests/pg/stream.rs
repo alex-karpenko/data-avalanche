@@ -62,6 +62,7 @@ async fn s_pg0_an_insert_round_trips() {
         StreamItem::Begin {
             xid,
             commit_ts_micros,
+            txn,
         },
         StreamItem::Change(e),
         StreamItem::Commit(b),
@@ -79,6 +80,8 @@ async fn s_pg0_an_insert_round_trips() {
     e.validate().unwrap();
     assert_eq!((e.xid, b.xid), (*xid, *xid));
     assert_eq!(e.commit_ts_micros, *commit_ts_micros);
+    // The Begin names the transaction by its commit LSN, its changes' `source_pos` (S-M19a.3).
+    assert_eq!(txn, &e.source_pos);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

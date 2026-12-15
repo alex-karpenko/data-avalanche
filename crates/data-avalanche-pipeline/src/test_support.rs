@@ -354,7 +354,7 @@ fn accumulator_in(mode: WriteMode, names: &[&str], from: u64) -> Accumulator {
 /// One committed transaction of inserts, each `(table, id, doc)`, at `pos`.
 pub(crate) fn txn(a: &mut Accumulator, xid: u64, pos: u64, rows: &[(&str, i64, &str)]) {
     let now = Instant::now();
-    a.begin(xid).expect("no open transaction");
+    a.begin(xid, lsn(pos)).expect("no open transaction");
     for (i, (t, id, doc)) in rows.iter().enumerate() {
         let e = CdcEvent {
             op: Op::Insert,

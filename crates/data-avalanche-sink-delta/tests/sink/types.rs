@@ -160,7 +160,7 @@ fn change_set(variant: i64) -> TableChangeSet {
     let mut acc = Accumulator::new(lineage, never, start, WriteMode::Mirror);
     acc.add_table(schema(), &[]).unwrap();
     let now = Instant::now();
-    acc.begin(1).unwrap();
+    acc.begin(1, pos.clone()).unwrap();
     for (i, after) in images(variant).into_iter().enumerate() {
         let op = if variant == 0 { Op::Insert } else { Op::Update };
         let e = CdcEvent {
@@ -235,7 +235,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             owner_epoch: 1,
             committed_position: cs.position.end.clone(),
             pipeline_id: "p".into(),
-            txn_events: 0,
+            pin: None,
         };
         sink.commit(cs.clone(), marker.clone()).await.unwrap();
         reference.commit(cs, marker).await.unwrap();

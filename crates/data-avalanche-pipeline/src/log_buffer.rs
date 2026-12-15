@@ -222,10 +222,11 @@ impl TableLog {
         self.sliced = 0;
     }
 
-    /// The open transaction leaves the open layer: at its commit (`committed`), or as a slice of
-    /// a transaction still open at the source. Its events are stamped with the position they
-    /// carry (a truncate's: the commit's, or in a slice a sibling event's).
-    pub fn commit_txn(&mut self, at: &SourcePosition, committed: bool) {
+    /// The open transaction `txn` (its identity, S-M19a.3) leaves the open layer: at its commit
+    /// (`committed`, at `at`), or as a slice of a transaction still open at the source (`at` is
+    /// its start). Its events are stamped with the position they carry (a truncate's: the
+    /// commit's, or in a slice a sibling event's, else the start).
+    pub fn commit_txn(&mut self, txn: &SourcePosition, at: &SourcePosition, committed: bool) {
         let events = self.open.len() as u64;
         let stamp = self
             .open
@@ -238,6 +239,7 @@ impl TableLog {
         }
         if events > 0 {
             self.txns.push(LogTxn {
+                txn: txn.clone(),
                 commit: committed.then(|| at.clone()),
                 first_event: self.sliced,
                 events,
@@ -279,7 +281,7 @@ mod tests {
     use data_avalanche_core::{
         BEFORE_IMAGE_COLUMN, CdcEvent, ColumnSchema, ColumnValue, ColumnValueType as V, HaltReason,
         LogTxn, Op, PositionRange, Row, SourcePosition, SourceSeq, TRUNCATE_OP, TableRef,
-        TableSchema, log_schema,
+        TableSchema, TxnPin, log_schema,
     };
 
     use super::*;
@@ -336,6 +338,14 @@ mod tests {
             Some(row(ColumnValue::Int64(id), text(doc))),
             n,
         )
+    }
+
+    /// The pin of transaction 1000 (the events' `source_pos`) with `events` appended.
+    fn pin(events: u64) -> Option<TxnPin> {
+        Some(TxnPin {
+            txn: at(1000),
+            events,
+        })
     }
 
     fn range() -> PositionRange {
@@ -403,13 +413,14 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(log.open_events(), 4);
-        log.commit_txn(&at(1000), true);
+        log.commit_txn(&at(1000), &at(1000), true);
         assert_eq!(log.committed_events(), 4);
         let out = flush(&mut log);
         out.validate().unwrap();
         assert_eq!(
             out.txns,
             [LogTxn {
+                txn: at(1000),
                 commit: Some(at(1000)),
                 first_event: 0,
                 events: 4
@@ -439,10 +450,10 @@ mod tests {
     fn a_truncate_is_an_event_and_needs_no_flush() {
         let mut log = TableLog::new(table());
         log.apply(&insert(1, "a", 1)).unwrap();
-        log.commit_txn(&at(1000), true);
+        log.commit_txn(&at(1000), &at(1000), true);
         log.truncate(SourceSeq::Pg(Lsn(5)), 43);
         log.apply(&insert(2, "b", 6)).unwrap();
-        log.commit_txn(&at(1100), true);
+        log.commit_txn(&at(1100), &at(1100), true);
         let out = flush(&mut log);
         out.validate().unwrap();
         let b = one(&out);
@@ -468,7 +479,7 @@ mod tests {
             2,
         ))
         .unwrap();
-        log.commit_txn(&at(1000), true);
+        log.commit_txn(&at(1000), &at(1000), true);
         let out = flush(&mut log);
         let b = one(&out);
         assert_eq!(
@@ -491,17 +502,17 @@ mod tests {
         for n in 1..=3 {
             log.apply(&insert(n, "a", n as u64)).unwrap();
         }
-        log.commit_txn(&at(900), false);
+        log.commit_txn(&at(1000), &at(900), false);
         let mut slice = log.flush(&lineage(), range(), None);
         slice.split = Some(data_avalanche_core::SplitInfo {
             txn_start: at(1),
             slice: 1,
         });
-        assert_eq!(slice.txn_events(), 3);
+        assert_eq!(slice.pin(), pin(3));
         for n in 4..=5 {
             log.apply(&insert(n, "a", n as u64)).unwrap();
         }
-        log.commit_txn(&at(900), false);
+        log.commit_txn(&at(1000), &at(900), false);
         let slice = log.flush(&lineage(), range(), None);
         assert_eq!(slice.txns[0].first_event, 3);
         assert_eq!(slice.txns[0].commit, None);
@@ -510,21 +521,22 @@ mod tests {
             txn_start: at(1),
             slice: 2,
         });
-        assert_eq!(slice.txn_events(), 5);
+        assert_eq!(slice.pin(), pin(5));
         log.apply(&insert(6, "a", 6)).unwrap();
-        log.commit_txn(&at(1000), true);
+        log.commit_txn(&at(1000), &at(1000), true);
         let last = flush(&mut log);
         assert_eq!(
             last.txns,
             [LogTxn {
+                txn: at(1000),
                 commit: Some(at(1000)),
                 first_event: 5,
                 events: 1
             }]
         );
-        assert_eq!(last.txn_events(), 0);
+        assert_eq!(last.pin(), None);
         log.apply(&insert(7, "a", 7)).unwrap();
-        log.commit_txn(&at(1100), true);
+        log.commit_txn(&at(1100), &at(1100), true);
         assert_eq!(flush(&mut log).txns[0].first_event, 0);
     }
 
@@ -532,7 +544,7 @@ mod tests {
     fn a_reshaping_schema_change_needs_a_flush_and_carries_the_open_events() {
         let mut log = TableLog::new(table());
         log.apply(&insert(1, "a", 1)).unwrap();
-        log.commit_txn(&at(1000), true);
+        log.commit_txn(&at(1000), &at(1000), true);
         let wider = TableSchema::new(
             TableRef::new("public", "docs"),
             vec![
@@ -550,7 +562,7 @@ mod tests {
         log.apply(&insert(2, "b", 2)).unwrap();
         let _ = flush(&mut log);
         log.set_schema(wider).unwrap();
-        log.commit_txn(&at(1100), true);
+        log.commit_txn(&at(1100), &at(1100), true);
         let out = flush(&mut log);
         out.validate().unwrap();
         let b = one(&out);

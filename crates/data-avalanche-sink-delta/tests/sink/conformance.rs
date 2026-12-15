@@ -72,7 +72,7 @@ impl Both {
                 owner_epoch: 1,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
-                txn_events: 0,
+                pin: None,
             };
             let m = self
                 .memory
@@ -124,7 +124,7 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
         let xid = i as u64 + 1;
         let pos = SourcePosition::Pg(Lsn(100 * xid));
         let mut seq = 100 * i as u64;
-        acc.begin(xid).unwrap();
+        acc.begin(xid, pos.clone()).unwrap();
         for a in actions {
             let mut event = |op, before, after| {
                 seq += 1;

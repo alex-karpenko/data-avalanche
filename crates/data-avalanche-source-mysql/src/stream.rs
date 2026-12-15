@@ -1006,6 +1006,7 @@ impl MySqlStream {
             let item = StreamItem::Begin {
                 xid: txn.xid,
                 commit_ts_micros: txn.commit_ts_micros,
+                txn: txn.identity.clone(),
             };
             self.emit(item);
         }
@@ -1700,6 +1701,7 @@ mod tests {
         StreamItem::Begin {
             xid: 0,
             commit_ts_micros: 0,
+            txn: SourcePosition::BinlogFile(BinlogFilePos::new("binlog.000001", 4).unwrap()),
         }
     }
 

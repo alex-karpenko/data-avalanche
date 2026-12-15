@@ -161,6 +161,8 @@ enum WalEntry {
         xid: u64,
         ts: i64,
         changes: Vec<WalChange>,
+        /// The commit record's start: the transaction's identity, its changes' `source_pos`.
+        commit_lsn: Lsn,
         commit: Lsn,
     },
     KeepAlive(Lsn),
@@ -916,6 +918,7 @@ impl Db {
             xid,
             ts,
             changes,
+            commit_lsn,
             commit,
         });
         if stalled {
@@ -1490,11 +1493,13 @@ impl FakeStream {
                     xid,
                     ts,
                     changes,
+                    commit_lsn,
                     commit,
                 } => {
                     self.pending.push_back(StreamItem::Begin {
                         xid: *xid,
                         commit_ts_micros: *ts,
+                        txn: SourcePosition::Pg(*commit_lsn),
                     });
                     for c in changes {
                         match c {
@@ -1738,10 +1743,14 @@ mod tests {
         let mut s = src.open_stream(&from.into(), &tables).await.unwrap();
         src.commit(FakeTxn::new().insert(&t(), row(2, "b")));
         let got = items(&mut s, 3).await;
-        assert!(matches!(got[0], StreamItem::Begin { xid: 700, .. }));
         let StreamItem::Change(e) = &got[1] else {
             panic!("{got:?}")
         };
+        // The Begin names the transaction as its changes' `source_pos` (S-M19a.3).
+        assert!(
+            matches!(&got[0], StreamItem::Begin { xid: 700, txn, .. } if txn == &e.source_pos),
+            "{got:?}"
+        );
         assert_eq!(
             (e.op, e.after.clone(), e.xid),
             (Op::Insert, Some(row(2, "b")), 700)

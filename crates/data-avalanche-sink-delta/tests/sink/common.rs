@@ -102,7 +102,7 @@ pub async fn commit(sink: &dyn Sink, c: TableChangeSet, epoch: u64) -> CommitOut
         owner_epoch: epoch,
         committed_position: c.position.end.clone(),
         pipeline_id: "p".into(),
-        txn_events: 0,
+        pin: None,
     };
     sink.commit(c, marker).await.unwrap()
 }

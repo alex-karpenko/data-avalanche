@@ -651,6 +651,7 @@ impl PgStream {
                 self.pending.push_back(StreamItem::Begin {
                     xid: t.xid,
                     commit_ts_micros: t.commit_ts_micros,
+                    txn: SourcePosition::Pg(t.commit_lsn),
                 });
             }
             ReplicationEvent::Commit { lsn, end_lsn, .. } => {

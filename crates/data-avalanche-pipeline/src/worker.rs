@@ -481,6 +481,7 @@ async fn commit_empty(
                     Timestamp::now().as_microsecond(),
                 )];
                 log.txns = vec![LogTxn {
+                    txn: at.clone(),
                     commit: Some(at.clone()),
                     first_event: 0,
                     events: 1,
@@ -494,7 +495,7 @@ async fn commit_empty(
         owner_epoch: core.owner_epoch,
         committed_position: at.clone(),
         pipeline_id: core.settings.pipeline_id.clone(),
-        txn_events: 0,
+        pin: None,
     };
     let committed = sink_retry(
         tuning,
@@ -3653,7 +3654,7 @@ mod tests {
                 owner_epoch: core.owner_epoch,
                 committed_position: cs.position.end.clone(),
                 pipeline_id: core.settings.pipeline_id.clone(),
-                txn_events: 0,
+                pin: None,
             };
             w.sink.commit(cs, marker).await.unwrap();
         }

@@ -70,11 +70,12 @@ impl Buffer {
         }
     }
 
-    /// `at` and `committed` only matter to a log (its transactions' stamps and boundaries).
-    fn commit_txn(&mut self, at: &SourcePosition, committed: bool) {
+    /// `txn`, `at` and `committed` only matter to a log (its transactions' identities, stamps
+    /// and boundaries).
+    fn commit_txn(&mut self, txn: &SourcePosition, at: &SourcePosition, committed: bool) {
         match self {
             Self::Collapse(b) => b.commit_txn(),
-            Self::Log(b) => b.commit_txn(at, committed),
+            Self::Log(b) => b.commit_txn(txn, at, committed),
         }
     }
 
@@ -94,6 +95,8 @@ impl Buffer {
 #[derive(Debug)]
 struct OpenTxn {
     xid: u64,
+    /// Its identity, as [`StreamItem::Begin`](data_avalanche_core::StreamItem::Begin) names it.
+    id: SourcePosition,
     /// When the transaction's first event (since its last slice) arrived.
     first_event_at: Option<Instant>,
     /// Slices flushed so far.
@@ -263,7 +266,9 @@ impl Accumulator {
         r
     }
 
-    pub fn begin(&mut self, xid: u64) -> Result<(), AccumulatorError> {
+    /// A transaction starts; `txn` is its identity (S-M19a.3), which a changelog's guard decides
+    /// by.
+    pub fn begin(&mut self, xid: u64, txn: SourcePosition) -> Result<(), AccumulatorError> {
         if let Some(open) = &self.txn {
             return Err(protocol(format!(
                 "transaction {xid} begins while {} is open",
@@ -272,6 +277,7 @@ impl Accumulator {
         }
         self.txn = Some(OpenTxn {
             xid,
+            id: txn,
             first_event_at: None,
             slices: 0,
         });
@@ -413,7 +419,7 @@ impl Accumulator {
         }
         self.advance(&boundary.commit_pos)?;
         let txn = self.txn.take().expect("checked above");
-        self.commit_open(&boundary.commit_pos, true);
+        self.commit_open(&txn.id, &boundary.commit_pos, true);
         let since = txn.first_event_at.unwrap_or(now);
         self.flushable_since = Some(self.flushable_since.map_or(since, |s| s.min(since)));
         Ok(())
@@ -477,14 +483,14 @@ impl Accumulator {
         None
     }
 
-    /// Moves every buffer's open transaction to its committed layer; a table it wrote has its
-    /// last change at `at`.
-    fn commit_open(&mut self, at: &SourcePosition, committed: bool) {
+    /// Moves every buffer's open transaction (`txn`) to its committed layer; a table it wrote has
+    /// its last change at `at`.
+    fn commit_open(&mut self, txn: &SourcePosition, at: &SourcePosition, committed: bool) {
         for (table, buffer) in &mut self.tables {
             if buffer.open_events() > 0 {
                 self.last_change.insert(table.clone(), at.clone());
             }
-            buffer.commit_txn(at, committed);
+            buffer.commit_txn(txn, at, committed);
         }
     }
 
@@ -541,8 +547,8 @@ impl Accumulator {
             txn_start: self.frontier.clone(),
             slice: txn.slices,
         };
-        let start = split.txn_start.clone();
-        self.commit_open(&start, false);
+        let (start, id) = (split.txn_start.clone(), txn.id.clone());
+        self.commit_open(&id, &start, false);
         let (change_sets, logs) = self.take(Some(split));
         self.checkpoint = self.frontier.clone();
         self.flushable_since = None;
@@ -581,6 +587,11 @@ mod tests {
             vec!["id".into()],
         )
         .unwrap()
+    }
+
+    /// A mirror's buffers ignore a transaction's identity.
+    fn any_txn() -> SourcePosition {
+        lsn(0)
     }
 
     fn lsn(n: u64) -> SourcePosition {
@@ -624,7 +635,7 @@ mod tests {
 
     /// One transaction of `events`, each `(table, id)`, committed at `pos`.
     fn txn(a: &mut Accumulator, xid: u64, pos: u64, events: &[(&str, i64)], now: Instant) {
-        a.begin(xid).unwrap();
+        a.begin(xid, lsn(pos)).unwrap();
         for (i, (t, id)) in events.iter().enumerate() {
             a.apply(&insert(t, xid, pos * 10 + i as u64, *id), now)
                 .unwrap();
@@ -678,7 +689,7 @@ mod tests {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
         txn(&mut a, 1, 200, &[("a", 1)], t0);
-        a.begin(2).unwrap();
+        a.begin(2, any_txn()).unwrap();
         a.apply(&insert("a", 2, 1, 9), t0).unwrap();
         let f = a.flush();
         assert_eq!(f.checkpoint, lsn(200));
@@ -696,7 +707,7 @@ mod tests {
         let t0 = Instant::now();
         let mut a = acc(only_time(0));
         assert_eq!(a.due(t0), None);
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("a", 1, 1, 1), t0).unwrap();
         assert_eq!(
             a.due(t0 + Duration::from_secs(3600)),
@@ -719,7 +730,7 @@ mod tests {
     fn age_counts_from_the_oldest_event_not_the_commit() {
         let t0 = Instant::now();
         let mut a = acc(only_time(30));
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("a", 1, 1, 1), t0).unwrap();
         a.commit(&boundary(1, 200), t0 + Duration::from_secs(20))
             .unwrap();
@@ -784,7 +795,7 @@ mod tests {
         let is_position =
             |r: Result<(), AccumulatorError>| matches!(r, Err(AccumulatorError::Position(_)));
         assert!(is_position(a.keepalive(&binlog, t0)));
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         let foreign = TransactionBoundary {
             xid: 1,
             commit_pos: binlog,
@@ -805,7 +816,7 @@ mod tests {
         a.keepalive(&lsn(150), t0).unwrap();
         a.keepalive(&lsn(120), t0).unwrap();
         assert_eq!(a.frontier(), &lsn(150), "an older keep-alive is ignored");
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.keepalive(&lsn(170), t0).unwrap();
         assert_eq!(a.frontier(), &lsn(150), "ignored inside a transaction");
         a.commit(&boundary(1, 200), t0).unwrap();
@@ -848,8 +859,8 @@ mod tests {
             |r: Result<(), AccumulatorError>| matches!(r, Err(AccumulatorError::Protocol { .. }));
         assert!(is_protocol(a.apply(&insert("a", 1, 1, 1), t0)));
         assert!(is_protocol(a.commit(&boundary(1, 200), t0)));
-        a.begin(1).unwrap();
-        assert!(is_protocol(a.begin(2)));
+        a.begin(1, any_txn()).unwrap();
+        assert!(is_protocol(a.begin(2, any_txn())));
         assert!(is_protocol(a.apply(&insert("a", 2, 1, 1), t0)));
         assert!(is_protocol(a.commit(&boundary(2, 200), t0)));
         assert!(
@@ -872,7 +883,7 @@ mod tests {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
         txn(&mut a, 1, 200, &[("a", 1), ("b", 1)], t0);
-        a.begin(2).unwrap();
+        a.begin(2, any_txn()).unwrap();
         a.apply(&insert("b", 2, 1, 2), t0).unwrap();
         let err = a
             .truncate(&[table("b"), table("a")], SourceSeq::Pg(Lsn(0)), 0, t0)
@@ -924,7 +935,7 @@ mod tests {
         let old = a.flush();
         assert_eq!(old.change_sets[0].schema.fields().len(), 2 + 6);
         a.set_schema(wider, &[]).unwrap();
-        a.begin(2).unwrap();
+        a.begin(2, any_txn()).unwrap();
         let mut e = insert("a", 2, 1, 2);
         e.after
             .as_mut()
@@ -951,7 +962,7 @@ mod tests {
             Err(AccumulatorError::Protocol { .. })
         ));
         a.halt_table(&table("a"));
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.truncate(&[table("a"), table("b")], SourceSeq::Pg(Lsn(0)), 0, t0)
             .unwrap();
         a.commit(&boundary(1, 200), t0).unwrap();
@@ -975,7 +986,7 @@ mod tests {
             batch_rows: None,
             buffer_bytes: 1,
         });
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         let err = a.apply(&insert("a", 1, 1, 1), t0).unwrap_err();
         assert!(
             matches!(err, AccumulatorError::TransactionTooLarge { limit: 1, .. }),
@@ -989,7 +1000,7 @@ mod tests {
         let mut a = acc(only_time(0));
         a.set_txn_limits(split_every(2));
         txn(&mut a, 1, 200, &[("a", 1)], t0);
-        a.begin(2).unwrap();
+        a.begin(2, any_txn()).unwrap();
         a.apply(&insert("a", 2, 1, 2), t0).unwrap();
         assert_eq!(a.due(t0), Some(FlushReason::Boundary), "not yet a slice");
         a.apply(&insert("b", 2, 2, 2), t0).unwrap();
@@ -1046,7 +1057,7 @@ mod tests {
             batch_rows: Some(1_000_000),
             buffer_bytes: 1,
         });
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("a", 1, 1, 1), t0).unwrap();
         assert_eq!(a.due(t0), Some(FlushReason::Split));
         assert!(matches!(a.commit(&boundary(1, 200), t0), Ok(())));
@@ -1064,7 +1075,7 @@ mod tests {
             batch_rows: Some(1_000_000),
             buffer_bytes: 1,
         });
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("a", 1, 1, 1), t0).unwrap();
         let before = (a.open_bytes(), a.open_events());
         let next = insert("b", 1, 2, 2);
@@ -1082,7 +1093,7 @@ mod tests {
     fn a_halt_stops_the_table_even_before_the_orchestrator_does() {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         let mut bad = insert("a", 1, 1, 1);
         bad.after.as_mut().unwrap().0[0].1 = ColumnValue::Null;
         let err = a.apply(&bad, t0).unwrap_err();
@@ -1104,10 +1115,10 @@ mod tests {
     fn a_halt_keeps_the_tables_committed_changes_until_halt_table() {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("a", 1, 1, 1), t0).unwrap();
         a.commit(&boundary(1, 200), t0).unwrap();
-        a.begin(2).unwrap();
+        a.begin(2, any_txn()).unwrap();
         a.apply(&insert("a", 2, 2, 2), t0).unwrap();
         let mut bad = insert("a", 2, 3, 3);
         bad.after.as_mut().unwrap().0[0].1 = ColumnValue::Null;
@@ -1147,7 +1158,7 @@ mod tests {
         .unwrap();
         let err = a.set_schema(other_key, &[]).unwrap_err();
         assert!(matches!(err, AccumulatorError::Halt { .. }), "{err}");
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         a.apply(&insert("b", 1, 1, 1), t0).unwrap();
         assert_eq!(a.open_events(), 0, "a halt from set_schema halts the table");
         a.set_schema(schema("b"), &[]).unwrap();
@@ -1157,7 +1168,7 @@ mod tests {
     fn a_halted_table_drops_its_changes_and_the_rest_continue() {
         let t0 = Instant::now();
         let mut a = acc(FlushPolicy::default());
-        a.begin(1).unwrap();
+        a.begin(1, any_txn()).unwrap();
         let mut bad = insert("a", 1, 1, 1);
         bad.after.as_mut().unwrap().0[0].1 = ColumnValue::Null;
         let err = a.apply(&bad, t0).unwrap_err();

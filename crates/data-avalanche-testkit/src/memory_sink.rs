@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
     Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeLog,
-    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, UNCHANGED_MASK_PREFIX,
+    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin, UNCHANGED_MASK_PREFIX,
     WriteMode, added_column_field,
 };
 use tokio::sync::watch;
@@ -165,6 +165,13 @@ impl MemTable {
 
 fn permanent(reason: String) -> SinkError {
     SinkError::Permanent { reason }
+}
+
+fn pin_text(pin: Option<&TxnPin>) -> String {
+    match pin {
+        Some(p) => format!("{} events of transaction {}", p.events, p.txn),
+        None => "nothing".into(),
+    }
 }
 
 /// The sink call a [`MemorySink::fail`] fault fires in.
@@ -540,11 +547,11 @@ impl Sink for MemorySink {
                 marker.committed_position, log.position.end
             )));
         }
-        if marker.txn_events != log.txn_events() {
+        if marker.pin != log.pin() {
             return Err(permanent(format!(
-                "the marker counts {} events of the open transaction, the log {}",
-                marker.txn_events,
-                log.txn_events()
+                "the marker pins {}, the log {}",
+                pin_text(marker.pin.as_ref()),
+                pin_text(log.pin().as_ref())
             )));
         }
         let mut tables = self.tables();
@@ -572,24 +579,19 @@ impl Sink for MemorySink {
         t.log.extend(log.events.iter().cloned());
         t.version += 1;
         // The stored position is the union of the prior one and this append's, or a
-        // reposition's own. The open-transaction count is the new one's when the union is the
-        // new position, else the stored one's (a replay that ends before the stored position).
-        let (committed_position, txn_events) = match &t.marker {
-            Some(stored) if !log.reposition => {
-                let union = stored
-                    .committed_position
-                    .union(&marker.committed_position)?;
-                let n = match union == marker.committed_position {
-                    true => marker.txn_events,
-                    false => stored.txn_events,
-                };
-                (union, n)
-            }
-            _ => (marker.committed_position.clone(), marker.txn_events),
+        // reposition's own. The pin is this log's, which the check above matched: its open
+        // transaction when it ends in a slice, else none (a reposition's is none), whatever the
+        // prior marker pinned (S-M19a.3).
+        let committed_position = match &t.marker {
+            Some(stored) if !log.reposition => stored
+                .committed_position
+                .union(&marker.committed_position)?,
+            _ => marker.committed_position.clone(),
         };
+        let pin = if log.reposition { None } else { marker.pin };
         t.marker = Some(CommitMarker {
             committed_position,
-            txn_events,
+            pin,
             ..marker
         });
         Ok(CommitOutcome::Committed {
@@ -681,7 +683,7 @@ mod tests {
             owner_epoch: epoch,
             committed_position: SourcePosition::Pg(Lsn(end)),
             pipeline_id: "p".into(),
-            txn_events: 0,
+            pin: None,
         }
     }
 
@@ -1132,12 +1134,21 @@ mod tests {
         events_of(&data_schema(), ids)
     }
 
-    fn txn(commit: Option<u64>, first_event: u64, n: u64) -> LogTxn {
+    /// A committed transaction, its identity its commit LSN.
+    fn txn(commit: u64, first_event: u64, n: u64) -> LogTxn {
         LogTxn {
-            commit: commit.map(lsn),
+            txn: lsn(commit),
+            commit: Some(lsn(commit)),
             first_event,
             events: n,
         }
+    }
+
+    fn pin(txn: u64, events: u64) -> Option<TxnPin> {
+        Some(TxnPin {
+            txn: lsn(txn),
+            events,
+        })
     }
 
     /// A log with one transaction per `(id, commit)`.
@@ -1148,7 +1159,7 @@ mod tests {
             schema: data_schema(),
             identifier: vec!["id".into()],
             events: vec![events(&ids)],
-            txns: txns.iter().map(|t| txn(Some(t.1), 0, 1)).collect(),
+            txns: txns.iter().map(|t| txn(t.1, 0, 1)).collect(),
             position: PositionRange {
                 start: lsn(start),
                 end: lsn(end),
@@ -1160,11 +1171,16 @@ mod tests {
         }
     }
 
-    /// A slice of the open transaction that began at `txn_start`.
-    fn slice(txn_start: u64, first_event: u64, ids: &[i64]) -> TableChangeLog {
+    /// A slice of the open transaction `id` (its commit LSN) that began at `txn_start`.
+    fn slice(txn_start: u64, id: u64, first_event: u64, ids: &[i64]) -> TableChangeLog {
         let mut l = log(txn_start, txn_start, &[]);
         l.events = vec![events(ids)];
-        l.txns = vec![txn(None, first_event, ids.len() as u64)];
+        l.txns = vec![LogTxn {
+            txn: lsn(id),
+            commit: None,
+            first_event,
+            events: ids.len() as u64,
+        }];
         l.split = Some(SplitInfo {
             txn_start: lsn(txn_start),
             slice: 1,
@@ -1175,7 +1191,7 @@ mod tests {
     async fn append(sink: &MemorySink, l: TableChangeLog, epoch: u64) -> CommitOutcome {
         let m = CommitMarker {
             committed_position: l.position.end.clone(),
-            txn_events: l.txn_events(),
+            pin: l.pin(),
             ..marker(epoch, 0)
         };
         sink.append(l, m).await.unwrap()
@@ -1196,9 +1212,9 @@ mod tests {
             .collect()
     }
 
-    fn stored(sink: &MemorySink) -> (SourcePosition, u64) {
+    fn stored(sink: &MemorySink) -> (SourcePosition, Option<TxnPin>) {
         let m = sink.marker(&TableRef::new("public", "t")).unwrap();
-        (m.committed_position, m.txn_events)
+        (m.committed_position, m.pin)
     }
 
     #[tokio::test]
@@ -1211,27 +1227,44 @@ mod tests {
         ));
         assert_eq!(append(&sink, l, 1).await, CommitOutcome::SkippedCovered);
         assert_eq!(appended(&sink), [1, 1, 2]);
-        assert_eq!(stored(&sink), (lsn(40), 0));
+        assert_eq!(stored(&sink), (lsn(40), None));
     }
 
     #[tokio::test]
     async fn a_split_transaction_is_appended_once_across_slices_and_a_replay() {
         let sink = sink().await;
-        append(&sink, slice(20, 0, &[1, 2]), 1).await;
-        assert_eq!(stored(&sink), (lsn(20), 2));
-        append(&sink, slice(20, 2, &[3]), 1).await;
-        assert_eq!(stored(&sink), (lsn(20), 3));
+        append(&sink, slice(20, 30, 0, &[1, 2]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(30, 2)));
+        append(&sink, slice(20, 30, 2, &[3]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(30, 3)));
 
         // The replay reads the whole transaction (4 events) again, committing at 30.
         let mut whole = log(20, 30, &[]);
         whole.events = vec![events(&[1, 2, 3, 4])];
-        whole.txns = vec![txn(Some(30), 0, 4)];
+        whole.txns = vec![txn(30, 0, 4)];
         assert!(matches!(
             append(&sink, whole, 1).await,
             CommitOutcome::Committed { .. }
         ));
         assert_eq!(appended(&sink), [1, 2, 3, 4]);
-        assert_eq!(stored(&sink), (lsn(30), 0));
+        assert_eq!(stored(&sink), (lsn(30), None));
+    }
+
+    #[tokio::test]
+    async fn a_pin_trims_only_its_own_transaction_and_a_later_log_clears_it() {
+        let sink = sink().await;
+        append(&sink, slice(20, 30, 0, &[1, 2]), 1).await;
+        // Transaction 30 wrote nothing more here; the flush with its commit starts at 20 and
+        // holds transaction 40 only.
+        let mut next = log(20, 40, &[]);
+        next.events = vec![events(&[7, 8])];
+        next.txns = vec![txn(40, 0, 2)];
+        assert!(matches!(
+            append(&sink, next, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(appended(&sink), [1, 2, 7, 8]);
+        assert_eq!(stored(&sink), (lsn(40), None));
     }
 
     #[tokio::test]
@@ -1240,7 +1273,7 @@ mod tests {
         append(&sink, log(10, 20, &[(1, 20)]), 2).await;
         let m = |l: &TableChangeLog, epoch| CommitMarker {
             committed_position: l.position.end.clone(),
-            txn_events: l.txn_events(),
+            pin: l.pin(),
             ..marker(epoch, 0)
         };
 
@@ -1251,11 +1284,15 @@ mod tests {
         );
 
         let bad = CommitMarker {
-            txn_events: 5,
+            pin: pin(30, 5),
             ..m(&next, 2)
         };
         let err = sink.append(next, bad).await.unwrap_err();
         assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "sink failure: the marker pins 5 events of transaction pg:0/1E, the log nothing"
+        );
 
         let wide: SchemaRef = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -1265,7 +1302,7 @@ mod tests {
         let mut l = log(20, 30, &[]);
         l.schema = wide.clone();
         l.events = vec![events_of(&wide, &[2])];
-        l.txns = vec![txn(Some(30), 0, 1)];
+        l.txns = vec![txn(30, 0, 1)];
         let err = sink.append(l.clone(), m(&l, 2)).await.unwrap_err();
         assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
         assert!(err.to_string().contains("extra"), "{err}");
@@ -1287,7 +1324,7 @@ mod tests {
             append(&sink, back, 1).await,
             CommitOutcome::Committed { .. }
         ));
-        assert_eq!(stored(&sink), (lsn(10), 0));
+        assert_eq!(stored(&sink), (lsn(10), None));
         assert_eq!(appended(&sink), [1]);
     }
 }

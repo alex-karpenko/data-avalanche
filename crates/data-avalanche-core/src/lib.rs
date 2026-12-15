@@ -39,7 +39,7 @@ pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_
 pub use sink::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, PartitionField, PartitionTransform,
     SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableFacts, TableSpec,
-    TransformKind, WriteMode,
+    TransformKind, TxnPin, WriteMode,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,

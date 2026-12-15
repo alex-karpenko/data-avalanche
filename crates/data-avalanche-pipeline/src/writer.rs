@@ -236,9 +236,9 @@ impl Writer {
             owner_epoch: self.ctx.owner_epoch,
             committed_position: changes.position().end.clone(),
             pipeline_id: self.ctx.pipeline_id.clone(),
-            txn_events: match &changes {
-                TableChanges::Set(_) => 0,
-                TableChanges::Log(l) => l.txn_events(),
+            pin: match &changes {
+                TableChanges::Set(_) => None,
+                TableChanges::Log(l) => l.pin(),
             },
         };
         let observer = Arc::clone(&self.ctx.observer);
@@ -364,7 +364,7 @@ mod tests {
 
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        CdcEvent, Op, SinkTableState, SourceSeq, TableSpec, TransactionBoundary,
+        CdcEvent, Op, SinkTableState, SourceSeq, TableSpec, TransactionBoundary, TxnPin,
     };
     use data_avalanche_state::{PositionDoc, SLOT_KEY, SnapshotCursor, SnapshotStatus};
     use data_avalanche_testkit::{MemorySink, SinkOp};
@@ -1042,27 +1042,31 @@ mod tests {
         );
         let marker = r.state("a").await.marker.unwrap();
         assert_eq!(marker.committed_position, lsn(400));
-        assert_eq!(marker.txn_events, 0);
+        assert_eq!(marker.pin, None);
         assert_eq!(r.checkpoint().await, Some(Lsn(400)));
     }
 
     /// A split transaction's slice is appended once: the replay of the whole transaction after
-    /// a crash skips the events the slice appended (the marker's `txn_events`, probe K9).
+    /// a crash skips the events the slice appended (the marker's pin, probe K9).
     #[tokio::test]
     async fn a_split_transaction_is_appended_once_across_a_replay() {
         let r = rig(&["a"]).await;
         let mut acc = log_accumulator(&["a"], 100);
         txn(&mut acc, 1, 200, &[("a", 1, "x")]);
-        acc.begin(2).unwrap();
+        acc.begin(2, lsn(300)).unwrap();
         inserts(&mut acc, 2, 300, 10..=12);
         let slice = acc.split().unwrap();
-        assert_eq!(slice.logs[0].txn_events(), 3);
+        let pin = Some(TxnPin {
+            txn: lsn(300),
+            events: 3,
+        });
+        assert_eq!(slice.logs[0].pin(), pin);
         r.run(vec![job(slice)], Arc::new(NoHooks)).await;
-        assert_eq!(r.state("a").await.marker.unwrap().txn_events, 3);
+        assert_eq!(r.state("a").await.marker.unwrap().pin, pin);
         // Crash: the restart reads transaction 2 again from the slice's checkpoint, whole.
         assert_eq!(r.checkpoint().await, Some(Lsn(200)));
         let mut again = log_accumulator(&["a"], 200);
-        again.begin(2).unwrap();
+        again.begin(2, lsn(300)).unwrap();
         inserts(&mut again, 2, 300, 10..=14);
         again
             .commit(
@@ -1078,9 +1082,117 @@ mod tests {
         let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
         assert_eq!(ids, [1, 10, 11, 12, 13, 14]);
         let marker = r.state("a").await.marker.unwrap();
-        assert_eq!(
-            (marker.committed_position, marker.txn_events),
-            (lsn(300), 0)
+        assert_eq!((marker.committed_position, marker.pin), (lsn(300), None));
+    }
+
+    /// The commit of transaction 2, whose rest wrote only `b`, is flushed together with
+    /// transaction 3 of `a`, so `a`'s log still starts at transaction 2's start. The pin a's slice
+    /// left names transaction 2: it never trims transaction 3 (S-M19a.3, final review C1).
+    #[tokio::test]
+    async fn a_stale_pin_never_trims_another_transaction_in_the_commit_flush() {
+        let r = rig(&["a", "b"]).await;
+        let mut acc = log_accumulator(&["a", "b"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x")]);
+        acc.begin(2, lsn(300)).unwrap();
+        inserts(&mut acc, 2, 300, 10..=12);
+        let slice = acc.split().unwrap();
+        let e = CdcEvent {
+            op: Op::Insert,
+            table: TableRef::new("public", "b"),
+            before: None,
+            after: Some(row(99, "b")),
+            source_pos: lsn(300),
+            change_seq: SourceSeq::Pg(Lsn(250)),
+            xid: 2,
+            commit_ts_micros: 1,
+        };
+        acc.apply(&e, Instant::now()).unwrap();
+        acc.commit(
+            &TransactionBoundary {
+                xid: 2,
+                commit_pos: lsn(300),
+                commit_ts_micros: 1,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        txn(
+            &mut acc,
+            3,
+            400,
+            &[("a", 20, "z"), ("a", 21, "z"), ("a", 22, "z")],
         );
+        let rest = acc.flush();
+        r.run(vec![job(slice), job(rest)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [1, 10, 11, 12, 20, 21, 22]);
+    }
+
+    /// The slice's `txn_start` was a frontier a keep-alive had moved (150). A crash before that
+    /// checkpoint is durable replays from 100, where no keep-alive comes, so the replay's slice
+    /// starts earlier than the stored position: its transaction still never landed, and only
+    /// the pinned events are skipped (S-M19a.3, final review C2).
+    #[tokio::test]
+    async fn a_slice_whose_start_a_keepalive_moved_is_replayed_whole() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        acc.keepalive(&lsn(150), Instant::now()).unwrap();
+        acc.begin(2, lsn(300)).unwrap();
+        inserts(&mut acc, 2, 300, 10..=12);
+        let slice = acc.split().unwrap();
+        r.run(vec![job(slice)], Arc::new(NoHooks)).await;
+        let mut again = log_accumulator(&["a"], 100);
+        again.begin(2, lsn(300)).unwrap();
+        inserts(&mut again, 2, 300, 10..=14);
+        let s2 = again.split().unwrap();
+        inserts(&mut again, 2, 300, 15..=16);
+        again
+            .commit(
+                &TransactionBoundary {
+                    xid: 2,
+                    commit_pos: lsn(300),
+                    commit_ts_micros: 1,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let tail = again.flush();
+        r.run(vec![job(s2), job(tail)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [10, 11, 12, 13, 14, 15, 16]);
+    }
+
+    /// A regular flush ends at a keep-alive (250) and the marker stores it; a crash before the
+    /// checkpoint replays from 100, and the replay splits transaction 2 at its start 200. The
+    /// stored position is past that start, but transaction 2 (commit 300) never landed: its
+    /// slice is appended (S-M19a.3, final review C2).
+    #[tokio::test]
+    async fn a_marker_a_keepalive_moved_never_drops_a_later_slice() {
+        let r = rig(&["a"]).await;
+        let mut acc = log_accumulator(&["a"], 100);
+        txn(&mut acc, 1, 200, &[("a", 1, "x")]);
+        acc.keepalive(&lsn(250), Instant::now()).unwrap();
+        let f = acc.flush();
+        r.run(vec![job(f)], Arc::new(NoHooks)).await;
+        let mut again = log_accumulator(&["a"], 100);
+        txn(&mut again, 1, 200, &[("a", 1, "x")]);
+        again.begin(2, lsn(300)).unwrap();
+        inserts(&mut again, 2, 300, 10..=12);
+        let s = again.split().unwrap();
+        inserts(&mut again, 2, 300, 13..=13);
+        again
+            .commit(
+                &TransactionBoundary {
+                    xid: 2,
+                    commit_pos: lsn(300),
+                    commit_ts_micros: 1,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let tail = again.flush();
+        r.run(vec![job(s), job(tail)], Arc::new(NoHooks)).await;
+        let ids: Vec<i64> = appended(&r, "a").into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [1, 10, 11, 12, 13]);
     }
 }

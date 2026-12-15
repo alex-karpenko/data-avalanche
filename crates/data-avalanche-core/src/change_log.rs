@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::{
     ChangeSetError, CommitMarker, LINEAGE_COLUMNS, PositionError, PositionRange, SourcePosition,
-    SplitInfo, TableChangeSet, TableRef, UNCHANGED_MASK_PREFIX,
+    SplitInfo, TableChangeSet, TableRef, TxnPin, UNCHANGED_MASK_PREFIX,
 };
 
 /// The nullable struct column of a log event holding the row's before-image.
@@ -45,6 +45,10 @@ pub fn log_schema(upsert: &SchemaRef) -> SchemaRef {
 /// One source transaction's share of a log, for the per-transaction guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogTxn {
+    /// The transaction's identity, known from its first message (S-M19a.3): its events'
+    /// `source_pos` (PostgreSQL its commit LSN, MySQL and MariaDB its GTID, file/position mode
+    /// its start). The guard decides from it whether the transaction has landed.
+    pub txn: SourcePosition,
     /// `None` only for a slice's open transaction, always the log's last.
     pub commit: Option<SourcePosition>,
     /// The index, among the transaction's events of this table, of its first event here.
@@ -101,16 +105,29 @@ impl TableChangeLog {
         self.events.iter().map(RecordBatch::num_rows).sum()
     }
 
-    /// The events of the open transaction this slice has appended, this one included (what the
-    /// marker stores as `txn_events`); 0 when the log's last transaction is committed.
-    pub fn txn_events(&self) -> u64 {
-        match self.txns.last() {
-            Some(t) if t.commit.is_none() => t.first_event + t.events,
-            _ => 0,
+    /// The pin the marker stores with this log (S-M19a.3): when the log is a slice and its last
+    /// transaction is still open, that transaction and its events up to the log's end, the
+    /// earlier slices' included; `None` otherwise.
+    pub fn pin(&self) -> Option<TxnPin> {
+        match (&self.split, self.txns.last()) {
+            (Some(_), Some(t)) if t.commit.is_none() => Some(TxnPin {
+                txn: t.txn.clone(),
+                events: t.first_event + t.events,
+            }),
+            _ => None,
         }
     }
 
-    /// Checks the invariants: see the body for the list, in order.
+    /// Checks the invariants, in this order:
+    /// - the identifier isn't empty;
+    /// - a reposition carries no events and no split, and a snapshot log isn't a slice;
+    /// - every event batch starts with [`log_schema`] of the upsert schema, then only unchanged
+    ///   masks (non-nullable booleans), the same ones in every batch;
+    /// - every transaction counts at least one event, and the counts add up to the rows;
+    /// - only a slice's last transaction is open (no commit);
+    /// - the positions compare in one dialect, and `start ≤ last_change ≤ end`;
+    /// - no transaction commits past the end;
+    /// - a slice ends at its transaction's start.
     pub fn validate(&self) -> Result<(), ChangeSetError> {
         let err = |detail: String| ChangeSetError {
             table: self.table.clone(),
@@ -156,6 +173,9 @@ impl TableChangeLog {
                 }
                 _ => masks = Some(extra),
             }
+        }
+        if self.txns.iter().any(|t| t.events == 0) {
+            return Err(err("a transaction with no events".into()));
         }
         let counted: u64 = self.txns.iter().map(|t| t.events).sum();
         if counted != self.rows() as u64 {
@@ -209,37 +229,36 @@ impl TableChangeLog {
         Ok(())
     }
 
-    /// The per-transaction guard (D-M19a.3): the log without what the table's stored marker says
-    /// it already holds. A transaction whose commit the marker covers is dropped whole; the
-    /// transaction the marker is pinned in (`txn_events` of its events appended) loses those
-    /// events; a slice of an open transaction is dropped when the marker is strictly past the
-    /// transaction's start. A snapshot or a reposition is never guarded.
+    /// The per-transaction guard (D-M19a.3, S-M19a.3): the log without what the table's stored
+    /// marker says it already holds, decided by each transaction's identity:
+    /// - a transaction the stored position has landed ([`SourcePosition::landed`]) is dropped
+    ///   whole, a slice's open transaction included;
+    /// - the transaction the stored marker pins (the same `txn`) loses its first `pin.events`
+    ///   events, counted from its first event: a replay reads them in the same order (probe K9);
+    /// - no other transaction is trimmed, whatever the log's range.
+    ///
+    /// A snapshot or a reposition is never guarded.
     pub fn after(mut self, stored: &CommitMarker) -> Result<Self, PositionError> {
         if self.snapshot || self.reposition {
             return Ok(self);
         }
         let m = &stored.committed_position;
-        let mut pinned = stored.txn_events > 0 && m.covers(&self.position.start)?;
         let mut keep: Vec<(LogTxn, u64, u64)> = Vec::new(); // (txn, skip, take) in event offsets
         let mut offset = 0u64;
         for t in std::mem::take(&mut self.txns) {
-            let done = match (&t.commit, &self.split) {
-                (Some(c), _) => m.covers(c)?,
-                (None, Some(s)) => m.covers(&s.txn_start)? && !s.txn_start.covers(m)?,
-                (None, None) => false,
-            };
-            let skip = if done {
+            let skip = if m.landed(&t.txn)? {
                 t.events
-            } else if std::mem::take(&mut pinned) {
-                stored
-                    .txn_events
-                    .saturating_sub(t.first_event)
-                    .min(t.events)
             } else {
-                0
+                match &stored.pin {
+                    Some(pin) if pin.txn == t.txn => {
+                        pin.events.saturating_sub(t.first_event).min(t.events)
+                    }
+                    _ => 0,
+                }
             };
             if skip < t.events {
                 let kept = LogTxn {
+                    txn: t.txn.clone(),
                     first_event: t.first_event + skip,
                     events: t.events - skip,
                     commit: t.commit.clone(),
@@ -380,9 +399,21 @@ mod tests {
         RecordBatch::try_new(log, columns).unwrap()
     }
 
-    fn txn(commit: Option<u64>, first_event: u64, events: u64) -> LogTxn {
+    /// A committed transaction; on PostgreSQL its identity is its commit LSN.
+    fn txn(commit: u64, first_event: u64, events: u64) -> LogTxn {
         LogTxn {
-            commit: commit.map(lsn),
+            txn: lsn(commit),
+            commit: Some(lsn(commit)),
+            first_event,
+            events,
+        }
+    }
+
+    /// A slice's open transaction `id` (its commit LSN, known from its Begin).
+    fn open(id: u64, first_event: u64, events: u64) -> LogTxn {
+        LogTxn {
+            txn: lsn(id),
+            commit: None,
             first_event,
             events,
         }
@@ -406,12 +437,26 @@ mod tests {
         }
     }
 
-    fn marker(at: u64, txn_events: u64) -> CommitMarker {
+    /// A slice of the open transaction `t`, which starts at `txn_start`.
+    fn slice(txn_start: u64, batches: Vec<RecordBatch>, t: LogTxn) -> TableChangeLog {
+        let mut l = log(txn_start, txn_start, batches, vec![t]);
+        l.split = Some(SplitInfo {
+            txn_start: lsn(txn_start),
+            slice: 1,
+        });
+        l
+    }
+
+    /// A stored marker at `at`, pinning `(txn, events)` if any.
+    fn marker(at: u64, pin: Option<(u64, u64)>) -> CommitMarker {
         CommitMarker {
             owner_epoch: 1,
             committed_position: lsn(at),
             pipeline_id: "p".into(),
-            txn_events,
+            pin: pin.map(|(txn, events)| TxnPin {
+                txn: lsn(txn),
+                events,
+            }),
         }
     }
 
@@ -431,7 +476,7 @@ mod tests {
     }
 
     fn ok() -> TableChangeLog {
-        log(10, 20, vec![events(&[1, 2])], vec![txn(Some(20), 0, 2)])
+        log(10, 20, vec![events(&[1, 2])], vec![txn(20, 0, 2)])
     }
 
     #[test]
@@ -440,57 +485,109 @@ mod tests {
             10,
             40,
             vec![events(&[1, 2]), events(&[3])],
-            vec![
-                txn(Some(20), 0, 1),
-                txn(Some(30), 0, 1),
-                txn(Some(40), 0, 1),
-            ],
+            vec![txn(20, 0, 1), txn(30, 0, 1), txn(40, 0, 1)],
         );
-        let after = l.after(&marker(30, 0)).unwrap();
+        let after = l.after(&marker(30, None)).unwrap();
         assert_eq!(ids(&after), [3]);
-        assert_eq!(after.txns, [txn(Some(40), 0, 1)]);
+        assert_eq!(after.txns, [txn(40, 0, 1)]);
         after.validate().unwrap();
     }
 
     #[test]
     fn a_replay_skips_what_the_split_already_appended() {
-        // The marker pinned the transaction after 20 with 2 of its events appended; the replay
-        // reads from 10, so its first transaction past 20 is that one.
+        // The marker pinned transaction 40 with 2 of its events appended; the replay reads it
+        // again from 10, and the transactions around it are untouched.
         let l = log(
             10,
             50,
             vec![events(&[1, 2, 3, 4, 5])],
-            vec![
-                txn(Some(20), 0, 1),
-                txn(Some(40), 0, 3),
-                txn(Some(50), 0, 1),
-            ],
+            vec![txn(20, 0, 1), txn(40, 0, 3), txn(50, 0, 1)],
         );
-        let after = l.after(&marker(20, 2)).unwrap();
+        let after = l.after(&marker(20, Some((40, 2)))).unwrap();
         assert_eq!(ids(&after), [4, 5]);
-        assert_eq!(after.txns, [txn(Some(40), 2, 1), txn(Some(50), 0, 1)]);
+        assert_eq!(after.txns, [txn(40, 2, 1), txn(50, 0, 1)]);
         after.validate().unwrap();
     }
 
     #[test]
     fn a_log_that_starts_past_the_pin_skips_nothing() {
         // The pinned transaction finished in earlier flushes; this log reads from after it.
-        let l = log(40, 60, vec![events(&[7, 8])], vec![txn(Some(60), 0, 2)]);
-        assert_eq!(ids(&l.after(&marker(20, 2)).unwrap()), [7, 8]);
+        let l = log(40, 60, vec![events(&[7, 8])], vec![txn(60, 0, 2)]);
+        assert_eq!(ids(&l.after(&marker(20, Some((40, 2)))).unwrap()), [7, 8]);
     }
 
     #[test]
     fn the_next_slice_continues_where_the_marker_stopped() {
-        let mut l = log(20, 20, vec![events(&[3, 4])], vec![txn(None, 2, 2)]);
+        let mut l = slice(20, vec![events(&[3, 4])], open(30, 2, 2));
         l.split = Some(SplitInfo {
             txn_start: lsn(20),
             slice: 2,
         });
         l.validate().unwrap();
-        assert_eq!(l.txn_events(), 4);
-        let after = l.after(&marker(20, 2)).unwrap();
+        let pin = Some(TxnPin {
+            txn: lsn(30),
+            events: 4,
+        });
+        assert_eq!(l.pin(), pin);
+        let after = l.after(&marker(20, Some((30, 2)))).unwrap();
         assert_eq!(ids(&after), [3, 4], "nothing of this slice was appended");
-        assert_eq!(after.txn_events(), 4);
+        assert_eq!(after.pin(), pin);
+    }
+
+    #[test]
+    fn only_a_slice_ending_in_its_open_transaction_pins() {
+        assert_eq!(ok().pin(), None);
+        let mut committed = ok();
+        committed.position.start = lsn(20);
+        committed.split = Some(SplitInfo {
+            txn_start: lsn(20),
+            slice: 1,
+        });
+        committed.validate().unwrap();
+        assert_eq!(
+            committed.pin(),
+            None,
+            "the slice's open transaction wrote nothing here"
+        );
+    }
+
+    #[test]
+    fn a_pin_trims_only_its_own_transaction() {
+        // C1: the flush carrying the commit of the pinned transaction (30) still starts at its
+        // start (20), but holds only transaction 40 for this table.
+        let l = log(20, 40, vec![events(&[20, 21, 22])], vec![txn(40, 0, 3)]);
+        let after = l.after(&marker(20, Some((30, 3)))).unwrap();
+        assert_eq!(ids(&after), [20, 21, 22]);
+        assert_eq!(after.txns, [txn(40, 0, 3)]);
+    }
+
+    #[test]
+    fn a_slice_is_kept_until_its_transaction_lands() {
+        // C2: a keep-alive moved the stored position (15) past the replayed slice's start (10);
+        // transaction 30 never landed, so only the pinned events are skipped.
+        let l = slice(10, vec![events(&[10, 11, 12, 13, 14])], open(30, 0, 5));
+        let after = l.after(&marker(15, Some((30, 3)))).unwrap();
+        assert_eq!(ids(&after), [13, 14]);
+        assert_eq!(after.txns, [open(30, 3, 2)]);
+        // With no pin, nothing of it is dropped.
+        let l = slice(10, vec![events(&[10, 11])], open(30, 0, 2));
+        assert_eq!(ids(&l.after(&marker(15, None)).unwrap()), [10, 11]);
+    }
+
+    #[test]
+    fn an_earlier_slice_replayed_against_a_later_pin_is_dropped() {
+        // The table holds 5 events of transaction 30; the replay's first slice holds 3.
+        let l = slice(20, vec![events(&[1, 2, 3])], open(30, 0, 3));
+        let after = l.after(&marker(20, Some((30, 5)))).unwrap();
+        assert!(after.events.is_empty() && after.txns.is_empty());
+        assert_eq!(after.pin(), None);
+    }
+
+    #[test]
+    fn a_landed_transaction_is_dropped_whatever_the_pin() {
+        let l = log(10, 30, vec![events(&[1, 2])], vec![txn(30, 0, 2)]);
+        let after = l.after(&marker(30, Some((30, 1)))).unwrap();
+        assert!(after.events.is_empty());
     }
 
     #[test]
@@ -514,15 +611,19 @@ mod tests {
         let detail = |l: TableChangeLog| l.validate().unwrap_err().detail;
 
         let mut miscount = ok();
-        miscount.txns = vec![txn(Some(20), 0, 1)];
+        miscount.txns = vec![txn(20, 0, 1)];
         assert!(detail(miscount).contains("count 1 events"));
 
-        let mut open = ok();
-        open.txns = vec![txn(None, 0, 2)];
-        assert!(detail(open).contains("only a slice"));
+        let mut empty = ok();
+        empty.txns = vec![txn(15, 0, 0), txn(20, 0, 2)];
+        assert_eq!(detail(empty), "a transaction with no events");
+
+        let mut unsplit = ok();
+        unsplit.txns = vec![open(30, 0, 2)];
+        assert!(detail(unsplit).contains("only a slice"));
 
         let mut past = ok();
-        past.txns = vec![txn(Some(30), 0, 2)];
+        past.txns = vec![txn(30, 0, 2)];
         assert!(detail(past).contains("past the end"));
 
         let mut re = ok();
@@ -531,22 +632,18 @@ mod tests {
     }
 
     #[test]
-    fn a_slice_the_marker_is_past_is_dropped() {
-        let mut l = log(20, 20, vec![events(&[1, 2])], vec![txn(None, 0, 2)]);
-        l.split = Some(SplitInfo {
-            txn_start: lsn(20),
-            slice: 1,
-        });
-        let after = l.after(&marker(40, 0)).unwrap();
+    fn a_slice_whose_transaction_landed_is_dropped() {
+        let l = slice(20, vec![events(&[1, 2])], open(30, 0, 2));
+        let after = l.after(&marker(40, None)).unwrap();
         assert!(after.events.is_empty());
         assert!(after.txns.is_empty());
     }
 
     #[test]
     fn a_snapshot_log_is_never_guarded() {
-        let mut l = log(10, 20, vec![events(&[1, 2])], vec![txn(Some(20), 0, 2)]);
+        let mut l = log(10, 20, vec![events(&[1, 2])], vec![txn(20, 0, 2)]);
         l.snapshot = true;
-        assert_eq!(ids(&l.after(&marker(90, 0)).unwrap()), [1, 2]);
+        assert_eq!(ids(&l.after(&marker(90, None)).unwrap()), [1, 2]);
     }
 
     #[test]

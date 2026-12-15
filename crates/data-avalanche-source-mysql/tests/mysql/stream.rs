@@ -122,6 +122,15 @@ async fn changes_arrive_as_transactions_and_resume_after_a_commit() {
         ]
     );
     assert!(matches!(got[0], StreamItem::Begin { .. }));
+    // Each Begin names its transaction as its changes' `source_pos` (S-M19a.3).
+    let named: Vec<bool> = got
+        .windows(2)
+        .filter_map(|w| match w {
+            [StreamItem::Begin { txn, .. }, StreamItem::Change(e)] => Some(txn == &e.source_pos),
+            _ => None,
+        })
+        .collect();
+    assert!(!named.is_empty() && named.iter().all(|n| *n), "{got:?}");
     // The update carries both images; the order key grows, equal only within a transaction.
     let events: Vec<_> = got
         .iter()

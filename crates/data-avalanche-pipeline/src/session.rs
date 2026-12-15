@@ -707,10 +707,11 @@ impl<'c> Session<'c> {
             StreamItem::Begin {
                 xid,
                 commit_ts_micros,
+                txn,
             } => {
                 self.open_since = Some(commit_ts_micros);
                 self.unflushed_since.get_or_insert(commit_ts_micros);
-                self.acc.begin(xid)?;
+                self.acc.begin(xid, txn)?;
                 self.snaps.begin();
                 self.requery.clear();
                 self.last_seq = None;
@@ -3347,6 +3348,7 @@ mod tests {
             StreamItem::Begin {
                 xid: 900,
                 commit_ts_micros: 1,
+                txn: after.clone(),
             },
             StreamItem::TableHalt {
                 table: t("a"),
@@ -3408,6 +3410,7 @@ mod tests {
             StreamItem::Begin {
                 xid: 900,
                 commit_ts_micros: 1,
+                txn: after.clone(),
             },
             StreamItem::TableHalt {
                 table: t("a"),
