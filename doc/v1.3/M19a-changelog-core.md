@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-14
+updated: 2026-12-15
 domain: Data Flow
 tags: [v1.3, implementation-plan, m19a, changelog, write-mode, append, exactly-once, split, guard]
 resolves: [DA-SINK-15, DA-SINK-16]
@@ -72,9 +72,10 @@ Nothing is added to the workspace.
   - the default `Sink::append`: `table {t}: this sink doesn't append (write_mode changelog)`,
     `SinkError::Permanent`;
   - the start check, unchanged: `table {t}: write mode Changelog isn't supported by this sink`.
-- **`CommitMarker` gains `pub txn_events: u64`.** It is 0 for every mirror commit and for a log
-  that isn't a slice. No stored format changes in M19a: the Delta sink reads 0 and writes nothing
-  new. M19b stores the field.
+- **`CommitMarker` gains `pub pin: Option<TxnPin>`** (`TxnPin { txn: SourcePosition, events: u64 }`,
+  S-M19a.3; Tasks 1–5 built it as `txn_events: u64`, replaced in the fix wave). It is `None` for
+  every mirror commit and for a log that doesn't end in a slice. No stored format changes in M19a:
+  the Delta sink reads `None` and writes nothing new. M19b stores the field.
 - **Changed signatures:**
   - `Accumulator::new(lineage, policy, resume_from, mode: WriteMode)`;
   - `Accumulator::truncate(tables, seq: SourceSeq, commit_ts_micros: i64, now)`;
@@ -95,10 +96,14 @@ Nothing is added to the workspace.
    the events the slice appended must not be appended twice, and the rest must be. Pinned by
    Task 5's `a_split_transaction_is_appended_once_across_a_replay` and Task 2's
    `a_split_transaction_is_appended_once_across_slices_and_a_replay`.
-3. **A stale pin.** The marker still holds a split's `txn_events`, and the next log starts after
-   the pinned transaction (it finished in earlier flushes). Nothing may be trimmed from that log.
-   This is the bug found while designing (D-M19a.3). Pinned by Task 1's
-   `a_log_that_starts_past_the_pin_skips_nothing`.
+3. **A stale pin.** The marker still pins a split transaction, and a log holds a different
+   transaction: in a later flush, or in the very flush that carries the split transaction's commit
+   (whose range still starts at its `txn_start`). Nothing may be trimmed from that transaction.
+   Pinned by Task 1's `a_log_that_starts_past_the_pin_skips_nothing` and, after the fix wave, the
+   final review's probe `stale_pin_in_the_commit_flush` (S-M19a.3).
+   **A keep-alive-moved position** belongs here too: a stored position past a slice's `txn_start`
+   doesn't mean its transaction landed (S-M19a.3); pinned by the probes
+   `keepalive_txn_start_replay` and `keepalive_marker_then_replay_split`.
 4. **TRUNCATE in a changelog pipeline.** It is an event (`T`) in order, not a barrier: no flush
    before it, and one append for the whole run. Pinned by Task 3's
    `a_truncate_is_an_event_and_needs_no_flush`, and end to end by Task 5's
@@ -127,24 +132,29 @@ Nothing is added to the workspace.
   - `TableLog` reuses the mirror buffer's conformance: `conform_row` (extracted from
     `TableBuffer::conform`) and `carry_value` (a schema change's widen, then conform).
 - **D-M19a.3 — The guard: `TableChangeLog::after(self, stored) -> Result<Self, PositionError>`.**
-  - A transaction whose commit position the stored marker covers is dropped.
-  - A slice's open transaction (`commit: None`) is dropped when the stored position is strictly
-    past the slice's `txn_start`.
-  - **The pin applies only when `stored.covers(log.position.start)`.** Then the first transaction
-    the marker doesn't cover is the pinned one, and its first `stored.txn_events` events, counted
-    from its `first_event`, are dropped. The source replays from a checkpoint at or before the
-    pin, and K9 measured the order.
-  - Without that condition, a marker left pinned by a finished split trims a later log's first
-    transaction (Review Focus 3).
+  Superseded in the fix wave by S-M19a.3 (the bullets below are the rule as rebuilt):
+  - Every `LogTxn` carries its transaction's identity (`txn`): the events' `source_pos` (PG commit
+    LSN, the GTID, file-mode start). `StreamItem::Begin` carries it too, so a transaction with
+    only a truncate for a table has one.
+  - A transaction the stored position has **landed** (`SourcePosition::landed(&self, txn)`:
+    `covers` for PG and GTIDs, strictly past for file mode) is dropped, a slice's open transaction
+    included.
+  - When the stored marker pins a transaction and the log holds that transaction (same `txn`),
+    its first `pin.events` events, counted from its `first_event`, are dropped. No other
+    transaction is trimmed. K9 measured the replay order.
+  - The rule as first built (the pin applied when `stored.covers(log.position.start)`; a slice
+    dropped when the stored position was strictly past its `txn_start`) dropped events in two
+    ways the final review reproduced (Deviations).
   - Snapshot logs and repositions are returned whole.
   - The rows are cut with `RecordBatch::slice`, not concatenated, so core needs no `arrow-select`.
 - **D-M19a.4 — What an append stores.**
   - The marker's position is the union of the prior one and the log's end; a reposition stores
     its own.
-  - Its `txn_events` is the log's when that union is the log's end, else the prior marker's.
+  - Its pin is the log's open transaction (its `txn`, and its events up to the log's end) when the
+    log ends in a slice, and `None` otherwise (S-M19a.3).
   - A log with no events left after the guard, that isn't a reposition, is `SkippedCovered` and
     changes nothing.
-  - A marker that doesn't match the log (`position.end`, `txn_events()`) is refused as
+  - A marker that doesn't match the log (`position.end`, `pin()`) is refused as
     `Permanent`: it's a caller's bug.
   - The whole contract is `Sink::append`'s doc (Task 1). `MemorySink` realizes it (Task 2).
 - **D-M19a.5 — Counting events.**
@@ -153,8 +163,9 @@ Nothing is added to the workspace.
     message in every decoding session, so a message count drifts.
   - A transaction's count runs across its slices: `TableLog` keeps `sliced` and resets it at the
     source commit.
-  - `TableChangeLog::txn_events()` is the last transaction's `first_event + events` when the log
-    is a slice and that transaction has no commit, and 0 otherwise.
+  - `TableChangeLog::pin()` is `Some(TxnPin { txn, events: first_event + events })` of the last
+    transaction when the log is a slice and that transaction has no commit, and `None` otherwise
+    (S-M19a.3; first built as `txn_events() -> u64`).
 - **D-M19a.6 — TRUNCATE in changelog mode.**
   - It is a `T` event in the open layer. A collapsing buffer with committed changes still answers
     `FlushRequired` (the barrier); a log never does.
@@ -1016,3 +1027,24 @@ The whole-branch review, then the PR. After the merge:
 
 - **Approval (Oleksii, 2026-12-14):** the plan, S-M19a.1 and S-M19a.2 (applied in `b1f330b`), and
   Q-M19a-1 (keyless tables deferred).
+- **Execution (2026-12-14/15):** Tasks 1–5 complete (`aeef05a`..`ff68021`), each reviewed. Two
+  rulings moved code between tasks: `truncate_event` and the `first_seq` move went from Task 3 to
+  Task 5 (their first caller), and Task 3's review had the lineage and mask columns built once
+  (`push_lineage`, `push_masks`, `079fe62`).
+- **The final whole-branch review (2026-12-15): not ready.** Two Critical defects, reproduced by
+  four probe tests (re-run by the controller):
+  - **C1:** a pin left by a split whose transaction wrote nothing more to the table trimmed a later
+    transaction in the flush carrying the commit: that flush still starts at `txn_start`, so
+    `covers(start)` held. D-M19a.3's premise "the next log starts after the pinned transaction"
+    was false.
+  - **C2:** a slice was dropped although its transaction never landed: `txn_start` and the stored
+    position are frontiers a keep-alive can move, and a replay from an earlier checkpoint sees
+    other keep-alives. Events were lost.
+  - Also: `Sink::append`'s doc understated the marker rule (I1); a job's truncate built its event
+    from the sink-reported schema with an `expect` (I2); the guard's tests missed C1/C2 (I3).
+  - The mirror's slice skip (Data-Flow, the position guard) has the same C2 flaw in released 1.2.0
+    code; its fix is a separate 1.2.1 release (Oleksii, 2026-12-15), not this milestone.
+- **S-M19a.3 approved and applied (Oleksii, 2026-12-15, `8e488a1`):** a transaction's identity and
+  when it has landed; the changelog guard by identity; `CommitMarker.pin { txn, events }` replaces
+  `txn_events`. D-M19a.3–5, the Global Constraints and Review Focus 3 above are updated to it; the
+  fix wave rebuilds Tasks 1, 2, 3 and 5's code to match.
