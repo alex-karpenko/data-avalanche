@@ -757,7 +757,6 @@ mod tests {
         ))));
         let now = Timestamp::now();
         let hour = data_avalanche_state::hour_of(now);
-        let offset = |t: Timestamp| u16::try_from((t - hour).as_secs()).unwrap();
         // Two samples within the last minute of the current hour, or of the hour before.
         let (t1, t2) = (
             now - SignedDuration::from_secs(40),
@@ -768,6 +767,9 @@ mod tests {
         } else {
             hour
         };
+        // After the hour is settled: the offsets are from the chunk's hour, which in the first
+        // 40 seconds of an hour is the one before.
+        let offset = |t: Timestamp| u16::try_from((t - hour).as_secs()).unwrap();
         let mut p = chunk(ChartScope::Pipeline("orders".into()), hour, "e2");
         p.series.insert(
             "lag_seconds".into(),
