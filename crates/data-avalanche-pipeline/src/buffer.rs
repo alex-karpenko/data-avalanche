@@ -5,9 +5,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use data_avalanche_core::{
-    CdcEvent, ColumnValue, ColumnValueType, Decimal, HaltReason, LogicalType, Op, PositionRange,
-    Row, SourcePosition, SourceSeq, SplitInfo, TableChangeSet, TableSchema, row_bytes,
-    upsert_schema,
+    CdcEvent, ColumnSchema, ColumnValue, ColumnValueType, Decimal, HaltReason, LogicalType, Op,
+    PositionRange, Row, SourcePosition, SourceSeq, SplitInfo, TableChangeSet, TableSchema,
+    row_bytes, upsert_schema,
 };
 
 use crate::AccumulatorError;
@@ -67,6 +67,11 @@ fn key_part(v: &ColumnValue) -> Option<KeyPart> {
             return None;
         }
     })
+}
+
+/// Whether `v` can be an identifier value: not NULL, unchanged or of a type no key holds.
+pub(crate) fn is_key_value(v: &ColumnValue) -> bool {
+    key_part(v).is_some()
 }
 
 /// The key of `row` in `schema`, compared as the buffer compares keys; `None` when an identifier
@@ -142,12 +147,61 @@ enum Misfit {
 
 /// Which columns an image must carry.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Image {
+pub(crate) enum Image {
     /// An after-image: every column.
     After,
     /// A before-image: PostgreSQL's default replica identity sends only the key, so a missing
     /// column is NULL.
     Before,
+}
+
+/// The row's values in schema order, each conformed to its column (the body of
+/// [`TableBuffer`]'s `conform`, shared with the changelog buffer).
+pub(crate) fn conform_row(
+    schema: &TableSchema,
+    row: &Row,
+    image: Image,
+) -> Result<Vec<ColumnValue>, HaltReason> {
+    let columns = schema.columns();
+    let mut out: Vec<Option<ColumnValue>> = vec![None; columns.len()];
+    for (name, value) in &row.0 {
+        let Some(i) = schema.index_of(name) else {
+            return Err(HaltReason::SchemaMismatch {
+                column: name.clone(),
+                detail: "a column the table's schema doesn't have".into(),
+            });
+        };
+        let c = &columns[i];
+        let value = match (image, value) {
+            (Image::Before, ColumnValue::Unchanged) => ColumnValue::Null,
+            _ => value.clone(),
+        };
+        out[i] = Some(
+            conform_value(value, &c.value_type, &c.logical).map_err(|e| {
+                let column = c.name.clone();
+                match e {
+                    Misfit::Overflow => HaltReason::NumericOverflow { column },
+                    Misfit::Type(detail) => HaltReason::SchemaMismatch { column, detail },
+                }
+            })?,
+        );
+    }
+    out.into_iter()
+        .zip(columns)
+        .map(|(v, c)| match (v, image) {
+            (Some(v), _) => Ok(v),
+            (None, Image::Before) => Ok(ColumnValue::Null),
+            (None, Image::After) => Err(HaltReason::SchemaMismatch {
+                column: c.name.clone(),
+                detail: "a column missing from the row image".into(),
+            }),
+        })
+        .collect()
+}
+
+/// A source value carried to a changed column: widened, then conformed; `None` when it doesn't fit.
+pub(crate) fn carry_value(v: ColumnValue, c: &ColumnSchema) -> Option<ColumnValue> {
+    conform_value(widen(v, &c.value_type), &c.value_type, &c.logical).ok()
 }
 
 /// One table's buffer. The accumulator applies events to the open layer, moves it to the
@@ -270,41 +324,7 @@ impl TableBuffer {
     }
 
     fn conform(&self, row: &Row, image: Image) -> Result<Vec<ColumnValue>, AccumulatorError> {
-        let columns = self.schema.columns();
-        let mut out: Vec<Option<ColumnValue>> = vec![None; columns.len()];
-        for (name, value) in &row.0 {
-            let Some(i) = self.schema.index_of(name) else {
-                return Err(self.halt(HaltReason::SchemaMismatch {
-                    column: name.clone(),
-                    detail: "a column the table's schema doesn't have".into(),
-                }));
-            };
-            let c = &columns[i];
-            let value = match (image, value) {
-                (Image::Before, ColumnValue::Unchanged) => ColumnValue::Null,
-                _ => value.clone(),
-            };
-            out[i] = Some(
-                conform_value(value, &c.value_type, &c.logical).map_err(|e| {
-                    let column = c.name.clone();
-                    self.halt(match e {
-                        Misfit::Overflow => HaltReason::NumericOverflow { column },
-                        Misfit::Type(detail) => HaltReason::SchemaMismatch { column, detail },
-                    })
-                })?,
-            );
-        }
-        out.into_iter()
-            .zip(columns)
-            .map(|(v, c)| match (v, image) {
-                (Some(v), _) => Ok(v),
-                (None, Image::Before) => Ok(ColumnValue::Null),
-                (None, Image::After) => Err(self.halt(HaltReason::SchemaMismatch {
-                    column: c.name.clone(),
-                    detail: "a column missing from the row image".into(),
-                })),
-            })
-            .collect()
+        conform_row(&self.schema, row, image).map_err(|r| self.halt(r))
     }
 
     fn key(&self, values: &[ColumnValue]) -> Result<Key, AccumulatorError> {

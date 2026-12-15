@@ -7,15 +7,17 @@ use arrow_array::builder::StringBuilder;
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
-    StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use data_avalanche_core::{
-    ColumnValue, TableSchema, delete_schema, row_bytes, unchanged_mask_field, upsert_schema,
+    BEFORE_IMAGE_COLUMN, ColumnValue, TRUNCATE_OP, TableSchema, delete_schema, log_schema,
+    row_bytes, unchanged_mask_field, upsert_schema,
 };
 
 use crate::buffer::{CollapsedRow, RowKind};
+use crate::log_buffer::{LogOp, LoggedEvent};
 
 /// A batch rolls over before its rows reach this many bytes. One value is at most 1 GiB (the
 /// PostgreSQL and MySQL limits), so a column of one batch stays under the 2 GiB of Arrow's `i32`
@@ -61,7 +63,7 @@ pub(crate) fn build(
         );
         Arc::new(Schema::new(f))
     };
-    let upsert_batches = chunks(&upserts, max_batch_bytes)
+    let upsert_batches = runs(&upserts, |r| row_bytes(&r.values), max_batch_bytes)
         .map(|rows| upsert_batch(&upsert_fields, schema, rows, &masked, lineage))
         .collect();
 
@@ -70,7 +72,7 @@ pub(crate) fn build(
         .map(|&j| schema.columns()[j].name.clone())
         .collect();
     let delete_fields = delete_schema(schema, &extra).expect("delete columns are in the table");
-    let delete_batches = chunks(&deletes, max_batch_bytes)
+    let delete_batches = runs(&deletes, |r| row_bytes(&r.values), max_batch_bytes)
         .map(|rows| {
             let columns = delete_columns
                 .iter()
@@ -83,24 +85,28 @@ pub(crate) fn build(
     (upsert_batches, delete_batches)
 }
 
-/// Consecutive runs of rows under `max_bytes` each (a single larger row is a run of its own).
-fn chunks(rows: &[CollapsedRow], max_bytes: usize) -> impl Iterator<Item = &[CollapsedRow]> {
+/// Consecutive runs of `items` under `max_bytes` each (a single larger item is a run of its own).
+fn runs<T>(
+    items: &[T],
+    bytes: impl Fn(&T) -> usize,
+    max_bytes: usize,
+) -> impl Iterator<Item = &[T]> {
     let mut start = 0;
     std::iter::from_fn(move || {
-        if start == rows.len() {
+        if start == items.len() {
             return None;
         }
         let mut end = start;
-        let mut bytes = 0;
-        while end < rows.len() {
-            let b = row_bytes(&rows[end].values);
-            if end > start && bytes + b > max_bytes {
+        let mut total = 0;
+        while end < items.len() {
+            let b = bytes(&items[end]);
+            if end > start && total + b > max_bytes {
                 break;
             }
-            bytes += b;
+            total += b;
             end += 1;
         }
-        let run = &rows[start..end];
+        let run = &items[start..end];
         start = end;
         Some(run)
     })
@@ -148,6 +154,122 @@ fn upsert_batch(
         let mask: BooleanArray = rows
             .iter()
             .map(|r| Some(matches!(r.values[j], ColumnValue::Unchanged)))
+            .collect();
+        columns.push(Arc::new(mask));
+    }
+    RecordBatch::try_new(fields.clone(), columns).expect("built to the schema")
+}
+
+/// The events of a changelog flush as Arrow batches, in order: the table's [`log_schema`] plus an
+/// unchanged mask for each column some event holds unchanged (every batch carries them).
+pub(crate) fn build_log(
+    schema: &TableSchema,
+    events: &[LoggedEvent],
+    lineage: &Lineage,
+    max_batch_bytes: usize,
+) -> Vec<RecordBatch> {
+    let n = schema.columns().len();
+    let masked: Vec<usize> = (0..n)
+        .filter(|&j| {
+            events
+                .iter()
+                .any(|e| matches!(e.values[j], ColumnValue::Unchanged))
+        })
+        .collect();
+    let fields = {
+        let mut f: Vec<Field> = log_schema(&upsert_schema(schema))
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        f.extend(
+            masked
+                .iter()
+                .map(|&j| unchanged_mask_field(&schema.columns()[j].name)),
+        );
+        Arc::new(Schema::new(f))
+    };
+    runs(events, crate::log_buffer::event_bytes, max_batch_bytes)
+        .map(|run| log_batch(&fields, n, run, &masked, lineage))
+        .collect()
+}
+
+fn log_batch(
+    fields: &SchemaRef,
+    n: usize,
+    events: &[LoggedEvent],
+    masked: &[usize],
+    lineage: &Lineage,
+) -> RecordBatch {
+    static NULL: ColumnValue = ColumnValue::Null;
+    let cells = |j: usize| -> Vec<&ColumnValue> { events.iter().map(|e| &e.values[j]).collect() };
+    let mut columns: Vec<ArrayRef> = (0..n)
+        .map(|j| array(fields.field(j).data_type(), &cells(j)))
+        .collect();
+    let constant = |value: &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            value,
+            events.len(),
+        )))
+    };
+    let mut op = StringBuilder::with_capacity(events.len(), events.len());
+    for e in events {
+        match e.op {
+            LogOp::Row(o) => op.append_value(o.lineage_code().encode_utf8(&mut [0; 4])),
+            LogOp::Truncate => op.append_value(TRUNCATE_OP),
+        }
+    }
+    columns.push(Arc::new(op.finish()));
+    columns.push(Arc::new(
+        TimestampMicrosecondArray::from_iter_values(events.iter().map(|e| e.commit_ts_micros))
+            .with_timezone("UTC"),
+    ));
+    columns.push(Arc::new(StringArray::from_iter_values(events.iter().map(
+        |e| {
+            e.position
+                .as_ref()
+                .expect("stamped at the commit")
+                .untagged()
+        },
+    ))));
+    columns.push(Arc::new(StringArray::from_iter_values(
+        events.iter().map(|e| e.seq.lineage_text()),
+    )));
+    columns.push(constant(&lineage.source_db));
+    columns.push(constant(&lineage.pipeline));
+    let DataType::Struct(children) = fields
+        .field_with_name(BEFORE_IMAGE_COLUMN)
+        .expect("the log schema's before-image")
+        .data_type()
+    else {
+        unreachable!("the before-image is a struct")
+    };
+    let image: Vec<ArrayRef> = children
+        .iter()
+        .enumerate()
+        .map(|(j, f)| {
+            let cells: Vec<&ColumnValue> = events
+                .iter()
+                .map(|e| e.before.as_ref().map_or(&NULL, |b| &b[j]))
+                .collect();
+            array(f.data_type(), &cells)
+        })
+        .collect();
+    let valid = NullBuffer::from(
+        events
+            .iter()
+            .map(|e| e.before.is_some())
+            .collect::<Vec<_>>(),
+    );
+    columns.push(Arc::new(StructArray::new(
+        children.clone(),
+        image,
+        Some(valid),
+    )));
+    for &j in masked {
+        let mask: BooleanArray = events
+            .iter()
+            .map(|e| Some(matches!(e.values[j], ColumnValue::Unchanged)))
             .collect();
         columns.push(Arc::new(mask));
     }
