@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-15
 domain: Architecture
 tags: [v1, implementation-plan, roadmap, milestones, workspace, crates, interfaces, test-strategy, ci, risks]
 sources: []
@@ -210,6 +210,8 @@ pub enum SourcePosition {
 }
 impl SourcePosition {
     pub fn covers(&self, other: &Self) -> Result<bool, PositionError>;     // dialect mismatch = error
+    pub fn landed(&self, txn: &Self) -> Result<bool, PositionError>;      // M19a (S-M19a.3): the stored position has landed
+                                     // the transaction whose identity is txn; covers, but BinlogFile strictly past txn (its start)
     pub fn union(&self, other: &Self) -> Result<Self, PositionError>;
     pub fn intersect(&self, other: &Self) -> Result<Self, PositionError>;
     pub fn to_tagged(&self) -> String;                                     // "pg:0/16B3748", "mysql-gtid:…",
@@ -286,6 +288,7 @@ pub struct TableChangeSet {
     pub truncate: bool, pub upserts: Vec<RecordBatch>, pub deletes: Vec<RecordBatch>,
     pub position: PositionRange, pub split: Option<SplitInfo>,
     pub snapshot: bool,          // chunk rows read now: the guard never skips them (Q-M6a-6)
+    pub reposition: bool,        // M12a: no rows; the guard never skips it, the sink stores its position
 }
 impl TableChangeSet {
     // Upsert batches: schema's fields, then the same unchanged masks (non-identifier columns) in every batch;
@@ -296,6 +299,27 @@ impl TableChangeSet {
     pub fn upsert_rows(&self) -> usize; pub fn delete_rows(&self) -> usize; pub fn is_empty(&self) -> bool;
 }
 pub struct ChangeSetError { pub table: TableRef, pub detail: String }
+
+// M19a (Data-Flow, the changelog guard, S-M19a.3): a changelog pipeline's counterpart, every event in source order.
+pub fn log_schema(upsert: &SchemaRef) -> SchemaRef;   // upsert fields (source columns nullable), then BEFORE_IMAGE_COLUMN
+                                                      // (a nullable struct of the source columns); the unchanged masks follow
+pub struct LogTxn { pub txn: SourcePosition /* identity: PG commit LSN, a GTID, file/position its start */,
+                    pub commit: Option<SourcePosition> /* None: a slice's open transaction, always the last */,
+                    pub first_event: u64, pub events: u64 }   // row events only (K9), counted within the transaction
+pub struct TableChangeLog {
+    pub table: TableRef, pub schema: SchemaRef /* upsert_schema */, pub identifier: Vec<String>,
+    pub events: Vec<RecordBatch> /* log_schema + masks; _op "T" = truncate */, pub txns: Vec<LogTxn>,
+    pub position: PositionRange, pub split: Option<SplitInfo>, pub snapshot: bool, pub reposition: bool,
+}
+impl TableChangeLog {
+    pub fn marker_only(table: TableRef, schema: SchemaRef, identifier: Vec<String>, at: SourcePosition, reposition: bool) -> Self;
+    pub fn validate(&self) -> Result<(), ChangeSetError>;  pub fn rows(&self) -> usize;
+    pub fn pin(&self) -> Option<TxnPin>;     // a slice ending in its open transaction: that txn, events up to here
+    // The guard: drop each transaction the stored position has landed; the stored pin's txn loses its first
+    // pin.events events; nothing else is trimmed. A snapshot or reposition log is returned whole.
+    pub fn after(self, stored: &CommitMarker) -> Result<Self, PositionError>;
+}
+pub enum TableChanges { Set(TableChangeSet), Log(TableChangeLog) }   // table(), position(), rows(), snapshot(), set_snapshot()
 ```
 
 ### 3.4 Sink trait (Multi_Sink §6.3–6.4; landed in M3)
@@ -311,6 +335,8 @@ pub trait Sink: Send + Sync {             // object safe: Arc<dyn Sink>
     async fn evolve(&self, table: &TableRef, delta: &SchemaDelta, owner_epoch: u64)  // M6b: fenced (Q-M6b-7)
         -> Result<EvolveOutcome, SinkError>;
     async fn commit(&self, cs: TableChangeSet, marker: CommitMarker) -> Result<CommitOutcome, SinkError>;
+    async fn append(&self, log: TableChangeLog, marker: CommitMarker)                // M19a; the default refuses
+        -> Result<CommitOutcome, SinkError>;                                         // (Permanent): mirror-only sinks
 }
 // commit, in order (documented on the trait; testkit `MemorySink` is the reference):
 //  1. cs.validate(); 2. refuse a marker whose committed_position != cs.position.end; 3. NoTable;
@@ -318,7 +344,12 @@ pub trait Sink: Send + Sync {             // object safe: Arc<dyn Sink>
 //  5. the set's identifier is the table's (M6b); every column of the set in the table with the same type;
 //     a table column missing from the set is written NULL;
 //  6. one table version: truncate clear → deletes → upserts; a masked cell keeps the stored value (NULL on a new row);
-//  7. store the marker with the UNION of the prior and new positions.
+//  7. store the marker with the UNION of the prior and new positions (a reposition stores its own).
+// append, in order (M19a, S-M19a.3): 1. log.validate(); 2. refuse (Permanent) a marker whose committed_position
+//  != log.position.end or whose pin != log.pin(); 3. NoTable; 4. fence, then log.after(stored): a non-reposition
+//  log left empty is SkippedCovered and changes nothing; 5. identifier and source columns match the table;
+//  6. append the events left and store the marker as ONE atomic step: position = union (a reposition's own),
+//  pin = log.pin() (None unless the log ends in a slice), whatever the prior marker pinned.
 pub enum SinkKind { Delta, Iceberg }        // as_str(): "delta" | "iceberg" (pipeline state `sink_type`)
 pub enum WriteMode { Mirror, Changelog }
 pub enum SchemaOp { AddColumn, DropColumn, RenameColumn, WidenType, DropNotNull }
@@ -331,7 +362,9 @@ pub struct TableSpec { pub table: TableRef, pub schema: SchemaRef /* upsert_sche
                        pub partition_by: Vec<PartitionField> }
 impl TableSpec { pub fn new(schema: &TableSchema, partition_by: Vec<PartitionField>) -> Result<Self, HaltReason>; }
 // A partition column is a source column or a lineage column (`day(_ts)`, config §9.3; M6a).
-pub struct CommitMarker { pub owner_epoch: u64, pub committed_position: SourcePosition, pub pipeline_id: String }
+pub struct CommitMarker { pub owner_epoch: u64, pub committed_position: SourcePosition, pub pipeline_id: String,
+                          pub pin: Option<TxnPin> }   // M19a: a changelog slice's open transaction; None for a mirror
+pub struct TxnPin { pub txn: SourcePosition, pub events: u64 }   // the transaction's identity; its events appended
 impl CommitMarker {
     pub fn fences(&self, ours: &CommitMarker) -> bool;   // stored.owner_epoch > ours.owner_epoch
     // Guard (D-M3.14, S-P): a snapshot set → never covered (Q-M6a-6, S-T; the fence still applies);
@@ -454,7 +487,8 @@ pub trait ChangeStream: Send {
     async fn acknowledge(&mut self, durable: &SourcePosition) -> Result<(), SourceError>;  // PG status update; MySQL no-op
     async fn close(self: Box<Self>) -> Result<(), SourceError>;
 }
-pub enum StreamItem { Begin { xid: u64, commit_ts_micros: i64 },                  // no commit position: known at Commit
+pub enum StreamItem { Begin { xid: u64, commit_ts_micros: i64,                  // no commit position: known at Commit
+                              txn: SourcePosition },                              // M19a: the identity (LogTxn::txn)
                       Change(CdcEvent), Truncate { tables: Vec<TableRef>, seq: SourceSeq },
                       SchemaSignal { table: TableRef, seq: SourceSeq, hint: SchemaHint },  // PG Relation diff / MySQL DDL
                       TableHalt { table: TableRef, seq: SourceSeq, reason: HaltReason },  // an undecodable change
@@ -707,16 +741,19 @@ pub struct Lineage { pub source_db: String, pub pipeline: String }   // MAX_BATC
 pub struct FlushPolicy { pub seconds: Option<u64>, pub rows: Option<u64>, pub bytes: Option<u64> }   // Default 30 s / 100 000 / 512 MiB
 pub struct TxnLimits { pub batch_rows: Option<u64>, pub buffer_bytes: u64 }                          // Default no split / 1 GiB
 pub enum FlushReason { Split, Boundary, Age, Rows, Bytes }
-pub struct Flush { pub change_sets: Vec<TableChangeSet>, pub checkpoint: SourcePosition }   // checkpoint: durable once all are committed
+pub struct Flush { pub change_sets: Vec<TableChangeSet>, pub logs: Vec<TableChangeLog>,   // M19a: one of the two, by write mode
+                   pub checkpoint: SourcePosition }   // checkpoint: durable once all are committed
+impl Flush { pub fn into_changes(self) -> (Vec<TableChanges>, SourcePosition); }   // sets, then logs
 
 impl Accumulator {
-    pub fn new(lineage: Lineage, policy: FlushPolicy, resume_from: SourcePosition) -> Self;
+    pub fn new(lineage: Lineage, policy: FlushPolicy, resume_from: SourcePosition, mode: WriteMode) -> Self;  // M19a: mode
     pub fn set_policy(&mut self, p: FlushPolicy); pub fn set_txn_limits(&mut self, l: TxnLimits);
     pub fn add_table(&mut self, schema: TableSchema, delete_extra: &[String]) -> Result<(), AccumulatorError>;
     pub fn halt_table(&mut self, table: &TableRef);                       // later events of the table are dropped
-    pub fn begin(&mut self, xid: u64) -> Result<(), AccumulatorError>;
+    pub fn begin(&mut self, xid: u64, txn: SourcePosition) -> Result<(), AccumulatorError>;   // M19a: txn
     pub fn apply(&mut self, e: &CdcEvent, now: Instant) -> Result<(), AccumulatorError>;
-    pub fn truncate(&mut self, tables: &[TableRef], now: Instant) -> Result<(), AccumulatorError>;   // barrier
+    pub fn truncate(&mut self, tables: &[TableRef], seq: SourceSeq, commit_ts_micros: i64,   // M19a: seq, commit_ts
+                    now: Instant) -> Result<(), AccumulatorError>;   // mirror: barrier; changelog: a T event, no barrier
     pub fn set_schema(&mut self, schema: TableSchema, delete_extra: &[String]) -> Result<(), AccumulatorError>;  // barrier
     pub fn commit(&mut self, b: &TransactionBoundary, now: Instant) -> Result<(), AccumulatorError>;
     pub fn keepalive(&mut self, p: &SourcePosition, now: Instant) -> Result<(), AccumulatorError>;  // between transactions
@@ -736,7 +773,9 @@ pub enum AccumulatorError {
 
 `TableBuffer` (per table: keep-last collapse by `_seq`, PK change = delete + upsert, TOAST fill from the
 buffered image then the sent before-image) and `CollapsedRow`/`RowKind` are public for tests; the
-orchestrator uses the `Accumulator`. Deferred to later milestones (M3 plan, Deviations): `_lsn` for a
+orchestrator uses the `Accumulator`. M19a: a changelog pipeline's tables use `TableLog` instead (every event in
+source order with its before-image, the open transaction's and the committed; `LogOp`, `LoggedEvent` public),
+chosen per pipeline by `sink.write_mode`; its flush yields `TableChangeLog`s, which the writer `append`s. Deferred to later milestones (M3 plan, Deviations): `_lsn` for a
 binlog-file position is taken from the event, not the commit boundary (M6); a rename inside an open
 transaction NULLs the renamed column's open values; `add_table` doesn't mark a table halted when its
 buffer can't be created.
