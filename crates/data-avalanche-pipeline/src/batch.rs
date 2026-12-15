@@ -116,6 +116,52 @@ fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
     rows.iter().map(|r| &r.values[column]).collect()
 }
 
+/// Appends the six lineage columns (`LINEAGE_COLUMNS` order) of `len` rows: `_op`, `_ts` (UTC),
+/// `_lsn` and `_seq` from per-row iterators, then the batch's two constants.
+fn push_lineage(
+    columns: &mut Vec<ArrayRef>,
+    len: usize,
+    ops: impl Iterator<Item = String>,
+    ts_micros: impl Iterator<Item = i64>,
+    lsns: impl Iterator<Item = String>,
+    seqs: impl Iterator<Item = String>,
+    lineage: &Lineage,
+) {
+    // The batch's constants, borrowed: one value repeated, no copy of it per row.
+    let constant = |value: &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            value, len,
+        )))
+    };
+    let mut op = StringBuilder::with_capacity(len, len);
+    for code in ops {
+        op.append_value(code);
+    }
+    columns.push(Arc::new(op.finish()));
+    columns.push(Arc::new(
+        TimestampMicrosecondArray::from_iter_values(ts_micros).with_timezone("UTC"),
+    ));
+    columns.push(Arc::new(StringArray::from_iter_values(lsns)));
+    columns.push(Arc::new(StringArray::from_iter_values(seqs)));
+    columns.push(constant(&lineage.source_db));
+    columns.push(constant(&lineage.pipeline));
+}
+
+/// Appends one unchanged mask per masked column: true where the row's value is unchanged.
+fn push_masks<'a>(
+    columns: &mut Vec<ArrayRef>,
+    masked: &[usize],
+    rows: impl Iterator<Item = &'a [ColumnValue]> + Clone,
+) {
+    for &j in masked {
+        let mask: BooleanArray = rows
+            .clone()
+            .map(|v| Some(matches!(v[j], ColumnValue::Unchanged)))
+            .collect();
+        columns.push(Arc::new(mask));
+    }
+}
+
 fn upsert_batch(
     fields: &SchemaRef,
     schema: &TableSchema,
@@ -127,36 +173,21 @@ fn upsert_batch(
     let mut columns: Vec<ArrayRef> = (0..n)
         .map(|j| array(fields.field(j).data_type(), &cells(rows, j)))
         .collect();
-    let text = |f: &dyn Fn(&CollapsedRow) -> String| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
-    };
-    // The batch's constants, borrowed: one value repeated, no copy of it per row.
-    let constant = |value: &str| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-            value,
-            rows.len(),
-        )))
-    };
-    let mut op = StringBuilder::with_capacity(rows.len(), rows.len());
-    for r in rows {
-        op.append_value(r.op.lineage_code().encode_utf8(&mut [0; 4]));
-    }
-    columns.push(Arc::new(op.finish()));
-    columns.push(Arc::new(
-        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.commit_ts_micros))
-            .with_timezone("UTC"),
-    ));
-    columns.push(text(&|r| r.position.untagged()));
-    columns.push(text(&|r| r.seq.lineage_text()));
-    columns.push(constant(&lineage.source_db));
-    columns.push(constant(&lineage.pipeline));
-    for &j in masked {
-        let mask: BooleanArray = rows
-            .iter()
-            .map(|r| Some(matches!(r.values[j], ColumnValue::Unchanged)))
-            .collect();
-        columns.push(Arc::new(mask));
-    }
+    push_lineage(
+        &mut columns,
+        rows.len(),
+        rows.iter()
+            .map(|r| r.op.lineage_code().encode_utf8(&mut [0; 4]).to_owned()),
+        rows.iter().map(|r| r.commit_ts_micros),
+        rows.iter().map(|r| r.position.untagged()),
+        rows.iter().map(|r| r.seq.lineage_text()),
+        lineage,
+    );
+    push_masks(
+        &mut columns,
+        masked,
+        rows.iter().map(|r| r.values.as_slice()),
+    );
     RecordBatch::try_new(fields.clone(), columns).expect("built to the schema")
 }
 
@@ -206,37 +237,23 @@ fn log_batch(
     let mut columns: Vec<ArrayRef> = (0..n)
         .map(|j| array(fields.field(j).data_type(), &cells(j)))
         .collect();
-    let constant = |value: &str| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-            value,
-            events.len(),
-        )))
-    };
-    let mut op = StringBuilder::with_capacity(events.len(), events.len());
-    for e in events {
-        match e.op {
-            LogOp::Row(o) => op.append_value(o.lineage_code().encode_utf8(&mut [0; 4])),
-            LogOp::Truncate => op.append_value(TRUNCATE_OP),
-        }
-    }
-    columns.push(Arc::new(op.finish()));
-    columns.push(Arc::new(
-        TimestampMicrosecondArray::from_iter_values(events.iter().map(|e| e.commit_ts_micros))
-            .with_timezone("UTC"),
-    ));
-    columns.push(Arc::new(StringArray::from_iter_values(events.iter().map(
-        |e| {
+    push_lineage(
+        &mut columns,
+        events.len(),
+        events.iter().map(|e| match e.op {
+            LogOp::Row(o) => o.lineage_code().encode_utf8(&mut [0; 4]).to_owned(),
+            LogOp::Truncate => TRUNCATE_OP.to_owned(),
+        }),
+        events.iter().map(|e| e.commit_ts_micros),
+        events.iter().map(|e| {
             e.position
                 .as_ref()
                 .expect("stamped at the commit")
                 .untagged()
-        },
-    ))));
-    columns.push(Arc::new(StringArray::from_iter_values(
+        }),
         events.iter().map(|e| e.seq.lineage_text()),
-    )));
-    columns.push(constant(&lineage.source_db));
-    columns.push(constant(&lineage.pipeline));
+        lineage,
+    );
     let DataType::Struct(children) = fields
         .field_with_name(BEFORE_IMAGE_COLUMN)
         .expect("the log schema's before-image")
@@ -266,13 +283,11 @@ fn log_batch(
         image,
         Some(valid),
     )));
-    for &j in masked {
-        let mask: BooleanArray = events
-            .iter()
-            .map(|e| Some(matches!(e.values[j], ColumnValue::Unchanged)))
-            .collect();
-        columns.push(Arc::new(mask));
-    }
+    push_masks(
+        &mut columns,
+        masked,
+        events.iter().map(|e| e.values.as_slice()),
+    );
     RecordBatch::try_new(fields.clone(), columns).expect("built to the schema")
 }
 
