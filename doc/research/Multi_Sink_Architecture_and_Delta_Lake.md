@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-13
+updated: 2026-12-16
 domain: Architecture
 tags: [sink, multi-sink, delta-lake, delta-rs, iceberg, merge, upsert, capabilities, configuration, arrow]
 resolves: [DA-SINK-1, DA-X-5, DA-X-3, DA-SINK-12]
@@ -397,9 +397,10 @@ D-MS.5 is accepted, **changelog mode** ships on the current crate (append `I/U/D
 - Snapshot chunks: upserts like any other change set. Keyset chunks are key-ordered, so file stats
   prune well — chunk MERGEs mostly touch zero or few existing files (🧪 P6).
 - Split commits (`Large_Transaction…`): each slice is an idempotent MERGE; the checkpoint pin lives
-  in pipeline state, not in the sink. The position guard skips a slice only when the stored position
-  is strictly past its transaction's start (`Large_Transaction…` §1, spec edit S-P); the shared rule
-  is `CommitMarker::covers` in core.
+  in pipeline state, not in the sink. The position guard skips a slice only once the stored position
+  has landed its transaction, judged by the transaction's identity (DA-SINK-20;
+  `Large_Transaction…`); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21), and
+  the changelog guard uses the same `landed`. The shared rule is `CommitMarker::covers` in core.
 
 **Table creation defaults (proposed; revised 2026-09-26 by probe P7b):** writer features
 `appendOnly=false`, column mapping **off** (`none`) — *originally proposed `name` to future-proof
