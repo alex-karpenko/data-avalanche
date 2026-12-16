@@ -272,7 +272,7 @@ fn canonical(batches: &[RecordBatch]) -> Vec<String> {
             .iter()
             .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts).unwrap())
             .collect();
-        let list = b.column_by_name("__data_avalanche_unchanged");
+        let list = b.column_by_name(data_avalanche_sink_delta::UNCHANGED_COLUMN);
         let masks: Vec<(String, &arrow_array::BooleanArray)> = b
             .schema()
             .fields()
@@ -360,6 +360,12 @@ async fn run(
         unreachable!()
     };
     let rest: Vec<Txn> = script.iter().filter(|t| t.commit > at).cloned().collect();
+    // The restart is a new process: a fresh sink over the same location reads the position and
+    // the pin back from the table's log.
+    let both = Both {
+        memory: both.memory,
+        delta: changelog_sink(&dir),
+    };
     feed(&both, &rest, saved, split_rows, None).await;
 
     let memory = canonical(&both.memory.log(&items()));

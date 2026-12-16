@@ -536,6 +536,7 @@ impl Sink for DeltaSink {
                     table: table.clone(),
                 });
             }
+            made_for(h, table, self.config.write_mode)?;
             let pipeline = &self.config.pipeline_id;
             if let Some(current) = h.fence_epoch(pipeline).await?.filter(|e| *e > owner_epoch) {
                 return Ok(EvolveOutcome::Fenced {
@@ -980,6 +981,119 @@ mod tests {
         assert!(err.to_string().contains("Concurrent transaction"), "{err}");
         let out = zombie.evolve(orders().table(), &add_note(), 5).await;
         assert_eq!(out.unwrap(), EvolveOutcome::Fenced { current_epoch: 6 });
+    }
+
+    fn changelog_sink(dir: &tempfile::TempDir) -> DeltaSink {
+        DeltaSink::new(DeltaSinkConfig {
+            write_mode: WriteMode::Changelog,
+            ..sink(dir).config
+        })
+    }
+
+    /// An append of one insert of `id`, as the pipeline builds it, numbered from `seq` + 1.
+    fn one_event(xid: u64, commit: u64, seq: u64, id: i64) -> data_avalanche_core::TableChangeLog {
+        use crate::test_support::{Change, Changelog};
+        let mut cl = Changelog::new(None).starting_at(seq);
+        cl.txn(xid, commit, &[Change::Insert(id, Some("x"))]);
+        cl.flush()
+    }
+
+    async fn event_ids(s: &DeltaSink) -> Vec<i64> {
+        use arrow_array::cast::AsArray;
+        let c = s.events(orders().table()).await.unwrap().unwrap();
+        let mut ids = c
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .to_vec();
+        ids.sort();
+        ids
+    }
+
+    /// A zombie append whose handle read the fence before the new owner's append: without a
+    /// re-read the fence check passes, and delta-rs refuses the commit (the same app id
+    /// committed since its snapshot). The retry sees the newer epoch; the events don't change.
+    #[tokio::test]
+    async fn a_zombie_append_that_loses_the_race_is_fenced() {
+        use crate::test_support::log_marker;
+        let dir = tempfile::tempdir().unwrap();
+        let (zombie, owner) = (changelog_sink(&dir), changelog_sink(&dir));
+        zombie.ensure_table(&spec(&orders())).await.unwrap();
+        let first = one_event(1, 20, 0, 1);
+        let m = log_marker(5, &first);
+        zombie.append(first, m).await.unwrap();
+        let theirs = one_event(2, 30, 1, 2);
+        let m = log_marker(6, &theirs);
+        owner.append(theirs, m).await.unwrap();
+        let late = one_event(3, 40, 2, 3);
+        let m = log_marker(5, &late);
+        // Each stale try loses to the conflict check; none lands.
+        let err = zombie.append_attempts(&late, &m, false).await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert_eq!(
+            event_ids(&zombie).await,
+            [1, 2],
+            "the zombie's event didn't land"
+        );
+        let out = zombie.append(late.clone(), m).await.unwrap();
+        assert_eq!(out, CommitOutcome::Fenced { current_epoch: 6 });
+        assert_eq!(event_ids(&zombie).await, [1, 2]);
+    }
+
+    /// An append whose handle is stale on every try (another writer of the pipeline committed
+    /// first) loses every race: `Transient` after `COMMIT_ATTEMPTS`, none of its events written.
+    #[tokio::test]
+    async fn an_append_that_loses_every_race_is_transient() {
+        use crate::test_support::log_marker;
+        let dir = tempfile::tempdir().unwrap();
+        let (s, other) = (changelog_sink(&dir), changelog_sink(&dir));
+        s.ensure_table(&spec(&orders())).await.unwrap();
+        let first = one_event(1, 20, 0, 1);
+        let m = log_marker(1, &first);
+        s.append(first, m).await.unwrap();
+        let theirs = one_event(2, 30, 1, 2);
+        let m = log_marker(1, &theirs);
+        other.append(theirs, m).await.unwrap();
+        let late = one_event(3, 40, 2, 3);
+        let m = log_marker(1, &late);
+        let err = s.append_attempts(&late, &m, false).await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert!(err.to_string().contains("lost 3 races"), "{err}");
+        assert_eq!(s.stats().retries, 2, "two retries after the first try");
+        assert_eq!(event_ids(&s).await, [1, 2], "nothing landed");
+    }
+
+    /// A table keeps the write mode it was made for, an ADD COLUMN included: the refusal is
+    /// `Permanent` and the table's schema is unchanged.
+    #[tokio::test]
+    async fn an_evolve_of_a_table_made_for_the_other_write_mode_is_refused() {
+        for (made, evolving) in [
+            (WriteMode::Mirror, WriteMode::Changelog),
+            (WriteMode::Changelog, WriteMode::Mirror),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let with = |mode| {
+                DeltaSink::new(DeltaSinkConfig {
+                    write_mode: mode,
+                    ..sink(&dir).config
+                })
+            };
+            with(made).ensure_table(&spec(&orders())).await.unwrap();
+            let s = with(evolving);
+            let before = columns(&s).await;
+            let err = s
+                .evolve(orders().table(), &add_note(), 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("was created for write_mode {made:?}")),
+                "{err}"
+            );
+            assert_eq!(columns(&s).await, before, "the schema is unchanged");
+        }
     }
 
     /// A call that fails `Transient` drops the table's handle; the next call opens the table

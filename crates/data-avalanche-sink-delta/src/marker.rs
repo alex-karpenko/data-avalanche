@@ -20,8 +20,10 @@ pub const EPOCH_KEY: &str = "data-avalanche.owner_epoch";
 pub const PIPELINE_KEY: &str = "data-avalanche.pipeline";
 pub const PIN_KEY: &str = "data-avalanche.pin";
 
-/// How many commits the walk-back reads before giving up. Past it, the position is unknown and
-/// the guard skips nothing; a replay is then an idempotent re-write.
+/// How many commits a walk-back reads (the position, the pin, and an append's own-marker check)
+/// before giving up. Past it, the position is unknown and the guard skips nothing; a replay is
+/// then an idempotent re-write on a mirror table. On a changelog table an append whose marker the
+/// walk-back can't find is refused Permanent (the verdict is Unknown, not "not committed").
 pub const MAX_WALK_BACK: u64 = 1000;
 
 /// The fence's app id.

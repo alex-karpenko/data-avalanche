@@ -288,7 +288,7 @@ mod tests {
         assert!(kinds.contains(&"add") && kinds.contains(&"txn") && kinds.contains(&"commitInfo"));
         let info = actions.iter().find_map(|a| a.get("commitInfo")).unwrap();
         assert_eq!(info["data-avalanche.committed_position"], "pg:0/1E");
-        assert!(info.get("data-avalanche.pin").is_none(), "no slice, no pin");
+        assert!(info.get(crate::PIN_KEY).is_none(), "no slice, no pin");
         assert_eq!(
             events(&s).await,
             [
@@ -452,7 +452,8 @@ mod tests {
             append(&s, cl.flush(), 1).await,
             CommitOutcome::Committed { .. }
         ));
-        // A foreign commit, a checkpoint at it, and the own commit's file cleaned up.
+        // A checkpoint at the table's version, then the own commit's file cleaned up: the log no
+        // longer holds the own marker (the OPTIMIZE commits nothing on a one-file table).
         let url = local(&dir).table_url(orders().table()).unwrap();
         let mut t = deltalake::DeltaTableBuilder::from_url(url)
             .unwrap()
@@ -517,6 +518,7 @@ mod tests {
             .marker
             .unwrap();
         assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(4)));
+        assert_eq!(m.pin, None, "a reposition carries no pin");
         assert_eq!(events(&s).await.len(), 1);
     }
 
