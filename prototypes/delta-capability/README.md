@@ -26,6 +26,11 @@ position carrier.
 | P8 | commit atomicity on **real S3** (us-east-1), **GCS** (US) and **Azure Blob** — see below | ✅ P8a–P8e on all three |
 | P11a | a truncate (delete-all) read **before** a foreign OPTIMIZE, committed after it (2026-10-01, debug build) | ❌ **no conflict**: the stale DELETE commits (removes the 4 files OPTIMIZE already removed) and the compacted file keeps all 4 rows — see below (asserted as found, so a fixed delta-rs flips the test) |
 | P11b | the same race for a sink MERGE (2026-10-01) | ✅ refused: `ConcurrentAppend` ("a concurrent transactions added new data"); nothing of the stale MERGE lands |
+| P12a | `delta.feature.domainMetadata = supported` at create, deltalake-core **1.1.5** (2026-12-16) | ❌ ignored: the table is reader 1 / writer 2, no features (`with_raise_if_key_not_exists(false)` hides it) |
+| P12b | a `domainMetadata` action on a table **without** the feature, in one commit with `add`s and the `txn` | ✅ committed and read back (`EagerSnapshot::domain_metadata`) — but the Delta protocol forbids it: a writer must not write the action unless the table declares the feature |
+| P12c | the fence's `txn` across a checkpoint and the removal of every earlier commit file | ✅ kept (`transaction_version` 7) |
+| P12d | a table that declares the feature (writer 7, `domainMetadata`, as another writer makes it) | ❌ **delta-rs can't write it**: every write, ours included, fails `Unsupported table features required: [DomainMetadata]` (its writer feature set lacks it) |
+| P12e | P12b's action across OPTIMIZE, a checkpoint, the cleanup and a later plain append; then DuckDB 2.0.0 | ✅ kept throughout; DuckDB's `delta_scan` reads the table. Spark not tried (no JVM in the session) |
 
 ### P6 — write amplification (the Delta cost model, measured)
 
@@ -165,6 +170,17 @@ still classifies an unexpected commit I/O error as retryable (Data-Flow "Sink Co
   object_store talks to the Blob endpoint either way and HNS accounts honour `If-None-Match` on Put
   Blob, so no difference is expected; re-run the same probe against an HNS account to confirm.
 - Spark cross-read (no JVM on the probe host; DuckDB covers the independent-reader check).
+
+### P12 — a marker in table state (`p12/probe_p12.rs`, DA-SINK-22, 2026-12-16)
+
+A changelog table needs its marker after log cleanup (M19b, Q-M19b-2). Delta's `domainMetadata`
+lives in table state like `txn`, so it survives checkpoints and cleanup, but a writer may only use
+it on a table that declares the `domainMetadata` writer feature, and delta-rs 1.1.5 refuses to
+write any table that does (P12d): its supported writer features don't include it. Without the
+feature delta-rs writes and keeps the action (P12b, P12e), outside the protocol. The probe ran as a
+test of `crates/data-avalanche-sink-delta` (deltalake-core 1.1.5, the workspace's version, not
+this crate's 1.0.0): copy `p12/probe_p12.rs` to that crate's `tests/` and run
+`cargo test -p data-avalanche-sink-delta --test probe_p12 -- --nocapture --test-threads=1`.
 
 ## Running
 
