@@ -4,7 +4,9 @@ Companion to `delta-capability/`, `source-capability/` and the others. It measur
 changelog path and the serialization crate planned for 1.3.0 rest on
 (`doc/research/Sources_and_Sinks_Expansion.md` §3.2, §4, §11):
 - **K9:** a source replays a transaction's changes in the same order;
-- **O2:** the writers carry every Arrow type the pipeline builds.
+- **O2:** the writers carry every Arrow type the pipeline builds;
+- **K11:** whether a frontier the stream has passed can equal the identity of a PostgreSQL
+  transaction not yet delivered (DA-SINK-20, DA-SINK-21; the guard's "landed" rule, S-M19a.3).
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -15,6 +17,7 @@ cargo test --features o2 --test probe_o2 -- --nocapture                        #
 docker compose -f ../../test-infra/compose.yaml up -d --wait postgres-19 mysql-97 mariadb-123
 cargo test --features k9 --test probe_k9_pg    -- --nocapture --test-threads=1
 cargo test --features k9 --test probe_k9_mysql -- --nocapture --test-threads=1
+cargo test --features k9 --test probe_k11_pg   -- --nocapture --test-threads=1   # postgres-19
 ```
 
 ## Results (2026-12-14, macOS arm64, test-infra containers)
@@ -69,3 +72,30 @@ cargo test --features k9 --test probe_k9_mysql -- --nocapture --test-threads=1
   matters for the Kafka source's decode (Hop 1), which must cast back to the table's types.
 - **CBOR keeps everything JSON loses,** using the standard tags. `ciborium` builds the values; the
   conversion from Arrow is the codec's own code.
+
+## K11 (2026-12-15, macOS arm64, test-infra's PostgreSQL 19)
+
+A PostgreSQL transaction's identity is its Begin's `final_lsn`, where its commit record starts; a
+delivered transaction's commit position (Commit `end_lsn`) is where its commit record ends. The
+probe decodes two workloads with `pg_logical_slot_peek_binary_changes` (pgoutput v1):
+
+| Workload (20 rounds each) | Adjacent pairs T → U with T.`end_lsn` == U.`final_lsn` |
+|---|---|
+| Interleaved: A begins U and writes a row, B commits T, A commits U | **20 of 20** rounds (every B → A pair) |
+| Autocommit inserts back to back | 0 (U's row record lies between the commit records) |
+
+Also measured on every transaction: Commit `commit_lsn` = Begin `final_lsn`, `end_lsn` >
+`final_lsn`, and no delivered transaction's `end_lsn` passes a later one's `final_lsn`.
+
+### K11: what it means for the guard
+
+- **`≥` is wrong for PostgreSQL.** Once T is delivered and committed, the stored position is T's
+  `end_lsn`, which equals U's `final_lsn` whenever their commit records are adjacent: routine under
+  concurrent writers. S-M19a.3's "landed" (`covers`, `≥`) then says U has landed before it is
+  delivered. The changelog guard (`TableChangeLog::after`) drops U from the next flush; a mirror
+  slice rule built on it would drop U's later slices.
+- **Strictly past is right.** Every position reached once U is delivered is at least its `end_lsn`,
+  which is past its `final_lsn`, so "landed = strictly past `final_lsn`" misses nothing and never
+  holds early. It is the rule file/position mode already uses for the same reason.
+- **Not needed:** a keep-alive. The adjacent commits alone make the equality; a keep-alive's
+  `wal_end` (the walsender's read position) can reach it too, but nothing more is learned from it.
