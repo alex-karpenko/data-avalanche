@@ -47,7 +47,7 @@ flate2 = "1"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
-serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["deserialize"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "env-filter"] }
 rustls-pki-types = { version = "1", features = ["std"] }
