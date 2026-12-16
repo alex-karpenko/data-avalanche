@@ -339,9 +339,13 @@ impl Accumulator {
     /// Whether a flush is due at `now`. Called after each boundary and on a timer. With splitting
     /// on, [`FlushReason::Split`] once the open transaction reaches `batch_rows` events or the
     /// byte ceiling; the ceiling itself doesn't depend on how often this is called, since
-    /// [`Self::apply`] refuses an event past it ([`AccumulatorError::SplitRequired`]).
+    /// [`Self::apply`] refuses an event past it ([`AccumulatorError::SplitRequired`]). A
+    /// transaction that holds only truncates so far (they carry no position) isn't split: it
+    /// waits for its first event, which names it, or for its commit; truncates are bounded by its
+    /// table count.
     pub fn due(&self, now: Instant) -> Option<FlushReason> {
-        if let (Some(_), Some(rows)) = (&self.txn, self.limits.batch_rows)
+        if let (Some(txn), Some(rows)) = (&self.txn, self.limits.batch_rows)
+            && txn.identity.is_some()
             && (self.open_events() >= rows || self.open_bytes() as u64 >= self.limits.buffer_bytes)
         {
             return Some(FlushReason::Split);
@@ -491,6 +495,8 @@ mod tests {
         a
     }
 
+    // The tests give each event its own `source_pos` so they pin that the first event names the
+    // transaction; real sources give every event of a transaction the same one.
     fn insert(t: &str, xid: u64, seq: u64, id: i64) -> CdcEvent {
         CdcEvent {
             op: Op::Insert,
@@ -952,6 +958,22 @@ mod tests {
         a.apply(&insert("b", 2, 2, 2), t0).unwrap();
         let slice = a.split().unwrap();
         assert!(!slice.change_sets.is_empty());
+        for cs in &slice.change_sets {
+            assert_eq!(cs.split.as_ref().map(|s| &s.txn), Some(&lsn(1001)));
+        }
+    }
+
+    #[test]
+    fn a_truncate_only_transaction_isnt_split_before_its_first_event() {
+        let t0 = Instant::now();
+        let mut a = acc(FlushPolicy::default());
+        a.set_txn_limits(split_every(1));
+        a.begin(1).unwrap();
+        a.truncate(&[table("a")], t0).unwrap();
+        assert_eq!(a.due(t0), None, "no event has named the transaction yet");
+        a.apply(&insert("a", 1, 1, 1), t0).unwrap();
+        assert_eq!(a.due(t0), Some(FlushReason::Split));
+        let slice = a.split().unwrap();
         for cs in &slice.change_sets {
             assert_eq!(cs.split.as_ref().map(|s| &s.txn), Some(&lsn(1001)));
         }
