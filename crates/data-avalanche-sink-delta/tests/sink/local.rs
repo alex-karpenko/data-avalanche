@@ -23,6 +23,12 @@ fn local() -> (tempfile::TempDir, DeltaLocation) {
 }
 
 #[tokio::test]
+async fn changelog_append_and_replay_locally() {
+    let (_dir, location) = local();
+    scenarios::changelog_append_and_replay(location).await;
+}
+
+#[tokio::test]
 async fn mirror_and_replay() {
     let (_dir, location) = local();
     scenarios::mirror_and_replay(location).await;

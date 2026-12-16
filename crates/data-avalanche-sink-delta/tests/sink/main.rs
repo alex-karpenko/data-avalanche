@@ -2,6 +2,7 @@
 //! (roadmap M4 exit) on a local directory and on object stores, conformance with the reference
 //! sink, and the Hop 3b type round trip.
 
+mod changelog;
 mod common;
 mod conformance;
 mod gate;
