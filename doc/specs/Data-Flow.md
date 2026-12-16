@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-15
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -547,9 +547,16 @@ the marker (a keep-alive, another table's transaction) while carrying only trans
 A snapshot change set (a chunk's rows, flagged
 `snapshot`, or a job's `truncate` with no rows) is never skipped: its rows are read now, at a frontier the marker may already cover; the
 fence still applies. A split slice (`split` set) ends at its transaction's
-pinned start, which the stored position equals from the first slice on; a slice is skipped only
-when the stored position is strictly past that start (the transaction's commit, or a later one, has
-landed). On commit, the new value is the `union` of the prior value
+pinned start and carries the transaction's identity (`split.txn`, its events' `source_pos`:
+PostgreSQL its commit LSN, `Begin.final_lsn`; MySQL and MariaDB with GTIDs its GTID;
+file/position mode its start position). A slice is skipped only when the stored position has
+**landed** that transaction: strictly past the identity for PostgreSQL and file/position mode, the
+GTID in the set with GTIDs. Strictly, because a delivered transaction's commit position can equal
+the next one's commit LSN (adjacent commit records, probe K11) and a stored position never falls
+inside a transaction. The pinned start and the stored position are never compared with each
+other: both are frontiers a keep-alive may have moved, and a replay from an earlier checkpoint may
+see other keep-alives or none (DA-SINK-20). Re-applying a slice whose transaction hasn't landed is
+an idempotent upsert. On commit, the new value is the `union` of the prior value
 and the flush's per-table position. A **reposition** change set (`reposition` set, no rows, no truncate, no split) is never skipped
 either, and its commit stores its own position instead of the union: after a source change
 (another PostgreSQL system or timeline, another MySQL server in file/position mode) the new
