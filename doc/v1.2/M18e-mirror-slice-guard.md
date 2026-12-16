@@ -344,4 +344,5 @@ Pause. The whole-branch review and its fixes run when Oleksii asks; then the PR 
 
 ## Deviations during execution
 
-(none yet)
+- **Task 1 — a bridge in the accumulator.** `SplitInfo.txn` is a required field, so Task 1 set `txn: self.frontier.clone()` in `Accumulator::split` to keep the workspace building at its commit. Task 1's review found that at that commit a split GTID transaction loses slices 2..n (`landed` is `covers` for GTIDs, and the marker is pinned at the start). Task 2 replaced the line and added `a_split_gtid_transaction_keeps_every_slice`, which fails on the bridge.
+- **Verification's count.** `cargo test --workspace` on `release/1.2.x` runs 1,924 tests (Task 1's commit); the 1,172 above was a misread count of the replay.
