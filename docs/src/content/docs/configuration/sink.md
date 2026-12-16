@@ -60,21 +60,30 @@ two more:
 
 - `__data_avalanche_before`: the row as it was before the change, a struct of the source's
   columns, when the source sent it. MySQL and MariaDB send it for every update and delete
-  (`binlog_row_image = FULL`). PostgreSQL sends it for a delete, and for an update only under
-  `REPLICA IDENTITY FULL`, or the key columns when the update changed the key; otherwise it is
-  NULL.
+  (`binlog_row_image = FULL`). PostgreSQL sends the whole row only under `REPLICA IDENTITY
+  FULL`; under the default it sends the key columns, for a delete and for an update that changed
+  the key, and otherwise nothing, so the before-image holds the key or is NULL.
 - `__data_avalanche_unchanged`: the names of the columns whose value the source didn't send
   (PostgreSQL's unchanged TOAST values) and the before-image doesn't hold; their value is NULL.
   The list is NULL when there are none.
 
-`_op` is `I`, `U`, `D` (the deleted row's values), `r` (a snapshot row) or `T` (a truncate, with
-no values). Read the events in `_seq` order. On PostgreSQL that is the source's order. On MySQL
-and MariaDB the rows one statement changed in one binlog event share a `_seq`, so their order
-among themselves isn't recorded; each key's events stay in order.
+`_op` is `I`, `U`, `D` (a delete: its values are the before-image, which holds only what the
+source sent), `r` (a snapshot row) or `T` (a truncate, with no values). `_seq` orders the stream
+events (`I`, `U`, `D`, and a `T` the source sent): read those in `_seq` order. On PostgreSQL that is
+the source's order. On MySQL and MariaDB the rows one statement changed in one binlog event share a
+`_seq`, so their order among themselves isn't recorded (DA-FLOW-9); each key's events stay in
+order. A snapshot row (`r`) and the `T` a job with `"truncate": true` appends carry the dialect's
+lowest `_seq` (`00000000/00000000` on PostgreSQL, `0000000000:00000000000000000000` on MySQL and
+MariaDB), so they sort before every stream event, older ones included, and a job's `T` ties with
+its `r` rows: `_seq` doesn't order them against the stream (DA-FLOW-10, open).
 
-Each event is appended **once**, across crashes and replays, and a split transaction's slices
-too (`max_transaction_batch_rows`): each append records the transactions it holds, and a replay
-skips them. An append rewrites no file, so a flush costs its own events, whatever the table's
+Each stream event is appended **once**, across crashes and replays, and a split transaction's
+slices too (`max_transaction_batch_rows`): each append records the source position it covers and,
+for a transaction committed in slices, how many of its events the table holds (its pin), in the
+same Delta commit, and a replay skips what that commit covers. Snapshot rows and a job's `T` are
+not guarded: a crash after a snapshot chunk's append (or a truncating job's) and before the
+pipeline saves its cursor appends that chunk's `r` rows, or the job's `T`, again (DA-SINK-23,
+open). An append rewrites no file, so a flush costs its own events, whatever the table's
 size. The table grows with every change: compact and expire it with your own jobs, as for a
 mirror table.
 
