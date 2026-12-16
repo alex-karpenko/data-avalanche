@@ -442,6 +442,12 @@ fn changelog_sink(location: DeltaLocation) -> data_avalanche_sink_delta::DeltaSi
 pub async fn changelog_append_and_replay(location: DeltaLocation) {
     let s = changelog_sink(location.clone());
     s.ensure_table(&spec()).await.unwrap();
+    // An earlier, complete transaction: the OPTIMIZE below needs two files to compact.
+    let earlier = change_log(0, 50, &[0], None).pop().unwrap();
+    assert!(matches!(
+        append(&s, earlier).await,
+        CommitOutcome::Committed { .. }
+    ));
     let first = change_log(1, 100, &[1, 2, 3], Some(2));
     assert_eq!(first.len(), 2, "a slice and the rest");
     assert!(first[0].split.is_some());
@@ -449,7 +455,9 @@ pub async fn changelog_append_and_replay(location: DeltaLocation) {
         append(&s, first[0].clone()).await,
         CommitOutcome::Committed { .. }
     ));
-    foreign(&location).await.optimize().await.unwrap();
+    let (optimized, metrics) = foreign(&location).await.optimize().await.unwrap();
+    assert!(metrics.num_files_removed > 1, "{metrics:?}");
+    drop(optimized);
     let fresh = changelog_sink(location);
     let pin = fresh
         .table_state(&items())
@@ -484,5 +492,5 @@ pub async fn changelog_append_and_replay(location: DeltaLocation) {
         .unwrap()
         .values()
         .to_vec();
-    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(ids, [0, 1, 2, 3, 4]);
 }
