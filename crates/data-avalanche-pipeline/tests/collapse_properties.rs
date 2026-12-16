@@ -105,6 +105,13 @@ fn commit_pos(txn: usize) -> SourcePosition {
     SourcePosition::Pg(Lsn(100 * (txn as u64 + 1)))
 }
 
+/// A transaction's identity, its events' `source_pos` (PostgreSQL: where its commit record
+/// starts). Each starts exactly where the previous commit ends, the adjacent commit records probe
+/// K11 measured: a marker at the previous commit equals it, and must not land it (DA-SINK-20).
+fn identity(txn: usize) -> SourcePosition {
+    SourcePosition::Pg(Lsn(100 * txn as u64))
+}
+
 fn row(key: i64, doc: ColumnValue) -> Row {
     Row(vec![
         ("id".into(), ColumnValue::Int64(key)),
@@ -135,7 +142,7 @@ fn source(txns: &[Vec<Action>]) -> (Vec<Vec<Item>>, Tables) {
                 table: table(t),
                 before,
                 after,
-                source_pos: commit_pos(i),
+                source_pos: identity(i),
                 change_seq: SourceSeq::Pg(Lsn(seq)),
                 xid,
                 commit_ts_micros: i as i64,

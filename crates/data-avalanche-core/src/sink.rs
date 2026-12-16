@@ -184,9 +184,10 @@ impl CommitMarker {
     ///
     /// A split slice ends at its pinned `txn_start`, which the marker equals from the transaction's
     /// first slice on, so "covers the end" can't tell a slice still owed from one already applied.
-    /// It is skipped only when the marker is strictly past `txn_start`: the transaction's commit (or
-    /// a later one) has landed, and re-applying the slice would roll its rows back to their state
-    /// inside the transaction.
+    /// It is skipped only when the stored position has landed its transaction
+    /// ([`SourcePosition::landed`] of `split.txn`): re-applying it then would roll its rows back to
+    /// their state inside the transaction. `txn_start` and the stored position are frontiers a
+    /// keep-alive may have moved, so they are never compared (DA-SINK-20).
     ///
     /// A snapshot set is never skipped: its rows are read now, not replayed history, and its range
     /// is the stream's frontier, which the marker may cover already. Nor is a reposition, whose
@@ -197,7 +198,7 @@ impl CommitMarker {
         }
         let stored = &self.committed_position;
         match &cs.split {
-            Some(split) => Ok(stored.covers(&split.txn_start)? && !split.txn_start.covers(stored)?),
+            Some(split) => stored.landed(&split.txn),
             None => stored.covers(&cs.position.last_change),
         }
     }
@@ -534,10 +535,11 @@ mod tests {
 
     #[test]
     fn a_slice_is_skipped_only_once_its_transaction_has_landed() {
-        // A slice of a transaction that started at 90 and commits at 110.
+        // A slice of a transaction that started at 90; its commit record starts at 105.
         let skips = |stored: u64| {
             let split = SplitInfo {
                 txn_start: SourcePosition::Pg(Lsn(90)),
+                txn: SourcePosition::Pg(Lsn(105)),
                 slice: 2,
             };
             marker(1, stored)
@@ -546,7 +548,15 @@ mod tests {
         };
         assert!(!skips(90), "pinned at the start: the slice may be owed");
         assert!(!skips(80), "nothing of the transaction has landed");
-        assert!(skips(110), "the transaction landed: replay would roll back");
+        assert!(
+            !skips(95),
+            "a keep-alive past the start: the transaction hasn't landed (DA-SINK-20)"
+        );
+        assert!(
+            !skips(105),
+            "the previous commit ends where this one starts (probe K11)"
+        );
+        assert!(skips(106), "the transaction landed: replay would roll back");
         assert!(skips(200), "later commits landed: replay would roll back");
     }
 

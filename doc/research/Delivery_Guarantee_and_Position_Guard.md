@@ -1,5 +1,5 @@
 ---
-updated: 2026-11-11
+updated: 2026-12-16
 domain: Data Flow
 tags: [delivery-guarantee, exactly-once, gtid, lsn, idempotency, checkpoint, multi-table, reposition, source-change, cdc]
 resolves: [G-14, DA-X-12, DA-SRC-32, DA-SRC-34]
@@ -89,8 +89,9 @@ into the GTID set; `union`/`covers` handle multiple UUIDs naturally.
   flush's last transaction that wrote the table, not the flush frontier the marker records: a
   replay's flush may end past the marker (a keep-alive, another table's transaction) while
   carrying only transactions the table has (DA-X-12, M6b 2026-10-08). A split-commit slice is the exception: its range
-  ends at its transaction's pinned start, so it is skipped only when the stored position is
-  **strictly past** that start (`Large_Transaction_Handling.md` §1; spec edit S-P).
+  ends at its transaction's pinned start, so it is skipped only once the stored position has
+  landed its transaction, judged by the transaction's identity (DA-SINK-20;
+  `Large_Transaction_Handling.md`).
 - **"Latest own", not "latest" (DA-X-10, 2026-09-26).** Foreign commits (external compaction,
   `expire_snapshots`, other engines) produce snapshots without `cdc.*` properties. The guard walks the
   snapshot log back to the newest snapshot whose summary carries `cdc.pipeline = <pipeline_id>` and
