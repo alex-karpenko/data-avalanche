@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-15
+updated: 2026-12-16
 domain: Architecture
 tags: [v1.2, implementation-plan, index, sources, console]
 ---
@@ -27,7 +27,7 @@ merges.
 | [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan. **Merged (#59)** |
 | [`M18d-follow-ups.md`](M18d-follow-ups.md) | 1.2.0: 1.1.1's follow-ups — the `e2e_thresholds` E2E drops its slot, and an E2E that ends without `cleanup()` fails; the harness reads a lease again after a brief network error; the first page measured again, part by part, and its 909 ms explained (the pipelines list is most of it); the manual setup's `up.sh --image` and `--replicas` | **Approved** 2026-12-13; **Done**: Tasks 1, 1b, 2, 3 and 4, whole-branch review and its fixes; deviations in the plan. **Merged (#61)** |
 | [`v1.2.0-release.md`](v1.2.0-release.md) | The `1.2.0` release by `doc/v1.0/README.md`'s checklist: the refresh (14 crates, svelte 5.61; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 still held), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on the new servers), the bump | Done 2026-12-13 (#63). **Released**: `v1.2.0` on `a0bfca5` |
-| [`M18e-mirror-slice-guard.md`](M18e-mirror-slice-guard.md) | 1.2.1: a split slice is skipped only once its transaction has landed, by identity, not by frontiers a keep-alive moves (DA-SINK-20); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21 on `main`); built on `release/1.2.x`, forward-ported to `main` | Plan: awaiting approval; spec patches S-M18e.1/2 drafted |
+| [`M18e-mirror-slice-guard.md`](M18e-mirror-slice-guard.md) | 1.2.1: a split slice is skipped only once its transaction has landed, by identity, not by frontiers a keep-alive moves (DA-SINK-20); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21 on `main`); built on `release/1.2.x`, forward-ported to `main` | Plan approved 2026-12-16 (S-M18e.1/2 and Q-M18e-1 too); not started |
 
 ## For 1.2.0
 

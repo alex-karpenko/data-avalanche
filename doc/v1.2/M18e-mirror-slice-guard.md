@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-15
+updated: 2026-12-16
 domain: Data Flow
 tags: [v1.2, implementation-plan, m18e, 1.2.1, position-guard, large-transaction, split, release-branch]
 resolves: [DA-SINK-20, DA-SINK-21]
@@ -46,10 +46,10 @@ PostgreSQL "landed" correction it rests on (DA-SINK-21), forward to `main`.
 - **S-M18e.1** (`release/1.2.x`, Data-Flow Phase 4, the position guard): a slice carries its
   transaction's identity; it is skipped only when the stored position has landed it (strict for
   PostgreSQL and file/position, membership for GTIDs); the pinned start and the stored position are
-  never compared. **Drafted; needs approval** before Task 2's spec commit.
+  never compared. **Approved** (Oleksii, 2026-12-16); applied in Task 2's spec commit.
 - **S-M18e.2** (`main`, Data-Flow: "A transaction's identity, and when it has landed" and the
   position guard): PostgreSQL lands strictly past `final_lsn`; the mirror's slice rule as in
-  S-M18e.1, by reference. **Drafted; needs approval** before Task 3's spec commit.
+  S-M18e.1, by reference. **Approved** (Oleksii, 2026-12-16); applied in Task 3's spec commit.
 - Research `Large_Transaction_Handling.md` ("The position guard for a slice") is updated in place on
   both branches: the rule, and why frontiers can't decide it.
 - Evidence: probe K11 (`prototypes/stream-capability/README.md`, `main`); the C2 reproduction
@@ -137,7 +137,7 @@ PostgreSQL "landed" correction it rests on (DA-SINK-21), forward to `main`.
     the adjacent commit records K11 measured, on every transaction. With it, both properties pass
     on the plan's rule and **both fail on a `≥` rule** (no crash needed: DA-SINK-21's loss), so the
     properties pin the strict rule as well as the convergence they always did.
-- **Q-M18e-1 (for Oleksii) — `main`'s version after 1.2.1.** `main`'s workspace and chart say 1.2.0
+- **Q-M18e-1 — `main`'s version after 1.2.1. Ruled (Oleksii, 2026-12-16): yes, as proposed.** `main`'s workspace and chart say 1.2.0
   until 1.3.0's bump, so the docs site (built from `main`) and the chart README would name 1.2.0
   as the newest release. Proposed: the forward-port sets `main` to 1.2.1 (Cargo.toml, Chart.yaml,
   the chart README's install line, `cargo xtask docs`); 1.3.0's release bumps it again.
@@ -335,7 +335,7 @@ Branch `feat/claude/m18e-forward-port` from `origin/main`.
 - [ ] **Step 5: Commit** `fix(core): PostgreSQL lands a transaction strictly past its commit LSN; the mirror's slices by identity (DA-SINK-20, DA-SINK-21)`.
 - [ ] **Step 6: Docs** (S-M18e.2 approved): the spec commit; `Large_Transaction_Handling.md`;
   this plan and `v1.2.1-release.md` copied to `main`'s `doc/v1.2/`; the v1.2 index; the tracker
-  (DA-SINK-20 and DA-SINK-21 ✅, a dated section); Q-M18e-1's version bump if approved.
+  (DA-SINK-20 and DA-SINK-21 ✅, a dated section); Q-M18e-1's version bump (approved).
 
 ## After the last task
 
