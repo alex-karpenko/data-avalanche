@@ -475,4 +475,5 @@ changelog mode; a table keeps its write mode; `_seq` within a binlog rows event.
 
 ## Deviations during execution
 
-None yet.
+- Task 2: `an_added_column_reaches_the_before_image` gained its behavioural half (the plan's Step 1 text asked for it, the plan's code omitted it): it appends before and after the `evolve`, from a log with and without `note`; `test_support` gained `Change::Noted`, `Changelog::with_note`, `Changelog::starting_at` (commit a70ada8).
+- Task 3: in `changelog_append_and_replay` the foreign OPTIMIZE was a no-op on a one-file table (delta-rs skips single-file bins); an earlier transaction (id 0) now lands first, the OPTIMIZE's `num_files_removed > 1` is asserted, and the ids read 0..=4 (commit bd2b7ef).

@@ -46,6 +46,43 @@ in slices instead: readers then see it in parts, and a crash replays it from its
 rows. While the storage fails, the pipeline retries its commit with backoff and, once the buffer
 is full, stops reading the source until the storage answers.
 
+## Changelog mode
+
+`sink.write_mode` chooses what a table holds:
+
+| `write_mode` | The Delta table |
+|---|---|
+| `mirror` (the default) | the source's rows: each flush MERGEs the last state of every key it changed |
+| `changelog` | every change, in the source's order: each flush appends its events, and nothing is updated or deleted |
+
+A changelog table has the source's columns (every one nullable) and the lineage columns, then
+two more:
+
+- `__data_avalanche_before`: the row as it was before the change, a struct of the source's
+  columns, when the source sent it. MySQL and MariaDB send it for every update and delete
+  (`binlog_row_image = FULL`). PostgreSQL sends it for a delete, and for an update only under
+  `REPLICA IDENTITY FULL`, or the key columns when the update changed the key; otherwise it is
+  NULL.
+- `__data_avalanche_unchanged`: the names of the columns whose value the source didn't send
+  (PostgreSQL's unchanged TOAST values) and the before-image doesn't hold; their value is NULL.
+  The list is NULL when there are none.
+
+`_op` is `I`, `U`, `D` (the deleted row's values), `r` (a snapshot row) or `T` (a truncate, with
+no values). Read the events in `_seq` order. On PostgreSQL that is the source's order. On MySQL
+and MariaDB the rows one statement changed in one binlog event share a `_seq`, so their order
+among themselves isn't recorded; each key's events stay in order.
+
+Each event is appended **once**, across crashes and replays, and a split transaction's slices
+too (`max_transaction_batch_rows`): each append records the transactions it holds, and a replay
+skips them. An append rewrites no file, so a flush costs its own events, whatever the table's
+size. The table grows with every change: compact and expire it with your own jobs, as for a
+mirror table.
+
+A table keeps the write mode it was created with. A pipeline whose `write_mode` differs from its
+table's halts that table with `SINK_REJECTED`: point it at another `sink.prefix`, or drop the
+table and snapshot it again. A snapshot (the first one, or a job) appends the table's rows again as
+`r` events, and a job with `"truncate": true` appends a `T` event first.
+
 ## Delta settings
 
 `sink.delta` applies when the sink creates a table; an existing table keeps its properties.

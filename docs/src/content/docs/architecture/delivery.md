@@ -34,6 +34,22 @@ a lost connection. Three things make that safe, the first one alone sufficient:
   although its values don't; `_lsn` and `_seq` stay those of the source change.
 - **A large transaction may be seen in parts** when `max_transaction_batch_rows` splits it.
 
+## Changelog tables
+
+A pipeline with `sink.write_mode: changelog` appends every change instead of writing each key's
+last state ([Changelog mode](/data-avalanche/configuration/sink/#changelog-mode)). An append isn't
+idempotent, so there the position guard is what makes a replay harmless: each append records the
+source position it covers and, for a transaction committed in slices, how many of its events the
+table holds, in the same Delta commit as the events. A replay skips what that commit covers, so
+each event lands once.
+
+That needs the pipeline's last commit to the table. A table that doesn't change for longer than
+its log retention (`sink.delta.log_retention`, 30 days) while other writers commit to it (an
+`OPTIMIZE` job) can lose that commit to their log cleanup; so can one with more than 1000 other
+commits after it. Its next change then halts the table with `SINK_REJECTED` instead of risking a
+duplicate ([A halted table](/data-avalanche/runbooks/halted-table/)). Keep the log retention of
+changelog tables longer than their quietest stretch.
+
 ## What stops a table instead
 
 When a change can't be applied correctly (an unsafe schema change, a value the table can't hold,

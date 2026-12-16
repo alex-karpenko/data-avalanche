@@ -1,0 +1,107 @@
+//! M19b: a changelog pipeline into Delta. A transaction larger than a slice is appended in
+//! slices; a crash after the first leaves it in part, and the restart appends the rest: every
+//! event once, in source order.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use data_avalanche_testkit::require_it;
+
+use crate::harness::{Doc, E2e, Options, Source, eventually};
+
+/// The table's events as (`_op`, `id`), in `_seq` order.
+async fn events(e: &E2e, table: &str) -> Vec<(String, i64)> {
+    let Some(b) = e
+        .lake()
+        .events(&e.table(table))
+        .await
+        .expect("the lake reads")
+    else {
+        return vec![];
+    };
+    let ops = b.column_by_name("_op").expect("an _op column");
+    let ops =
+        ArrayFormatter::try_new(ops.as_ref(), &FormatOptions::default()).expect("a formatter");
+    let ids = b.column_by_name("id").expect("an id column");
+    let ids = ids.as_primitive::<Int64Type>();
+    (0..b.num_rows())
+        .map(|r| (ops.value(r).to_string(), ids.value(r)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_changelog_pipeline_appends_each_event_once_across_a_crash() {
+    require_it!();
+    let e = E2e::new(
+        "changelog_crash",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
+        Options {
+            tables: ", snapshots: { mode: never }",
+            sink: ", write_mode: changelog, max_transaction_batch_rows: 40",
+            ..Options::default()
+        },
+    )
+    .await;
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    p.ready().await;
+    e.streaming().await;
+    // One transaction of 100 inserts, 33 updates and 10 deletes: four slices of 40 or fewer.
+    e.exec(&format!(
+        "BEGIN; {}; UPDATE items SET doc = 'changed' WHERE id % 3 = 0; \
+         DELETE FROM items WHERE id % 10 = 0; COMMIT",
+        e.series("items", 100, Doc::Row)
+    ))
+    .await;
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    let landed = events(&e, "items").await.len();
+    assert_eq!(landed, 40, "the first slice landed");
+
+    let mut p = e.start(&[]);
+    p.ready().await;
+    eventually("every event", Duration::from_secs(60), || async {
+        events(&e, "items").await.len() >= 143
+    })
+    .await;
+    e.exec("INSERT INTO items VALUES (101, 'after')").await;
+    eventually("the next transaction", Duration::from_secs(60), || async {
+        events(&e, "items").await.len() >= 144
+    })
+    .await;
+    let all = events(&e, "items").await;
+    assert_eq!(all.len(), 144, "each event once");
+    let mut ops: BTreeMap<&str, usize> = BTreeMap::new();
+    for (op, _) in &all {
+        *ops.entry(op.as_str()).or_default() += 1;
+    }
+    assert_eq!(ops, BTreeMap::from([("D", 10), ("I", 101), ("U", 33)]));
+    // Each key's events in its source order: rows of different keys in one binlog rows event
+    // share a `_seq` (Q-M19b-4), so only PostgreSQL orders across keys.
+    let mut per_key: BTreeMap<i64, String> = BTreeMap::new();
+    for (op, id) in &all {
+        per_key.entry(*id).or_default().push_str(op);
+    }
+    for id in 1..=100 {
+        let want = match (id % 3 == 0, id % 10 == 0) {
+            (false, false) => "I",
+            (true, false) => "IU",
+            (false, true) => "ID",
+            (true, true) => "IUD",
+        };
+        assert_eq!(per_key[&id], want, "key {id}");
+    }
+    if matches!(e.source, Source::Postgres { .. }) {
+        let inserted: Vec<i64> = all
+            .iter()
+            .filter(|(o, _)| o == "I")
+            .map(|(_, id)| *id)
+            .collect();
+        assert_eq!(inserted, (1..=101).collect::<Vec<_>>(), "in source order");
+    }
+    assert_eq!(all.last(), Some(&("I".to_owned(), 101)));
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
