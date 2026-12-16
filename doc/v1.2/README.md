@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-13
+updated: 2026-12-16
 domain: Architecture
 tags: [v1.2, implementation-plan, index, sources, console]
 ---
@@ -27,6 +27,8 @@ merges.
 | [`M18c-console-theme.md`](M18c-console-theme.md) | 1.2.0: the console's theme — Auto, Light or Dark in the user menu, kept in the browser's local storage; `/ui/assets/theme.js` sets it before any page draws (the CSP unchanged); the charts and the sign-in pages follow | **Approved** 2026-12-12; **Done**: 3 tasks, whole-branch review and its fixes, tested by hand on k3s; deviations in the plan. **Merged (#59)** |
 | [`M18d-follow-ups.md`](M18d-follow-ups.md) | 1.2.0: 1.1.1's follow-ups — the `e2e_thresholds` E2E drops its slot, and an E2E that ends without `cleanup()` fails; the harness reads a lease again after a brief network error; the first page measured again, part by part, and its 909 ms explained (the pipelines list is most of it); the manual setup's `up.sh --image` and `--replicas` | **Approved** 2026-12-13; **Done**: Tasks 1, 1b, 2, 3 and 4, whole-branch review and its fixes; deviations in the plan. **Merged (#61)** |
 | [`v1.2.0-release.md`](v1.2.0-release.md) | The `1.2.0` release by `doc/v1.0/README.md`'s checklist: the refresh (14 crates, svelte 5.61; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 still held), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on the new servers), the bump | Done 2026-12-13 (#63). **Released**: `v1.2.0` on `a0bfca5` |
+| [`M18e-mirror-slice-guard.md`](M18e-mirror-slice-guard.md) | 1.2.1: a split slice is skipped only once its transaction has landed, by identity, not by frontiers a keep-alive moves (DA-SINK-20); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21 on `main`); built on `release/1.2.x`, forward-ported to `main` | **Approved** 2026-12-16; Tasks 1–2 done (code, spec S-M18e.1, docs), whole-branch review and its fixes. **Merged (#75)** into `release/1.2.x`. Task 3 (the forward-port to `main`, spec S-M18e.2) done 2026-12-16; deviations in the plan |
+| [`v1.2.1-release.md`](v1.2.1-release.md) | The `1.2.1` release by `doc/v1.0/README.md`'s checklist, on `release/1.2.x`: #76 and #77 first (the tag no longer re-runs `deps --check`), the refresh (28 crates, object_store 0.14.3; the holds unchanged), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on both), #68 and #69 (the docs, the licence), the bump | **Approved** 2026-12-16; done 2026-12-16 (#78). **Released**: `v1.2.1` on `ddbc6c7` (`release/1.2.x`) |
 
 ## For 1.2.0
 
@@ -82,6 +84,36 @@ Built as four plans, each on its own branch with its own PR (Oleksii, 2026-12-12
      without building one, and `--replicas` sets the count of data-avalanche pods.
 
 Order: M18a first, then M18b; M18c and M18d go anywhere between them.
+
+## For 1.2.1
+
+A patch release from `v1.2.0` on `release/1.2.x` (Oleksii, 2026-12-15), since `main` carries 1.3.0
+work:
+1. **M18e, the mirror's slice guard** (DA-SINK-20; `M18e-mirror-slice-guard.md`). With
+   `sink.max_transaction_batch_rows` set, a replay could skip a slice of a large transaction that
+   never committed, after a keep-alive moved the table's marker, and lose its rows. 1.2.1 judges a
+   slice by its transaction's identity. Also cherry-picks `3e80303` (a time-of-day bug in a test).
+2. **`v1.2.1-release.md`**: the refresh, the verification, the bump; `v1.2.1` tagged on
+   `release/1.2.x`. Done: released 2026-12-16.
+3. **The forward-port to `main`**: the same rule, and PostgreSQL's strict "landed" for M19a's
+   changelog guard (DA-SINK-21). Done: M18e's Task 3, with `main` set to 1.2.1 (Q-M18e-1).
+
+## For the 1.2.1 release notes
+
+- **A large transaction's rows could be lost on a replay** (M18e, DA-SINK-20). Only pipelines with
+  `sink.max_transaction_batch_rows` set were affected: they write a transaction larger than that in
+  slices before it commits. If the pipeline restarted, or its ownership moved, while such a
+  transaction was open, and a keep-alive had moved the table's marker since, the replay could skip a
+  slice whose transaction had never landed, and the Delta table missed its rows. 1.2.1 skips a slice
+  only once its own transaction has landed. Pipelines without the setting never split and are
+  unaffected.
+- **Upgrade:** no state or config changes; roll the nodes as usual
+  (`docs/src/content/docs/runbooks/upgrade.md`, "Rolling the nodes"). A table that may have lost
+  rows under 1.2.0 can be copied again by a snapshot job
+  (`docs/src/content/docs/runbooks/snapshot-jobs.md`).
+- **Licence:** 1.2.1 is the first release licensed MIT OR Apache-2.0 (`LICENSE-MIT`,
+  `LICENSE-APACHE`).
+- **Dependencies:** object_store 0.14.3, and 27 other compatible updates.
 
 ## For the 1.2.0 release notes
 
