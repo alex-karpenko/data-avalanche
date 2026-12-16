@@ -3,6 +3,7 @@ name = "data-avalanche-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Domain types shared by every data-avalanche crate. No I/O."
 

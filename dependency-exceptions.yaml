@@ -1,6 +1,6 @@
 # Dependency exceptions (1.0.1's rule): every release takes the newest stable version of everything.
 # Where a newer version cannot be used yet, the hold is written here with its reason, and checked
-# again at the next release (`cargo xtask deps --check`, run by release.yml).
+# again at the next release (`cargo xtask deps --check`, run while the release is prepared, before its PR).
 #
 # An entry names what is held (kind, name), the version it is held at (`held`: a version prefix at a
 # version boundary, so "59" matches 59.3.2; or "*" for every version of that name), and why. A hold
@@ -12,9 +12,9 @@
 - { kind: crate, name: arrow-row, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
 - { kind: crate, name: arrow-schema, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
 - { kind: crate, name: arrow-select, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
-- { kind: npm, name: typescript, held: "6", reason: "svelte-check 4.8.0, the newest, takes typescript ^5, ^6 or ^7.1; 7.0.2 is the newest typescript" }
+- { kind: npm, name: typescript, held: "6", reason: "svelte-check 4.8.1, the newest, takes typescript ^5, ^6 or ^7.1; 7.0.2 is the newest typescript" }
 - { kind: crate, name: mysql_common, held: "0.37", reason: "mysql_async 0.37.1, the newest, requires mysql_common ^0.37" }
 - { kind: image, name: postgres, held: "*", reason: "the source support matrix (P-8: PostgreSQL 15–19), not a build dependency; widening it is a feature" }
 - { kind: image, name: mysql, held: "*", reason: "the source support matrix (P-8: MySQL's LTS lines, 8.4 and 9.7), not a build dependency; widening it is a feature" }
 - { kind: image, name: mariadb, held: "*", reason: "the source support matrix (P-8: MariaDB's LTS lines, 10.11, 11.4, 11.8 and 12.3), not a build dependency; widening it is a feature" }
-- { kind: tool, name: duckdb, held: "2.0.0", reason: "DuckDB 2.0.1 publishes no delta extension for osx_amd64 (HTTP 404, checked 2026-12-13), so the Delta read-back tests can't run on an Intel Mac; Linux and arm64 have it" }
+- { kind: tool, name: duckdb, held: "2.0.0", reason: "DuckDB 2.0.1 publishes no delta extension for osx_amd64 (HTTP 404, checked 2026-12-16), so the Delta read-back tests can't run on an Intel Mac; Linux and arm64 have it" }

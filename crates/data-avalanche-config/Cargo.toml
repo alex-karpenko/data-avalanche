@@ -3,6 +3,7 @@ name = "data-avalanche-config"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Configuration model, strict YAML parse, env/file resolution, V-rule validation and reload diff."
 
