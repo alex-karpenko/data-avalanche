@@ -26,6 +26,9 @@ struct OpenTxn {
     first_event_at: Option<Instant>,
     /// Slices flushed so far.
     slices: u32,
+    /// The transaction's identity, its first event's `source_pos` (every event of a transaction
+    /// carries the same); a slice carries it ([`SplitInfo::txn`], DA-SINK-20).
+    identity: Option<SourcePosition>,
 }
 
 /// The change sets of one flush.
@@ -175,6 +178,7 @@ impl Accumulator {
             xid,
             first_event_at: None,
             slices: 0,
+            identity: None,
         });
         Ok(())
     }
@@ -200,6 +204,7 @@ impl Accumulator {
                 event.xid, txn.xid
             )));
         }
+        txn.identity.get_or_insert_with(|| event.source_pos.clone());
         if self.halted.contains(&event.table) {
             return Ok(());
         }
@@ -418,11 +423,16 @@ impl Accumulator {
         let Some(txn) = &mut self.txn else {
             return Err(protocol("a split outside a transaction".into()));
         };
+        let Some(identity) = txn.identity.clone() else {
+            return Err(protocol(
+                "a split before the transaction's first event".into(),
+            ));
+        };
         txn.slices += 1;
         txn.first_event_at = None;
         let split = SplitInfo {
             txn_start: self.frontier.clone(),
-            txn: self.frontier.clone(),
+            txn: identity,
             slice: txn.slices,
         };
         let start = split.txn_start.clone();
@@ -880,8 +890,9 @@ mod tests {
         for cs in &first.change_sets {
             cs.validate().unwrap();
             assert_eq!(
-                cs.split.as_ref().map(|s| (&s.txn_start, s.slice)),
-                Some((&lsn(200), 1))
+                cs.split.as_ref().map(|s| (&s.txn_start, &s.txn, s.slice)),
+                Some((&lsn(200), &lsn(1001), 1)),
+                "the slice carries its transaction's identity, its first event's position"
             );
             assert_eq!(
                 (
@@ -902,7 +913,8 @@ mod tests {
         a.apply(&insert("a", 2, 3, 3), t0).unwrap();
         a.apply(&insert("a", 2, 4, 4), t0).unwrap();
         let second = a.split().unwrap();
-        assert_eq!(second.change_sets[0].split.as_ref().unwrap().slice, 2);
+        let second_split = second.change_sets[0].split.as_ref().unwrap();
+        assert_eq!((second_split.slice, &second_split.txn), (2, &lsn(1001)));
         assert_eq!(second.change_sets[0].position.start, lsn(200));
 
         a.apply(&insert("a", 2, 5, 5), t0).unwrap();
@@ -915,6 +927,34 @@ mod tests {
             "the rest is a regular flush"
         );
         assert_eq!(rest.change_sets[0].position.start, lsn(200));
+    }
+
+    #[test]
+    fn a_split_before_the_first_event_is_a_protocol_error() {
+        let mut a = acc(FlushPolicy::default());
+        a.set_txn_limits(split_every(2));
+        a.begin(1).unwrap();
+        let err = a.split().unwrap_err();
+        assert!(
+            matches!(&err, AccumulatorError::Protocol { detail } if detail.contains("first event")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_halted_tables_event_still_names_the_transaction() {
+        let t0 = Instant::now();
+        let mut a = acc(FlushPolicy::default());
+        a.set_txn_limits(split_every(2));
+        a.begin(2).unwrap();
+        a.halt_table(&table("a"));
+        a.apply(&insert("a", 2, 1, 1), t0).unwrap();
+        a.apply(&insert("b", 2, 2, 2), t0).unwrap();
+        let slice = a.split().unwrap();
+        assert!(!slice.change_sets.is_empty());
+        for cs in &slice.change_sets {
+            assert_eq!(cs.split.as_ref().map(|s| &s.txn), Some(&lsn(1001)));
+        }
     }
 
     #[test]

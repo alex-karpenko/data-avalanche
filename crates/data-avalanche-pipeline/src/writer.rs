@@ -964,4 +964,161 @@ mod tests {
         );
         assert_eq!(r.checkpoint().await, None);
     }
+
+    /// The open transaction `xid`'s inserts into `public.a`, every event at `identity` (its commit
+    /// LSN, as the PostgreSQL source sets `source_pos`).
+    fn inserts(
+        a: &mut crate::Accumulator,
+        xid: u64,
+        identity: u64,
+        ids: std::ops::RangeInclusive<i64>,
+    ) {
+        for id in ids {
+            let e = data_avalanche_core::CdcEvent {
+                op: data_avalanche_core::Op::Insert,
+                table: TableRef::new("public", "a"),
+                before: None,
+                after: Some(crate::test_support::row(id, "x")),
+                source_pos: lsn(identity),
+                change_seq: data_avalanche_core::SourceSeq::Pg(Lsn(identity - 100 + id as u64)),
+                xid,
+                commit_ts_micros: 1,
+            };
+            a.apply(&e, Instant::now()).unwrap();
+        }
+    }
+
+    fn ids(r: &Rig) -> Vec<i64> {
+        let content = r.sink.content(&TableRef::new("public", "a")).unwrap();
+        let mut id = content
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        id.sort_unstable();
+        id
+    }
+
+    fn commit(a: &mut crate::Accumulator, xid: u64, at: u64) {
+        a.commit(
+            &data_avalanche_core::TransactionBoundary {
+                xid,
+                commit_pos: lsn(at),
+                commit_ts_micros: 1,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+    }
+
+    /// DA-SINK-20 (M19a's final review, C2): a keep-alive moved the stored position past where the
+    /// next transaction starts on a replay. The slice is kept: its transaction hasn't landed.
+    #[tokio::test]
+    async fn a_replayed_slice_is_kept_when_a_keep_alive_moved_the_marker() {
+        let r = rig(&["a"]).await;
+        let mut first = accumulator(&["a"], 100);
+        txn(&mut first, 1, 200, &[("a", 1, "x")]);
+        first.keepalive(&lsn(250), Instant::now()).unwrap();
+        let f = first.flush();
+        r.run(vec![job(f)], Arc::new(NoHooks)).await;
+        // A crash before the checkpoint 250 is durable: the replay from 100 sees no keep-alive,
+        // so the next transaction starts at 200, below the stored 250.
+        let mut again = accumulator(&["a"], 100);
+        txn(&mut again, 1, 200, &[("a", 1, "x")]);
+        again.begin(2).unwrap();
+        inserts(&mut again, 2, 290, 10..=12);
+        let slice = again.split().unwrap();
+        inserts(&mut again, 2, 290, 13..=13);
+        commit(&mut again, 2, 300);
+        let tail = again.flush();
+        r.run(vec![job(slice), job(tail)], Arc::new(NoHooks)).await;
+        assert_eq!(ids(&r), [1, 10, 11, 12, 13]);
+    }
+
+    /// Probe K11: the previous commit ends exactly where this transaction's commit record starts,
+    /// so the stored position equals the transaction's identity before it is delivered. Its later
+    /// slices are still written.
+    #[tokio::test]
+    async fn a_slice_is_kept_when_the_marker_ends_where_its_commit_starts() {
+        let r = rig(&["a"]).await;
+        let mut a = accumulator(&["a"], 100);
+        txn(&mut a, 1, 290, &[("a", 1, "x")]);
+        let f = a.flush();
+        r.run(vec![job(f)], Arc::new(NoHooks)).await;
+        a.begin(2).unwrap();
+        inserts(&mut a, 2, 290, 10..=11);
+        let first = a.split().unwrap();
+        inserts(&mut a, 2, 290, 12..=13);
+        let second = a.split().unwrap();
+        commit(&mut a, 2, 320);
+        let tail = a.flush();
+        r.run(vec![job(first), job(second), job(tail)], Arc::new(NoHooks))
+            .await;
+        assert_eq!(ids(&r), [1, 10, 11, 12, 13]);
+    }
+
+    /// A GTID transaction's identity is its single GTID; the marker after slice 1 is pinned at the
+    /// transaction start (1-5), which doesn't contain it, so every slice is written.
+    #[tokio::test]
+    async fn a_split_gtid_transaction_keeps_every_slice() {
+        const U: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let mut r = rig(&["a"]).await;
+        r.checkpoints = Store::Position;
+        r.server = Some(ServerIdentity::Mysql {
+            server_uuid: U.into(),
+        });
+        let gtid = |s: &str| SourcePosition::parse_tagged(&format!("mysql-gtid:{U}:{s}")).unwrap();
+        let lineage = crate::Lineage {
+            source_db: "db".into(),
+            pipeline: "p".into(),
+        };
+        let policy = crate::FlushPolicy {
+            seconds: Some(0),
+            rows: None,
+            bytes: None,
+        };
+        let mut a = crate::Accumulator::new(lineage, policy, gtid("1-5"));
+        a.add_table(schema("a"), &[]).unwrap();
+        a.begin(1).unwrap();
+        let mut seq = 0;
+        let mut put = |a: &mut crate::Accumulator, ids: std::ops::RangeInclusive<i64>| {
+            for id in ids {
+                seq += 1;
+                let e = data_avalanche_core::CdcEvent {
+                    op: data_avalanche_core::Op::Insert,
+                    table: TableRef::new("public", "a"),
+                    before: None,
+                    after: Some(crate::test_support::row(id, "x")),
+                    source_pos: gtid("6"),
+                    change_seq: data_avalanche_core::SourceSeq::Binlog {
+                        file_index: 1,
+                        end_log_pos: 100 + seq,
+                    },
+                    xid: 1,
+                    commit_ts_micros: 1,
+                };
+                a.apply(&e, Instant::now()).unwrap();
+            }
+        };
+        put(&mut a, 10..=11);
+        let first = a.split().unwrap();
+        put(&mut a, 12..=13);
+        let second = a.split().unwrap();
+        a.commit(
+            &data_avalanche_core::TransactionBoundary {
+                xid: 1,
+                commit_pos: gtid("1-6"),
+                commit_ts_micros: 1,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let tail = a.flush();
+        r.run(vec![job(first), job(second), job(tail)], Arc::new(NoHooks))
+            .await;
+        assert_eq!(ids(&r), [10, 11, 12, 13]);
+    }
 }
