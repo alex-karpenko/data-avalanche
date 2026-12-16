@@ -1,6 +1,6 @@
 # Dependency exceptions (1.0.1's rule): every release takes the newest stable version of everything.
 # Where a newer version cannot be used yet, the hold is written here with its reason, and checked
-# again at the next release (`cargo xtask deps --check`, run by release.yml).
+# again at the next release (`cargo xtask deps --check`, run while the release is prepared, before its PR).
 #
 # An entry names what is held (kind, name), the version it is held at (`held`: a version prefix at a
 # version boundary, so "59" matches 59.3.2; or "*" for every version of that name), and why. A hold
