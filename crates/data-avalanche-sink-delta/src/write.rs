@@ -366,6 +366,7 @@ mod tests {
                 "p",
                 epoch,
                 Some(&SourcePosition::Pg(Lsn(lsn))),
+                None,
             ))
     }
 

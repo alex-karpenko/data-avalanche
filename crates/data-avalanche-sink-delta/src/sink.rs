@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
     SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeSet,
-    TableFacts, TableRef, TableSpec, TransformKind, WriteMode,
+    TableFacts, TableRef, TableSpec, TransformKind, TxnPin, WriteMode,
 };
 use deltalake::DeltaTableError;
 use deltalake::kernel::Transaction;
@@ -22,8 +22,8 @@ use crate::config::utf8_vars;
 use crate::error::{permanent, sink_error};
 use crate::evolve::evolve;
 use crate::gate::{MergeGate, MergeLimit};
-use crate::marker::{app_id, commit_metadata};
-use crate::table::TableHandle;
+use crate::marker::{Stored, app_id, commit_metadata};
+use crate::table::{Lookup, TableHandle};
 use crate::write::{check_columns, check_keys, marker_only, merge, truncate};
 
 /// How many times one `commit` call re-reads the table and tries again after losing a race.
@@ -203,6 +203,7 @@ impl DeltaSink {
         owner_epoch: u64,
         txn_version: i64,
         position: Option<&SourcePosition>,
+        pin: Option<&TxnPin>,
     ) -> CommitProperties {
         CommitProperties::default()
             .with_application_transaction(Transaction::new(
@@ -213,6 +214,7 @@ impl DeltaSink {
                 &self.config.pipeline_id,
                 owner_epoch,
                 position,
+                pin,
             ))
     }
 
@@ -275,7 +277,12 @@ impl DeltaSink {
         let mut copied = 0;
         if cs.truncate {
             // The clear carries the fence but no position: a crash before the MERGE replays both.
-            table = match truncate(table, self.props(marker.owner_epoch, txn_version, None)).await {
+            table = match truncate(
+                table,
+                self.props(marker.owner_epoch, txn_version, None, None),
+            )
+            .await
+            {
                 Ok((t, metrics)) => {
                     rewritten += metrics.num_removed_files as u64;
                     self.count(|s| {
@@ -305,7 +312,7 @@ impl DeltaSink {
         }
         let before = table.version();
         if cs.upsert_rows() + cs.delete_rows() > 0 {
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position));
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
             let bytes = table
                 .snapshot()
                 .map_err(sink_error)?
@@ -332,13 +339,19 @@ impl DeltaSink {
             table.version().expect("a written table is loaded")
         } else {
             // Nothing changed a row: a marker-only commit still moves the position.
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position));
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
             match marker_only(&table, props, &app_id(pipeline), txn_version).await {
                 Ok(v) => v,
                 Err(e) => return race_or_fail(e),
             }
         };
-        h.remember(version, position);
+        h.remember(
+            version,
+            Stored {
+                position,
+                pin: None,
+            },
+        );
         let files = table
             .snapshot()
             .ok()
@@ -380,19 +393,20 @@ impl Sink for DeltaSink {
             }
             let pipeline = &self.config.pipeline_id;
             let epoch = h.fence_epoch(pipeline).await?;
-            let position = h.stored_position(pipeline).await?;
+            let stored = match h.stored_marker(pipeline).await? {
+                Lookup::Stored(s) => Some(s),
+                Lookup::Never | Lookup::Unknown => None,
+            };
             Ok(SinkTableState {
                 exists: true,
                 schema: Some(h.schema()?),
                 identifier: h.identifier()?,
-                marker: epoch
-                    .zip(position)
-                    .map(|(owner_epoch, committed_position)| CommitMarker {
-                        owner_epoch,
-                        committed_position,
-                        pipeline_id: pipeline.clone(),
-                        pin: None,
-                    }),
+                marker: epoch.zip(stored).map(|(owner_epoch, s)| CommitMarker {
+                    owner_epoch,
+                    committed_position: s.position,
+                    pipeline_id: pipeline.clone(),
+                    pin: s.pin,
+                }),
             })
         })
         .await
@@ -520,7 +534,7 @@ impl Sink for DeltaSink {
                 h.table().clone(),
                 delta,
                 self.config.table.timestamp_ntz_as,
-                self.props(owner_epoch, txn_version, None),
+                self.props(owner_epoch, txn_version, None, None),
             )
             .await?;
             h.set_table(t);
@@ -746,7 +760,7 @@ mod tests {
             .commit(theirs.clone(), marker(6, &theirs))
             .await
             .unwrap();
-        let props = zombie.props(5, 5, None);
+        let props = zombie.props(5, 5, None, None);
         let err = evolve(stale, &add_note(), NtzAs::default(), props)
             .await
             .map(|(_, o)| o)
@@ -1163,7 +1177,7 @@ mod tests {
         let text = String::from_utf8(delete.to_vec()).unwrap();
         assert!(text.contains(r#""operation":"DELETE""#), "{text}");
         assert!(text.contains(&app_id("p")), "fenced: {text}");
-        assert_eq!(crate::marker::own_position(&delete, "p").unwrap(), None);
+        assert_eq!(crate::marker::own_marker(&delete, "p").unwrap(), None);
     }
 
     #[tokio::test]

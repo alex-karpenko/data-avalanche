@@ -21,12 +21,23 @@ use url::Url;
 use crate::TableDefaults;
 use crate::convert::from_delta;
 use crate::error::{permanent, sink_error};
-use crate::marker::{WalkBack, app_id, walk_back};
+use crate::marker::{Stored, WalkBack, app_id, walk_back};
 use crate::types::{column_logical, delta_field, hop2_schema, physical_type};
 
 /// Table property holding the identifier columns (a JSON array), so the table can be read in key
 /// order without its `TableSchema`.
 pub const IDENTIFIER_KEY: &str = "data-avalanche.identifier";
+
+/// What the walk-back tells of the pipeline's last positioned commit to a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Stored(Stored),
+    /// The whole log was read: the pipeline never positioned a commit here.
+    Never,
+    /// The log ran out first (cleaned up, or past `MAX_WALK_BACK` commits), and the handle knows
+    /// no own commit of this table.
+    Unknown,
+}
 
 pub(crate) struct TableHandle {
     /// The source table this Delta table mirrors.
@@ -50,12 +61,12 @@ struct Seen {
 }
 
 /// An own commit the handle knows: the table it went to (`metaData.id`, new for a table dropped
-/// and re-created under the same root), its version and its position.
+/// and re-created under the same root), its version and its marker.
 #[derive(Debug, Clone)]
 struct Known {
     table_id: String,
     version: u64,
-    position: SourcePosition,
+    stored: Stored,
 }
 
 impl std::fmt::Debug for TableHandle {
@@ -353,6 +364,15 @@ impl TableHandle {
         &mut self,
         pipeline_id: &str,
     ) -> Result<Option<SourcePosition>, SinkError> {
+        Ok(match self.stored_marker(pipeline_id).await? {
+            Lookup::Stored(s) => Some(s.position),
+            Lookup::Never | Lookup::Unknown => None,
+        })
+    }
+
+    /// The position and pin of the newest commit of `pipeline_id`, walking back past foreign
+    /// commits; [`Lookup::Never`] or [`Lookup::Unknown`] when the walk finds none.
+    pub async fn stored_marker(&mut self, pipeline_id: &str) -> Result<Lookup, SinkError> {
         let latest = self.version();
         let table_id = self.table_id()?;
         // A commit known of another table (dropped and re-created under the same root), or of a
@@ -371,19 +391,21 @@ impl TableHandle {
             .await
             .map_err(permanent)?
         {
-            WalkBack::Found { version, position } => {
+            WalkBack::Found { version, stored } => {
                 self.known = Some(Known {
                     table_id,
                     version,
-                    position: position.clone(),
+                    stored: stored.clone(),
                 });
-                Ok(Some(position))
+                Ok(Lookup::Stored(stored))
             }
-            // A missing commit file ends the walk; an older known position is still a safe
-            // guard (it skips less).
-            WalkBack::Reached | WalkBack::NotFound => {
-                Ok(self.known.as_ref().map(|k| k.position.clone()))
-            }
+            WalkBack::NotFound => Ok(Lookup::Never),
+            // A missing commit file ends the walk; an older known marker is still a safe guard
+            // (it skips less).
+            WalkBack::Reached | WalkBack::Gone => Ok(match &self.known {
+                Some(k) => Lookup::Stored(k.stored.clone()),
+                None => Lookup::Unknown,
+            }),
         }
     }
 
@@ -395,11 +417,11 @@ impl TableHandle {
 
     /// Records an own commit this handle just wrote, to the table it holds. Without a loaded
     /// table nothing is recorded (the walk-back then reads further, which is always safe).
-    pub fn remember(&mut self, version: u64, position: SourcePosition) {
+    pub fn remember(&mut self, version: u64, stored: Stored) {
         self.known = self.table_id().ok().map(|table_id| Known {
             table_id,
             version,
-            position,
+            stored,
         });
     }
 
@@ -579,6 +601,7 @@ mod tests {
                 "p",
                 epoch,
                 Some(&SourcePosition::Pg(Lsn(lsn))),
+                None,
             ));
         let table = h
             .table()
