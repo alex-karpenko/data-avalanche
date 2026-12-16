@@ -525,6 +525,13 @@ mod tests {
         use data_avalanche_core::{ColumnSchema, ColumnValueType as V, SchemaChange, SchemaDelta};
         let dir = tempfile::tempdir().unwrap();
         let s = changelog(&dir).await;
+        let mut before_note = Changelog::new(None);
+        before_note.txn(
+            1,
+            20,
+            &[Change::Insert(1, Some("a")), Change::Update(1, "a", "b")],
+        );
+        append(&s, before_note.flush(), 1).await;
         let delta = SchemaDelta {
             table: orders().table().clone(),
             changes: vec![SchemaChange::AddColumn(ColumnSchema::new(
@@ -555,5 +562,36 @@ mod tests {
             .unwrap();
         assert!(state.field_with_name("note").is_ok());
         assert!(state.field_with_name(BEFORE_IMAGE_COLUMN).is_err());
+
+        // An update that carries `note`, then one from a log made without it (before the column).
+        let mut with_note = Changelog::with_note().starting_at(10);
+        with_note.txn(2, 40, &[Change::Noted(1, "x", "y")]);
+        append(&s, with_note.flush(), 1).await;
+        let mut without = Changelog::new(None).starting_at(20);
+        without.txn(3, 60, &[Change::Update(1, "b", "c")]);
+        append(&s, without.flush(), 1).await;
+
+        let b = s.events(orders().table()).await.unwrap().unwrap();
+        let opts = FormatOptions::default().with_null("-");
+        let notes = |c: &dyn Array| {
+            let f = ArrayFormatter::try_new(c, &opts).unwrap();
+            (0..c.len())
+                .map(|r| f.value(r).to_string())
+                .collect::<Vec<_>>()
+        };
+        let before = b.column_by_name(BEFORE_IMAGE_COLUMN).unwrap().as_struct();
+        assert_eq!(
+            notes(before.column_by_name("note").unwrap()),
+            ["-", "-", "x", "-"],
+            "before.note: NULL before the column, the value after, NULL from an older log"
+        );
+        assert_eq!(
+            notes(b.column_by_name("note").unwrap()),
+            ["-", "-", "y", "-"]
+        );
+        assert_eq!(
+            notes(b.column_by_name("_op").unwrap()),
+            ["I", "U", "U", "U"]
+        );
     }
 }

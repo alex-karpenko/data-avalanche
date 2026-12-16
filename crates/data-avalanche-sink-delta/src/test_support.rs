@@ -141,6 +141,9 @@ pub(crate) enum Change {
     /// A DELETE that sends the key only.
     Delete(i64),
     Truncate,
+    /// An UPDATE of a table with a `note` column (see [`Changelog::with_note`]): `note` was
+    /// `before` and is `after`; `doc` is `n` in both.
+    Noted(i64, &'static str, &'static str),
 }
 
 fn order(id: i64, doc: data_avalanche_core::ColumnValue) -> data_avalanche_core::Row {
@@ -166,11 +169,31 @@ fn order(id: i64, doc: data_avalanche_core::ColumnValue) -> data_avalanche_core:
 pub(crate) struct Changelog {
     acc: data_avalanche_pipeline::Accumulator,
     seq: u64,
+    noted: bool,
 }
 
 impl Changelog {
     /// `split` is `sink.max_transaction_batch_rows`.
     pub(crate) fn new(split: Option<u64>) -> Self {
+        Self::build(split, orders(), false)
+    }
+
+    /// `orders` with a `note` text column added, a log made after the column was.
+    pub(crate) fn with_note() -> Self {
+        let mut columns = orders().columns().to_vec();
+        columns.push(ColumnSchema::new("note", V::Text, "text"));
+        let schema =
+            TableSchema::new(orders().table().clone(), columns, vec!["id".into()]).unwrap();
+        Self::build(None, schema, true)
+    }
+
+    /// Numbers its changes from `seq` + 1, to follow another log's.
+    pub(crate) fn starting_at(mut self, seq: u64) -> Self {
+        self.seq = seq;
+        self
+    }
+
+    fn build(split: Option<u64>, schema: TableSchema, noted: bool) -> Self {
         let mut acc = data_avalanche_pipeline::Accumulator::new(
             data_avalanche_pipeline::Lineage {
                 source_db: "db".into(),
@@ -188,8 +211,8 @@ impl Changelog {
             batch_rows: split,
             buffer_bytes: 1 << 30,
         });
-        acc.add_table(orders(), &[]).unwrap();
-        Self { acc, seq: 0 }
+        acc.add_table(schema, &[]).unwrap();
+        Self { acc, seq: 0, noted }
     }
 
     /// Begins transaction `xid`, which commits at `commit`, and applies `changes`. Each split
@@ -207,7 +230,7 @@ impl Changelog {
         let mut slices = Vec::new();
         for c in changes {
             self.seq += 1;
-            let (op, before, after) = match *c {
+            let (op, mut before, mut after) = match *c {
                 Change::Insert(id, doc) => (
                     Op::Insert,
                     None,
@@ -224,6 +247,14 @@ impl Changelog {
                     Some(data_avalanche_core::Row(vec![("id".into(), C::Int64(id))])),
                     None,
                 ),
+                Change::Noted(id, before, after) => {
+                    let row = |note: &str| {
+                        let mut r = order(id, C::Text("n".into()));
+                        r.0.push(("note".into(), C::Text(note.into())));
+                        r
+                    };
+                    (Op::Update, Some(row(before)), Some(row(after)))
+                }
                 Change::Truncate => {
                     self.acc
                         .truncate(
@@ -236,6 +267,13 @@ impl Changelog {
                     continue;
                 }
             };
+            if self.noted {
+                for r in [&mut before, &mut after].into_iter().flatten() {
+                    if r.0.len() > 1 && !r.0.iter().any(|(n, _)| n == "note") {
+                        r.0.push(("note".into(), C::Null));
+                    }
+                }
+            }
             let e = CdcEvent {
                 op,
                 table: orders().table().clone(),
