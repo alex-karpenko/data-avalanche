@@ -4,10 +4,11 @@ name: release
 # on a runner of its own architecture, to ghcr.io/<owner>/data-avalanche with an SBOM and a
 # provenance attestation; then, once the image is published, the Helm chart as an OCI artifact to
 # ghcr.io/<owner>/charts; and a GitHub release with the SBOM. The tag must equal the workspace's version and the chart's.
-# The `version` job also runs the dependency gate, `cargo xtask deps --check`: every pinned dependency is
-# at its newest stable version or held in dependency-exceptions.yaml, so a tag that fails it publishes nothing.
-# It then runs the audit gate, `cargo xtask audit --check`: no RustSec advisory without an entry in
-# .cargo/audit.toml and no entry that nothing in Cargo.lock matches, on the same terms.
+# The `version` job also runs the audit gate, `cargo xtask audit --check`: no RustSec advisory without an
+# entry in .cargo/audit.toml and no entry that nothing in Cargo.lock matches, so a tag that fails it
+# publishes nothing. The dependency refresh (`cargo xtask deps --check`) is part of the release's
+# preparation, before its PR (doc/v1.0/README.md, Releases), not of the tag: a dependency released
+# between the refresh and the tag waits for the next release.
 # A manual run builds both images and packages the chart without pushing anything.
 on:
   push:
@@ -42,10 +43,6 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME} isn't v$crate"; exit 1
           fi
           echo "version=$crate" >> "$GITHUB_OUTPUT"
-      - name: Every dependency is current or held
-        run: cargo xtask deps --check
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Install cargo-audit
         if: ${{ !cancelled() }}
         uses: taiki-e/install-action@v2
