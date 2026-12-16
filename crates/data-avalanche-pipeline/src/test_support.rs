@@ -363,7 +363,7 @@ pub(crate) fn txn(a: &mut Accumulator, xid: u64, pos: u64, rows: &[(&str, i64, &
             table: TableRef::new("public", *t),
             before: None,
             after: Some(row(*id, doc)),
-            source_pos: lsn(pos),
+            source_pos: lsn(pos - 5),
             change_seq: SourceSeq::Pg(Lsn(pos - 10 + i as u64)),
             xid,
             commit_ts_micros: 1,

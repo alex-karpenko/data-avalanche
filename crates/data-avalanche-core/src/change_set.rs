@@ -377,6 +377,9 @@ mod tests {
             slice: 1,
         });
         c.validate().unwrap();
+        let mut other = c.clone();
+        other.split.as_mut().unwrap().txn = "binlog:b.000001:4".parse().unwrap();
+        assert!(detail(other).contains("isn't in its range's dialect"));
         c.position.end = SourcePosition::Pg(Lsn(30));
         assert!(detail(c).contains("instead of its transaction start"));
     }
