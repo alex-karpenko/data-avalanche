@@ -106,8 +106,7 @@ PostgreSQL "landed" correction it rests on (DA-SINK-21), forward to `main`.
     commit LSN, D-M5.2; MySQL and MariaDB `txn.identity`). The accumulator keeps the first one.
   - Considered: backporting M19a's `StreamItem::Begin.txn`. Rejected for a patch: it changes the
     sources, the stream contract and the worker for no gain the events don't already give.
-  - A split needs events (`SplitRequired` and `FlushReason::Split` both follow buffered rows), so a
-    split with no identity is a protocol error, not a case to handle.
+  - A split needs the transaction's identity. `SplitRequired` follows a buffered event, which records it. A timer tick could find `FlushReason::Split` due on a transaction that holds only TRUNCATEs so far (a truncate counts as an event but carries no position); `due` returns `Split` only once the identity is known (final review), so a `split` with no identity stays a protocol error.
 - **D-M18e.2 — PostgreSQL lands strictly past `final_lsn` (probe K11).**
   - Measured (2026-12-15, PostgreSQL 19): adjacent commit records make T's `end_lsn` equal U's
     `final_lsn` in 20 of 20 interleaved rounds, 0 of 19 autocommit pairs.
@@ -346,3 +345,4 @@ Pause. The whole-branch review and its fixes run when Oleksii asks; then the PR 
 
 - **Task 1 — a bridge in the accumulator.** `SplitInfo.txn` is a required field, so Task 1 set `txn: self.frontier.clone()` in `Accumulator::split` to keep the workspace building at its commit. Task 1's review found that at that commit a split GTID transaction loses slices 2..n (`landed` is `covers` for GTIDs, and the marker is pinned at the start). Task 2 replaced the line and added `a_split_gtid_transaction_keeps_every_slice`, which fails on the bridge.
 - **Verification's count.** `cargo test --workspace` on `release/1.2.x` runs 1,924 tests (Task 1's commit); the 1,172 above was a misread count of the replay.
+- **Final review — a truncate-led transaction.** D-M18e.1's first premise ("a split follows buffered rows") missed TRUNCATE: a tick on `BEGIN; TRUNCATE a; …` with a small `max_transaction_batch_rows` made `split` fail with the protocol error and put the pipeline in ERROR. `due` now waits for the transaction's first event; `a_truncate_only_transaction_isnt_split_before_its_first_event` pins it. Two research docs still stated 1.2.0's rule; they now state the identity rule.

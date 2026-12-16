@@ -66,7 +66,7 @@ position in file/position mode. Landed means strictly past the identity for Post
 file/position mode, and set membership for GTIDs. Strictly, because adjacent commit records make one
 transaction's end equal the next one's `final_lsn` (probe K11), and a stored position never falls
 inside a transaction. Every skip decision is then monotone in stream order, and a replay from any
-checkpoint converges; the property tests prove it, and fail with either of the other rules.
+checkpoint converges; the property tests prove it for replays without keep-alives (the model feeds none, which is how DA-SINK-20 escaped it) and fail with either of the other rules. A keep-alive that moved the marker is pinned by the writer test `a_replayed_slice_is_kept_when_a_keep_alive_moved_the_marker`.
 
 **Why not compare frontiers (DA-SINK-20).** M3's first rule compared the stored position with the
 pinned transaction start. Both are frontiers, and a keep-alive moves them: the stored position
