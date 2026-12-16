@@ -40,6 +40,7 @@ pub fn sink(location: DeltaLocation, defaults: TableDefaults) -> DeltaSink {
         location,
         table: defaults,
         merge_memory_limit: None,
+        write_mode: data_avalanche_core::WriteMode::Mirror,
     })
 }
 

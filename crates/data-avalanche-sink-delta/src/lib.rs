@@ -9,6 +9,7 @@
 //! - A node's MERGEs at once are limited by one [`MergeGate`] its sinks share (config §6.9).
 //! - Tables are path-based (no catalog in v1), under the location config §10 names.
 
+mod append;
 mod config;
 mod convert;
 mod error;

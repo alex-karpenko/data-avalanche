@@ -224,6 +224,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             ..TableDefaults::default()
         },
         merge_memory_limit: None,
+        write_mode: data_avalanche_core::WriteMode::Mirror,
     });
     let reference = MemorySink::new();
     let spec = TableSpec::new(&schema(), vec![]).unwrap();

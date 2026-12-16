@@ -372,9 +372,13 @@ mod tests {
 
     async fn created(dir: &tempfile::TempDir) -> TableHandle {
         let mut h = handle(dir, &TableRef::new("public", "orders")).await;
-        h.create(&spec(&orders()), &TableDefaults::default())
-            .await
-            .unwrap();
+        h.create(
+            &spec(&orders()),
+            &TableDefaults::default(),
+            data_avalanche_core::WriteMode::Mirror,
+        )
+        .await
+        .unwrap();
         h
     }
 
@@ -605,7 +609,13 @@ mod tests {
             column: "doc".into(),
             transform: data_avalanche_core::PartitionTransform::Identity,
         }];
-        h.create(&s, &TableDefaults::default()).await.unwrap();
+        h.create(
+            &s,
+            &TableDefaults::default(),
+            data_avalanche_core::WriteMode::Mirror,
+        )
+        .await
+        .unwrap();
         let seed = vec![upserts(&full(), &[(1, Some("a")), (2, Some("a"))], None)];
         merged(&mut h, &change_set(10, seed, vec![]), 10).await;
         // Row 1 moves from partition `a` to `b`; row 2 is deleted by its key alone.
