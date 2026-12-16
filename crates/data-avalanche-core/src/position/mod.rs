@@ -86,15 +86,19 @@ impl SourcePosition {
     }
 
     /// True when the stored position `self` has landed the transaction whose identity is `txn`
-    /// (Data-Flow, S-M19a.3): PostgreSQL and GTIDs as [`Self::covers`] (the commit LSN reached,
-    /// the GTID in the set); file/position mode strictly past `txn`, the transaction's start, as a
-    /// stored position never falls inside a transaction.
+    /// (Data-Flow, S-M19a.3, S-M18e.2): PostgreSQL strictly past the commit LSN (a delivered
+    /// transaction's end can equal the next one's commit LSN, probe K11, DA-SINK-21);
+    /// file/position mode strictly past `txn`, the transaction's start, as a stored position never
+    /// falls inside a transaction; GTIDs when the set holds the GTID.
     pub fn landed(&self, txn: &Self) -> Result<bool, PositionError> {
         match (self, txn) {
+            (Self::Pg(a), Self::Pg(b)) => Ok(a > b),
             (Self::BinlogFile(a), Self::BinlogFile(b)) => {
                 Ok(Self::binlog_order(a, b)? == Ordering::Greater)
             }
-            _ => self.covers(txn),
+            (Self::MySqlGtid(_), Self::MySqlGtid(_))
+            | (Self::MariaDbGtid(_), Self::MariaDbGtid(_)) => self.covers(txn),
+            _ => Err(self.mismatch(txn)),
         }
     }
 
@@ -299,10 +303,12 @@ mod tests {
     }
 
     #[test]
-    fn landed_is_covers_for_pg_and_gtids_and_strictly_past_for_a_binlog_file() {
-        // PostgreSQL: the identity is the commit LSN, landed at or past it.
-        assert!(pos("pg:0/30").landed(&pos("pg:0/30")).unwrap());
-        assert!(pos("pg:0/40").landed(&pos("pg:0/30")).unwrap());
+    fn landed_is_strictly_past_for_pg_and_a_binlog_file_and_membership_for_gtids() {
+        // PostgreSQL: the identity is the commit LSN (Begin final_lsn). The previous
+        // transaction's end_lsn equals it when the commit records are adjacent (probe K11): not
+        // landed.
+        assert!(!pos("pg:0/30").landed(&pos("pg:0/30")).unwrap());
+        assert!(pos("pg:0/31").landed(&pos("pg:0/30")).unwrap());
         assert!(!pos("pg:0/20").landed(&pos("pg:0/30")).unwrap());
         // MySQL GTIDs: set membership, whatever else the set holds.
         let mysql = |s: &str| pos(&format!("mysql-gtid:{A}:{s}"));
@@ -352,6 +358,10 @@ mod tests {
         assert!(matches!(
             pos("binlog:a.000001:4").landed(&pos("binlog:b.000001:4")),
             Err(PositionError::DifferentBinlogSeries { .. })
+        ));
+        assert!(matches!(
+            pos(&format!("mysql-gtid:{A}:1")).landed(&pos("mariadb-gtid:0-1-1")),
+            Err(PositionError::DialectMismatch { .. })
         ));
     }
 

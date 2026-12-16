@@ -504,8 +504,10 @@ mod tests {
         }
         log.commit_txn(&at(1000), &at(900), false);
         let mut slice = log.flush(&lineage(), range(), None);
+        let id = slice.txns[0].txn.clone();
         slice.split = Some(data_avalanche_core::SplitInfo {
             txn_start: at(1),
+            txn: id.clone(),
             slice: 1,
         });
         assert_eq!(slice.pin(), pin(3));
@@ -519,6 +521,7 @@ mod tests {
         let mut slice = slice;
         slice.split = Some(data_avalanche_core::SplitInfo {
             txn_start: at(1),
+            txn: id,
             slice: 2,
         });
         assert_eq!(slice.pin(), pin(5));

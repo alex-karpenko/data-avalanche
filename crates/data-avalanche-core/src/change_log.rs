@@ -399,10 +399,11 @@ mod tests {
         RecordBatch::try_new(log, columns).unwrap()
     }
 
-    /// A committed transaction; on PostgreSQL its identity is its commit LSN.
+    /// A committed transaction whose commit ends at `commit`. On PostgreSQL its identity is where
+    /// its commit record starts, `commit - 5`: a commit position is always past its identity.
     fn txn(commit: u64, first_event: u64, events: u64) -> LogTxn {
         LogTxn {
-            txn: lsn(commit),
+            txn: lsn(commit - 5),
             commit: Some(lsn(commit)),
             first_event,
             events,
@@ -439,9 +440,11 @@ mod tests {
 
     /// A slice of the open transaction `t`, which starts at `txn_start`.
     fn slice(txn_start: u64, batches: Vec<RecordBatch>, t: LogTxn) -> TableChangeLog {
+        let id = t.txn.clone();
         let mut l = log(txn_start, txn_start, batches, vec![t]);
         l.split = Some(SplitInfo {
             txn_start: lsn(txn_start),
+            txn: id,
             slice: 1,
         });
         l
@@ -495,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_replay_skips_what_the_split_already_appended() {
-        // The marker pinned transaction 40 with 2 of its events appended; the replay reads it
+        // The marker pinned transaction 40 (identity 35) with 2 of its events appended; the replay reads it
         // again from 10, and the transactions around it are untouched.
         let l = log(
             10,
@@ -503,7 +506,7 @@ mod tests {
             vec![events(&[1, 2, 3, 4, 5])],
             vec![txn(20, 0, 1), txn(40, 0, 3), txn(50, 0, 1)],
         );
-        let after = l.after(&marker(20, Some((40, 2)))).unwrap();
+        let after = l.after(&marker(20, Some((35, 2)))).unwrap();
         assert_eq!(ids(&after), [4, 5]);
         assert_eq!(after.txns, [txn(40, 2, 1), txn(50, 0, 1)]);
         after.validate().unwrap();
@@ -521,6 +524,7 @@ mod tests {
         let mut l = slice(20, vec![events(&[3, 4])], open(30, 2, 2));
         l.split = Some(SplitInfo {
             txn_start: lsn(20),
+            txn: lsn(30),
             slice: 2,
         });
         l.validate().unwrap();
@@ -541,6 +545,7 @@ mod tests {
         committed.position.start = lsn(20);
         committed.split = Some(SplitInfo {
             txn_start: lsn(20),
+            txn: lsn(50),
             slice: 1,
         });
         committed.validate().unwrap();
@@ -586,7 +591,7 @@ mod tests {
     #[test]
     fn a_landed_transaction_is_dropped_whatever_the_pin() {
         let l = log(10, 30, vec![events(&[1, 2])], vec![txn(30, 0, 2)]);
-        let after = l.after(&marker(30, Some((30, 1)))).unwrap();
+        let after = l.after(&marker(30, Some((25, 1)))).unwrap();
         assert!(after.events.is_empty());
     }
 

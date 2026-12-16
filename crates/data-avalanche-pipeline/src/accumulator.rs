@@ -545,6 +545,7 @@ impl Accumulator {
         txn.first_event_at = None;
         let split = SplitInfo {
             txn_start: self.frontier.clone(),
+            txn: txn.id.clone(),
             slice: txn.slices,
         };
         let (start, id) = (split.txn_start.clone(), txn.id.clone());

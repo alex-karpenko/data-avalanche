@@ -354,7 +354,9 @@ fn accumulator_in(mode: WriteMode, names: &[&str], from: u64) -> Accumulator {
 /// One committed transaction of inserts, each `(table, id, doc)`, at `pos`.
 pub(crate) fn txn(a: &mut Accumulator, xid: u64, pos: u64, rows: &[(&str, i64, &str)]) {
     let now = Instant::now();
-    a.begin(xid, lsn(pos)).expect("no open transaction");
+    // The identity (where the commit record starts) is below the commit position, as on a real
+    // server: a marker at the commit lands the transaction.
+    a.begin(xid, lsn(pos - 5)).expect("no open transaction");
     for (i, (t, id, doc)) in rows.iter().enumerate() {
         let e = CdcEvent {
             op: Op::Insert,
