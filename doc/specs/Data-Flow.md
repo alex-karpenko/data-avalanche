@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-15
+updated: 2026-12-16
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -579,9 +579,10 @@ the marker (a keep-alive, another table's transaction) while carrying only trans
 A snapshot change set (a chunk's rows, flagged
 `snapshot`, or a job's `truncate` with no rows) is never skipped: its rows are read now, at a frontier the marker may already cover; the
 fence still applies. A split slice (`split` set) ends at its transaction's
-pinned start, which the stored position equals from the first slice on; a slice is skipped only
-when the stored position is strictly past that start (the transaction's commit, or a later one, has
-landed). On commit, the new value is the `union` of the prior value
+pinned start and carries the transaction's identity (`split.txn`); a slice is skipped only when
+the stored position has landed that transaction (below). The pinned start and the stored position
+are never compared with each other: both are frontiers a keep-alive may have moved (DA-SINK-20).
+Re-applying a slice whose transaction hasn't landed is an idempotent upsert. On commit, the new value is the `union` of the prior value
 and the flush's per-table position. A **reposition** change set (`reposition` set, no rows, no truncate, no split) is never skipped
 either, and its commit stores its own position instead of the union: after a source change
 (another PostgreSQL system or timeline, another MySQL server in file/position mode) the new
@@ -600,9 +601,11 @@ See `research/Delivery_Guarantee_and_Position_Guard.md` (G-14).
 **A transaction's identity, and when it has landed.** Every event carries its transaction's
 identity (`CdcEvent.source_pos`), known from the transaction's first message: PostgreSQL its
 commit LSN (`Begin.final_lsn`); MySQL and MariaDB with GTIDs its GTID; file/position mode its
-start position. A stored position has **landed** a transaction when it covers the identity (PG
-`≥`, GTID set membership), or, in file/position mode, when it is strictly past the start (positions
-are contiguous, and a stored position never falls inside a transaction). A slice's `txn_start` is
+start position. A stored position has **landed** a transaction when it is strictly past the
+identity for PostgreSQL and file/position mode, and when the GTID is in the set with GTIDs.
+Strictly: a delivered PostgreSQL transaction's commit position (`end_lsn`) equals the next one's
+commit LSN whenever their commit records are adjacent (probe K11, DA-SINK-21), and in
+file/position mode positions are contiguous; a stored position never falls inside a transaction. A slice's `txn_start` is
 not an identity: it is the accumulator's frontier, which a keep-alive may have moved, and a replay
 from an earlier checkpoint may see other keep-alives or none. This rests on the property the
 committed-transaction guard already uses: a position the stream has passed covers every

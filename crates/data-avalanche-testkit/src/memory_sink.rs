@@ -949,8 +949,10 @@ mod tests {
         )
         .await;
         let mut slice = cs(90, vec![upserts(&[(1, Some("inside"))], None)], vec![]);
+        // The transaction's commit record starts at 105 and ends at 110.
         slice.split = Some(SplitInfo {
             txn_start: SourcePosition::Pg(Lsn(90)),
+            txn: SourcePosition::Pg(Lsn(105)),
             slice: 1,
         });
         assert_eq!(
@@ -1134,10 +1136,11 @@ mod tests {
         events_of(&data_schema(), ids)
     }
 
-    /// A committed transaction, its identity its commit LSN.
+    /// A committed transaction whose commit ends at `commit`; its identity (where its commit
+    /// record starts) is `commit - 5`, as a commit position is always past its identity.
     fn txn(commit: u64, first_event: u64, n: u64) -> LogTxn {
         LogTxn {
-            txn: lsn(commit),
+            txn: lsn(commit - 5),
             commit: Some(lsn(commit)),
             first_event,
             events: n,
@@ -1183,6 +1186,7 @@ mod tests {
         }];
         l.split = Some(SplitInfo {
             txn_start: lsn(txn_start),
+            txn: lsn(id),
             slice: 1,
         });
         l
@@ -1233,10 +1237,11 @@ mod tests {
     #[tokio::test]
     async fn a_split_transaction_is_appended_once_across_slices_and_a_replay() {
         let sink = sink().await;
-        append(&sink, slice(20, 30, 0, &[1, 2]), 1).await;
-        assert_eq!(stored(&sink), (lsn(20), pin(30, 2)));
-        append(&sink, slice(20, 30, 2, &[3]), 1).await;
-        assert_eq!(stored(&sink), (lsn(20), pin(30, 3)));
+        // The transaction's identity is 25; its commit ends at 30.
+        append(&sink, slice(20, 25, 0, &[1, 2]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(25, 2)));
+        append(&sink, slice(20, 25, 2, &[3]), 1).await;
+        assert_eq!(stored(&sink), (lsn(20), pin(25, 3)));
 
         // The replay reads the whole transaction (4 events) again, committing at 30.
         let mut whole = log(20, 30, &[]);

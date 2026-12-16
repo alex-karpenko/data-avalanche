@@ -1,8 +1,8 @@
 ---
-updated: 2026-09-30
+updated: 2026-12-16
 domain: Data Flow
 tags: [large-transaction, flush, atomicity, memory, backpressure, split-commit, idempotency, cdc]
-resolves: [G-29]
+resolves: [G-29, DA-SINK-20, DA-SINK-21]
 ---
 
 # Large Transaction Handling
@@ -59,10 +59,24 @@ table's stored `committed_position` equals that start. The ordinary guard ("the 
 covers the end → skip") would therefore skip every slice after the first: **data loss**. Never
 guarding slices is wrong too: on a replay after the transaction and later commits have landed, a
 slice would roll its rows back to their state inside the transaction, and the later commits would
-then be guard-skipped. The rule is: **skip a slice only when the stored position is strictly past
-its transaction's start** (the commit, or a later one, has landed). Every skip decision is then
-monotone in stream order, and a replay from any checkpoint converges; the M3 property tests prove it,
-and fail with either of the other two rules.
+then be guard-skipped. The rule is: **a slice carries its transaction's identity, and is skipped
+only once the stored position has landed that transaction** (`SourcePosition::landed`; the
+changelog guard uses the same call). The identity is the events' `source_pos`: the commit LSN
+(`Begin` `final_lsn`) for PostgreSQL, the GTID for MySQL and MariaDB with GTIDs, the start position
+in file/position mode. Landed means strictly past the identity for PostgreSQL and file/position
+mode, and set membership for GTIDs. Strictly for PostgreSQL, because adjacent commit records make
+one transaction's end equal the next one's `final_lsn` (probe K11, DA-SINK-21). Every skip decision
+is then monotone in stream order, and a replay from any checkpoint converges; the property tests
+prove it for replays without keep-alives (the model feeds none, which is how DA-SINK-20 escaped it)
+and fail with either of the other rules. A keep-alive that moved the marker is pinned by the
+writer test `a_replayed_mirror_slice_is_kept_when_a_keep_alive_moved_the_marker`.
+
+**Why not compare frontiers (DA-SINK-20).** M3's first rule compared the stored position with the
+pinned transaction start. Both are frontiers, and a keep-alive moves them: the stored position
+can run ahead of where a replay from an earlier checkpoint starts the transaction, because that
+replay may see other keep-alives or none. The slice would then be skipped although its transaction
+never committed. The identity doesn't move, so the decision no longer depends on what the stream
+carried in between.
 
 **After the last slice.** What the transaction writes after its last slice needs no "last slice"
 marker: it goes out with the next regular flush, whose range ends at the commit, under the ordinary

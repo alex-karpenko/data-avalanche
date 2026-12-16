@@ -30,6 +30,10 @@ pub struct PositionRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitInfo {
     pub txn_start: SourcePosition,
+    /// The transaction's identity, as [`crate::LogTxn::txn`] (Data-Flow, a transaction's
+    /// identity): unlike `txn_start`, a frontier, no keep-alive moves it. The mirror's guard skips
+    /// a slice only once the stored position has landed it (DA-SINK-20).
+    pub txn: SourcePosition,
     /// 1 for the first slice of the transaction.
     pub slice: u32,
 }
@@ -199,6 +203,15 @@ impl TableChangeSet {
                 self.position.end, split.txn_start
             )));
         }
+        if let Some(split) = &self.split
+            && split.txn.dialect() != self.position.end.dialect()
+        {
+            return Err(err(format!(
+                "a slice's transaction {} isn't in its range's dialect ({})",
+                split.txn,
+                self.position.end.dialect()
+            )));
+        }
         self.check_keys().map_err(err)
     }
 
@@ -360,9 +373,13 @@ mod tests {
         let mut c = cs(vec![upserts(&[1], None)], vec![]);
         c.split = Some(SplitInfo {
             txn_start: SourcePosition::Pg(Lsn(20)),
+            txn: SourcePosition::Pg(Lsn(40)),
             slice: 1,
         });
         c.validate().unwrap();
+        let mut other = c.clone();
+        other.split.as_mut().unwrap().txn = "binlog:b.000001:4".parse().unwrap();
+        assert!(detail(other).contains("isn't in its range's dialect"));
         c.position.end = SourcePosition::Pg(Lsn(30));
         assert!(detail(c).contains("instead of its transaction start"));
     }
@@ -389,6 +406,7 @@ mod tests {
             refused(|c| {
                 c.split = Some(SplitInfo {
                     txn_start: SourcePosition::Pg(Lsn(20)),
+                    txn: SourcePosition::Pg(Lsn(40)),
                     slice: 1,
                 });
             }),
@@ -415,6 +433,7 @@ mod tests {
             refused(|c| {
                 c.split = Some(SplitInfo {
                     txn_start: SourcePosition::Pg(Lsn(20)),
+                    txn: SourcePosition::Pg(Lsn(40)),
                     slice: 1,
                 });
             }),
