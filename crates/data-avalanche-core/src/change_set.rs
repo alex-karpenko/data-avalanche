@@ -25,11 +25,16 @@ pub struct PositionRange {
 /// Large_Transaction §1). A slice's range ends at `txn_start`: the table's marker stays pinned there
 /// until the source commit, so a crash replays the whole transaction and the slices re-apply as
 /// idempotent upserts. What the transaction writes after its last slice goes out with the next
-/// ordinary flush, whose range ends at the commit. The sink's position guard treats slices specially
+/// ordinary flush, whose range ends at the commit. The sink's position guard skips a slice only
+/// once its transaction, by identity, has landed
 /// ([`crate::CommitMarker::covers`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitInfo {
     pub txn_start: SourcePosition,
+    /// The transaction's identity, its events' `source_pos` (Data-Flow, the position guard):
+    /// PostgreSQL its commit LSN, MySQL and MariaDB with GTIDs its GTID, file/position mode its
+    /// start. Unlike `txn_start`, a frontier, no keep-alive moves it.
+    pub txn: SourcePosition,
     /// 1 for the first slice of the transaction.
     pub slice: u32,
 }
@@ -46,7 +51,7 @@ pub struct SplitInfo {
 /// - a key appears at most once across `upserts` and `deletes` (a PK-changing UPDATE is two keys);
 /// - identifier values are never NULL;
 /// - the range doesn't run backwards, `last_change` is inside it, and a slice's range ends at its
-///   `txn_start`;
+///   `txn_start`, and its transaction's identity is in the range's dialect;
 /// - a snapshot set only upserts: no deletes, not a slice, and a truncate only without rows (a
 ///   job's truncate, DA-SNAP-15).
 #[derive(Debug, Clone)]
@@ -197,6 +202,15 @@ impl TableChangeSet {
             return Err(err(format!(
                 "a slice ends at {} instead of its transaction start {}",
                 self.position.end, split.txn_start
+            )));
+        }
+        if let Some(split) = &self.split
+            && split.txn.dialect() != self.position.end.dialect()
+        {
+            return Err(err(format!(
+                "a slice's transaction {} isn't in its range's dialect ({})",
+                split.txn,
+                self.position.end.dialect()
             )));
         }
         self.check_keys().map_err(err)
@@ -360,9 +374,13 @@ mod tests {
         let mut c = cs(vec![upserts(&[1], None)], vec![]);
         c.split = Some(SplitInfo {
             txn_start: SourcePosition::Pg(Lsn(20)),
+            txn: SourcePosition::Pg(Lsn(40)),
             slice: 1,
         });
         c.validate().unwrap();
+        let mut other = c.clone();
+        other.split.as_mut().unwrap().txn = "binlog:b.000001:4".parse().unwrap();
+        assert!(detail(other).contains("isn't in its range's dialect"));
         c.position.end = SourcePosition::Pg(Lsn(30));
         assert!(detail(c).contains("instead of its transaction start"));
     }
@@ -389,6 +407,7 @@ mod tests {
             refused(|c| {
                 c.split = Some(SplitInfo {
                     txn_start: SourcePosition::Pg(Lsn(20)),
+                    txn: SourcePosition::Pg(Lsn(40)),
                     slice: 1,
                 });
             }),
@@ -415,6 +434,7 @@ mod tests {
             refused(|c| {
                 c.split = Some(SplitInfo {
                     txn_start: SourcePosition::Pg(Lsn(20)),
+                    txn: SourcePosition::Pg(Lsn(40)),
                     slice: 1,
                 });
             }),

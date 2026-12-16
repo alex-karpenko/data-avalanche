@@ -855,8 +855,10 @@ mod tests {
         )
         .await;
         let mut slice = cs(90, vec![upserts(&[(1, Some("inside"))], None)], vec![]);
+        // The transaction's commit record starts at 105 and ends at 110.
         slice.split = Some(SplitInfo {
             txn_start: SourcePosition::Pg(Lsn(90)),
+            txn: SourcePosition::Pg(Lsn(105)),
             slice: 1,
         });
         assert_eq!(

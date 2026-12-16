@@ -85,6 +85,20 @@ impl SourcePosition {
         }
     }
 
+    /// True when the stored position `self` has landed the transaction whose identity is `txn`
+    /// (Data-Flow, the position guard; DA-SINK-20): PostgreSQL strictly past the commit LSN (a
+    /// delivered transaction's end can equal the next one's commit LSN, probe K11); file/position
+    /// mode strictly past the transaction's start; GTIDs when the set holds the GTID.
+    pub fn landed(&self, txn: &Self) -> Result<bool, PositionError> {
+        match (self, txn) {
+            (Self::Pg(a), Self::Pg(b)) => Ok(a > b),
+            (Self::BinlogFile(a), Self::BinlogFile(b)) => {
+                Ok(Self::binlog_order(a, b)? == Ordering::Greater)
+            }
+            _ => self.covers(txn),
+        }
+    }
+
     pub fn union(&self, other: &Self) -> Result<Self, PositionError> {
         match (self, other) {
             (Self::Pg(a), Self::Pg(b)) => Ok(Self::Pg(*a.max(b))),
@@ -267,6 +281,44 @@ mod tests {
                 .covers(&pos("binlog:b.000001:900"))
                 .unwrap()
         );
+    }
+
+    /// DA-SINK-20: a slice's transaction has landed when the stored position is strictly past its
+    /// identity (PostgreSQL, file/position mode) or holds its GTID.
+    #[test]
+    fn landed_is_strictly_past_for_pg_and_a_binlog_file_and_membership_for_gtids() {
+        assert!(!pos("pg:0/30").landed(&pos("pg:0/30")).unwrap()); // adjacent commits, probe K11
+        assert!(pos("pg:0/31").landed(&pos("pg:0/30")).unwrap());
+        assert!(!pos("pg:0/20").landed(&pos("pg:0/30")).unwrap());
+        let mysql = |s: &str| pos(&format!("mysql-gtid:{A}:{s}"));
+        assert!(mysql("1-9").landed(&mysql("5")).unwrap());
+        assert!(!mysql("1-4:6-9").landed(&mysql("5")).unwrap());
+        assert!(
+            pos("mariadb-gtid:0-1-9")
+                .landed(&pos("mariadb-gtid:0-1-9"))
+                .unwrap()
+        );
+        assert!(
+            !pos("mariadb-gtid:0-1-8,1-1-50")
+                .landed(&pos("mariadb-gtid:0-1-9"))
+                .unwrap()
+        );
+        assert!(
+            pos("binlog:b.000001:500")
+                .landed(&pos("binlog:b.000001:400"))
+                .unwrap()
+        );
+        assert!(
+            !pos("binlog:b.000001:400")
+                .landed(&pos("binlog:b.000001:400"))
+                .unwrap()
+        );
+        assert!(
+            pos("binlog:b.000002:4")
+                .landed(&pos("binlog:b.000001:900"))
+                .unwrap()
+        );
+        assert!(pos("pg:0/30").landed(&pos("binlog:b.000001:4")).is_err());
     }
 
     #[test]
