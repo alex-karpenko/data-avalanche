@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-15
+updated: 2026-12-16
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
