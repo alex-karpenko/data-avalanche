@@ -203,10 +203,10 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   prohibited. Oleksii merges every PR himself.
 - **Every release refreshes its dependencies.** Before a release's version bump, move everything
   `cargo xtask deps` lists to its newest stable version, or hold it in `dependency-exceptions.yaml`
-  with the reason it can't move. `release.yml` refuses a tag while `cargo xtask deps --check` fails.
-  The release also drops every `.cargo/audit.toml` exception nothing matches any more and re-checks
-  the rest (`cargo xtask audit`); `release.yml` also refuses a tag while `cargo xtask audit --check`
-  fails.
+  with the reason it can't move. `cargo xtask deps --check` passes before the release's PR is
+  opened; `release.yml` doesn't re-run it at the tag. The release also drops every
+  `.cargo/audit.toml` exception nothing matches any more and re-checks the rest
+  (`cargo xtask audit`); `release.yml` refuses a tag while `cargo xtask audit --check` fails.
   The checklist is `doc/v1.0/README.md` (Releases).
 - **Every release checks its docs for consistency.** Before a release's version bump, check
   `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the `doc/` indexes (the newest
