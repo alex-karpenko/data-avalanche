@@ -152,7 +152,7 @@ workspace.
 ### Questions for Oleksii
 
 - **Q-M19b-1 — The layout: a before-image struct and a list of unchanged columns?**
-  **Recommended: yes** (D-M19b.1). Alternatives:
+  **Decided (Oleksii, 2026-12-16): yes, as recommended.** **Recommended: yes** (D-M19b.1). Alternatives:
   - (a) the log's masks as boolean columns `__data_avalanche_unchanged:<col>`, one per source
     column: twice the columns, and each added column adds two;
   - (b) no before-image column: an update's old values would be lost, and Debezium-shaped output
@@ -160,7 +160,13 @@ workspace.
   Measured: delta-rs merges a nested field into the struct on `add_columns` as a metadata-only
   commit; DataFusion reads an old file's missing field as NULL; DuckDB 2.0.0's `delta_scan` reads
   the evolved struct and the list.
-- **Q-M19b-2 — An append whose marker the log no longer holds.** It happens when a table gets no
+- **Q-M19b-2 — An append whose marker the log no longer holds.** **Decided (Oleksii,
+  2026-12-16): (a), halt.** Oleksii chose (b) first; probe P12
+  (`prototypes/delta-capability/README.md`) then found that delta-rs 1.1.5, the newest release,
+  can't write a table that declares the `domainMetadata` feature, and that writing the action
+  without it is outside the protocol. Of the alternatives (recovering the marker from the table's
+  events, the action without the feature, keep-alive commits, the halt), Oleksii chose the halt.
+  DA-SINK-22 waits for delta-rs to support the feature. It happens when a table gets no
   change for longer than its log retention (`sink.delta.log_retention`, 30 days) while another
   writer commits to it and cleans up the log (a routine `OPTIMIZE` job with checkpoints), or after
   1000 foreign commits since the pipeline's last. Cold tables under routine maintenance hit it.
@@ -174,7 +180,8 @@ workspace.
     land it before 1.3.0's release.
   - (b) Build DA-SINK-22 inside M19b: a probe, then the carrier for changelog tables (mirror
     could follow). M19b grows by a task.
-- **Q-M19b-3 — A table keeps its write mode for life?** **Recommended: yes** (D-M19b.2,
+- **Q-M19b-3 — A table keeps its write mode for life?** **Decided (Oleksii, 2026-12-16): yes.**
+  **Recommended: yes** (D-M19b.2,
   S-M19b.2). A table's history can't be converted: an event log isn't a mirror. Switching a
   pipeline's mode means a new prefix or dropping the tables.
 - **Q-M19b-4 — MySQL and MariaDB rows of one binlog rows event share a `_seq`.** Found by Task 4's
@@ -182,7 +189,7 @@ workspace.
   read back interleaved under `ORDER BY _seq`. Each key's events stay in order (one statement
   changes a row once per event), and mirror's keep-last is unaffected. The Data Lineage row says
   `_seq` "sorts like the source order", which isn't true within an event.
-  **Recommended:** in M19b, correct the spec row (S-M19b.1) and the docs, and test per-key order on
+  **Decided (Oleksii, 2026-12-16): as recommended.** **Recommended:** in M19b, correct the spec row (S-M19b.1) and the docs, and test per-key order on
   MySQL and total order on PostgreSQL. Record **DA-FLOW-9** 🟢: add the row's index within its event
   to the binlog `_seq` (as Debezium's `source.row`), before M19c's Debezium envelope needs it.
 
@@ -232,8 +239,8 @@ scratch worktree, 2026-12-16. The diff is 23 files, +2182/−96 (code, tests and
 
 ## Tasks
 
-On approval of S-M19b.1 and S-M19b.2, they are applied first, in one commit:
-`spec: Data-Flow, Configuration — Delta changelog mode (S-M19b.1, S-M19b.2) [skip ci]`.
+S-M19b.1 and S-M19b.2 were approved and applied on 2026-12-16 (`c3ea76a`, the marker item after
+Q-M19b-2's decision in the next `spec:` commit), before Task 1.
 
 ### Task 1: The marker carries the pin (D-M19b.3, D-M19b.4)
 
@@ -417,7 +424,7 @@ Pause for Oleksii. The whole-branch review and its fixes start only when he asks
 tracker gets a section: DA-SINK-15 stays 🔄 (keyless tables, Q-M19a-1), DA-SINK-22 and DA-FLOW-9
 🆕 (as Q-M19b-2 and Q-M19b-4 are decided).
 
-## Spec patches (drafts, for approval; not applied)
+## Spec patches (approved and applied 2026-12-16)
 
 ### S-M19b.1 — `Data-Flow.md`
 
