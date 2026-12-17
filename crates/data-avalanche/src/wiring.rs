@@ -47,6 +47,12 @@ pub fn delta_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, 
         merge_memory_limit: d
             .merge_memory_limit
             .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+        write_mode: match p.sink.write_mode {
+            data_avalanche_config::WriteMode::Mirror => data_avalanche_core::WriteMode::Mirror,
+            data_avalanche_config::WriteMode::Changelog => {
+                data_avalanche_core::WriteMode::Changelog
+            }
+        },
     })
 }
 

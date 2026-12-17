@@ -31,6 +31,7 @@ async fn run_all(location: impl Fn(String) -> DeltaLocation, prefix: &str) {
     scenarios::recreated_past_a_live_handle(at("recreated")).await;
     scenarios::masks_and_empty_sets(at("masks")).await;
     scenarios::escaped_names(at("escaped"), scenarios::odd_names()).await;
+    scenarios::changelog_append_and_replay(at("changelog")).await;
 }
 
 #[tokio::test]

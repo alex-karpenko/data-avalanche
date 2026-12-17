@@ -428,6 +428,8 @@ pipelines:
             },
             table: Default::default(),
             merge_memory_limit: None,
+            // It reads, never creates: the mode only decides how a sink makes a table.
+            write_mode: data_avalanche_core::WriteMode::Mirror,
         })
     }
 

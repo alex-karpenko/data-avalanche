@@ -10,23 +10,30 @@
 //!   alone: delta-rs can't hold both, and would refuse the commit at every retry (DA-SINK-12).
 //!
 //! Every step is idempotent: a replayed delta finds its columns and adds nothing (§8.3).
+//!
+//! On a changelog table every column added is added to the before-image struct as well, in the
+//! same commit (`add_columns` merges a struct field into the table's), so the struct always holds
+//! the table's source columns (S-M19b.1).
 
 use data_avalanche_core::{
-    EvolveOutcome, SchemaChange, SchemaDelta, SinkError, added_column_field, differ_by_case_alone,
+    BEFORE_IMAGE_COLUMN, EvolveOutcome, SchemaChange, SchemaDelta, SinkError, added_column_field,
+    differ_by_case_alone,
 };
 use deltalake::DeltaTable;
-use deltalake::kernel::StructField;
 use deltalake::kernel::transaction::CommitProperties;
+use deltalake::kernel::{DataType as DeltaType, StructField, StructType};
 
 use crate::NtzAs;
 use crate::error::{permanent, sink_error};
 use crate::types::{delta_field, hop2_field};
 
-/// Applies `delta` to `table`, committing with `props` (the caller's fence). The table is
-/// returned as it is after the change (unchanged when nothing was added).
+/// Applies `delta` to `table`, committing with `props` (the caller's fence); `image` adds each
+/// new column to the before-image struct too (a changelog table). The table is returned as it is
+/// after the change (unchanged when nothing was added).
 pub async fn evolve(
     table: DeltaTable,
     delta: &SchemaDelta,
+    image: bool,
     ntz: NtzAs,
     props: CommitProperties,
 ) -> Result<(DeltaTable, EvolveOutcome), SinkError> {
@@ -114,6 +121,14 @@ pub async fn evolve(
             }
         }
     }
+    if image && !added.is_empty() {
+        let nested = StructType::try_new(added.clone()).map_err(|e| permanent(e.to_string()))?;
+        added.push(StructField::new(
+            BEFORE_IMAGE_COLUMN,
+            DeltaType::Struct(Box::new(nested)),
+            true,
+        ));
+    }
     let table = if added.is_empty() {
         table
     } else {
@@ -145,9 +160,13 @@ mod tests {
 
     async fn created(dir: &tempfile::TempDir) -> TableHandle {
         let mut h = handle(dir, &TableRef::new("public", "orders")).await;
-        h.create(&spec(&orders()), &TableDefaults::default())
-            .await
-            .unwrap();
+        h.create(
+            &spec(&orders()),
+            &TableDefaults::default(),
+            data_avalanche_core::WriteMode::Mirror,
+        )
+        .await
+        .unwrap();
         h
     }
 
@@ -162,6 +181,7 @@ mod tests {
         let (table, outcome) = evolve(
             h.table().clone(),
             &delta(changes),
+            false,
             NtzAs::default(),
             CommitProperties::default(),
         )

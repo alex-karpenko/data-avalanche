@@ -710,6 +710,38 @@ Realization of the contract:
 6. **Maintenance:** checkpoints and expired-log cleanup as post-commit hooks (built-in);
    OPTIMIZE / VACUUM external.
 
+**Changelog mode (`write_mode: changelog`).** One append per table per flush, no MERGE:
+
+```
+For each TableChangeLog (after the fence and the changelog guard):
+│
+└─► write(events, SaveMode::Append) — one commit (put-if-absent of _delta_log/<N>.json) holding
+      the add actions,
+      txn { app_id: "data-avalanche/<pipeline_id>/owner", version: owner_epoch }  ← fence
+      commitInfo { "data-avalanche.committed_position", "data-avalanche.owner_epoch",
+                   "data-avalanche.pipeline",
+                   "data-avalanche.pin": { "txn", "events" } }  ← position and pin carrier
+    (a log with no row left, a reposition: the txn and commitInfo alone)
+```
+
+1. **Table layout:** the source columns, all nullable; the lineage columns;
+   `__data_avalanche_before`, a nullable struct of the source columns (the before-image the
+   source sent); `__data_avalanche_unchanged`, `list<string>`, the columns still masked (their
+   value NULL), NULL when none. The table property `data-avalanche.write_mode: changelog`
+   records the mode; a table keeps it, and a commit or append of the other mode is refused
+   (`SINK_REJECTED`).
+2. **Marker:** the pin is written only with a position, on an append that ends in a slice. The
+   walk-back reads both from the latest own `commitInfo`. When the log no longer holds an own
+   commit (another writer's expired-log cleanup, or past the walk-back's 1000 commits), the append
+   is refused (`SINK_REJECTED`): without the marker the guard can't tell what the table holds
+   (DA-SINK-22; a `domainMetadata` carrier needs a writer feature delta-rs can't write yet, probe
+   P12). A mirror MERGE goes on, being idempotent.
+3. **Schema evolution:** an added column is added to the source columns and to the
+   before-image struct, in one metadata-only commit; older files read NULL for it. Drop and rename
+   as in mirror mode.
+4. **Cost:** an append writes only its events: no file is read or rewritten, and the node's MERGE
+   limit doesn't apply.
+
 ---
 
 ## Phase 5 — Offset Acknowledgment
@@ -1005,7 +1037,7 @@ Every row written to the sink carries these metadata columns in addition to the 
 | `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot; in `changelog` mode also `D` delete (its values the before-image) and `T` truncate (no values). In mirror mode a delete removes the row. |
 | `_ts` | `TIMESTAMP WITH TIME ZONE` | source database commit timestamp |
 | `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode |
-| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); keep-last dedup key (G-13) |
+| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (the rows event's end: the rows of one rows event share it, so it orders events, and each key's changes, but not the rows within one event; DA-FLOW-9) (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); keep-last dedup key (G-13) |
 | `_source_db` | `VARCHAR` | `host/database` from pipeline source config |
 | `_pipeline` | `VARCHAR` | pipeline name from config |
 

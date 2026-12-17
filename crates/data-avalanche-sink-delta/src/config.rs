@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use data_avalanche_core::{SinkError, TableRef};
+use data_avalanche_core::{SinkError, TableRef, WriteMode};
 use data_avalanche_storage::{Backend, join, table_root};
 use url::Url;
 
@@ -201,6 +201,9 @@ pub struct DeltaSinkConfig {
     /// replay, so its table halts. `None`: no ceiling. A node's MERGEs are bounded by its
     /// [`crate::MergeGate`].
     pub merge_memory_limit: Option<usize>,
+    /// The pipeline's `sink.write_mode`: the tables the sink creates are made for it, and a table
+    /// made for the other mode is refused (`data-avalanche.write_mode`).
+    pub write_mode: WriteMode,
 }
 
 #[cfg(test)]

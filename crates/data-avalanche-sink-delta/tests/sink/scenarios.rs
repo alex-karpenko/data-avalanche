@@ -335,3 +335,162 @@ pub async fn recreated_past_a_live_handle(location: DeltaLocation) {
         ])
     );
 }
+
+/// One changelog transaction of `items`: inserts of `ids` (doc `d<id>`), identity 5 below its
+/// commit. With `split`, the accumulator splits after that many rows: the slice comes first.
+fn change_log(
+    xid: u64,
+    commit: u64,
+    ids: &[i64],
+    split: Option<u64>,
+) -> Vec<data_avalanche_core::TableChangeLog> {
+    use data_avalanche_core::{
+        CdcEvent, ColumnValue, Op, Row, SourceSeq, TableChanges, TransactionBoundary, WriteMode,
+    };
+    use data_avalanche_pipeline::{
+        Accumulator, AccumulatorError, Flush, FlushPolicy, FlushReason, Lineage, TxnLimits,
+    };
+    let now = std::time::Instant::now();
+    let never = FlushPolicy {
+        seconds: None,
+        rows: None,
+        bytes: None,
+    };
+    let lineage = Lineage {
+        source_db: "db".into(),
+        pipeline: "p".into(),
+    };
+    let mut acc = Accumulator::new(lineage, never, lsn(commit - 10), WriteMode::Changelog);
+    acc.set_txn_limits(TxnLimits {
+        batch_rows: split,
+        buffer_bytes: 1 << 30,
+    });
+    acc.add_table(schema(), &[]).unwrap();
+    let mut logs = Vec::new();
+    let mut take = |f: Flush| {
+        for c in f.into_changes().0 {
+            let TableChanges::Log(log) = c else {
+                panic!("a changelog pipeline flushes logs")
+            };
+            logs.push(log);
+        }
+    };
+    acc.begin(xid, lsn(commit - 5)).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let e = CdcEvent {
+            op: Op::Insert,
+            table: items(),
+            before: None,
+            after: Some(Row(vec![
+                ("id".into(), ColumnValue::Int64(*id)),
+                ("doc".into(), ColumnValue::Text(format!("d{id}"))),
+            ])),
+            source_pos: lsn(commit - 5),
+            change_seq: SourceSeq::Pg(data_avalanche_core::position::Lsn(commit * 10 + i as u64)),
+            xid,
+            commit_ts_micros: 0,
+        };
+        loop {
+            match acc.apply(&e, now) {
+                Ok(()) => break,
+                Err(AccumulatorError::SplitRequired) => take(acc.split().unwrap()),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        if acc.due(now) == Some(FlushReason::Split) {
+            take(acc.split().unwrap());
+        }
+    }
+    acc.commit(
+        &TransactionBoundary {
+            xid,
+            commit_pos: lsn(commit),
+            commit_ts_micros: 0,
+        },
+        now,
+    )
+    .unwrap();
+    take(acc.flush());
+    logs
+}
+
+async fn append(
+    s: &data_avalanche_sink_delta::DeltaSink,
+    log: data_avalanche_core::TableChangeLog,
+) -> CommitOutcome {
+    let marker = data_avalanche_core::CommitMarker {
+        owner_epoch: 1,
+        committed_position: log.position.end.clone(),
+        pipeline_id: "p".into(),
+        pin: log.pin(),
+    };
+    s.append(log, marker).await.unwrap()
+}
+
+fn changelog_sink(location: DeltaLocation) -> data_avalanche_sink_delta::DeltaSink {
+    data_avalanche_sink_delta::DeltaSink::new(data_avalanche_sink_delta::DeltaSinkConfig {
+        pipeline_id: "p".into(),
+        location,
+        table: TableDefaults::default(),
+        merge_memory_limit: None,
+        write_mode: data_avalanche_core::WriteMode::Changelog,
+    })
+}
+
+/// M19b on a store: a slice, a foreign OPTIMIZE, then a fresh sink (no cached marker) that finds
+/// the marker and its pin past it, skips the replayed slice and lands the rest once.
+pub async fn changelog_append_and_replay(location: DeltaLocation) {
+    let s = changelog_sink(location.clone());
+    s.ensure_table(&spec()).await.unwrap();
+    // An earlier, complete transaction: the OPTIMIZE below needs two files to compact.
+    let earlier = change_log(0, 50, &[0], None).pop().unwrap();
+    assert!(matches!(
+        append(&s, earlier).await,
+        CommitOutcome::Committed { .. }
+    ));
+    let first = change_log(1, 100, &[1, 2, 3], Some(2));
+    assert_eq!(first.len(), 2, "a slice and the rest");
+    assert!(first[0].split.is_some());
+    assert!(matches!(
+        append(&s, first[0].clone()).await,
+        CommitOutcome::Committed { .. }
+    ));
+    let (optimized, metrics) = foreign(&location).await.optimize().await.unwrap();
+    assert!(metrics.num_files_removed > 1, "{metrics:?}");
+    drop(optimized);
+    let fresh = changelog_sink(location);
+    let pin = fresh
+        .table_state(&items())
+        .await
+        .unwrap()
+        .marker
+        .unwrap()
+        .pin;
+    assert_eq!(pin.map(|p| p.events), Some(2), "the pin, past the OPTIMIZE");
+    let mut replay = change_log(1, 100, &[1, 2, 3], Some(2)).into_iter();
+    assert_eq!(
+        append(&fresh, replay.next().unwrap()).await,
+        CommitOutcome::SkippedCovered
+    );
+    let rest = replay.next().unwrap();
+    assert!(matches!(
+        append(&fresh, rest.clone()).await,
+        CommitOutcome::Committed { .. }
+    ));
+    assert_eq!(append(&fresh, rest).await, CommitOutcome::SkippedCovered);
+    let next = change_log(2, 200, &[4], None).pop().unwrap();
+    assert!(matches!(
+        append(&fresh, next).await,
+        CommitOutcome::Committed { .. }
+    ));
+    let events = fresh.events(&items()).await.unwrap().unwrap();
+    let ids = events
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, [0, 1, 2, 3, 4]);
+}

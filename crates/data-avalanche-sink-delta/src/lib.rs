@@ -9,6 +9,7 @@
 //! - A node's MERGEs at once are limited by one [`MergeGate`] its sinks share (config §6.9).
 //! - Tables are path-based (no catalog in v1), under the location config §10 names.
 
+mod append;
 mod config;
 mod convert;
 mod error;
@@ -25,8 +26,8 @@ mod write;
 pub use config::{DeltaLocation, DeltaSinkConfig, NtzAs, TableDefaults};
 pub use convert::{DELTA_MAX_DATE, DELTA_MAX_MICROS, DELTA_MIN_DATE, DELTA_MIN_MICROS};
 pub use gate::{MERGE_WEIGHT, MergeGate, MergeLimit, MergePermit, node_memory};
-pub use marker::{EPOCH_KEY, PIPELINE_KEY, POSITION_KEY, app_id};
+pub use marker::{EPOCH_KEY, PIN_KEY, PIPELINE_KEY, POSITION_KEY, app_id};
 pub use sink::{COMMIT_ATTEMPTS, DeltaSink, DeltaStats};
-pub use table::IDENTIFIER_KEY;
+pub use table::{IDENTIFIER_KEY, UNCHANGED_COLUMN, WRITE_MODE_KEY};
 pub use types::TYPE_KEY;
 pub use write::DELETE_FLAG;

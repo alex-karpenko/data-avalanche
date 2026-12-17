@@ -224,6 +224,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             ..TableDefaults::default()
         },
         merge_memory_limit: None,
+        write_mode: data_avalanche_core::WriteMode::Mirror,
     });
     let reference = MemorySink::new();
     let spec = TableSpec::new(&schema(), vec![]).unwrap();
@@ -331,4 +332,151 @@ async fn duckdb_reads_the_table() {
     let root = data_avalanche_storage::table_root("", "", &odd.schema, &odd.name).root;
     let rows = duckdb_read(&dir.path().join(root));
     assert_eq!((rows.len(), rows[0][1].as_deref()), (1, Some("a")));
+}
+
+/// M19b: every type through a changelog table. Each row is inserted (transaction 1), then
+/// updated to its variant-7 image with its before-image (transaction 2, REPLICA IDENTITY FULL).
+fn change_log() -> data_avalanche_core::TableChangeLog {
+    let lineage = Lineage {
+        source_db: "db".into(),
+        pipeline: "p".into(),
+    };
+    let never = FlushPolicy {
+        seconds: None,
+        rows: None,
+        bytes: None,
+    };
+    let mut acc = Accumulator::new(
+        lineage,
+        never,
+        SourcePosition::Pg(Lsn(0)),
+        WriteMode::Changelog,
+    );
+    acc.add_table(schema(), &[]).unwrap();
+    let now = Instant::now();
+    let mut seq = 0;
+    for (xid, commit) in [(1u64, 50u64), (2, 150)] {
+        let txn = SourcePosition::Pg(Lsn(commit - 5));
+        acc.begin(xid, txn.clone()).unwrap();
+        for (before, after) in images(0).into_iter().zip(images(7)) {
+            seq += 1;
+            let (op, before, after) = match xid {
+                1 => (Op::Insert, None, before),
+                _ => (Op::Update, Some(before), after),
+            };
+            let e = CdcEvent {
+                op,
+                table: table(),
+                before,
+                after: Some(after),
+                source_pos: txn.clone(),
+                change_seq: SourceSeq::Pg(Lsn(seq)),
+                xid,
+                commit_ts_micros: 0,
+            };
+            acc.apply(&e, now).unwrap();
+        }
+        acc.commit(
+            &TransactionBoundary {
+                xid,
+                commit_pos: SourcePosition::Pg(Lsn(commit)),
+                commit_ts_micros: 0,
+            },
+            now,
+        )
+        .unwrap();
+    }
+    acc.flush().logs.pop().unwrap()
+}
+
+async fn appended(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
+    let sink = DeltaSink::new(DeltaSinkConfig {
+        pipeline_id: "p".into(),
+        location,
+        table: TableDefaults {
+            timestamp_ntz_as: ntz,
+            ..TableDefaults::default()
+        },
+        merge_memory_limit: None,
+        write_mode: WriteMode::Changelog,
+    });
+    sink.ensure_table(&TableSpec::new(&schema(), vec![]).unwrap())
+        .await
+        .unwrap();
+    let log = change_log();
+    let marker = CommitMarker {
+        owner_epoch: 1,
+        committed_position: log.position.end.clone(),
+        pipeline_id: "p".into(),
+        pin: None,
+    };
+    sink.append(log, marker).await.unwrap();
+    sink
+}
+
+#[tokio::test]
+async fn every_type_lands_in_the_before_image_as_in_its_column() {
+    use arrow_cast::display::{ArrayFormatter, FormatOptions};
+    let opts = FormatOptions::default().with_null("NULL");
+    for ntz in [NtzAs::TimestampNtz, NtzAs::Timestamp, NtzAs::String] {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = appended(
+            DeltaLocation::Local {
+                root: dir.path().to_path_buf(),
+            },
+            ntz,
+        )
+        .await;
+        let events = sink.events(&table()).await.unwrap().unwrap();
+        assert_eq!(events.num_rows(), 6);
+        let before = events
+            .column_by_name(data_avalanche_core::BEFORE_IMAGE_COLUMN)
+            .unwrap()
+            .as_struct();
+        for c in schema().columns() {
+            let column =
+                ArrayFormatter::try_new(events.column_by_name(&c.name).unwrap().as_ref(), &opts)
+                    .unwrap();
+            let image =
+                ArrayFormatter::try_new(before.column_by_name(&c.name).unwrap().as_ref(), &opts)
+                    .unwrap();
+            for row in 0..3 {
+                assert_eq!(
+                    image.value(row + 3).to_string(),
+                    column.value(row).to_string(),
+                    "{ntz:?} column {:?} row {row}",
+                    c.name
+                );
+            }
+        }
+    }
+}
+
+/// M19b, R-12 for a changelog table: DuckDB reads the events and their before-image struct.
+#[tokio::test]
+async fn duckdb_reads_a_changelog_table() {
+    require_it!();
+    let dir = tempfile::tempdir().unwrap();
+    appended(
+        DeltaLocation::Local {
+            root: dir.path().to_path_buf(),
+        },
+        NtzAs::TimestampNtz,
+    )
+    .await;
+    let rows = duckdb_read(&dir.path().join("public/types"));
+    assert_eq!(rows.len(), 6);
+    let before = schema().columns().len() + data_avalanche_core::LINEAGE_COLUMNS.len();
+    let images: Vec<&str> = rows.iter().filter_map(|r| r[before].as_deref()).collect();
+    assert_eq!(
+        images.len(),
+        3,
+        "the updates carry a before-image, the inserts none"
+    );
+    assert!(
+        images
+            .iter()
+            .any(|i| i.contains("abababab-abab-abab-abab-abababababab")),
+        "{images:?}"
+    );
 }

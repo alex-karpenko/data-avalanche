@@ -8,9 +8,11 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::SchemaRef;
 use data_avalanche_core::{
-    PartitionTransform, SinkError, SourcePosition, TableRef, TableSpec, differ_by_case_alone,
+    BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, PartitionTransform, SinkError, SourcePosition, TableRef,
+    TableSpec, WriteMode, differ_by_case_alone,
 };
 use deltalake::datafusion::prelude::SessionContext;
+use deltalake::kernel::{ArrayType, DataType as DeltaType, StructField, StructType};
 use deltalake::logstore::object_store::path::Path;
 use deltalake::logstore::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use deltalake::protocol::SaveMode;
@@ -21,13 +23,31 @@ use url::Url;
 use crate::TableDefaults;
 use crate::convert::from_delta;
 use crate::error::{permanent, sink_error};
-use crate::marker::{WalkBack, app_id, walk_back};
+use crate::marker::{Stored, WalkBack, app_id, walk_back};
 use crate::types::{column_logical, delta_field, hop2_schema, physical_type};
 
 /// Table property holding the identifier columns (a JSON array), so the table can be read in key
 /// order without its `TableSchema`.
 pub const IDENTIFIER_KEY: &str = "data-avalanche.identifier";
 
+/// Table property naming the write mode the table was created for: `changelog`; absent on a
+/// mirror table (every table made before 1.3.0 is one). A table keeps its mode for life.
+pub const WRITE_MODE_KEY: &str = "data-avalanche.write_mode";
+
+/// A changelog table's column naming the event's unchanged (TOAST) columns: a list of their
+/// names, NULL when there is none (the log's unchanged masks, Hop 3b).
+pub const UNCHANGED_COLUMN: &str = "__data_avalanche_unchanged";
+
+/// What the walk-back tells of the pipeline's last positioned commit to a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Stored(Stored),
+    /// The whole log was read: the pipeline never positioned a commit here.
+    Never,
+    /// The log ran out first (cleaned up, or past `MAX_WALK_BACK` commits), and the handle knows
+    /// no own commit of this table.
+    Unknown,
+}
 pub(crate) struct TableHandle {
     /// The source table this Delta table mirrors.
     name: TableRef,
@@ -55,7 +75,7 @@ struct Seen {
 struct Known {
     table_id: String,
     version: u64,
-    position: SourcePosition,
+    stored: Stored,
 }
 
 impl std::fmt::Debug for TableHandle {
@@ -209,11 +229,15 @@ impl TableHandle {
 
     /// Creates the table (Data-Flow §Delta Lake realization, item 5): column mapping off,
     /// deletion vectors off, the checkpoint interval and log retention from `defaults`, the
-    /// passthrough properties, identity partitions. A table another writer created first is kept.
+    /// passthrough properties, identity partitions. A changelog table (`mode`) holds every source
+    /// column nullable, the lineage, the before-image (a struct of the source columns) and
+    /// [`UNCHANGED_COLUMN`], and records [`WRITE_MODE_KEY`]. A table another writer created first
+    /// is kept.
     pub async fn create(
         &mut self,
         spec: &TableSpec,
         defaults: &TableDefaults,
+        mode: WriteMode,
     ) -> Result<(), SinkError> {
         // Two source columns that differ by case alone (PostgreSQL's `note` and `"Note"`) can't
         // both be Delta columns: delta-rs would refuse the table at every retry (DA-SINK-12).
@@ -230,13 +254,33 @@ impl TableHandle {
                 )));
             }
         }
-        let columns = spec
-            .schema
-            .fields()
-            .iter()
-            .map(|f| delta_field(f, defaults.timestamp_ntz_as))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(permanent)?;
+        let ntz = defaults.timestamp_ntz_as;
+        let mut columns = Vec::new();
+        let mut image = Vec::new();
+        for f in spec.schema.fields() {
+            let lineage = LINEAGE_COLUMNS.contains(&f.name().as_str());
+            match mode {
+                WriteMode::Changelog if !lineage => {
+                    let f = f.as_ref().clone().with_nullable(true);
+                    columns.push(delta_field(&f, ntz).map_err(permanent)?);
+                    image.push(delta_field(&f, ntz).map_err(permanent)?);
+                }
+                _ => columns.push(delta_field(f, ntz).map_err(permanent)?),
+            }
+        }
+        if mode == WriteMode::Changelog {
+            let image = StructType::try_new(image).map_err(|e| permanent(e.to_string()))?;
+            columns.push(StructField::new(
+                BEFORE_IMAGE_COLUMN,
+                DeltaType::Struct(Box::new(image)),
+                true,
+            ));
+            columns.push(StructField::new(
+                UNCHANGED_COLUMN,
+                ArrayType::new(DeltaType::STRING, true),
+                true,
+            ));
+        }
         let mut partitions = Vec::new();
         for p in &spec.partition_by {
             if p.transform != PartitionTransform::Identity {
@@ -270,6 +314,9 @@ impl TableHandle {
                 serde_json::to_string(&spec.identifier).expect("strings serialize"),
             ),
         ]);
+        if mode == WriteMode::Changelog {
+            config.push((WRITE_MODE_KEY.to_string(), "changelog".to_string()));
+        }
         let created = self
             .table
             .clone()
@@ -300,10 +347,36 @@ impl TableHandle {
         }
     }
 
-    /// The table's columns in Hop 2 terms (soft-dropped columns included).
+    /// The table's columns in Hop 2 terms (soft-dropped columns included); on a changelog table
+    /// without the before-image and [`UNCHANGED_COLUMN`], which the log adds again.
     pub fn schema(&self) -> Result<SchemaRef, SinkError> {
         let snapshot = self.table.snapshot().map_err(sink_error)?;
-        hop2_schema(snapshot.schema().as_ref()).map_err(permanent)
+        let columns = StructType::try_new(
+            snapshot
+                .schema()
+                .fields()
+                .filter(|f| f.name() != BEFORE_IMAGE_COLUMN && f.name() != UNCHANGED_COLUMN)
+                .cloned(),
+        )
+        .map_err(|e| permanent(e.to_string()))?;
+        hop2_schema(&columns).map_err(permanent)
+    }
+
+    /// The write mode the table was created for ([`WRITE_MODE_KEY`]).
+    pub fn write_mode(&self) -> Result<WriteMode, SinkError> {
+        let snapshot = self.table.snapshot().map_err(sink_error)?;
+        match snapshot
+            .metadata()
+            .configuration()
+            .get(WRITE_MODE_KEY)
+            .map(String::as_str)
+        {
+            None => Ok(WriteMode::Mirror),
+            Some("changelog") => Ok(WriteMode::Changelog),
+            Some(other) => Err(permanent(format!(
+                "table property {WRITE_MODE_KEY} is {other:?}, not \"changelog\""
+            ))),
+        }
     }
 
     /// The identifier columns recorded at creation, empty for a table this sink didn't create.
@@ -353,6 +426,15 @@ impl TableHandle {
         &mut self,
         pipeline_id: &str,
     ) -> Result<Option<SourcePosition>, SinkError> {
+        Ok(match self.stored_marker(pipeline_id).await? {
+            Lookup::Stored(s) => Some(s.position),
+            Lookup::Never | Lookup::Unknown => None,
+        })
+    }
+
+    /// The position and pin of the newest commit of `pipeline_id`, walking back past foreign
+    /// commits; [`Lookup::Never`] or [`Lookup::Unknown`] when the walk finds none.
+    pub async fn stored_marker(&mut self, pipeline_id: &str) -> Result<Lookup, SinkError> {
         let latest = self.version();
         let table_id = self.table_id()?;
         // A commit known of another table (dropped and re-created under the same root), or of a
@@ -371,19 +453,21 @@ impl TableHandle {
             .await
             .map_err(permanent)?
         {
-            WalkBack::Found { version, position } => {
+            WalkBack::Found { version, stored } => {
                 self.known = Some(Known {
                     table_id,
                     version,
-                    position: position.clone(),
+                    stored: stored.clone(),
                 });
-                Ok(Some(position))
+                Ok(Lookup::Stored(stored))
             }
-            // A missing commit file ends the walk; an older known position is still a safe
-            // guard (it skips less).
-            WalkBack::Reached | WalkBack::NotFound => {
-                Ok(self.known.as_ref().map(|k| k.position.clone()))
-            }
+            WalkBack::NotFound => Ok(Lookup::Never),
+            // A missing commit file ends the walk; an older known marker is still a safe guard
+            // (it skips less).
+            WalkBack::Reached | WalkBack::Gone => Ok(match &self.known {
+                Some(k) => Lookup::Stored(k.stored.clone()),
+                None => Lookup::Unknown,
+            }),
         }
     }
 
@@ -395,12 +479,38 @@ impl TableHandle {
 
     /// Records an own commit this handle just wrote, to the table it holds. Without a loaded
     /// table nothing is recorded (the walk-back then reads further, which is always safe).
-    pub fn remember(&mut self, version: u64, position: SourcePosition) {
+    pub fn remember(&mut self, version: u64, stored: Stored) {
         self.known = self.table_id().ok().map(|table_id| Known {
             table_id,
             version,
-            position,
+            stored,
         });
+    }
+
+    /// A changelog table's events, every column as Delta reads it (physical types, the
+    /// before-image struct, [`UNCHANGED_COLUMN`]), in `_seq` order: source order (D-M19b.7).
+    pub async fn events(&self) -> Result<RecordBatch, SinkError> {
+        use deltalake::datafusion::prelude::col;
+        let ctx = SessionContext::new();
+        self.table
+            .update_datafusion_session(&ctx.state())
+            .map_err(sink_error)?;
+        let provider = self
+            .table
+            .table_provider()
+            .await
+            .map_err(|e| sink_error(e.into()))?;
+        let schema = Arc::new(provider.schema().as_ref().clone());
+        let batches = ctx
+            .read_table(provider)
+            .and_then(|df| df.sort(vec![col("_seq").sort(true, false)]))
+            .map_err(|e| sink_error(e.into()))?
+            .collect()
+            .await
+            .map_err(|e| sink_error(e.into()))?;
+        let schema = batches.first().map_or(schema, |b| b.schema());
+        arrow_select::concat::concat_batches(&schema, &batches)
+            .map_err(|e| permanent(e.to_string()))
     }
 
     /// Every row in Hop 2 terms, in identifier order: the Delta counterpart of `MemorySink::content`.
@@ -526,7 +636,11 @@ mod tests {
         )
         .unwrap();
         let e = h
-            .create(&spec(&schema), &TableDefaults::default())
+            .create(
+                &spec(&schema),
+                &TableDefaults::default(),
+                data_avalanche_core::WriteMode::Mirror,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -579,6 +693,7 @@ mod tests {
                 "p",
                 epoch,
                 Some(&SourcePosition::Pg(Lsn(lsn))),
+                None,
             ));
         let table = h
             .table()
@@ -593,7 +708,9 @@ mod tests {
     async fn created(dir: &tempfile::TempDir, defaults: &TableDefaults) -> TableHandle {
         let mut h = handle(dir, &t()).await;
         assert!(!h.refresh().await.unwrap(), "no table yet");
-        h.create(&spec(&orders()), defaults).await.unwrap();
+        h.create(&spec(&orders()), defaults, WriteMode::Mirror)
+            .await
+            .unwrap();
         h
     }
 
@@ -627,9 +744,13 @@ mod tests {
             "no timestamp_ntz column: the minimal protocol"
         );
         // A second create keeps the table.
-        h.create(&spec(&orders()), &TableDefaults::default())
-            .await
-            .unwrap();
+        h.create(
+            &spec(&orders()),
+            &TableDefaults::default(),
+            data_avalanche_core::WriteMode::Mirror,
+        )
+        .await
+        .unwrap();
         assert_eq!(h.version(), 0);
         assert!(h.refresh().await.unwrap());
     }
@@ -654,11 +775,24 @@ mod tests {
             column: "at".into(),
             transform: data_avalanche_core::PartitionTransform::Day,
         }];
-        let err = h.create(&s, &TableDefaults::default()).await.unwrap_err();
+        let err = h
+            .create(
+                &s,
+                &TableDefaults::default(),
+                data_avalanche_core::WriteMode::Mirror,
+            )
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("identity only"), "{err}");
         s.partition_by[0].transform = data_avalanche_core::PartitionTransform::Identity;
         s.partition_by[0].column = "doc".into();
-        h.create(&s, &TableDefaults::default()).await.unwrap();
+        h.create(
+            &s,
+            &TableDefaults::default(),
+            data_avalanche_core::WriteMode::Mirror,
+        )
+        .await
+        .unwrap();
         let snapshot = h.table().snapshot().unwrap();
         assert_eq!(
             snapshot.metadata().partition_columns(),

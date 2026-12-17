@@ -7,6 +7,7 @@
 //! `cargo test -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1`
 
 mod api;
+mod changelog;
 mod cluster;
 mod console_app;
 mod console_history;

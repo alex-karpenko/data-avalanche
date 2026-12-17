@@ -4,22 +4,26 @@
 //!   "data-avalanche/<pipeline_id>/owner", version: owner_epoch }`. Delta keeps the latest `txn`
 //!   version per app in the table state (checkpoints included), so a foreign commit can't hide it.
 //! - **Position:** the commit's `commitInfo` carries `data-avalanche.committed_position`,
-//!   `.owner_epoch` and `.pipeline`. `commitInfo` is per commit, so the sink walks back from the
-//!   latest version to the last commit of its own pipeline, past foreign ones (an external
-//!   OPTIMIZE; gap DA-X-10).
+//!   `.owner_epoch` and `.pipeline`, and on a changelog table's append that ends in a slice
+//!   `.pin` (`{"txn": <tagged identity>, "events": <n>}`, S-M19a.3). `commitInfo` is per commit,
+//!   so the sink walks back from the latest version to the last commit of its own pipeline, past
+//!   foreign ones (an external OPTIMIZE; gap DA-X-10).
 
 use std::collections::HashMap;
 
-use data_avalanche_core::SourcePosition;
+use data_avalanche_core::{SourcePosition, TxnPin};
 use deltalake::logstore::LogStore;
 use serde_json::Value;
 
 pub const POSITION_KEY: &str = "data-avalanche.committed_position";
 pub const EPOCH_KEY: &str = "data-avalanche.owner_epoch";
 pub const PIPELINE_KEY: &str = "data-avalanche.pipeline";
+pub const PIN_KEY: &str = "data-avalanche.pin";
 
-/// How many commits the walk-back reads before giving up. Past it, the position is unknown and
-/// the guard skips nothing; a replay is then an idempotent re-write.
+/// How many commits a walk-back reads (the position, the pin, and an append's own-marker check)
+/// before giving up. Past it, the position is unknown and the guard skips nothing; a replay is
+/// then an idempotent re-write on a mirror table. On a changelog table an append whose marker the
+/// walk-back can't find is refused Permanent (the verdict is Unknown, not "not committed").
 pub const MAX_WALK_BACK: u64 = 1000;
 
 /// The fence's app id.
@@ -27,12 +31,21 @@ pub fn app_id(pipeline_id: &str) -> String {
     format!("data-avalanche/{pipeline_id}/owner")
 }
 
+/// What an own positioned commit recorded: its position and, on a changelog table, its pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub position: SourcePosition,
+    pub pin: Option<TxnPin>,
+}
+
 /// The `commitInfo` entries of one commit. `position` is `None` on a commit that doesn't finish
-/// the change set (the truncate before its MERGE), so the walk-back never stops there.
+/// the change set (the truncate before its MERGE, an evolve), so the walk-back never stops there.
+/// `pin` is written only with a position.
 pub fn commit_metadata(
     pipeline_id: &str,
     owner_epoch: u64,
     position: Option<&SourcePosition>,
+    pin: Option<&TxnPin>,
 ) -> HashMap<String, Value> {
     let mut m = HashMap::from([
         (PIPELINE_KEY.to_string(), Value::from(pipeline_id)),
@@ -40,13 +53,35 @@ pub fn commit_metadata(
     ]);
     if let Some(p) = position {
         m.insert(POSITION_KEY.to_string(), Value::from(p.to_tagged()));
+        if let Some(pin) = pin {
+            m.insert(
+                PIN_KEY.to_string(),
+                serde_json::json!({ "txn": pin.txn.to_tagged(), "events": pin.events }),
+            );
+        }
     }
     m
 }
 
-/// The position `pipeline_id` recorded in one commit file (newline-delimited JSON actions), or
+fn parse_pin(value: &Value) -> Result<TxnPin, String> {
+    let txn = value
+        .get("txn")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the pin {value} has no txn"))?;
+    let events = value
+        .get("events")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("the pin {value} has no events"))?;
+    Ok(TxnPin {
+        txn: SourcePosition::parse_tagged(txn)
+            .map_err(|e| format!("the pin's txn {txn:?}: {e}"))?,
+        events,
+    })
+}
+
+/// The marker `pipeline_id` recorded in one commit file (newline-delimited JSON actions), or
 /// `None` when the commit isn't one of its positioned commits.
-pub fn own_position(commit: &[u8], pipeline_id: &str) -> Result<Option<SourcePosition>, String> {
+pub fn own_marker(commit: &[u8], pipeline_id: &str) -> Result<Option<Stored>, String> {
     for line in commit.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let action: Value =
             serde_json::from_slice(line).map_err(|e| format!("a commit line: {e}"))?;
@@ -56,12 +91,13 @@ pub fn own_position(commit: &[u8], pipeline_id: &str) -> Result<Option<SourcePos
         if info.get(PIPELINE_KEY).and_then(Value::as_str) != Some(pipeline_id) {
             return Ok(None);
         }
-        return match info.get(POSITION_KEY).and_then(Value::as_str) {
-            Some(tagged) => SourcePosition::parse_tagged(tagged)
-                .map(Some)
-                .map_err(|e| format!("the committed position {tagged:?}: {e}")),
-            None => Ok(None),
+        let Some(tagged) = info.get(POSITION_KEY).and_then(Value::as_str) else {
+            return Ok(None);
         };
+        let position = SourcePosition::parse_tagged(tagged)
+            .map_err(|e| format!("the committed position {tagged:?}: {e}"))?;
+        let pin = info.get(PIN_KEY).map(parse_pin).transpose()?;
+        return Ok(Some(Stored { position, pin }));
     }
     Ok(None)
 }
@@ -71,17 +107,20 @@ pub fn own_position(commit: &[u8], pipeline_id: &str) -> Result<Option<SourcePos
 pub enum WalkBack {
     Found {
         version: u64,
-        position: SourcePosition,
+        stored: Stored,
     },
     /// Reached `stop` (the version of the own commit the caller already knows) without a newer one.
     Reached,
-    /// No own commit in the log that is left (or within [`MAX_WALK_BACK`]).
+    /// Read down to version 0: the pipeline never positioned a commit in this table.
     NotFound,
+    /// A commit file is gone (expired-log cleanup), or [`MAX_WALK_BACK`] commits were read,
+    /// before an own positioned commit: whether the pipeline wrote one isn't known.
+    Gone,
 }
 
 /// Reads commits from `latest` down and returns the newest one this pipeline positioned. It stops
-/// at `stop` (the version of the own commit the caller already knows) and at a commit file that is
-/// gone (expired-log cleanup).
+/// at `stop` (the version of the own commit the caller already knows), at version 0, at a commit
+/// file that is gone (expired-log cleanup) and after [`MAX_WALK_BACK`] commits.
 pub async fn walk_back(
     log: &dyn LogStore,
     latest: u64,
@@ -98,17 +137,17 @@ pub async fn walk_back(
             .await
             .map_err(|e| e.to_string())?
         else {
-            return Ok(WalkBack::NotFound);
+            return Ok(WalkBack::Gone);
         };
-        if let Some(position) = own_position(&bytes, pipeline_id)? {
-            return Ok(WalkBack::Found { version, position });
+        if let Some(stored) = own_marker(&bytes, pipeline_id)? {
+            return Ok(WalkBack::Found { version, stored });
         }
         let Some(previous) = version.checked_sub(1) else {
             return Ok(WalkBack::NotFound);
         };
         version = previous;
     }
-    Ok(WalkBack::NotFound)
+    Ok(WalkBack::Gone)
 }
 
 #[cfg(test)]
@@ -134,32 +173,83 @@ mod tests {
     fn own_commits_are_recognized_by_pipeline_and_position() {
         let pos = SourcePosition::Pg(Lsn(0x16B3748));
         let ours = commit(Value::Object(
-            commit_metadata("orders", 3, Some(&pos))
+            commit_metadata("orders", 3, Some(&pos), None)
                 .into_iter()
                 .collect(),
         ));
-        assert_eq!(own_position(&ours, "orders").unwrap(), Some(pos.clone()));
-        assert_eq!(own_position(&ours, "other").unwrap(), None);
+        let stored = Stored {
+            position: pos.clone(),
+            pin: None,
+        };
+        assert_eq!(own_marker(&ours, "orders").unwrap(), Some(stored));
+        assert_eq!(own_marker(&ours, "other").unwrap(), None);
         let unpositioned = commit(Value::Object(
-            commit_metadata("orders", 3, None).into_iter().collect(),
+            commit_metadata("orders", 3, None, None)
+                .into_iter()
+                .collect(),
         ));
-        assert_eq!(own_position(&unpositioned, "orders").unwrap(), None);
+        assert_eq!(own_marker(&unpositioned, "orders").unwrap(), None);
         let foreign = commit(serde_json::json!({ "operation": "OPTIMIZE" }));
-        assert_eq!(own_position(&foreign, "orders").unwrap(), None);
+        assert_eq!(own_marker(&foreign, "orders").unwrap(), None);
     }
 
     #[test]
     fn metadata_holds_the_tagged_position_and_the_epoch() {
-        let m = commit_metadata("p", 7, Some(&SourcePosition::Pg(Lsn(16))));
+        let m = commit_metadata("p", 7, Some(&SourcePosition::Pg(Lsn(16))), None);
         assert_eq!(m[POSITION_KEY], "pg:0/10");
         assert_eq!(m[EPOCH_KEY], 7);
         assert_eq!(m[PIPELINE_KEY], "p");
+        assert!(
+            !m.contains_key(PIN_KEY),
+            "a commit without a pin records none"
+        );
+    }
+
+    #[test]
+    fn a_pinned_commit_reads_back_its_pin() {
+        let pin = TxnPin {
+            txn: SourcePosition::Pg(Lsn(0x30)),
+            events: 2,
+        };
+        let pos = SourcePosition::Pg(Lsn(0x20));
+        let m = commit_metadata("p", 1, Some(&pos), Some(&pin));
+        assert_eq!(
+            m[PIN_KEY],
+            serde_json::json!({ "txn": "pg:0/30", "events": 2 })
+        );
+        let read = own_marker(&commit(Value::Object(m.into_iter().collect())), "p").unwrap();
+        assert_eq!(
+            read,
+            Some(Stored {
+                position: pos,
+                pin: Some(pin.clone()),
+            })
+        );
+        let unpositioned = commit_metadata("p", 1, None, Some(&pin));
+        assert!(
+            !unpositioned.contains_key(PIN_KEY),
+            "a pin needs a position"
+        );
     }
 
     #[test]
     fn a_corrupt_marker_is_an_error_not_absent() {
         let bad = commit(serde_json::json!({ PIPELINE_KEY: "p", POSITION_KEY: "pg:nope" }));
-        assert!(own_position(&bad, "p").is_err());
-        assert!(own_position(b"{not json", "p").is_err());
+        assert!(own_marker(&bad, "p").is_err());
+        assert!(own_marker(b"{not json", "p").is_err());
+        let pin = commit(
+            serde_json::json!({ PIPELINE_KEY: "p", POSITION_KEY: "pg:0/10", PIN_KEY: { "txn": "pg:0/20" } }),
+        );
+        assert!(
+            own_marker(&pin, "p").is_err(),
+            "a pin without its events is corrupt"
+        );
+        let pin = commit(
+            serde_json::json!({ PIPELINE_KEY: "p", POSITION_KEY: "pg:0/10", PIN_KEY: { "txn": "nope", "events": 1 } }),
+        );
+        assert!(
+            own_marker(&pin, "p").is_err(),
+            "a pin whose txn isn't a position is corrupt"
+        );
     }
 }

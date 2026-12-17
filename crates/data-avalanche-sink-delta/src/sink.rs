@@ -8,22 +8,24 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
-    SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeSet,
-    TableFacts, TableRef, TableSpec, TransformKind, WriteMode,
+    SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeLog,
+    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin, WriteMode,
 };
 use deltalake::DeltaTableError;
 use deltalake::kernel::Transaction;
 use deltalake::kernel::transaction::{CommitConflictError, CommitProperties, TransactionError};
 use deltalake::operations::merge::MergeMetrics;
+use deltalake::protocol::SaveMode;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::DeltaSinkConfig;
+use crate::append::{check_log_columns, event_batches};
 use crate::config::utf8_vars;
 use crate::error::{permanent, sink_error};
 use crate::evolve::evolve;
 use crate::gate::{MergeGate, MergeLimit};
-use crate::marker::{app_id, commit_metadata};
-use crate::table::TableHandle;
+use crate::marker::{Stored, app_id, commit_metadata};
+use crate::table::{Lookup, TableHandle};
 use crate::write::{check_columns, check_keys, marker_only, merge, truncate};
 
 /// How many times one `commit` call re-reads the table and tries again after losing a race.
@@ -121,7 +123,7 @@ impl DeltaSink {
             .storage_options(utf8_vars(std::env::vars_os()));
         Self {
             capabilities: SinkCapabilities {
-                write_modes: [WriteMode::Mirror].into(),
+                write_modes: [WriteMode::Mirror, WriteMode::Changelog].into(),
                 schema_ops: [SchemaOp::AddColumn].into(),
                 partition_transforms: [TransformKind::Identity].into(),
             },
@@ -196,13 +198,27 @@ impl DeltaSink {
         .await
     }
 
+    /// A changelog table's events in `_seq` order, as Delta reads them (`TableHandle::events`);
+    /// `None` when the table doesn't exist.
+    pub async fn events(&self, table: &TableRef) -> Result<Option<RecordBatch>, SinkError> {
+        self.with_table(table, async |h| {
+            if !h.refresh().await? {
+                return Ok(None);
+            }
+            h.events().await.map(Some)
+        })
+        .await
+    }
+
     /// One write's commit properties: the fence's `txn` (the owner epoch as the `i64` version
-    /// Delta stores, `txn_version`) and the `commitInfo`.
+    /// Delta stores, `txn_version`) and the `commitInfo`, with the pin of an append that ends in a
+    /// slice.
     fn props(
         &self,
         owner_epoch: u64,
         txn_version: i64,
         position: Option<&SourcePosition>,
+        pin: Option<&TxnPin>,
     ) -> CommitProperties {
         CommitProperties::default()
             .with_application_transaction(Transaction::new(
@@ -213,6 +229,7 @@ impl DeltaSink {
                 &self.config.pipeline_id,
                 owner_epoch,
                 position,
+                pin,
             ))
     }
 
@@ -232,6 +249,7 @@ impl DeltaSink {
                 table: cs.table.clone(),
             });
         }
+        made_for(h, &cs.table, WriteMode::Mirror)?;
         let pipeline = &self.config.pipeline_id;
         let epoch = h.fence_epoch(pipeline).await?;
         if let Some(current) = epoch.filter(|e| *e > marker.owner_epoch) {
@@ -275,7 +293,12 @@ impl DeltaSink {
         let mut copied = 0;
         if cs.truncate {
             // The clear carries the fence but no position: a crash before the MERGE replays both.
-            table = match truncate(table, self.props(marker.owner_epoch, txn_version, None)).await {
+            table = match truncate(
+                table,
+                self.props(marker.owner_epoch, txn_version, None, None),
+            )
+            .await
+            {
                 Ok((t, metrics)) => {
                     rewritten += metrics.num_removed_files as u64;
                     self.count(|s| {
@@ -305,7 +328,7 @@ impl DeltaSink {
         }
         let before = table.version();
         if cs.upsert_rows() + cs.delete_rows() > 0 {
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position));
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
             let bytes = table
                 .snapshot()
                 .map_err(sink_error)?
@@ -332,13 +355,19 @@ impl DeltaSink {
             table.version().expect("a written table is loaded")
         } else {
             // Nothing changed a row: a marker-only commit still moves the position.
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position));
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
             match marker_only(&table, props, &app_id(pipeline), txn_version).await {
                 Ok(v) => v,
                 Err(e) => return race_or_fail(e),
             }
         };
-        h.remember(version, position);
+        h.remember(
+            version,
+            Stored {
+                position,
+                pin: None,
+            },
+        );
         let files = table
             .snapshot()
             .ok()
@@ -380,19 +409,20 @@ impl Sink for DeltaSink {
             }
             let pipeline = &self.config.pipeline_id;
             let epoch = h.fence_epoch(pipeline).await?;
-            let position = h.stored_position(pipeline).await?;
+            let stored = match h.stored_marker(pipeline).await? {
+                Lookup::Stored(s) => Some(s),
+                Lookup::Never | Lookup::Unknown => None,
+            };
             Ok(SinkTableState {
                 exists: true,
                 schema: Some(h.schema()?),
                 identifier: h.identifier()?,
-                marker: epoch
-                    .zip(position)
-                    .map(|(owner_epoch, committed_position)| CommitMarker {
-                        owner_epoch,
-                        committed_position,
-                        pipeline_id: pipeline.clone(),
-                        pin: None,
-                    }),
+                marker: epoch.zip(stored).map(|(owner_epoch, s)| CommitMarker {
+                    owner_epoch,
+                    committed_position: s.position,
+                    pipeline_id: pipeline.clone(),
+                    pin: s.pin,
+                }),
             })
         })
         .await
@@ -488,7 +518,8 @@ impl Sink for DeltaSink {
             if let Some(reason) = h.foreign_format().await? {
                 return Err(permanent(reason));
             }
-            h.create(spec, &self.config.table).await
+            h.create(spec, &self.config.table, self.config.write_mode)
+                .await
         })
         .await
     }
@@ -505,6 +536,7 @@ impl Sink for DeltaSink {
                     table: table.clone(),
                 });
             }
+            made_for(h, table, self.config.write_mode)?;
             let pipeline = &self.config.pipeline_id;
             if let Some(current) = h.fence_epoch(pipeline).await?.filter(|e| *e > owner_epoch) {
                 return Ok(EvolveOutcome::Fenced {
@@ -516,11 +548,13 @@ impl Sink for DeltaSink {
             // the retry finds the newer epoch.
             let txn_version = i64::try_from(owner_epoch)
                 .map_err(|_| permanent(format!("owner epoch {owner_epoch}")))?;
+            let image = h.write_mode()? == WriteMode::Changelog;
             let (t, outcome) = evolve(
                 h.table().clone(),
                 delta,
+                image,
                 self.config.table.timestamp_ntz_as,
-                self.props(owner_epoch, txn_version, None),
+                self.props(owner_epoch, txn_version, None, None),
             )
             .await?;
             h.set_table(t);
@@ -549,9 +583,200 @@ impl Sink for DeltaSink {
         }
         self.attempts(&cs, &marker, true).await
     }
+
+    async fn append(
+        &self,
+        log: TableChangeLog,
+        marker: CommitMarker,
+    ) -> Result<CommitOutcome, SinkError> {
+        log.validate()?;
+        if marker.committed_position != log.position.end {
+            return Err(permanent(format!(
+                "the marker's position {} isn't the log's end {}",
+                marker.committed_position, log.position.end
+            )));
+        }
+        if marker.pin != log.pin() {
+            return Err(permanent(format!(
+                "the marker's pin {:?} isn't the log's {:?}",
+                marker.pin,
+                log.pin()
+            )));
+        }
+        if marker.pipeline_id != self.config.pipeline_id {
+            return Err(permanent(format!(
+                "the marker is pipeline {:?}'s, this sink writes for {:?}",
+                marker.pipeline_id, self.config.pipeline_id
+            )));
+        }
+        self.append_attempts(&log, &marker, true).await
+    }
+}
+
+/// Refuses a table made for the other write mode ([`crate::table::WRITE_MODE_KEY`]): its rows
+/// mean something else, so neither path may write it.
+fn made_for(h: &TableHandle, table: &TableRef, mode: WriteMode) -> Result<(), SinkError> {
+    let held = h.write_mode()?;
+    if held == mode {
+        return Ok(());
+    }
+    Err(permanent(format!(
+        "table {table} was created for write_mode {held:?}, and this pipeline writes {mode:?}: \
+         a table keeps its write mode (use another sink.prefix, or drop the table)"
+    )))
 }
 
 impl DeltaSink {
+    /// Up to [`COMMIT_ATTEMPTS`] tries at a checked append, as [`Self::attempts`] for a commit.
+    async fn append_attempts(
+        &self,
+        log: &TableChangeLog,
+        marker: &CommitMarker,
+        refresh: bool,
+    ) -> Result<CommitOutcome, SinkError> {
+        self.with_table(&log.table, async |h| {
+            let mut lost = String::new();
+            for attempt in 0..COMMIT_ATTEMPTS {
+                if attempt > 0 {
+                    self.count(|s| s.retries += 1);
+                }
+                match self.append_attempt(h, log, marker, refresh).await? {
+                    Step::Done(outcome) => {
+                        self.count(|s| match outcome {
+                            CommitOutcome::Committed { .. } => s.commits += 1,
+                            CommitOutcome::SkippedCovered => s.skipped += 1,
+                            CommitOutcome::Fenced { .. } => s.fenced += 1,
+                        });
+                        return Ok(outcome);
+                    }
+                    Step::Retry(reason) => lost = reason,
+                }
+            }
+            Err(SinkError::Transient {
+                reason: format!("the append lost {COMMIT_ATTEMPTS} races in a row, last: {lost}"),
+            })
+        })
+        .await
+    }
+
+    /// One try at an append, from the fence to the marker (Data-Flow, the changelog guard): the
+    /// guard against the stored marker, then the events and the new marker in one commit. A log
+    /// left empty that isn't a reposition is skipped; a reposition with no events left is a
+    /// marker-only commit.
+    async fn append_attempt(
+        &self,
+        h: &mut TableHandle,
+        log: &TableChangeLog,
+        marker: &CommitMarker,
+        refresh: bool,
+    ) -> Result<Step, SinkError> {
+        if refresh && !h.refresh().await? {
+            return Err(SinkError::NoTable {
+                table: log.table.clone(),
+            });
+        }
+        made_for(h, &log.table, WriteMode::Changelog)?;
+        let pipeline = &self.config.pipeline_id;
+        let epoch = h.fence_epoch(pipeline).await?;
+        if let Some(current) = epoch.filter(|e| *e > marker.owner_epoch) {
+            return Ok(Step::Done(CommitOutcome::Fenced {
+                current_epoch: current,
+            }));
+        }
+        let stored = match h.stored_marker(pipeline).await? {
+            Lookup::Stored(s) => Some(s),
+            Lookup::Never => None,
+            // An append isn't idempotent: without the stored marker the guard can't tell what
+            // the table already holds (D-M19b.4).
+            Lookup::Unknown => {
+                return Err(permanent(format!(
+                    "table {}: no commit of pipeline {pipeline:?} that records its position is \
+                     left in the table's log (cleaned up, or past {} commits), so an append \
+                     could repeat events the table holds",
+                    log.table,
+                    crate::marker::MAX_WALK_BACK
+                )));
+            }
+        };
+        let log = match &stored {
+            Some(s) => log.clone().after(&CommitMarker {
+                owner_epoch: epoch.unwrap_or(marker.owner_epoch),
+                committed_position: s.position.clone(),
+                pipeline_id: pipeline.clone(),
+                pin: s.pin.clone(),
+            })?,
+            None => log.clone(),
+        };
+        if log.events.is_empty() && !log.reposition {
+            return Ok(Step::Done(CommitOutcome::SkippedCovered));
+        }
+        let recorded = h.identifier()?;
+        if !recorded.is_empty() && recorded != log.identifier {
+            return Err(permanent(format!(
+                "the log is keyed by {:?}, the table by {:?}",
+                log.identifier, recorded
+            )));
+        }
+        let snapshot = h.table().snapshot().map_err(sink_error)?;
+        let schema = snapshot.schema();
+        check_log_columns(&log, schema.as_ref())?;
+        let batches = event_batches(&log, schema.as_ref())?;
+        // The union of the stored position and this log's end, or a reposition's own (DA-SRC-20).
+        let position = match &stored {
+            Some(s) if !log.reposition => s.position.union(&log.position.end)?,
+            _ => log.position.end.clone(),
+        };
+        let pin = if log.reposition {
+            None
+        } else {
+            marker.pin.clone()
+        };
+        let txn_version = i64::try_from(marker.owner_epoch)
+            .map_err(|_| permanent(format!("owner epoch {}", marker.owner_epoch)))?;
+        let props = self.props(
+            marker.owner_epoch,
+            txn_version,
+            Some(&position),
+            pin.as_ref(),
+        );
+        let table = h.table().clone();
+        let version = if batches.iter().any(|b| b.num_rows() > 0) {
+            match table
+                .write(batches)
+                .with_save_mode(SaveMode::Append)
+                .with_commit_properties(props)
+                .await
+            {
+                Ok(t) => {
+                    let v = t.version().expect("a written table is loaded");
+                    h.set_table(t);
+                    v
+                }
+                Err(e) => return race_or_fail(e),
+            }
+        } else {
+            match marker_only(&table, props, &app_id(pipeline), txn_version).await {
+                Ok(v) => v,
+                Err(e) => return race_or_fail(e),
+            }
+        };
+        h.remember(version, Stored { position, pin });
+        let files = h
+            .table()
+            .snapshot()
+            .ok()
+            .map(|s| s.log_data().num_files() as u64);
+        Ok(Step::Done(CommitOutcome::Committed {
+            version,
+            cost: CommitCost {
+                files_rewritten: 0,
+                rows_copied: 0,
+                files,
+                waited: Duration::ZERO,
+            },
+        }))
+    }
+
     /// Up to [`COMMIT_ATTEMPTS`] tries at a checked commit. `refresh` as in [`Self::attempt`]:
     /// only a test leaves the table stale, to lose every race.
     async fn attempts(
@@ -603,6 +828,7 @@ mod tests {
             location: local(dir),
             table: TableDefaults::default(),
             merge_memory_limit: None,
+            write_mode: WriteMode::Mirror,
         })
     }
 
@@ -746,8 +972,8 @@ mod tests {
             .commit(theirs.clone(), marker(6, &theirs))
             .await
             .unwrap();
-        let props = zombie.props(5, 5, None);
-        let err = evolve(stale, &add_note(), NtzAs::default(), props)
+        let props = zombie.props(5, 5, None, None);
+        let err = evolve(stale, &add_note(), false, NtzAs::default(), props)
             .await
             .map(|(_, o)| o)
             .unwrap_err();
@@ -755,6 +981,119 @@ mod tests {
         assert!(err.to_string().contains("Concurrent transaction"), "{err}");
         let out = zombie.evolve(orders().table(), &add_note(), 5).await;
         assert_eq!(out.unwrap(), EvolveOutcome::Fenced { current_epoch: 6 });
+    }
+
+    fn changelog_sink(dir: &tempfile::TempDir) -> DeltaSink {
+        DeltaSink::new(DeltaSinkConfig {
+            write_mode: WriteMode::Changelog,
+            ..sink(dir).config
+        })
+    }
+
+    /// An append of one insert of `id`, as the pipeline builds it, numbered from `seq` + 1.
+    fn one_event(xid: u64, commit: u64, seq: u64, id: i64) -> data_avalanche_core::TableChangeLog {
+        use crate::test_support::{Change, Changelog};
+        let mut cl = Changelog::new(None).starting_at(seq);
+        cl.txn(xid, commit, &[Change::Insert(id, Some("x"))]);
+        cl.flush()
+    }
+
+    async fn event_ids(s: &DeltaSink) -> Vec<i64> {
+        use arrow_array::cast::AsArray;
+        let c = s.events(orders().table()).await.unwrap().unwrap();
+        let mut ids = c
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .to_vec();
+        ids.sort();
+        ids
+    }
+
+    /// A zombie append whose handle read the fence before the new owner's append: without a
+    /// re-read the fence check passes, and delta-rs refuses the commit (the same app id
+    /// committed since its snapshot). The retry sees the newer epoch; the events don't change.
+    #[tokio::test]
+    async fn a_zombie_append_that_loses_the_race_is_fenced() {
+        use crate::test_support::log_marker;
+        let dir = tempfile::tempdir().unwrap();
+        let (zombie, owner) = (changelog_sink(&dir), changelog_sink(&dir));
+        zombie.ensure_table(&spec(&orders())).await.unwrap();
+        let first = one_event(1, 20, 0, 1);
+        let m = log_marker(5, &first);
+        zombie.append(first, m).await.unwrap();
+        let theirs = one_event(2, 30, 1, 2);
+        let m = log_marker(6, &theirs);
+        owner.append(theirs, m).await.unwrap();
+        let late = one_event(3, 40, 2, 3);
+        let m = log_marker(5, &late);
+        // Each stale try loses to the conflict check; none lands.
+        let err = zombie.append_attempts(&late, &m, false).await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert_eq!(
+            event_ids(&zombie).await,
+            [1, 2],
+            "the zombie's event didn't land"
+        );
+        let out = zombie.append(late.clone(), m).await.unwrap();
+        assert_eq!(out, CommitOutcome::Fenced { current_epoch: 6 });
+        assert_eq!(event_ids(&zombie).await, [1, 2]);
+    }
+
+    /// An append whose handle is stale on every try (another writer of the pipeline committed
+    /// first) loses every race: `Transient` after `COMMIT_ATTEMPTS`, none of its events written.
+    #[tokio::test]
+    async fn an_append_that_loses_every_race_is_transient() {
+        use crate::test_support::log_marker;
+        let dir = tempfile::tempdir().unwrap();
+        let (s, other) = (changelog_sink(&dir), changelog_sink(&dir));
+        s.ensure_table(&spec(&orders())).await.unwrap();
+        let first = one_event(1, 20, 0, 1);
+        let m = log_marker(1, &first);
+        s.append(first, m).await.unwrap();
+        let theirs = one_event(2, 30, 1, 2);
+        let m = log_marker(1, &theirs);
+        other.append(theirs, m).await.unwrap();
+        let late = one_event(3, 40, 2, 3);
+        let m = log_marker(1, &late);
+        let err = s.append_attempts(&late, &m, false).await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert!(err.to_string().contains("lost 3 races"), "{err}");
+        assert_eq!(s.stats().retries, 2, "two retries after the first try");
+        assert_eq!(event_ids(&s).await, [1, 2], "nothing landed");
+    }
+
+    /// A table keeps the write mode it was made for, an ADD COLUMN included: the refusal is
+    /// `Permanent` and the table's schema is unchanged.
+    #[tokio::test]
+    async fn an_evolve_of_a_table_made_for_the_other_write_mode_is_refused() {
+        for (made, evolving) in [
+            (WriteMode::Mirror, WriteMode::Changelog),
+            (WriteMode::Changelog, WriteMode::Mirror),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let with = |mode| {
+                DeltaSink::new(DeltaSinkConfig {
+                    write_mode: mode,
+                    ..sink(&dir).config
+                })
+            };
+            with(made).ensure_table(&spec(&orders())).await.unwrap();
+            let s = with(evolving);
+            let before = columns(&s).await;
+            let err = s
+                .evolve(orders().table(), &add_note(), 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("was created for write_mode {made:?}")),
+                "{err}"
+            );
+            assert_eq!(columns(&s).await, before, "the schema is unchanged");
+        }
     }
 
     /// A call that fails `Transient` drops the table's handle; the next call opens the table
@@ -807,6 +1146,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = DeltaSink::new(DeltaSinkConfig {
             merge_memory_limit: Some(64 << 10),
+            write_mode: WriteMode::Mirror,
             ..sink(&dir).config
         });
         s.ensure_table(&spec(&orders())).await.unwrap();
@@ -1163,7 +1503,7 @@ mod tests {
         let text = String::from_utf8(delete.to_vec()).unwrap();
         assert!(text.contains(r#""operation":"DELETE""#), "{text}");
         assert!(text.contains(&app_id("p")), "fenced: {text}");
-        assert_eq!(crate::marker::own_position(&delete, "p").unwrap(), None);
+        assert_eq!(crate::marker::own_marker(&delete, "p").unwrap(), None);
     }
 
     #[tokio::test]
