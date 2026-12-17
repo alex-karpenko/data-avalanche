@@ -388,6 +388,68 @@ mod tests {
         );
     }
 
+    /// DA-SINK-24: a commit file the walk-back can't read for a moment is a storage error,
+    /// retried, not a reason to halt the table.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_walk_back_that_cant_read_a_commit_file_is_transient() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = changelog(&dir).await;
+        let mut cl = Changelog::new(None);
+        cl.txn(1, 20, &[Change::Insert(1, Some("a"))]);
+        append(&s, cl.flush(), 1).await;
+        // Another pipeline's commit on top (version 2), then a checkpoint: a fresh open loads
+        // from the checkpoint and the walk-back reads 2 (foreign), then 1 (own).
+        let q = DeltaSink::new(DeltaSinkConfig {
+            pipeline_id: "q".into(),
+            location: local(&dir),
+            table: Default::default(),
+            merge_memory_limit: None,
+            write_mode: WriteMode::Changelog,
+        });
+        let mut other = Changelog::new(None);
+        other.txn(1, 25, &[Change::Insert(9, Some("z"))]);
+        let log = other.flush();
+        let mut m = log_marker(1, &log);
+        m.pipeline_id = "q".into();
+        q.append(log, m).await.unwrap();
+        let url = local(&dir).table_url(orders().table()).unwrap();
+        let t = deltalake::open_table(url).await.unwrap();
+        assert_eq!(t.version(), Some(2));
+        deltalake::checkpoints::create_checkpoint(&t, None)
+            .await
+            .unwrap();
+        let commit = dir
+            .path()
+            .join("public/orders/_delta_log/00000000000000000001.json");
+        let mode = |m| std::fs::set_permissions(&commit, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read(&commit).is_ok() {
+            mode(0o644).unwrap();
+            eprintln!("skipped: the file stays readable (running as root)");
+            return;
+        }
+        let fresh = sink(&dir, WriteMode::Changelog);
+        let err = fresh.table_state(orders().table()).await.unwrap_err();
+        assert!(err.is_transient(), "table_state: {err:?}");
+        let mut next = Changelog::new(None);
+        next.txn(2, 30, &[Change::Insert(2, Some("b"))]);
+        let log = next.flush();
+        let m = log_marker(1, &log);
+        let err = fresh.append(log.clone(), m.clone()).await.unwrap_err();
+        assert!(err.is_transient(), "append: {err:?}");
+        mode(0o644).unwrap();
+        assert!(matches!(
+            fresh.append(log, m).await.unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
+        // Each event once, whatever the file order within the table.
+        let mut held = events(&fresh).await;
+        held.sort();
+        assert_eq!(held, ["I|1|a|-|-", "I|2|b|-|-", "I|9|z|-|-"]);
+    }
+
     #[tokio::test]
     async fn a_zombie_s_append_is_fenced() {
         let dir = tempfile::tempdir().unwrap();

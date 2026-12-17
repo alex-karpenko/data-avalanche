@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-17
 domain: Architecture
 tags: [v1.2, implementation-plan, index, sources, console]
 ---
@@ -29,6 +29,8 @@ merges.
 | [`v1.2.0-release.md`](v1.2.0-release.md) | The `1.2.0` release by `doc/v1.0/README.md`'s checklist: the refresh (14 crates, svelte 5.61; arrow 59, mysql_common 0.37, TypeScript 6 and DuckDB 2.0.0 still held), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on the new servers), the bump | Done 2026-12-13 (#63). **Released**: `v1.2.0` on `a0bfca5` |
 | [`M18e-mirror-slice-guard.md`](M18e-mirror-slice-guard.md) | 1.2.1: a split slice is skipped only once its transaction has landed, by identity, not by frontiers a keep-alive moves (DA-SINK-20); PostgreSQL lands strictly past the commit LSN (probe K11, DA-SINK-21 on `main`); built on `release/1.2.x`, forward-ported to `main` | **Approved** 2026-12-16; Tasks 1–2 done (code, spec S-M18e.1, docs), whole-branch review and its fixes. **Merged (#75)** into `release/1.2.x`. Task 3 (the forward-port to `main`, spec S-M18e.2) done 2026-12-16; deviations in the plan |
 | [`v1.2.1-release.md`](v1.2.1-release.md) | The `1.2.1` release by `doc/v1.0/README.md`'s checklist, on `release/1.2.x`: #76 and #77 first (the tag no longer re-runs `deps --check`), the refresh (28 crates, object_store 0.14.3; the holds unchanged), the verification (E2E 74/74 on PostgreSQL 19 and MySQL 9.7; bench and chaos on both), #68 and #69 (the docs, the licence), the bump | **Approved** 2026-12-16; done 2026-12-16 (#78). **Released**: `v1.2.1` on `ddbc6c7` (`release/1.2.x`) |
+| [`M18f-walk-back-transient.md`](M18f-walk-back-transient.md) | 1.2.2: a storage error while the Delta sink walks back to its last commit is retried, not a halt of the table or a stop of the pipeline (DA-SINK-24); built on `release/1.2.x`, forward-ported to `main` | **Approved** 2026-12-17 (Q-M18f-1: `main` says 1.2.2 after the forward-port); Task 1 done 2026-12-17 (code, docs); whole-branch review and its fixes 2026-12-17. **Merged (#82)** into `release/1.2.x`. Task 2 (the forward-port to `main`) done 2026-12-17; deviations in the plan |
+| [`v1.2.2-release.md`](v1.2.2-release.md) | The `1.2.2` release by `doc/v1.0/README.md`'s checklist, on `release/1.2.x`: the refresh (`toml_edit`, two test images; `mermaid` 13 held for `astro-mermaid`), the verification (E2E on PostgreSQL 19 and MySQL 9.7; bench and chaos not triggered), the docs, the bump | **Approved** 2026-12-17; done 2026-12-17 (#83). **Released**: `v1.2.2` on `c3db2cd` (`release/1.2.x`) |
 
 ## For 1.2.0
 
@@ -98,6 +100,19 @@ work:
 3. **The forward-port to `main`**: the same rule, and PostgreSQL's strict "landed" for M19a's
    changelog guard (DA-SINK-21). Done: M18e's Task 3, with `main` set to 1.2.1 (Q-M18e-1).
 
+## For 1.2.2
+
+A patch release from `v1.2.1` on `release/1.2.x`, since `main` carries 1.3.0 work:
+1. **M18f, the walk-back's storage errors** (DA-SINK-24; `M18f-walk-back-transient.md`). A failed
+   read of a commit file, while the Delta sink looked up a table's last own commit, halted the
+   table for good, or stopped the pipeline at its start. 1.2.2 retries it like any storage error.
+2. **`v1.2.2-release.md`**: the refresh, the verification, the bump; `v1.2.2` tagged on
+   `release/1.2.x`. Done: released 2026-12-17.
+3. **The forward-port to `main`**: the same fix, which also sets `main` to 1.2.2. Done: M18f's
+   Task 2, with `main` set to 1.2.2 (Q-M18f-1).
+
+M18f merged into `release/1.2.x` (#82, `ca93372`), 2026-12-17.
+
 ## For the 1.2.1 release notes
 
 - **A large transaction's rows could be lost on a replay** (M18e, DA-SINK-20). Only pipelines with
@@ -114,6 +129,20 @@ work:
 - **Licence:** 1.2.1 is the first release licensed MIT OR Apache-2.0 (`LICENSE-MIT`,
   `LICENSE-APACHE`).
 - **Dependencies:** object_store 0.14.3, and 27 other compatible updates.
+
+## For the 1.2.2 release notes
+
+- **A brief storage error halted a table** (M18f, DA-SINK-24). A network blip or a 503, while the
+  Delta sink read a commit file to find a table's last commit, halted the table (`SINK_REJECTED`),
+  or stopped the pipeline in ERROR at its start. 1.2.2 retries it like any storage error, with the
+  pipeline DEGRADED meanwhile. An own commit whose recorded position doesn't parse still halts the table.
+- **Upgrade:** no state or config changes; roll the nodes as usual
+  (`docs/src/content/docs/runbooks/upgrade.md`, "Rolling the nodes"). A table that halted this way
+  under 1.2.1 stays halted, as every halt does across restarts: copy it again by a snapshot job
+  (`docs/src/content/docs/runbooks/halted-table.md`, "Copy the table again"). A pipeline 1.2.1
+  stopped in ERROR this way waits for an operator: once its node runs 1.2.2, restart it
+  (`POST /v1/pipelines/<id>/restart`, or a stop and a resume;
+  `docs/src/content/docs/runbooks/halted-table.md`, "A pipeline in error").
 
 ## For the 1.2.0 release notes
 
