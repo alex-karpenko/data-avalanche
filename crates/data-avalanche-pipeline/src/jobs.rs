@@ -955,6 +955,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1064,6 +1065,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1252,6 +1254,7 @@ mod tests {
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1303,6 +1306,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1428,6 +1432,7 @@ mod tests {
                 cursor: None,
                 row_count: Some(4),
                 completed_at: Some(Timestamp::now()),
+                run: None,
             })
             .await
             .unwrap();
@@ -1546,6 +1551,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1762,6 +1768,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();

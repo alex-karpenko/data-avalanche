@@ -324,7 +324,7 @@ where
 
 /// A sink call, retried while it fails transiently. A write passes `Core::may_write` as
 /// `may_write`, asked before every try (as in [`write_retry`]); a read passes `|| Ok(())`.
-async fn sink_retry<T, G, F, Fut>(
+pub(crate) async fn sink_retry<T, G, F, Fut>(
     tuning: &Tuning,
     may_write: G,
     mut call: F,
@@ -345,6 +345,12 @@ where
             r => return r.map_err(WorkerError::Sink),
         }
     }
+}
+
+/// A new snapshot run's id (DA-SINK-23), for a changelog pipeline only: a 1.2 node refuses the
+/// field. Ids grow with time (UUID v7).
+pub(crate) fn new_run(mode: WriteMode) -> Option<String> {
+    (mode == WriteMode::Changelog).then(|| uuid::Uuid::now_v7().simple().to_string())
 }
 
 /// A change set that carries no rows, committed at Phase 0.
@@ -1104,6 +1110,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: new_run(core.settings.write_mode),
             })
             .await?;
         // A snapshot requested from scratch starts its `timeouts.snapshot` clock again at the
@@ -1121,6 +1128,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await?;
     }
@@ -2272,6 +2280,49 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// DA-SINK-23: a crash after a changelog chunk's append, before its progress is saved. The
+    /// restart resumes after the chunk the table holds: each row lands once as `r`. Reading the
+    /// chunk again would land it twice, and skipping a re-read chunk would lose row 4, which a
+    /// re-read after row 2's delete takes in.
+    #[tokio::test]
+    async fn a_chunk_appended_before_a_crash_lands_once() {
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=6));
+        let p = changelog("mode: initial, chunk_size: 3");
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+        let end = run_with(&p, crashing, async |_| {
+            wait_until("a chunk is appended", || !w.sink.log(&t("a")).is_empty()).await;
+        })
+        .await;
+        assert!(
+            matches!(
+                end,
+                Err(WorkerError::Crashed(HookPoint::SinkCommitted { .. }))
+            ),
+            "{end:?}"
+        );
+        let r = |ids: &[i64]| ids.iter().map(|i| ("r".to_owned(), *i)).collect::<Vec<_>>();
+        assert_eq!(events(&w, "a"), r(&[1, 2, 3]), "the first chunk landed");
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.cursor, None, "its progress didn't");
+        w.source.commit(FakeTxn::new().delete(&t("a"), row(2, "x")));
+        let (end, _) = run(&w, &p, async |status| {
+            wait_until("the snapshot is done", || {
+                let st = status.borrow();
+                st.snapshots.is_empty() && st.checkpoint.is_some()
+            })
+            .await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        let mut want = r(&[1, 2, 3]);
+        want.push(("D".to_owned(), 2));
+        want.extend(r(&[4, 5, 6]));
+        assert_eq!(events(&w, "a"), want);
     }
 
     /// DA-SINK-23, a job's `T`: a restart that repeats the job's truncate (it crashed before the

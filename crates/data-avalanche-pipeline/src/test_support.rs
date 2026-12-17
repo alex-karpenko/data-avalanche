@@ -606,6 +606,7 @@ impl World {
                     cursor: None,
                     row_count: None,
                     completed_at: None,
+                    run: None,
                 })
                 .await
                 .expect("requested");

@@ -522,6 +522,7 @@ mod tests {
             cursor: None,
             row_count: Some(1),
             completed_at: None,
+            run: None,
         }
     }
 

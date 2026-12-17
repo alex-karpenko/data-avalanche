@@ -468,6 +468,7 @@ mod tests {
             cursor: None,
             row_count: None,
             completed_at: None,
+            run: None,
         }
     }
 
