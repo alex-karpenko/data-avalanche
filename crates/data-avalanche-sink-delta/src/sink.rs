@@ -921,6 +921,71 @@ mod tests {
             .to_vec()
     }
 
+    /// DA-SINK-24: a commit file the walk-back can't read for a moment (a network blip, a 503) is
+    /// a storage error, retried, not a reason to halt the table.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_walk_back_that_cant_read_a_commit_file_is_transient() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The own commits at versions 1 and 2, a foreign OPTIMIZE at 3, a checkpoint at 3: a
+        // fresh open loads from the checkpoint, and the walk-back reads 3 (foreign), then 2.
+        seeded_then_optimized(&dir).await;
+        let url = local(&dir).table_url(orders().table()).unwrap();
+        let t = deltalake::open_table(url).await.unwrap();
+        assert_eq!(t.version(), Some(3));
+        deltalake::checkpoints::create_checkpoint(&t, None)
+            .await
+            .unwrap();
+        let commit = dir
+            .path()
+            .join("public/orders/_delta_log/00000000000000000002.json");
+        let mode = |m| std::fs::set_permissions(&commit, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read(&commit).is_ok() {
+            mode(0o644).unwrap();
+            eprintln!("skipped: the file stays readable (running as root)");
+            return;
+        }
+        let fresh = sink(&dir);
+        let err = fresh.table_state(orders().table()).await.unwrap_err();
+        assert!(err.is_transient(), "table_state: {err:?}");
+        let cs = rows(30, &[3]);
+        let err = fresh.commit(cs.clone(), marker(1, &cs)).await.unwrap_err();
+        assert!(err.is_transient(), "commit: {err:?}");
+        mode(0o644).unwrap();
+        fresh.commit(cs.clone(), marker(1, &cs)).await.unwrap();
+        let mut held = ids(&fresh).await;
+        held.sort();
+        assert_eq!(held, [1, 2, 3]);
+        // Versions 1-2 own, 3 the OPTIMIZE, 4 the retried commit: the failed attempts wrote nothing.
+        let url = local(&dir).table_url(orders().table()).unwrap();
+        let t = deltalake::open_table(url).await.unwrap();
+        assert_eq!(t.version(), Some(4));
+    }
+
+    /// DA-SINK-24's other half: an own commit whose position doesn't parse is the table's fault,
+    /// not the storage's: the walk-back refuses it for good.
+    #[tokio::test]
+    async fn a_walk_back_over_a_corrupt_marker_is_permanent() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sink(&dir);
+        s.ensure_table(&spec(&orders())).await.unwrap();
+        let cs = rows(10, &[1]);
+        s.commit(cs.clone(), marker(1, &cs)).await.unwrap();
+        let commit = dir
+            .path()
+            .join("public/orders/_delta_log/00000000000000000001.json");
+        let text = std::fs::read_to_string(&commit).unwrap();
+        assert!(text.contains(r#""data-avalanche.committed_position":"pg:0/A""#));
+        std::fs::write(&commit, text.replace(r#""pg:0/A""#, r#""pg:nonsense""#)).unwrap();
+        let err = sink(&dir).table_state(orders().table()).await.unwrap_err();
+        assert!(
+            matches!(&err, SinkError::Permanent { reason } if reason.contains("the committed position")),
+            "{err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn three_lost_races_in_a_row_are_transient() {
         let dir = tempfile::tempdir().unwrap();
