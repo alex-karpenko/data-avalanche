@@ -3,9 +3,9 @@
 //! in key order, up to `parallelism` tables at a time.
 //!
 //! A chunk is emitted between two stream transactions, as a transaction of its own at the
-//! frontier: its rows are `Op::Snapshot` events with the lowest `_seq`, so a stream change of the
-//! same key buffered with them wins. Before that, the reconciler drops the rows the stream holds
-//! newer changes for (DA-SNAP-9). The cursor is persisted once the flush that carries the chunk is
+//! frontier: its rows are `Op::Snapshot` events placed after every change applied so far and
+//! before every later one (`batch::made_order`, DA-FLOW-10). Before that, the reconciler drops
+//! the rows the stream holds newer changes for (DA-SNAP-9). The cursor is persisted once the flush that carries the chunk is
 //! durable. A table's completion is persisted the same way, and only then does a `dump_*` table
 //! stop streaming.
 //!
@@ -576,6 +576,9 @@ impl Session<'_> {
             self.flush()?;
         } else {
             let at = self.acc.frontier().clone();
+            // After every change applied up to the frontier, before every later one
+            // (DA-FLOW-10).
+            let (made_at, made_seq) = self.acc.made_order();
             // Chunk rows are bounded by `chunk_size`, not by the transaction limits: a slice
             // would be guarded, and the limit isn't meant for them.
             self.acc.set_txn_limits(TxnLimits {
@@ -590,8 +593,8 @@ impl Session<'_> {
                     table: table.clone(),
                     before: None,
                     after: Some(row),
-                    source_pos: at.clone(),
-                    change_seq: crate::batch::first_seq(&at),
+                    source_pos: made_at.clone(),
+                    change_seq: made_seq,
                     xid: 0,
                     commit_ts_micros: read_at_micros,
                 };

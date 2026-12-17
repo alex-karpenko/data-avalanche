@@ -82,6 +82,11 @@ impl SlotDoc {
 pub struct PositionDoc {
     pub position: SourcePosition,
     pub server: ServerIdentity,
+    /// The position's `_seq` (`SourceSeq::lineage_text`), which a GTID set doesn't say: where a
+    /// job's `T` stands in the source order (DA-FLOW-10). Written only by a changelog pipeline,
+    /// and only once known: a 1.2 reader refuses unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<String>,
 }
 
 impl Document for PositionDoc {
@@ -414,6 +419,7 @@ mod tests {
             let doc = PositionDoc {
                 position: pos(text),
                 server,
+                seq: None,
             };
             p.save_position(&doc).await.unwrap();
             assert_eq!(p.position().await.unwrap().unwrap().doc, doc, "{text}");
@@ -425,6 +431,7 @@ mod tests {
         let doc = PositionDoc {
             position: pos("binlog:mysql-bin.000042:1337"),
             server: ServerIdentity::Mariadb { server_id: 7 },
+            seq: None,
         };
         assert_eq!(
             json(&doc),

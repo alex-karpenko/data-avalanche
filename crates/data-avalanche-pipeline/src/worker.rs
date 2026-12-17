@@ -13,8 +13,8 @@ use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
     PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector,
-    SourceError, SourcePosition, StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef,
-    TableSchema, TableSpec, WriteMode,
+    SourceError, SourcePosition, SourceSeq, StartPlan, TableChangeLog, TableChangeSet,
+    TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -430,6 +430,7 @@ async fn commit_empty(
     table: &TableRef,
     identifier: &[String],
     at: &SourcePosition,
+    at_seq: Option<SourceSeq>,
     kind: Empty,
 ) -> Result<bool, WorkerError> {
     let state = sink_retry(tuning, || core.may_write(), || core.sink.table_state(table)).await?;
@@ -480,6 +481,7 @@ async fn commit_empty(
                     &log.schema,
                     &core.settings.lineage,
                     at,
+                    at_seq,
                     Timestamp::now().as_microsecond(),
                 )
                 .map_err(|e| {
@@ -695,6 +697,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
 
     // The stream position: prepare, or the one a mid-run recovery got.
     let intent = stored.as_ref().is_some_and(|s| s.intent);
+    let stored_seq = stored.as_ref().and_then(|s| s.seq);
     let checkpoint = stored.map(|s| s.checkpoint);
     let (plan, at, added, server) = match lost {
         Some(from) => (
@@ -756,10 +759,15 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     };
     // The checkpoint document now: written at a fresh start, and a check at a resume that the
     // source gave what the store records (a MySQL source names the server).
-    let doc = core.settings.checkpoint.doc(&Checkpoint {
-        position: at.clone(),
-        server: server.clone(),
-    })?;
+    // A fresh or moved start's document records no `_seq`: none is known at a new position, and
+    // another server's offsets aren't this one's.
+    let doc = core.settings.checkpoint.doc(
+        &Checkpoint {
+            position: at.clone(),
+            server: server.clone(),
+        },
+        None,
+    )?;
     let gap = matches!(
         plan,
         Plan::Fresh(
@@ -1117,6 +1125,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             .as_ref()
             .is_some_and(|c| c.server.is_some() && c.server != server);
     let fresh = (matches!(plan, Plan::Fresh(_)) || moved).then_some(doc);
+    // The `_seq` a job's `T` stands at (DA-FLOW-10): the checkpoint's, on a resume from it.
+    let at_seq = (matches!(plan, Plan::Resume) && !moved)
+        .then_some(stored_seq)
+        .flatten();
     // The schemas before a fresh start's checkpoint: a restart in between still finds the
     // checkpoint before it and starts fresh again. The other way round, it would resume from the
     // new checkpoint under the cache of before the baseline, as if the stream still held the
@@ -1238,6 +1250,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             schema.table(),
             schema.identifier(),
             &at,
+            at_seq,
             Empty::Truncate,
         )
         .await?;
@@ -1311,7 +1324,17 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 .get(table)
                 .or_else(|| resolved_tables.get(table))
                 .map_or(&[][..], |s| s.identifier());
-            match commit_empty(core, &tuning, table, identifier, &at, Empty::Reposition).await {
+            match commit_empty(
+                core,
+                &tuning,
+                table,
+                identifier,
+                &at,
+                None,
+                Empty::Reposition,
+            )
+            .await
+            {
                 Ok(true) => {}
                 Ok(false) => warnings.push(format!(
                     "table {table}: the lake holds it, but its table records no key and the \
@@ -2125,7 +2148,7 @@ mod tests {
         let at = SourcePosition::Pg(Lsn(0x500));
         let (a, key) = (t("a"), ["id".to_owned()]);
         for _ in 0..2 {
-            let empty = commit_empty(&core, &core.tuning, &a, &key, &at, Empty::Truncate);
+            let empty = commit_empty(&core, &core.tuning, &a, &key, &at, None, Empty::Truncate);
             assert!(empty.await.unwrap());
         }
         let log = w.sink.log(&t("a"));
@@ -2170,8 +2193,12 @@ mod tests {
                     .to_owned()
             };
             assert_eq!(
-                (text("_op"), text("_lsn")),
-                (TRUNCATE_OP.to_owned(), "0/500".to_owned())
+                (text("_op"), text("_lsn"), text("_seq")),
+                (
+                    TRUNCATE_OP.to_owned(),
+                    "0/4FF".to_owned(),
+                    "00000000/000004FF".to_owned()
+                )
             );
             assert!(b.column_by_name("id").unwrap().is_null(0));
         }
@@ -2179,7 +2206,15 @@ mod tests {
         assert_eq!((m.committed_position, m.pin), (at, None));
 
         let back = SourcePosition::Pg(Lsn(0x100));
-        let empty = commit_empty(&core, &core.tuning, &a, &key, &back, Empty::Reposition);
+        let empty = commit_empty(
+            &core,
+            &core.tuning,
+            &a,
+            &key,
+            &back,
+            None,
+            Empty::Reposition,
+        );
         assert!(empty.await.unwrap());
         assert_eq!(
             w.sink.log(&t("a")).len(),
@@ -2648,7 +2683,8 @@ mod tests {
             position(&w).await,
             Some(PositionDoc {
                 position: w.source.wal_end(),
-                server: server(1)
+                server: server(1),
+                seq: None,
             })
         );
         assert!(w.docs.slot().await.unwrap().is_none(), "no slot document");

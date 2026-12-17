@@ -17,7 +17,7 @@ use data_avalanche_config::Pipeline;
 use data_avalanche_core::{
     CdcEvent, ChangeStream, ColumnValue, HaltReason, Op, RescanReport, RetainedLog, Row,
     SchemaHint, ServerIdentity, Sink, SinkTableState, SourceConnector, SourceDetail, SourceError,
-    SourcePosition, SourceSeq, StreamItem, TableRef, TableSchema, TransactionBoundary,
+    SourcePosition, SourceSeq, StreamItem, TableRef, TableSchema, TransactionBoundary, WriteMode,
     identifier_values,
 };
 use data_avalanche_state::{PipelineDocs, TableHalt};
@@ -275,8 +275,8 @@ impl<'c> Session<'c> {
     /// Loads the durable state and opens the stream at the checkpoint; `Ok(Err)` when the source
     /// fails to open it.
     pub async fn open(core: &'c mut Core) -> Result<Result<Self, SourceError>, WorkerError> {
-        let from = match core.settings.checkpoint.load(&core.docs).await? {
-            Some(s) if !s.intent => s.checkpoint,
+        let (from, seq) = match core.settings.checkpoint.load(&core.docs).await? {
+            Some(s) if !s.intent => (s.checkpoint, s.seq),
             _ => return Err(protocol("a stream session needs a checkpoint".into())),
         };
         let checkpoint = from.position.clone();
@@ -292,6 +292,7 @@ impl<'c> Session<'c> {
         let mut acc =
             Accumulator::new(s.lineage.clone(), s.flush, checkpoint.clone(), s.write_mode);
         acc.set_txn_limits(s.limits);
+        acc.resume_seq(seq);
         let mut halts = vec![];
         let mut schemas = BTreeMap::new();
         for table in &core.tracked {
@@ -1341,6 +1342,12 @@ impl<'c> Session<'c> {
             pipeline: self.core.settings.lineage.pipeline.clone(),
             changes,
             checkpoint: checkpoint.clone(),
+            // The accumulator's frontier is the checkpoint just flushed. Only a changelog
+            // pipeline records it: a 1.2 node refuses the field (DA-FLOW-10).
+            seq: match self.core.settings.write_mode {
+                WriteMode::Changelog => self.acc.frontier_seq(),
+                WriteMode::Mirror => None,
+            },
             halts: std::mem::take(&mut self.halts),
             snapshots: self.snaps.take_docs(self.handed),
             schemas,

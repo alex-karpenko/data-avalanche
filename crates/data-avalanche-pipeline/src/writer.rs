@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use data_avalanche_core::{
     Checkpoint, CommitMarker, CommitOutcome, HaltReason, ServerIdentity, Sink, SinkError,
-    SourcePosition, TableChanges, TableRef, TableSchema,
+    SourcePosition, SourceSeq, TableChanges, TableRef, TableSchema,
 };
 use data_avalanche_state::{PipelineDocs, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -34,6 +34,9 @@ pub(crate) struct Job {
     pub pipeline: String,
     pub changes: Vec<TableChanges>,
     pub checkpoint: SourcePosition,
+    /// The checkpoint's `_seq`, recorded with it where the document holds one (DA-FLOW-10):
+    /// set by a changelog pipeline only.
+    pub seq: Option<SourceSeq>,
     /// Halts the event loop found since the last job, recorded before the checkpoint.
     pub halts: Vec<TableHalt>,
     /// Snapshot documents whose chunks this flush carries.
@@ -188,7 +191,7 @@ impl Writer {
         for halt in &halts {
             self.state(Write::Halt(halt)).await?;
         }
-        self.save_checkpoint(&job.checkpoint).await?;
+        self.save_checkpoint(&job.checkpoint, job.seq).await?;
         self.hook(HookPoint::CheckpointPersisted {
             position: job.checkpoint.clone(),
         })?;
@@ -305,11 +308,18 @@ impl Writer {
         }
     }
 
-    async fn save_checkpoint(&mut self, checkpoint: &SourcePosition) -> Result<(), WorkerError> {
-        let doc = self.ctx.store.doc(&Checkpoint {
-            position: checkpoint.clone(),
-            server: self.ctx.server.clone(),
-        })?;
+    async fn save_checkpoint(
+        &mut self,
+        checkpoint: &SourcePosition,
+        seq: Option<SourceSeq>,
+    ) -> Result<(), WorkerError> {
+        let doc = self.ctx.store.doc(
+            &Checkpoint {
+                position: checkpoint.clone(),
+                server: self.ctx.server.clone(),
+            },
+            seq,
+        )?;
         if !self.ctx.guard.may_commit() {
             return Err(WorkerError::LeaseLost);
         }
@@ -492,6 +502,7 @@ mod tests {
             pipeline: "p".into(),
             changes,
             checkpoint,
+            seq: None,
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
@@ -568,6 +579,7 @@ mod tests {
             pipeline: "p".into(),
             changes: vec![],
             checkpoint: at.clone(),
+            seq: None,
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
@@ -583,7 +595,8 @@ mod tests {
             doc,
             PositionDoc {
                 position: at,
-                server
+                server,
+                seq: None,
             }
         );
         assert!(r.docs.slot().await.unwrap().is_none(), "no slot document");

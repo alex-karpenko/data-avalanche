@@ -141,6 +141,9 @@ pub struct Accumulator {
     txn: Option<OpenTxn>,
     checkpoint: SourcePosition,
     frontier: SourcePosition,
+    /// The last commit's `_seq` (`TransactionBoundary::commit_seq`) where the source reports one,
+    /// or the checkpoint's as the state recorded it; a keep-alive leaves it (DA-FLOW-10).
+    frontier_seq: Option<SourceSeq>,
     /// When the oldest flushable event (or frontier advance) arrived.
     flushable_since: Option<Instant>,
 }
@@ -164,6 +167,7 @@ impl Accumulator {
             txn: None,
             checkpoint: resume_from.clone(),
             frontier: resume_from,
+            frontier_seq: None,
             flushable_since: None,
         }
     }
@@ -201,6 +205,23 @@ impl Accumulator {
 
     pub fn checkpoint(&self) -> &SourcePosition {
         &self.checkpoint
+    }
+
+    /// The resume checkpoint's `_seq`, as the state recorded it with the checkpoint (MySQL and
+    /// MariaDB in changelog mode); `None` where the position says it or nothing was recorded.
+    pub fn resume_seq(&mut self, seq: Option<SourceSeq>) {
+        self.frontier_seq = seq;
+    }
+
+    /// The `_seq` at the frontier: the last commit's, else the resume checkpoint's.
+    pub fn frontier_seq(&self) -> Option<SourceSeq> {
+        self.frontier_seq
+    }
+
+    /// Where an event the pipeline makes at the frontier stands (`batch::made_order`): its
+    /// `_lsn` position and its `_seq`.
+    pub fn made_order(&self) -> (SourcePosition, SourceSeq) {
+        crate::batch::made_order(&self.frontier, self.frontier_seq)
     }
 
     pub fn frontier(&self) -> &SourcePosition {
@@ -418,6 +439,9 @@ impl Accumulator {
             )));
         }
         self.advance(&boundary.commit_pos)?;
+        if let Some(seq) = boundary.commit_seq {
+            self.frontier_seq = Some(seq);
+        }
         let txn = self.txn.take().expect("checked above");
         self.commit_open(&txn.id, &boundary.commit_pos, true);
         let since = txn.first_event_at.unwrap_or(now);
@@ -624,6 +648,34 @@ mod tests {
             xid,
             commit_ts_micros: 1,
         }
+    }
+
+    /// DA-FLOW-10: the frontier's `_seq` is the last commit's the source reports, else the resume
+    /// checkpoint's; a keep-alive or a commit without one leaves it.
+    #[test]
+    fn the_frontier_seq_follows_the_commits_that_report_one() {
+        let mut a = acc(only_time(60));
+        let first = Some(SourceSeq::Pg(Lsn(50)));
+        a.resume_seq(first);
+        assert_eq!(a.frontier_seq(), first);
+        let seq = SourceSeq::Pg(Lsn(150));
+        a.begin(1, lsn(140)).unwrap();
+        a.apply(&insert("a", 1, 120, 1), Instant::now()).unwrap();
+        let reported = TransactionBoundary {
+            commit_seq: Some(seq),
+            ..boundary(1, 160)
+        };
+        a.commit(&reported, Instant::now()).unwrap();
+        assert_eq!(a.frontier_seq(), Some(seq));
+        a.keepalive(&lsn(200), Instant::now()).unwrap();
+        a.begin(2, lsn(210)).unwrap();
+        a.commit(&boundary(2, 220), Instant::now()).unwrap();
+        assert_eq!(a.frontier_seq(), Some(seq), "kept");
+        assert_eq!(
+            a.made_order(),
+            (lsn(219), SourceSeq::Pg(Lsn(219))),
+            "PostgreSQL places by the frontier alone"
+        );
     }
 
     fn boundary(xid: u64, pos: u64) -> TransactionBoundary {

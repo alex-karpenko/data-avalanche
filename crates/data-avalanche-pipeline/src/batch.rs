@@ -119,15 +119,43 @@ fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
     rows.iter().map(|r| &r.values[column]).collect()
 }
 
-/// The lowest change sequence of the source's dialect: any stream change of a key sorts after it.
-pub(crate) fn first_seq(at: &SourcePosition) -> SourceSeq {
-    match at {
-        SourcePosition::Pg(_) => SourceSeq::Pg(Lsn(0)),
-        _ => SourceSeq::Binlog {
-            file_index: 0,
-            end_log_pos: 0,
-            index: 0,
-        },
+/// Where an event the pipeline makes, rather than reads, stands in the source order
+/// (DA-FLOW-10): a snapshot row (`r`), a job's `T`. Returns its `_lsn` position and its `_seq`,
+/// past every change the pipeline applied up to `frontier` and before every change the stream
+/// delivers after it:
+/// - PostgreSQL: both the LSN just before the frontier. A transaction delivered before the
+///   frontier has its commit LSN (`_lsn`) below it; one delivered after has its commit LSN at the
+///   frontier or past it. Its changes' own LSNs can be lower (it was open across the frontier), so
+///   `_lsn` orders it, then `_seq`.
+/// - MySQL and MariaDB: `_seq` is `known`, the last commit's (`TransactionBoundary::commit_seq`),
+///   else in file/position mode the frontier's offset, else the lowest (nothing applied yet in
+///   GTID mode: then nothing precedes it); `_lsn` is the frontier. The binlog is in commit order,
+///   so `_seq` alone orders it.
+pub(crate) fn made_order(
+    frontier: &SourcePosition,
+    known: Option<SourceSeq>,
+) -> (SourcePosition, SourceSeq) {
+    match frontier {
+        SourcePosition::Pg(lsn) => {
+            let before = Lsn(lsn.0.saturating_sub(1));
+            (SourcePosition::Pg(before), SourceSeq::Pg(before))
+        }
+        SourcePosition::BinlogFile(at) => (
+            frontier.clone(),
+            known.unwrap_or(SourceSeq::Binlog {
+                file_index: at.file_index(),
+                end_log_pos: at.pos(),
+                index: 0,
+            }),
+        ),
+        _ => (
+            frontier.clone(),
+            known.unwrap_or(SourceSeq::Binlog {
+                file_index: 0,
+                end_log_pos: 0,
+                index: 0,
+            }),
+        ),
     }
 }
 
@@ -143,15 +171,18 @@ pub(crate) fn log_upsert_schema(table: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, table.metadata().clone()))
 }
 
-/// A TRUNCATE as one event row of the change log (D-M19a.6): `_op` `T`, `_lsn` the commit it
-/// happened at, `_seq` below any stream change, every table column NULL. An error when a lineage
-/// column of `upsert` has another type than the pipeline writes.
+/// A job's TRUNCATE as one event row of the change log (D-M19a.6): `_op` `T`, every table column
+/// NULL, `_lsn` and `_seq` from [`made_order`] at `at` (the checkpoint the job's start commits it
+/// at) and `known`, that checkpoint's `_seq`. An error when a lineage column of `upsert` has
+/// another type than the pipeline writes.
 pub(crate) fn truncate_event(
     upsert: &SchemaRef,
     lineage: &Lineage,
     at: &SourcePosition,
+    known: Option<SourceSeq>,
     ts_micros: i64,
 ) -> Result<RecordBatch, ArrowError> {
+    let (position, seq) = made_order(at, known);
     let fields = log_schema(upsert);
     let mut lineage_columns = Vec::new();
     push_lineage(
@@ -159,8 +190,8 @@ pub(crate) fn truncate_event(
         1,
         std::iter::once(TRUNCATE_OP.to_owned()),
         std::iter::once(ts_micros),
-        std::iter::once(at.untagged()),
-        std::iter::once(first_seq(at).lineage_text()),
+        std::iter::once(position.untagged()),
+        std::iter::once(seq.lineage_text()),
         lineage,
     );
     let columns: Vec<ArrayRef> = fields
@@ -788,12 +819,74 @@ mod tests {
         assert_eq!(names(&got), names(&upsert));
     }
 
+    #[test]
+    fn made_events_stand_after_the_frontiers_changes() {
+        // PostgreSQL: the LSN before the frontier, both columns; a known seq doesn't matter.
+        let pg = SourcePosition::Pg(Lsn(0x500));
+        let (at, seq) = made_order(&pg, Some(SourceSeq::Pg(Lsn(7))));
+        assert_eq!(
+            (at, seq),
+            (SourcePosition::Pg(Lsn(0x4FF)), SourceSeq::Pg(Lsn(0x4FF)))
+        );
+        // MySQL file mode: the last commit's seq, else the frontier's offset.
+        let file = SourcePosition::parse_tagged("binlog:mysql-bin.000003:900").unwrap();
+        let commit = SourceSeq::Binlog {
+            file_index: 3,
+            end_log_pos: 880,
+            index: 2,
+        };
+        assert_eq!(made_order(&file, Some(commit)), (file.clone(), commit));
+        assert_eq!(
+            made_order(&file, None).1,
+            SourceSeq::Binlog {
+                file_index: 3,
+                end_log_pos: 900,
+                index: 0
+            }
+        );
+        // GTID mode: the last commit's, else the lowest.
+        let gtid =
+            SourcePosition::parse_tagged("mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5")
+                .unwrap();
+        assert_eq!(made_order(&gtid, Some(commit)), (gtid.clone(), commit));
+        assert_eq!(
+            made_order(&gtid, None).1.lineage_text(),
+            "0000000000:00000000000000000000:0000000000"
+        );
+    }
+
+    #[test]
+    fn a_jobs_truncate_stands_at_its_checkpoint() {
+        let upsert = upsert_schema(&schema());
+        let gtid =
+            SourcePosition::parse_tagged("mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5")
+                .unwrap();
+        let seq = SourceSeq::Binlog {
+            file_index: 3,
+            end_log_pos: 880,
+            index: 0,
+        };
+        let event = truncate_event(&upsert, &lineage(), &gtid, Some(seq), 7).unwrap();
+        let text = |c: &str| {
+            event
+                .column_by_name(c)
+                .unwrap()
+                .as_string::<i32>()
+                .value(0)
+                .to_owned()
+        };
+        assert_eq!(
+            (text("_lsn"), text("_seq")),
+            (gtid.untagged(), seq.lineage_text())
+        );
+    }
+
     /// A lineage column of another type than the pipeline writes is an error, not a panic.
     #[test]
     fn a_truncate_event_that_doesnt_fit_its_schema_is_an_error() {
         let at = SourcePosition::Pg(Lsn(0x500));
         let upsert = upsert_schema(&schema());
-        let event = truncate_event(&upsert, &lineage(), &at, 7).unwrap();
+        let event = truncate_event(&upsert, &lineage(), &at, None, 7).unwrap();
         assert_eq!(event.num_rows(), 1);
         let fields: Vec<Field> = upsert
             .fields()
@@ -804,7 +897,7 @@ mod tests {
             })
             .collect();
         let odd = Arc::new(Schema::new(fields));
-        let err = truncate_event(&odd, &lineage(), &at, 7).unwrap_err();
+        let err = truncate_event(&odd, &lineage(), &at, None, 7).unwrap_err();
         assert!(
             err.to_string()
                 .contains("expected LargeUtf8 but found Utf8"),
