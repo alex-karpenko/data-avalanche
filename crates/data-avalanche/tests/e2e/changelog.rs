@@ -1,6 +1,7 @@
 //! M19b: a changelog pipeline into Delta. A transaction larger than a slice is appended in
 //! slices; a crash after the first leaves it in part, and the restart appends the rest: every
-//! event once, in source order.
+//! event once, in source order. M19c: a snapshot chunk appended before a crash lands once
+//! (DA-SINK-23), and its `r` rows sort by `_seq` among the stream's events (DA-FLOW-10).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -101,6 +102,63 @@ async fn a_changelog_pipeline_appends_each_event_once_across_a_crash() {
         .collect();
     assert_eq!(inserted, (1..=101).collect::<Vec<_>>(), "in source order");
     assert_eq!(all.last(), Some(&("I".to_owned(), 101)));
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_chunk_lands_once_across_a_crash() {
+    require_it!();
+    let e = E2e::new(
+        "changelog_chunk",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
+        Options {
+            tables: ", snapshots: { mode: initial, chunk_size: 4 }",
+            sink: ", write_mode: changelog",
+            ..Options::default()
+        },
+    )
+    .await;
+    e.exec(&e.series("items", 10, Doc::Row)).await;
+    // The first commit is the first chunk's append; the crash comes before its progress is saved.
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    assert_eq!(events(&e, "items").await.len(), 4, "the first chunk landed");
+    e.exec("DELETE FROM items WHERE id = 2").await;
+
+    let mut p = e.start(&[]);
+    p.ready().await;
+    eventually(
+        "every row and the delete",
+        Duration::from_secs(60),
+        || async { events(&e, "items").await.len() >= 11 },
+    )
+    .await;
+    e.exec("INSERT INTO items VALUES (11, 'after')").await;
+    eventually("the insert", Duration::from_secs(60), || async {
+        events(&e, "items").await.len() >= 12
+    })
+    .await;
+    let all = events(&e, "items").await;
+    assert_eq!(all.len(), 12, "each row once: {all:?}");
+    let snapshot: Vec<i64> = {
+        let mut ids: Vec<i64> = all
+            .iter()
+            .filter(|(o, _)| o == "r")
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(snapshot, (1..=10).collect::<Vec<_>>());
+    // In `_seq` order the first chunk's rows come before the delete made after it, and the
+    // insert after everything.
+    let at = |op: &str, id: i64| all.iter().position(|(o, i)| o == op && *i == id).unwrap();
+    for id in 1..=4 {
+        assert!(at("r", id) < at("D", 2), "r {id}: {all:?}");
+    }
+    assert_eq!(all.last(), Some(&("I".to_owned(), 11)));
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

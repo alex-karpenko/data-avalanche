@@ -41,9 +41,10 @@ last state ([Changelog mode](/data-avalanche/configuration/sink/#changelog-mode)
 idempotent, so there the position guard is what makes a replay harmless: each append records the
 source position it covers and, for a transaction committed in slices, how many of its events the
 table holds, in the same Delta commit as the events. A replay skips what that commit covers, so
-each stream event lands once. Snapshot rows (`r`) and a truncating job's `T` aren't guarded: a
-crash between a snapshot chunk's append and the save of its cursor appends that chunk again
-(DA-SINK-23).
+each stream event lands once. A snapshot chunk's append records its step instead (its run, the
+rows the run had read before it, the cursor after it), and a truncating job's `T` records the job's
+id: a retry of a chunk or a `T` the table already holds appends nothing, and a restart whose saved
+cursor lags the table resumes after the chunk it holds.
 
 That needs the pipeline's last commit to the table. A table that doesn't change for longer than
 its log retention (`sink.delta.log_retention`, 30 days) while other writers commit to it (an

@@ -48,6 +48,17 @@ own members only. So stop every node, then start them all on 1.1:
 
 The pipelines stop for as long as no node runs. Each one resumes from its committed position.
 
+## From 1.2 to 1.3: `_seq` and snapshot rows
+
+- A MySQL or MariaDB change's `_seq` gains a third part, `:<index>` (ten digits): the change's
+  place among those that share a binlog offset. Rows written before the upgrade keep the two-part
+  form, which sorts before any three-part one at the same place. A reader that parses `_seq`
+  must accept both.
+- A snapshot row's `_lsn` and `_seq`, and a job's `T`, stand at the frontier (after the changes
+  applied before them, before the later ones) instead of at the lowest value. This holds in
+  mirror tables too: a row's lineage columns say where in the stream the snapshot read it.
+  Rows written before the upgrade keep their old values.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

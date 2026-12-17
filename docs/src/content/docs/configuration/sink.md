@@ -68,22 +68,27 @@ two more:
   The list is NULL when there are none.
 
 `_op` is `I`, `U`, `D` (a delete: its values are the before-image, which holds only what the
-source sent), `r` (a snapshot row) or `T` (a truncate, with no values). `_seq` orders the stream
-events (`I`, `U`, `D`, and a `T` the source sent): read those in `_seq` order. On PostgreSQL that is
-the source's order. On MySQL and MariaDB the rows one statement changed in one binlog event share a
-`_seq`, so their order among themselves isn't recorded (DA-FLOW-9); each key's events stay in
-order. A snapshot row (`r`) and the `T` a job with `"truncate": true` appends carry the dialect's
-lowest `_seq` (`00000000/00000000` on PostgreSQL, `0000000000:00000000000000000000` on MySQL and
-MariaDB), so they sort before every stream event, older ones included, and a job's `T` ties with
-its `r` rows: `_seq` doesn't order them against the stream (DA-FLOW-10, open).
+source sent), `r` (a snapshot row) or `T` (a truncate, with no values). `_seq` orders every event.
+On MySQL and MariaDB it is `<binlog file index>:<end offset>:<index>`, the index being the change's
+place among those that share an offset (a rows event's rows, a compressed payload's events, from
+0), so every change has its own `_seq` and the order is total within one server's log. A snapshot
+row (`r`) and the `T` a job with `"truncate": true` appends stand at the **frontier**: after every
+change the pipeline had applied before them, before every later one. On MySQL and MariaDB that
+is the last commit's `_seq` (a commit's `_seq` is its commit event's end, past its last change);
+on PostgreSQL it is the LSN just before the frontier. Read MySQL and MariaDB tables in `_seq`
+order. On PostgreSQL read in `_lsn` order, then `_seq`, compared as LSNs: `_seq` alone orders each
+key's stream events, but a transaction that was open across a chunk's read (or a job's start)
+commits after it with changes below it. At an equal place a job's `T` comes before its `r` rows.
 
-Each stream event is appended **once**, across crashes and replays, and a split transaction's
-slices too (`max_transaction_batch_rows`): each append records the source position it covers and,
-for a transaction committed in slices, how many of its events the table holds (its pin), in the
-same Delta commit, and a replay skips what that commit covers. Snapshot rows and a job's `T` are
-not guarded: a crash after a snapshot chunk's append (or a truncating job's) and before the
-pipeline saves its cursor appends that chunk's `r` rows, or the job's `T`, again (DA-SINK-23,
-open). An append rewrites no file, so a flush costs its own events, whatever the table's
+Each event is appended **once**, across crashes and replays, and a split transaction's slices too
+(`max_transaction_batch_rows`): each append records the source position it covers and, for a
+transaction committed in slices, how many of its events the table holds (its pin), in the same
+Delta commit, and a replay skips what that commit covers. A snapshot chunk is guarded by its step
+rather than a position (its rows are read now): the append records the chunk's run, the rows that
+run had read before it and the cursor after it, and a retry of a chunk the table already holds
+appends nothing. A truncating job's `T` records the job's id, and a restart that repeats it finds
+the table holds it. A restart whose saved snapshot state lags the table (a crash between a chunk's
+append and the save of its cursor) resumes after that chunk instead of reading it again. An append rewrites no file, so a flush costs its own events, whatever the table's
 size. The table grows with every change: compact and expire it with your own jobs, as for a
 mirror table.
 
