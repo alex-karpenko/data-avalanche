@@ -620,3 +620,18 @@ it.", add:
 add "─ changelog: past a chunk the table holds and the state doesn't record (its marker's step)".
 
 ## Deviations during execution
+
+- **The job's `T` moved from Task 4 to Task 3** (2026-12-17). Task 3's `validate` refuses a
+  snapshot log without a step, and the worker's `T` log is one: left step-less until Task 4, it
+  failed `a_changelog_truncate_appends_one_event_and_a_reposition_only_the_marker`. A placeholder
+  job id would make every job's `T` cover every other's, so Task 3 took the whole piece:
+  `Jobs::truncating()` as a map to the lowest job id, `Empty::Truncate { job }`, the `T` log's
+  step and the marker's, the writer's `snapshot: log.step`, the `j1, j1, j2` test and
+  `a_jobs_truncate_repeated_by_a_restart_lands_once`. Task 4 kept the chunk's step: the run, the
+  roll-forward and the emit. Between Tasks 3 and 4 a changelog chunk carried no step, which the
+  Delta sink refuses; no commit was released in that state.
+- **Task 4's red run** timed out ("a chunk is appended") instead of showing the chunk twice: in
+  the state Task 3 left, a step-less chunk never lands. The roll-forward switched off by hand
+  failed as planned, row 4 missing (`[r1 r2 r3 D2 r5 r6]`).
+- **E2E, 2026-12-17**: `changelog` 2/2 on `postgres-19`, `mysql-97`, `mysql-97-nogtid` and
+  `mariadb-123`. The hermetic suite: 2,004 passed.
