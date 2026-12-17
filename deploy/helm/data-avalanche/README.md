@@ -6,7 +6,7 @@ each other through a headless Service (`discovery: dns`); their state, the lease
 generations are in object storage, so the pods have no volumes.
 
 ```sh
-helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.2.1 \
+helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.2.2 \
   --set-file config=config.yaml -f values.yaml
 ```
 
@@ -93,7 +93,7 @@ dashboards' `job` variable selects every release scraped under the job, so with 
 in one Prometheus the Cluster dashboard shows them together.
 
 ```sh
-helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.2.1 \
+helm install cdc oci://ghcr.io/alex-karpenko/charts/data-avalanche --version 1.2.2 \
   --set-file config=config.yaml -f values.yaml \
   --set monitoring.serviceMonitor.enabled=true,monitoring.prometheusRule.enabled=true \
   --set monitoring.dashboards.enabled=true \
