@@ -10,9 +10,12 @@
 
 use std::collections::HashMap;
 
-use data_avalanche_core::SourcePosition;
+use data_avalanche_core::{SinkError, SourcePosition};
+use deltalake::DeltaTableError;
 use deltalake::logstore::LogStore;
 use serde_json::Value;
+
+use crate::error::{permanent, sink_error};
 
 pub const POSITION_KEY: &str = "data-avalanche.committed_position";
 pub const EPOCH_KEY: &str = "data-avalanche.owner_epoch";
@@ -79,6 +82,24 @@ pub enum WalkBack {
     NotFound,
 }
 
+/// Why the walk-back stopped without an answer (DA-SINK-24).
+#[derive(Debug)]
+pub enum WalkBackError {
+    /// A commit file couldn't be read (storage, network): retried like any storage error.
+    Read(DeltaTableError),
+    /// An own commit's marker doesn't parse: the table holds what this sink can't read.
+    Marker(String),
+}
+
+impl From<WalkBackError> for SinkError {
+    fn from(e: WalkBackError) -> Self {
+        match e {
+            WalkBackError::Read(e) => sink_error(e),
+            WalkBackError::Marker(reason) => permanent(reason),
+        }
+    }
+}
+
 /// Reads commits from `latest` down and returns the newest one this pipeline positioned. It stops
 /// at `stop` (the version of the own commit the caller already knows) and at a commit file that is
 /// gone (expired-log cleanup).
@@ -87,7 +108,7 @@ pub async fn walk_back(
     latest: u64,
     stop: Option<u64>,
     pipeline_id: &str,
-) -> Result<WalkBack, String> {
+) -> Result<WalkBack, WalkBackError> {
     let mut version = latest;
     for _ in 0..MAX_WALK_BACK {
         if stop.is_some_and(|s| version <= s) {
@@ -96,11 +117,11 @@ pub async fn walk_back(
         let Some(bytes) = log
             .read_commit_entry(version)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(WalkBackError::Read)?
         else {
             return Ok(WalkBack::NotFound);
         };
-        if let Some(position) = own_position(&bytes, pipeline_id)? {
+        if let Some(position) = own_position(&bytes, pipeline_id).map_err(WalkBackError::Marker)? {
             return Ok(WalkBack::Found { version, position });
         }
         let Some(previous) = version.checked_sub(1) else {
