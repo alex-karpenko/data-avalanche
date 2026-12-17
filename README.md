@@ -46,12 +46,12 @@ each release ships as a container image and a Helm chart, with a documentation s
 
 ## Status
 
-The current release is **1.2.1**. data-avalanche is released one minor release at a time, each
+The current release is **1.2.2**. data-avalanche is released one minor release at a time, each
 planned as milestones in its own folder under `doc/`:
 - v1 (1.0.0) in [`doc/v1.0/`](doc/v1.0/README.md), which also holds the conventions every release
   follows;
 - 1.1.0 in [`doc/v1.1/`](doc/v1.1/README.md);
-- 1.2.0 and the 1.2.1 patch release in [`doc/v1.2/`](doc/v1.2/README.md).
+- 1.2.0 and the 1.2.1 and 1.2.2 patch releases in [`doc/v1.2/`](doc/v1.2/README.md).
 
 The newest folder's `README.md` says what has landed and what is next.
 
