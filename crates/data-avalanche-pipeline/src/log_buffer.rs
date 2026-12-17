@@ -269,6 +269,7 @@ impl TableLog {
             split,
             snapshot: false,
             reposition: false,
+            step: None,
         }
     }
 }

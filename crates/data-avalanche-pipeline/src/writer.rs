@@ -244,6 +244,10 @@ impl Writer {
                 TableChanges::Set(_) => None,
                 TableChanges::Log(l) => l.pin(),
             },
+            snapshot: match &changes {
+                TableChanges::Set(_) => None,
+                TableChanges::Log(l) => l.step.clone(),
+            },
         };
         let observer = Arc::clone(&self.ctx.observer);
         let span = tracing::Span::current();

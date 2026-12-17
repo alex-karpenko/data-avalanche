@@ -303,6 +303,7 @@ impl Run<'_> {
                 committed_position: cs.position.end.clone(),
                 pipeline_id: "p".into(),
                 pin: None,
+                snapshot: None,
             };
             let outcome = self.sink.commit(cs, marker).await.unwrap();
             assert!(!matches!(outcome, CommitOutcome::Fenced { .. }));

@@ -12,9 +12,9 @@ use std::time::Instant;
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
-    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector,
-    SourceError, SourcePosition, SourceSeq, StartPlan, TableChangeLog, TableChangeSet,
-    TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
+    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SnapshotStep,
+    SourceConnector, SourceError, SourcePosition, SourceSeq, StartPlan, TableChangeLog,
+    TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -348,14 +348,15 @@ where
 }
 
 /// A change set that carries no rows, committed at Phase 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Empty {
     /// Moves the table's marker onto `at`, the new server's position (DA-SRC-20): the marker is
     /// replaced instead of joined. A table the lake holds no marker for has nothing to move.
     Reposition,
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
-    /// the marker joined with `at` as any commit's.
-    Truncate,
+    /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
+    /// `job` (DA-SINK-23).
+    Truncate { job: Option<String> },
 }
 
 /// How the halt of a table whose reposition the sink refused begins (DA-SRC-32): the start
@@ -452,7 +453,7 @@ async fn commit_empty(
             table: table.clone(),
             schema: columns,
             identifier,
-            truncate: kind == Empty::Truncate,
+            truncate: matches!(kind, Empty::Truncate { .. }),
             upserts: vec![],
             deletes: vec![],
             position: PositionRange {
@@ -462,7 +463,7 @@ async fn commit_empty(
             },
             split: None,
             // A truncate is never skipped as covered: the job asked for it now.
-            snapshot: kind == Empty::Truncate,
+            snapshot: matches!(kind, Empty::Truncate { .. }),
             reposition: kind == Empty::Reposition,
         }),
         // A changelog records a truncate as one event (D-M19a.6), a reposition as a bare marker.
@@ -476,7 +477,7 @@ async fn commit_empty(
                 at.clone(),
                 kind == Empty::Reposition,
             );
-            if kind == Empty::Truncate {
+            if let Empty::Truncate { job } = &kind {
                 let event = batch::truncate_event(
                     &log.schema,
                     &core.settings.lineage,
@@ -498,6 +499,11 @@ async fn commit_empty(
                     events: 1,
                 }];
                 log.snapshot = true;
+                // A truncate outside a job (none so far) carries no job: an empty id never
+                // matches another's.
+                log.step = Some(SnapshotStep::Truncate {
+                    job: job.clone().unwrap_or_default(),
+                });
             }
             TableChanges::Log(log)
         }
@@ -507,6 +513,10 @@ async fn commit_empty(
         committed_position: at.clone(),
         pipeline_id: core.settings.pipeline_id.clone(),
         pin: None,
+        snapshot: match &changes {
+            TableChanges::Log(l) => l.step.clone(),
+            TableChanges::Set(_) => None,
+        },
     };
     let committed = sink_retry(
         tuning,
@@ -1171,7 +1181,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let truncating = jobs.truncating();
     let truncated: Vec<TableRef> = started
         .iter()
-        .filter(|t| truncating.contains(*t))
+        .filter(|t| truncating.contains_key(*t))
         .cloned()
         .collect();
     // Each table's key check comes first: a table that fails it isn't emptied, so its copy never
@@ -1244,6 +1254,9 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         // Under the key the sink table records (`commit_empty`), which is the session's here; for
         // a sink table that records none, under the session's. The result is `true`: a resolved
         // schema always has a key (`Ok(false)` is a reposition's).
+        // The job's id is the `T`'s step: a restart that repeats the truncate finds the table
+        // holds it already (DA-SINK-23).
+        let job = truncating.get(schema.table()).cloned();
         commit_empty(
             core,
             &tuning,
@@ -1251,7 +1264,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             schema.identifier(),
             &at,
             at_seq,
-            Empty::Truncate,
+            Empty::Truncate { job },
         )
         .await?;
     }
@@ -1393,7 +1406,7 @@ mod tests {
         SchemaDelta, ServerIdentity, SourcePosition, TRUNCATE_OP, log_schema, unchanged_mask_field,
         upsert_schema,
     };
-    use data_avalanche_state::{PositionDoc, SlotDoc};
+    use data_avalanche_state::{JobTableStatus, PositionDoc, SlotDoc, SnapshotJobDoc};
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
     use super::*;
@@ -2147,16 +2160,22 @@ mod tests {
         w.sink.ensure_table(&spec).await.unwrap();
         let at = SourcePosition::Pg(Lsn(0x500));
         let (a, key) = (t("a"), ["id".to_owned()]);
-        for _ in 0..2 {
-            let empty = commit_empty(&core, &core.tuning, &a, &key, &at, None, Empty::Truncate);
+        for job in ["j1", "j1", "j2"] {
+            let empty = commit_empty(
+                &core,
+                &core.tuning,
+                &a,
+                &key,
+                &at,
+                None,
+                Empty::Truncate {
+                    job: Some(job.into()),
+                },
+            );
             assert!(empty.await.unwrap());
         }
         let log = w.sink.log(&t("a"));
-        assert_eq!(
-            log.len(),
-            2,
-            "the second truncate at the same position isn't skipped"
-        );
+        assert_eq!(log.len(), 2, "j1's truncate lands once, j2's after it");
         let names =
             |s: &Schema| -> Vec<String> { s.fields().iter().map(|f| f.name().clone()).collect() };
         for b in &log {
@@ -2203,7 +2222,8 @@ mod tests {
             assert!(b.column_by_name("id").unwrap().is_null(0));
         }
         let m = w.sink.marker(&t("a")).unwrap();
-        assert_eq!((m.committed_position, m.pin), (at, None));
+        let j2 = Some(SnapshotStep::Truncate { job: "j2".into() });
+        assert_eq!((m.committed_position, m.pin, m.snapshot), (at, None, j2));
 
         let back = SourcePosition::Pg(Lsn(0x100));
         let empty = commit_empty(
@@ -2222,7 +2242,71 @@ mod tests {
             "a reposition appends no event"
         );
         let m = w.sink.marker(&t("a")).unwrap();
-        assert_eq!((m.committed_position, m.pin), (back, None));
+        let j2 = Some(SnapshotStep::Truncate { job: "j2".into() });
+        assert_eq!((m.committed_position, m.pin, m.snapshot), (back, None, j2));
+    }
+
+    /// A changelog pipeline's mode, with `snapshots: { tables }`.
+    fn changelog(tables: &str) -> Pipeline {
+        let tables = format!("\n      snapshots: {{ {tables} }}");
+        Yaml {
+            tables: &tables,
+            sink: "flush: { seconds: 0 }, write_mode: changelog",
+            ..Yaml::default()
+        }
+        .build()
+    }
+
+    /// A changelog table's events as `(_op, id)`, in append order.
+    fn events(w: &World, table: &str) -> Vec<(String, i64)> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        w.sink
+            .log(&t(table))
+            .iter()
+            .flat_map(|b| {
+                let ops = b.column_by_name("_op").unwrap().as_string::<i32>();
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                (0..b.num_rows())
+                    .map(|i| (ops.value(i).to_owned(), ids.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// DA-SINK-23, a job's `T`: a restart that repeats the job's truncate (it crashed before the
+    /// job recorded the table running) finds the table holds it, and appends it once.
+    #[tokio::test]
+    async fn a_jobs_truncate_repeated_by_a_restart_lands_once() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=2));
+        let p = changelog("mode: never");
+        let (mut core, _control, _status) = w.core(&p, &["a"]);
+        start(&mut core, None).await.unwrap();
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("a")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        for _ in 0..2 {
+            // The job's start; the second repeats it, as after a crash before the record.
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            start(&mut core, None).await.unwrap();
+            w.docs
+                .update_snapshot_job("p~job1", |j| {
+                    for t in &mut j.tables {
+                        t.status = JobTableStatus::Queued;
+                    }
+                })
+                .await
+                .unwrap();
+        }
+        let truncates = events(&w, "a").iter().filter(|(op, _)| op == "T").count();
+        assert_eq!(truncates, 1);
     }
 
     #[tokio::test]
@@ -3792,6 +3876,7 @@ mod tests {
                 committed_position: cs.position.end.clone(),
                 pipeline_id: core.settings.pipeline_id.clone(),
                 pin: None,
+                snapshot: None,
             };
             w.sink.commit(cs, marker).await.unwrap();
         }

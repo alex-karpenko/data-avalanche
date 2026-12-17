@@ -38,8 +38,8 @@ pub use position::{PositionError, SourcePosition};
 pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_compatible};
 pub use sink::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, PartitionField, PartitionTransform,
-    SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableFacts, TableSpec,
-    TransformKind, TxnPin, WriteMode,
+    SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SnapshotStep,
+    TableFacts, TableSpec, TransformKind, TxnPin, WriteMode,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,

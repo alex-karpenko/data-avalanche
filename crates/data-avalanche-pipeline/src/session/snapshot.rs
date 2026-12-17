@@ -615,7 +615,7 @@ impl Session<'_> {
             let f = self.acc.flush();
             let (mut changes, checkpoint) = f.into_changes();
             for c in &mut changes {
-                c.set_snapshot();
+                c.set_snapshot(None);
             }
             self.submit(changes, checkpoint)?;
         }

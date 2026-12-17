@@ -76,14 +76,26 @@ impl Jobs {
         self.tables(JobTableStatus::Running)
     }
 
-    /// The asked tables of the jobs that empty their sink tables first (DA-SNAP-15).
-    pub fn truncating(&self) -> BTreeSet<TableRef> {
-        self.live()
-            .filter(|j| j.truncate)
-            .flat_map(|j| &j.tables)
-            .filter(|t| t.status == JobTableStatus::Queued)
-            .map(|t| t.table.clone())
-            .collect()
+    /// The asked tables of the jobs that empty their sink tables first (DA-SNAP-15), each with
+    /// the job whose truncate it is: of two such jobs, the one with the lower id (ids grow with
+    /// time, so a job asked later never takes it over, DA-SINK-23).
+    pub fn truncating(&self) -> BTreeMap<TableRef, String> {
+        let mut out: BTreeMap<TableRef, String> = BTreeMap::new();
+        for j in self.live().filter(|j| j.truncate) {
+            for t in j
+                .tables
+                .iter()
+                .filter(|t| t.status == JobTableStatus::Queued)
+            {
+                let job = out
+                    .entry(t.table.clone())
+                    .or_insert_with(|| j.job_id.clone());
+                if j.job_id < *job {
+                    *job = j.job_id.clone();
+                }
+            }
+        }
+        out
     }
 
     /// The running tables of the cancelled jobs that no live job asks for or runs (D-M13c.2):
@@ -321,6 +333,20 @@ mod tests {
         )
         .truncating();
         w.docs.create_snapshot_job(&doc).await.unwrap();
+    }
+
+    /// DA-SINK-23: a table two truncating jobs ask for is truncated as the lower id's, whichever
+    /// is listed first.
+    #[tokio::test]
+    async fn a_table_two_jobs_truncate_is_the_lower_ids() {
+        let w = World::new(&["a", "b"]);
+        ask_truncating(&w, "p~2", &["a", "b"]).await;
+        ask_truncating(&w, "p~1", &["a"]).await;
+        let jobs = Jobs::load(&w.docs).await.unwrap();
+        assert_eq!(
+            jobs.truncating(),
+            BTreeMap::from([(t("a"), "p~1".to_owned()), (t("b"), "p~2".to_owned())])
+        );
     }
 
     async fn job(w: &World, id: &str) -> SnapshotJobDoc {

@@ -547,6 +547,12 @@ impl Sink for MemorySink {
                 marker.committed_position, log.position.end
             )));
         }
+        if marker.snapshot != log.step {
+            return Err(permanent(format!(
+                "the marker's snapshot step {:?} isn't the log's {:?}",
+                marker.snapshot, log.step
+            )));
+        }
         if marker.pin != log.pin() {
             return Err(permanent(format!(
                 "the marker pins {}, the log {}",
@@ -589,9 +595,14 @@ impl Sink for MemorySink {
             _ => marker.committed_position.clone(),
         };
         let pin = if log.reposition { None } else { marker.pin };
+        // A snapshot log's step, else the stored one carried on (DA-SINK-23).
+        let snapshot = marker
+            .snapshot
+            .or_else(|| t.marker.as_ref().and_then(|m| m.snapshot.clone()));
         t.marker = Some(CommitMarker {
             committed_position,
             pin,
+            snapshot,
             ..marker
         });
         Ok(CommitOutcome::Committed {
@@ -684,6 +695,7 @@ mod tests {
             committed_position: SourcePosition::Pg(Lsn(end)),
             pipeline_id: "p".into(),
             pin: None,
+            snapshot: None,
         }
     }
 
@@ -1171,6 +1183,7 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            step: None,
         }
     }
 
@@ -1196,6 +1209,7 @@ mod tests {
         let m = CommitMarker {
             committed_position: l.position.end.clone(),
             pin: l.pin(),
+            snapshot: l.step.clone(),
             ..marker(epoch, 0)
         };
         sink.append(l, m).await.unwrap()

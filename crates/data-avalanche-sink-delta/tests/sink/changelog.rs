@@ -161,6 +161,7 @@ impl Both {
                 committed_position: log.position.end.clone(),
                 pipeline_id: "p".into(),
                 pin: log.pin(),
+                snapshot: None,
             };
             let m = self
                 .memory

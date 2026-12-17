@@ -9,8 +9,8 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::{
-    ChangeSetError, CommitMarker, LINEAGE_COLUMNS, PositionError, PositionRange, SourcePosition,
-    SplitInfo, TableChangeSet, TableRef, TxnPin, UNCHANGED_MASK_PREFIX,
+    ChangeSetError, CommitMarker, LINEAGE_COLUMNS, PositionError, PositionRange, SnapshotStep,
+    SourcePosition, SplitInfo, TableChangeSet, TableRef, TxnPin, UNCHANGED_MASK_PREFIX,
 };
 
 /// The nullable struct column of a log event holding the row's before-image.
@@ -69,10 +69,13 @@ pub struct TableChangeLog {
     pub txns: Vec<LogTxn>,
     pub position: PositionRange,
     pub split: Option<SplitInfo>,
-    /// Never guarded.
+    /// Not guarded by position: a snapshot log is guarded by its `step` instead.
     pub snapshot: bool,
     /// No events, no slice; the table's marker is replaced.
     pub reposition: bool,
+    /// A snapshot log's step (DA-SINK-23), which the marker stores with its append: set exactly
+    /// when `snapshot` is.
+    pub step: Option<SnapshotStep>,
 }
 
 impl TableChangeLog {
@@ -98,6 +101,7 @@ impl TableChangeLog {
             split: None,
             snapshot: false,
             reposition,
+            step: None,
         }
     }
 
@@ -141,6 +145,11 @@ impl TableChangeLog {
         }
         if self.snapshot && self.split.is_some() {
             return Err(err("a snapshot log isn't a slice".into()));
+        }
+        if self.snapshot != self.step.is_some() {
+            return Err(err(
+                "a snapshot log carries its step, and only a snapshot log".into(),
+            ));
         }
         let base = log_schema(&self.schema);
         let base = base.fields();
@@ -237,9 +246,20 @@ impl TableChangeLog {
     ///   events, counted from its first event: a replay reads them in the same order (probe K9);
     /// - no other transaction is trimmed, whatever the log's range.
     ///
-    /// A snapshot or a reposition is never guarded.
+    /// A reposition is never guarded. A snapshot log is guarded by its step (DA-SINK-23): it is
+    /// dropped whole when the stored marker's step covers it ([`SnapshotStep::covers`]), else
+    /// kept whole.
     pub fn after(mut self, stored: &CommitMarker) -> Result<Self, PositionError> {
-        if self.snapshot || self.reposition {
+        if self.reposition {
+            return Ok(self);
+        }
+        if self.snapshot {
+            if let (Some(held), Some(step)) = (&stored.snapshot, &self.step)
+                && held.covers(step)
+            {
+                self.events.clear();
+                self.txns.clear();
+            }
             return Ok(self);
         }
         let m = &stored.committed_position;
@@ -329,10 +349,14 @@ impl TableChanges {
         }
     }
 
-    pub fn set_snapshot(&mut self) {
+    /// Flags the changes a snapshot's; a log takes `step` (DA-SINK-23), a set has none.
+    pub fn set_snapshot(&mut self, step: Option<SnapshotStep>) {
         match self {
             Self::Set(s) => s.snapshot = true,
-            Self::Log(l) => l.snapshot = true,
+            Self::Log(l) => {
+                l.snapshot = true;
+                l.step = step;
+            }
         }
     }
 }
@@ -435,6 +459,7 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            step: None,
         }
     }
 
@@ -460,6 +485,7 @@ mod tests {
                 txn: lsn(txn),
                 events,
             }),
+            snapshot: None,
         }
     }
 
@@ -644,11 +670,60 @@ mod tests {
         assert!(after.txns.is_empty());
     }
 
-    #[test]
-    fn a_snapshot_log_is_never_guarded() {
+    fn chunk(run: &str, rows_before: u64) -> SnapshotStep {
+        SnapshotStep::Chunk {
+            run: run.into(),
+            rows_before,
+            cursor: format!("after {rows_before}"),
+        }
+    }
+
+    fn snapshot_log(step: SnapshotStep) -> TableChangeLog {
         let mut l = log(10, 20, vec![events(&[1, 2])], vec![txn(20, 0, 2)]);
         l.snapshot = true;
-        assert_eq!(ids(&l.after(&marker(90, None)).unwrap()), [1, 2]);
+        l.step = Some(step);
+        l
+    }
+
+    /// DA-SINK-23: a snapshot log isn't guarded by position (the marker's 90 covers its range),
+    /// but by its step: the stored step drops it when it covers it, and only then.
+    #[test]
+    fn a_snapshot_log_is_guarded_by_its_step() {
+        let held = |step: Option<SnapshotStep>| CommitMarker {
+            snapshot: step,
+            ..marker(90, None)
+        };
+        let l = snapshot_log(chunk("r1", 3));
+        assert_eq!(ids(&l.clone().after(&held(None)).unwrap()), [1, 2]);
+        for (stored, kept) in [
+            (chunk("r1", 3), false),
+            (chunk("r1", 6), false),
+            (chunk("r1", 0), true),
+            (chunk("r2", 3), true),
+            (SnapshotStep::Truncate { job: "r1".into() }, true),
+        ] {
+            let after = l.clone().after(&held(Some(stored.clone()))).unwrap();
+            assert_eq!(!after.events.is_empty(), kept, "{stored:?}");
+            assert_eq!(after.txns.is_empty(), !kept, "{stored:?}");
+        }
+        let t = snapshot_log(SnapshotStep::Truncate { job: "j".into() });
+        let same = held(Some(SnapshotStep::Truncate { job: "j".into() }));
+        assert!(t.clone().after(&same).unwrap().events.is_empty());
+        let other = held(Some(SnapshotStep::Truncate { job: "k".into() }));
+        assert_eq!(ids(&t.after(&other).unwrap()), [1, 2]);
+    }
+
+    #[test]
+    fn a_snapshot_log_carries_its_step_and_only_it() {
+        assert!(snapshot_log(chunk("r", 0)).validate().is_ok());
+        let mut bare = snapshot_log(chunk("r", 0));
+        bare.step = None;
+        let mut stream = ok();
+        stream.step = Some(chunk("r", 0));
+        for l in [bare, stream] {
+            let e = l.validate().unwrap_err();
+            assert!(e.detail.contains("carries its step"), "{e}");
+        }
     }
 
     #[test]
@@ -676,8 +751,8 @@ mod tests {
         assert_eq!(a.rows(), 0);
         assert_eq!(b.rows(), 2);
         assert!(!a.snapshot() && !b.snapshot());
-        a.set_snapshot();
-        b.set_snapshot();
+        a.set_snapshot(None);
+        b.set_snapshot(None);
         assert!(a.snapshot() && b.snapshot());
     }
 
