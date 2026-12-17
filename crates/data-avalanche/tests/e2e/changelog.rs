@@ -10,7 +10,7 @@ use arrow_array::types::Int64Type;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use data_avalanche_testkit::require_it;
 
-use crate::harness::{Doc, E2e, Options, Source, eventually};
+use crate::harness::{Doc, E2e, Options, eventually};
 
 /// The table's events as (`_op`, `id`), in `_seq` order.
 async fn events(e: &E2e, table: &str) -> Vec<(String, i64)> {
@@ -78,8 +78,7 @@ async fn a_changelog_pipeline_appends_each_event_once_across_a_crash() {
         *ops.entry(op.as_str()).or_default() += 1;
     }
     assert_eq!(ops, BTreeMap::from([("D", 10), ("I", 101), ("U", 33)]));
-    // Each key's events in its source order: rows of different keys in one binlog rows event
-    // share a `_seq` (Q-M19b-4), so only PostgreSQL orders across keys.
+    // Each key's events in its source order.
     let mut per_key: BTreeMap<i64, String> = BTreeMap::new();
     for (op, id) in &all {
         per_key.entry(*id).or_default().push_str(op);
@@ -93,14 +92,14 @@ async fn a_changelog_pipeline_appends_each_event_once_across_a_crash() {
         };
         assert_eq!(per_key[&id], want, "key {id}");
     }
-    if matches!(e.source, Source::Postgres { .. }) {
-        let inserted: Vec<i64> = all
-            .iter()
-            .filter(|(o, _)| o == "I")
-            .map(|(_, id)| *id)
-            .collect();
-        assert_eq!(inserted, (1..=101).collect::<Vec<_>>(), "in source order");
-    }
+    // And across keys: on MySQL and MariaDB the rows of one binlog rows event take their index
+    // in `_seq` (DA-FLOW-9).
+    let inserted: Vec<i64> = all
+        .iter()
+        .filter(|(o, _)| o == "I")
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(inserted, (1..=101).collect::<Vec<_>>(), "in source order");
     assert_eq!(all.last(), Some(&("I".to_owned(), 101)));
     assert!(p.terminate().await.success());
     e.cleanup().await;

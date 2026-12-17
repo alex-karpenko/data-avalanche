@@ -307,6 +307,7 @@ impl Changelog {
                     xid,
                     commit_pos: SourcePosition::Pg(Lsn(commit)),
                     commit_ts_micros: 0,
+                    commit_seq: None,
                 },
                 std::time::Instant::now(),
             )

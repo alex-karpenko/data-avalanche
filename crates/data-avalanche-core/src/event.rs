@@ -12,19 +12,52 @@ use crate::{ColumnValue, Row, SourcePosition, TableRef};
 pub enum SourceSeq {
     /// The change's own WAL LSN.
     Pg(Lsn),
-    /// Binlog file index (from the `.NNNNNN` suffix) and the event's `end_log_pos` (D-IMPL-5).
-    Binlog { file_index: u64, end_log_pos: u64 },
+    /// Binlog file index (from the `.NNNNNN` suffix), the event's `end_log_pos` (D-IMPL-5), and
+    /// the change's index among the changes that share that offset, from 0: a rows event's rows,
+    /// a compressed transaction payload's events (DA-FLOW-9).
+    Binlog {
+        file_index: u64,
+        end_log_pos: u64,
+        index: u32,
+    },
 }
 
 impl SourceSeq {
+    /// The first change at `end_log_pos` (index 0).
     pub fn binlog(file: &str, end_log_pos: u64) -> Result<Self, BinlogPosError> {
         let (_, file_index) = parse_binlog_index(file)?;
         Ok(Self::Binlog {
             file_index,
             end_log_pos,
+            index: 0,
         })
     }
+
+    /// The `_seq` lineage text back ([`Self::lineage_text`]'s inverse).
+    pub fn parse_lineage(text: &str) -> Result<Self, SeqParseError> {
+        let err = || SeqParseError(text.to_owned());
+        let parts: Vec<&str> = text.split([':', '/']).collect();
+        let num = |s: &str, radix: u32| u64::from_str_radix(s, radix).map_err(|_| err());
+        match parts.as_slice() {
+            [hi, lo] if text.contains('/') && hi.len() == 8 && lo.len() == 8 => {
+                Ok(Self::Pg(Lsn((num(hi, 16)? << 32) | num(lo, 16)?)))
+            }
+            [f, p, i] if !text.contains('/') && f.len() == 10 && p.len() == 20 && i.len() == 10 => {
+                Ok(Self::Binlog {
+                    file_index: num(f, 10)?,
+                    end_log_pos: num(p, 10)?,
+                    index: u32::try_from(num(i, 10)?).map_err(|_| err())?,
+                })
+            }
+            _ => Err(err()),
+        }
+    }
 }
+
+/// A `_seq` text that isn't one [`SourceSeq::lineage_text`] writes.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0:?} isn't a _seq")]
+pub struct SeqParseError(pub String);
 
 impl PartialOrd for SourceSeq {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -34,12 +67,14 @@ impl PartialOrd for SourceSeq {
                 Self::Binlog {
                     file_index: fa,
                     end_log_pos: pa,
+                    index: ia,
                 },
                 Self::Binlog {
                     file_index: fb,
                     end_log_pos: pb,
+                    index: ib,
                 },
-            ) => Some((fa, pa).cmp(&(fb, pb))),
+            ) => Some((fa, pa, ia).cmp(&(fb, pb, ib))),
             _ => None,
         }
     }
@@ -47,8 +82,9 @@ impl PartialOrd for SourceSeq {
 
 impl SourceSeq {
     /// The `_seq` lineage text (Q-M3-2): fixed width, so text order is source order.
-    /// PG `{:08X}/{:08X}` (`00000000/0000000A`), binlog `{:010}:{:020}`. [`Display`] keeps the
-    /// canonical form (`0/A`, `000003:154`).
+    /// PG `{:08X}/{:08X}` (`00000000/0000000A`), binlog `{:010}:{:020}:{:010}` (file index,
+    /// offset, index, DA-FLOW-9). [`Display`] keeps the canonical form (`0/A`, `000003:154`,
+    /// `000003:154#2` past the first change at the offset).
     ///
     /// [`Display`]: fmt::Display
     pub fn lineage_text(&self) -> String {
@@ -57,7 +93,8 @@ impl SourceSeq {
             Self::Binlog {
                 file_index,
                 end_log_pos,
-            } => format!("{file_index:010}:{end_log_pos:020}"),
+                index,
+            } => format!("{file_index:010}:{end_log_pos:020}:{index:010}"),
         }
     }
 }
@@ -69,7 +106,13 @@ impl fmt::Display for SourceSeq {
             Self::Binlog {
                 file_index,
                 end_log_pos,
+                index: 0,
             } => write!(f, "{file_index:06}:{end_log_pos}"),
+            Self::Binlog {
+                file_index,
+                end_log_pos,
+                index,
+            } => write!(f, "{file_index:06}:{end_log_pos}#{index}"),
         }
     }
 }
@@ -177,6 +220,11 @@ pub struct TransactionBoundary {
     pub xid: u64,
     pub commit_pos: SourcePosition,
     pub commit_ts_micros: i64,
+    /// The commit's place in the `_seq` order where the position doesn't say it (DA-FLOW-10):
+    /// MySQL and MariaDB the end of the commit event, index 0 or past a change at the same
+    /// offset, so past every change of the transaction and before every change of the next.
+    /// `None` from PostgreSQL, whose commit position says it.
+    pub commit_seq: Option<SourceSeq>,
 }
 
 #[cfg(test)]
@@ -213,6 +261,29 @@ mod tests {
     }
 
     #[test]
+    fn lineage_text_parses_back() {
+        let seqs = [
+            SourceSeq::Pg(Lsn(0x1_0000_00AB)),
+            SourceSeq::Binlog {
+                file_index: 12,
+                end_log_pos: 4567,
+                index: 3,
+            },
+        ];
+        for s in seqs {
+            assert_eq!(SourceSeq::parse_lineage(&s.lineage_text()), Ok(s));
+        }
+        for bad in [
+            "",
+            "0/1",
+            "0000000010:00000000000000000004",
+            "x0000000/00000001",
+        ] {
+            assert!(SourceSeq::parse_lineage(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn seq_displays_in_its_canonical_form() {
         assert_eq!(SourceSeq::Pg(Lsn(0x16B_3748)).to_string(), "0/16B3748");
         assert_eq!(
@@ -228,14 +299,31 @@ mod tests {
         let pg = [Lsn(9), Lsn(0x10), Lsn(0xFFFF_FFFF), Lsn(1 << 32)].map(SourceSeq::Pg);
         assert_eq!(pg[0].lineage_text(), "00000000/00000009");
         assert_eq!(pg[3].lineage_text(), "00000001/00000000");
+        let at = |f: &str, p: u64, index: u32| match SourceSeq::binlog(f, p).unwrap() {
+            SourceSeq::Binlog {
+                file_index,
+                end_log_pos,
+                ..
+            } => SourceSeq::Binlog {
+                file_index,
+                end_log_pos,
+                index,
+            },
+            pg => pg,
+        };
         let binlog = [
-            ("mysql-bin.000009", 900),
-            ("mysql-bin.000010", 4),
-            ("mysql-bin.000010", 40),
-            ("mysql-bin.1000000", 4),
-        ]
-        .map(|(f, p)| SourceSeq::binlog(f, p).unwrap());
-        assert_eq!(binlog[1].lineage_text(), "0000000010:00000000000000000004");
+            at("mysql-bin.000009", 900, 0),
+            at("mysql-bin.000010", 4, 0),
+            at("mysql-bin.000010", 4, 1),
+            at("mysql-bin.000010", 4, 10),
+            at("mysql-bin.000010", 40, 0),
+            at("mysql-bin.1000000", 4, 0),
+        ];
+        assert_eq!(
+            binlog[1].lineage_text(),
+            "0000000010:00000000000000000004:0000000000"
+        );
+        assert_eq!(binlog[3].to_string(), "000010:4#10");
         for seqs in [&pg[..], &binlog[..]] {
             for pair in seqs.windows(2) {
                 assert!(pair[0] < pair[1]);

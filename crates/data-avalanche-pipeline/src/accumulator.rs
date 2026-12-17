@@ -631,6 +631,7 @@ mod tests {
             xid,
             commit_pos: lsn(pos),
             commit_ts_micros: 1,
+            commit_seq: None,
         }
     }
 
@@ -801,6 +802,7 @@ mod tests {
             xid: 1,
             commit_pos: binlog,
             commit_ts_micros: 1,
+            commit_seq: None,
         };
         assert!(is_position(a.commit(&foreign, t0)));
         assert!(

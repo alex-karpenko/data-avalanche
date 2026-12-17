@@ -206,6 +206,7 @@ async fn run(txns: Vec<Vec<Action>>, flush_after: Vec<bool>, split_rows: Option<
                 xid,
                 commit_pos: pos,
                 commit_ts_micros: i as i64,
+                commit_seq: None,
             },
             now,
         )

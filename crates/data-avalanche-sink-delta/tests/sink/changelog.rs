@@ -241,6 +241,7 @@ async fn feed(
                 xid: t.xid,
                 commit_pos: SourcePosition::Pg(Lsn(t.commit)),
                 commit_ts_micros: 0,
+                commit_seq: None,
             },
             now,
         )

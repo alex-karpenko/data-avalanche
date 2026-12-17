@@ -672,6 +672,7 @@ impl PgStream {
                         xid: t.xid,
                         commit_pos: SourcePosition::Pg(from_wire(end_lsn)),
                         commit_ts_micros: t.commit_ts_micros,
+                        commit_seq: None,
                     }));
             }
             ReplicationEvent::XLogData {

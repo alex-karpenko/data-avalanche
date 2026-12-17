@@ -1536,6 +1536,7 @@ impl FakeStream {
                             xid: *xid,
                             commit_pos: SourcePosition::Pg(*commit),
                             commit_ts_micros: *ts,
+                            commit_seq: None,
                         }));
                 }
             }

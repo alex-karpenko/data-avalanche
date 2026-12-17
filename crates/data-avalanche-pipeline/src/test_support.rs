@@ -374,6 +374,7 @@ pub(crate) fn txn(a: &mut Accumulator, xid: u64, pos: u64, rows: &[(&str, i64, &
         xid,
         commit_pos: lsn(pos),
         commit_ts_micros: 1,
+        commit_seq: None,
     };
     a.commit(&b, now).expect("the open transaction");
 }

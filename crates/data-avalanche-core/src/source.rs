@@ -809,6 +809,7 @@ mod tests {
                     xid: 7,
                     commit_pos,
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 }),
             ])))
         }

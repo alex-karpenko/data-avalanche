@@ -606,6 +606,7 @@ impl Session<'_> {
                 xid: 0,
                 commit_pos: at,
                 commit_ts_micros: read_at_micros,
+                commit_seq: None,
             };
             self.acc.commit(&b, Instant::now())?;
             let f = self.acc.flush();

@@ -1075,6 +1075,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1113,6 +1114,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(300),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1153,6 +1155,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1187,6 +1190,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1234,6 +1238,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1263,6 +1268,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(320),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1290,6 +1296,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(320),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1341,6 +1348,7 @@ mod tests {
                     change_seq: SourceSeq::Binlog {
                         file_index: 1,
                         end_log_pos: 100 + seq,
+                        index: 0,
                     },
                     xid: 1,
                     commit_ts_micros: 1,
@@ -1357,6 +1365,7 @@ mod tests {
                 xid: 1,
                 commit_pos: gtid("1-6"),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )

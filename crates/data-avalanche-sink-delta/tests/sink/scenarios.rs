@@ -406,6 +406,7 @@ fn change_log(
             xid,
             commit_pos: lsn(commit),
             commit_ts_micros: 0,
+            commit_seq: None,
         },
         now,
     )

@@ -211,6 +211,7 @@ fn source(txns: &[Vec<Action>]) -> (Vec<Vec<Item>>, Tables) {
             xid,
             commit_pos: commit_pos(i),
             commit_ts_micros: i as i64,
+            commit_seq: None,
         }));
         out.push(items);
     }

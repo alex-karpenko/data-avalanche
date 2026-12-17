@@ -257,6 +257,9 @@ pub struct MySqlStream {
     checked: HashMap<TableRef, TableMapEvent<'static>>,
     /// When the last keep-alive went out.
     kept_alive: Option<Instant>,
+    /// The last change's or commit's `_seq`: the next one at the same offset takes the next index
+    /// (DA-FLOW-9).
+    last_seq: Option<SourceSeq>,
     /// The tracked tables whose engine rolls back (InnoDB), read at open: a rollback drops their
     /// held rows, and halts on another's.
     transactional: HashSet<TableRef>,
@@ -944,6 +947,7 @@ impl MySqlConnector {
             charsets,
             checked: HashMap::new(),
             kept_alive: None,
+            last_seq: None,
             transactional,
             held: None,
             hold_limit: self.pipeline.sink.max_transaction_buffer_bytes,
@@ -958,6 +962,7 @@ fn binlog_seq(innodb: bool, file: &str, end: u64) -> Result<SourceSeq, SourceErr
         return Ok(SourceSeq::Binlog {
             file_index: 0,
             end_log_pos: end,
+            index: 0,
         });
     }
     SourceSeq::binlog(file, end).map_err(permanent)
@@ -970,8 +975,37 @@ fn rotate_at(innodb: bool, running: u64, rotate_pos: u64) -> u64 {
 }
 
 impl MySqlStream {
+    /// The `_seq` the next change ending at `end` takes, without taking it: index 0 at a new
+    /// offset, one past the last one's at the same offset (a rows event's rows, a compressed
+    /// payload's events; DA-FLOW-9).
     fn seq(&self, end: u64) -> Result<SourceSeq, SourceError> {
-        binlog_seq(self.innodb, self.offsets.file(), end)
+        let base = binlog_seq(self.innodb, self.offsets.file(), end)?;
+        Ok(match (base, self.last_seq) {
+            (
+                SourceSeq::Binlog {
+                    file_index,
+                    end_log_pos,
+                    ..
+                },
+                Some(SourceSeq::Binlog {
+                    file_index: f,
+                    end_log_pos: p,
+                    index,
+                }),
+            ) if (f, p) == (file_index, end_log_pos) => SourceSeq::Binlog {
+                file_index,
+                end_log_pos,
+                index: index + 1,
+            },
+            _ => base,
+        })
+    }
+
+    /// The next change's (or commit's) `_seq` ([`Self::seq`]), taken.
+    fn next_seq(&mut self, end: u64) -> Result<SourceSeq, SourceError> {
+        let seq = self.seq(end)?;
+        self.last_seq = Some(seq);
+        Ok(seq)
     }
 
     /// Where items of the open transaction go: held, or after a statement's pending signals, if
@@ -1066,6 +1100,8 @@ impl MySqlStream {
     /// transaction with items ends with its `Commit`.
     fn commit(&mut self, end: u64) -> Result<(), SourceError> {
         self.unhold();
+        // Past the transaction's last change, also one at the same offset (a compressed payload).
+        let commit_seq = self.next_seq(end)?;
         let txn = self
             .txn
             .take()
@@ -1099,6 +1135,7 @@ impl MySqlStream {
                 xid: txn.xid,
                 commit_pos: self.position.clone(),
                 commit_ts_micros: txn.commit_ts_micros,
+                commit_seq: Some(commit_seq),
             });
             self.emit(item);
         } else if self.signals.is_none() {
@@ -1400,7 +1437,7 @@ impl MySqlStream {
         }
         // A statement's signals keep their order with the rows before them.
         self.unhold();
-        let seq = self.seq(end)?;
+        let seq = self.next_seq(end)?;
         self.statement(&sql, &db, seq)?;
         if !self.txn.as_ref().is_some_and(|t| t.with_begin) {
             self.commit(end)?;
@@ -1559,6 +1596,7 @@ impl MySqlStream {
         self.begin()?;
         let txn = self.txn.clone().expect("begun");
         for row in re.rows(&tme) {
+            let seq = self.next_seq(end)?;
             let (before, after) = row.map_err(permanent)?;
             let before: Option<Vec<BinlogValue<'static>>> = before.map(|r| r.unwrap());
             let after: Option<Vec<BinlogValue<'static>>> = after.map(|r| r.unwrap());
@@ -1691,7 +1729,8 @@ mod tests {
             binlog_seq(true, o.file(), b).unwrap(),
             SourceSeq::Binlog {
                 file_index: 0,
-                end_log_pos: 154
+                end_log_pos: 154,
+                index: 0,
             }
         );
         assert_eq!(rotate_at(false, 104, 4), 4);

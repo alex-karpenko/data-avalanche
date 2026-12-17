@@ -126,6 +126,7 @@ pub(crate) fn first_seq(at: &SourcePosition) -> SourceSeq {
         _ => SourceSeq::Binlog {
             file_index: 0,
             end_log_pos: 0,
+            index: 0,
         },
     }
 }

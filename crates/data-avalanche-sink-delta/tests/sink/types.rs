@@ -180,6 +180,7 @@ fn change_set(variant: i64) -> TableChangeSet {
             xid: 1,
             commit_pos: pos,
             commit_ts_micros: 0,
+            commit_seq: None,
         },
         now,
     )
@@ -381,6 +382,7 @@ fn change_log() -> data_avalanche_core::TableChangeLog {
                 xid,
                 commit_pos: SourcePosition::Pg(Lsn(commit)),
                 commit_ts_micros: 0,
+                commit_seq: None,
             },
             now,
         )

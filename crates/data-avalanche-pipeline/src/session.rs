@@ -3359,6 +3359,7 @@ mod tests {
                 xid: 900,
                 commit_pos: after.clone(),
                 commit_ts_micros: 1,
+                commit_seq: None,
             }),
         ];
         for item in items {
@@ -3421,6 +3422,7 @@ mod tests {
                 xid: 900,
                 commit_pos: after,
                 commit_ts_micros: 1,
+                commit_seq: None,
             }),
         ];
         for item in items {
