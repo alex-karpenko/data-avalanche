@@ -958,6 +958,10 @@ mod tests {
         let mut held = ids(&fresh).await;
         held.sort();
         assert_eq!(held, [1, 2, 3]);
+        // Versions 1-2 own, 3 the OPTIMIZE, 4 the retried commit: the failed attempts wrote nothing.
+        let url = local(&dir).table_url(orders().table()).unwrap();
+        let t = deltalake::open_table(url).await.unwrap();
+        assert_eq!(t.version(), Some(4));
     }
 
     /// DA-SINK-24's other half: an own commit whose position doesn't parse is the table's fault,

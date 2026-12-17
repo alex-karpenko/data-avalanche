@@ -197,4 +197,10 @@ against `release/1.2.x`. The release (`v1.2.2-release.md`) and Task 2 follow its
 
 ## Deviations during execution
 
-(none yet)
+- Task 1: the release notes say a table 1.2.1 halted this way stays halted until it is copied
+  again (`halted-table.md`: a halt stays across restarts); the controller's dispatch had said it
+  resumes after the upgrade.
+- Final review's fix wave: the notes cover a pipeline in ERROR (restart it) and say "doesn't
+  parse"; `WalkBackError::Marker`'s doc covers a foreign commit's line that isn't JSON; a unit test
+  pins the error mapping whatever delta-rs's load reads; the mirror test asserts the failed
+  attempts wrote nothing (table version 4).

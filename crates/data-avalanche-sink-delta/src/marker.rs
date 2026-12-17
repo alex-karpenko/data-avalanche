@@ -87,7 +87,8 @@ pub enum WalkBack {
 pub enum WalkBackError {
     /// A commit file couldn't be read (storage, network): retried like any storage error.
     Read(DeltaTableError),
-    /// An own commit's marker doesn't parse: the table holds what this sink can't read.
+    /// A commit in the walk doesn't parse (a line that isn't JSON, or an own commit's position):
+    /// retrying reads the same bytes.
     Marker(String),
 }
 
@@ -137,6 +138,19 @@ mod tests {
     use data_avalanche_core::position::Lsn;
 
     use super::*;
+
+    #[test]
+    fn a_walk_back_error_is_transient_for_a_read_and_permanent_for_a_marker() {
+        let e = SinkError::from(WalkBackError::Read(DeltaTableError::ObjectStore {
+            source: deltalake::logstore::object_store::Error::Generic {
+                store: "S3",
+                source: "connection reset".into(),
+            },
+        }));
+        assert!(e.is_transient(), "{e}");
+        let e = SinkError::from(WalkBackError::Marker("x".into()));
+        assert!(matches!(e, SinkError::Permanent { .. }), "{e}");
+    }
 
     fn commit(info: Value) -> Vec<u8> {
         let mut out = br#"{"add":{"path":"x.parquet"}}"#.to_vec();
