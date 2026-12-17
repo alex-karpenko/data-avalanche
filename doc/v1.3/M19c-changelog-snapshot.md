@@ -176,6 +176,8 @@ resolves: [DA-SINK-23, DA-FLOW-10, DA-FLOW-9]
 Decided before the plan (2026-12-17): **the two-column order** on PostgreSQL (over a
 commit-ordered `_seq` or a caveat), and **DA-FLOW-9 folded in**.
 
+Q-M19c-1 and Q-M19c-2 decided as recommended, and S-M19c.1 approved (Oleksii, 2026-12-17).
+
 - **Q-M19c-1 — Mirror tables' `_seq` changes form.** From 1.3.0 a MySQL row's `_seq` is
   `…:<offset>:<index>` in mirror tables too, and every `r` row's `_lsn`/`_seq` is its frontier's
   instead of the lowest. Old and new texts still sort together (a longer text with the same prefix
@@ -536,7 +538,7 @@ Pause for the whole-branch review (CLAUDE.md). After its fixes: push, open the P
 snapshot events in the changelog, once and in order`), don't merge. At the merge, the tracker's
 section marks DA-SINK-23, DA-FLOW-10 and DA-FLOW-9 ✅.
 
-## Spec patches (for approval)
+## Spec patches (approved and applied 2026-12-17)
 
 ### S-M19c.1 — `Data-Flow.md`
 
