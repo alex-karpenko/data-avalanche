@@ -26,12 +26,13 @@ nothing is tagged until the last one merges.
 | [`../../prototypes/stream-capability/`](../../prototypes/stream-capability/README.md) | Probes K9 (replay order) and O2 (writer type coverage) | **Done** 2026-12-14: K9 ✅ on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3; O2 ✅ Parquet, Avro, CBOR, ⚠️ arrow-json (NaN/infinity → null; decimals as bare numbers) |
 | [`M19a-changelog-core.md`](M19a-changelog-core.md) | The changelog core | **Merged** 2026-12-15 (#72; DA-SINK-16 ✅, DA-SINK-15 🔄 until keyless tables; a 1.2.0 mirror defect found, DA-SINK-20, for 1.2.1; plan approved 2026-12-14: 5 tasks; S-M19a.1/2 applied; keyless tables deferred, Q-M19a-1; the final review's guard defects fixed by S-M19a.3, 2026-12-15) |
 | [`M19b-delta-changelog.md`](M19b-delta-changelog.md) | Delta in changelog mode | Plan approved 2026-12-16: 4 tasks; S-M19b.1/2 applied; Q-M19b-1…4 decided (a lost marker halts: probe P12 found delta-rs can't write the `domainMetadata` feature). **Executed 2026-12-16**: 4 tasks, commits 77b00c0 through 0c436fc, each reviewed (Tasks 2 and 3 with one fix round each); E2E on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3; GCS not run. The whole-branch review and its fix wave (2026-12-16): docs caveats, evolve keeps the write mode, the append's races tested. New gaps for the merge's tracker section: DA-SINK-22 (a lost marker halts an append; waits for delta-rs `domainMetadata`), DA-FLOW-9 (row order within a binlog rows event), DA-SINK-23 (a snapshot chunk's `r` rows or a job's `T` can land twice across a crash: snapshot logs aren't guarded; a carrier such as the chunk cursor or job id in commitInfo would close it), DA-FLOW-10 (snapshot `r` and job `T` events carry the lowest `_seq`, so `_seq` doesn't order them against stream events); DA-SINK-15 stays 🔄. **Merged** 2026-12-17 (#80); the gaps recorded in the tracker's §91, with DA-SINK-24 (a transient storage error in the walk-back halts the table; also in 1.2.x; fixed in 1.2.2 and forward-ported to `main`, tracker §92). DA-SINK-23 and DA-FLOW-10 block 1.3.0 (Oleksii, 2026-12-16): a milestone of their own before the release |
-| `M19c-codec.md` | `data-avalanche-codec` | Planned |
-| `M19d-object-store-sink.md` | The object-store sink | Planned; probes O1 and O3 first |
+| [`M19c-changelog-snapshot.md`](M19c-changelog-snapshot.md) | Snapshot events in the changelog, once and in order (DA-SINK-23, DA-FLOW-10, DA-FLOW-9) | **Plan presented** 2026-12-17: 5 tasks; spec patch S-M19c.1 drafted; Q-M19c-1, 2 open. Decided before it (Oleksii, 2026-12-17): PostgreSQL's order is `_lsn`, then `_seq`; DA-FLOW-9 folded in |
+| `M19d-codec.md` | `data-avalanche-codec` | Planned |
+| `M19e-object-store-sink.md` | The object-store sink | Planned; probes O1 and O3 first |
 
 ## For 1.3.0
 
-Built as four plans, each on its own branch with its own PR (Q-SS-8), then the release record:
+Built as five plans, each on its own branch with its own PR (Q-SS-8), then the release record:
 
 1. **M19a, the changelog core** (DA-SINK-15, DA-SINK-16).
    - An append-only event buffer beside the collapsing one, chosen by `sink.write_mode`.
@@ -44,19 +45,25 @@ Built as four plans, each on its own branch with its own PR (Q-SS-8), then the r
    - Tables without a primary key in changelog mode: deferred to their own milestone after M19b
      (Q-M19a-1, Oleksii, 2026-12-14).
 2. **M19b, Delta in changelog mode.** An append-only Delta table; proves the path end to end.
-3. **M19c, the serialization crate** (DA-SINK-19).
+3. **M19c, snapshot events in the changelog** (DA-SINK-23, DA-FLOW-10, DA-FLOW-9; M19b's review
+   found them, and they block 1.3.0, Oleksii, 2026-12-16).
+   - A snapshot chunk's `r` rows and a job's `T` land once: the append records a snapshot step,
+     the guard drops what the step covers, and a restart resumes after a chunk the table holds.
+   - They stand at the frontier in the source order. MySQL and MariaDB order by `_seq`, which now
+     numbers the rows of one binlog event; PostgreSQL by `_lsn`, then `_seq`.
+4. **M19d, the serialization crate** (DA-SINK-19).
    - `row` and `debezium` envelopes; json, jsonl, jsona, CBOR, Avro, Parquet and csv (Q-SS-5,
      Q-SS-10).
    - Hop 3c in `Type_Mapping.md`.
    - Golden tests against real Debezium for PostgreSQL and MySQL, JSON and Avro (Q-SS-3).
    - From O2: JSON's decimals as strings and NaN/infinity handled explicitly (arrow-json writes
      numbers and nulls).
-4. **M19d, the object-store sink** (DA-SINK-18, the config shape of DA-CFG-11).
+5. **M19e, the object-store sink** (DA-SINK-18, the config shape of DA-CFG-11).
    - `sink.type: object_store` (Q-SS-9), a Hive-style layout, a plain prefix (Q-SS-4).
    - A deterministic file name, then the marker's compare-and-swap.
    - Probes O1 (the commit protocol under crashes, on the emulators) and O3 (DuckDB and Spark on
      the layout) before its plan.
-5. **The release** (`v1.3.0-release.md`), by `doc/v1.0/README.md`'s checklist:
+6. **The release** (`v1.3.0-release.md`), by `doc/v1.0/README.md`'s checklist:
    - the dependency refresh, `object_store` 0.14.2 → 0.14.3 among it;
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
    - the verification, the bump and the tag.
