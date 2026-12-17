@@ -100,7 +100,7 @@ deltalake-core 1.1.5. Nothing is added; no state, config, wire or Delta format c
 - **D-M18f.3 — The release follows `doc/v1.0/README.md`'s checklist in full** in
   `v1.2.2-release.md` (the refresh, the verification, the docs consistency check, the bump), its
   own doc and PR after this milestone merges, as for 1.2.1.
-- **Q-M18f-1 — `main`'s version after 1.2.2.** As Q-M18e-1 ruled for 1.2.1: **proposed**, the
+- **Q-M18f-1 — `main`'s version after 1.2.2. Ruled (Oleksii, 2026-12-17): yes.** As Q-M18e-1 for 1.2.1: the
   forward-port sets `main` to 1.2.2 (Cargo.toml, Chart.yaml, the chart README's install line,
   `cargo xtask docs`) so the docs site names the newest release; 1.3.0's release bumps it again.
 
@@ -114,7 +114,7 @@ deltalake-core 1.1.5. Nothing is added; no state, config, wire or Delta format c
 | `crates/data-avalanche-sink-delta/src/append.rs` | `main` | test `a_walk_back_that_cant_read_a_commit_file_is_transient` (the changelog append) |
 | `doc/v1.2/M18f-walk-back-transient.md`, `doc/v1.2/README.md` | both | this plan; the index row, "For 1.2.2", its release notes |
 | `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | `main` | DA-SINK-24 → ✅, a dated section (forward-port) |
-| `Cargo.toml`, `Cargo.lock`, `deploy/helm/…/Chart.yaml`, the chart README, generated docs | `main` | 1.2.2, if Q-M18f-1 is approved |
+| `Cargo.toml`, `Cargo.lock`, `deploy/helm/…/Chart.yaml`, the chart README, generated docs | `main` | 1.2.2 (Q-M18f-1) |
 
 ## Verification (where the code came from)
 
@@ -187,8 +187,8 @@ Branch `feat/claude/m18f-forward-port` from `origin/main`.
 - [ ] **Step 4: Run** step 2's command — PASS; the gates — PASS.
 - [ ] **Step 5: Commit** `fix(sink-delta): a storage error in the walk-back is retried, not a halt (DA-SINK-24)`.
 - [ ] **Step 6: Docs:** this plan and `v1.2.2-release.md` copied to `main`'s `doc/v1.2/`; the v1.2
-  index; the tracker (DA-SINK-24 ✅, a dated section; Open (v1) back to 0); Q-M18f-1's bump if
-  approved.
+  index; the tracker (DA-SINK-24 ✅, a dated section; Open (v1) back to 0); Q-M18f-1's bump to
+  1.2.2.
 
 ## After the last task
 
