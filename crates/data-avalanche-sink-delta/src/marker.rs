@@ -11,9 +11,12 @@
 
 use std::collections::HashMap;
 
-use data_avalanche_core::{SourcePosition, TxnPin};
+use data_avalanche_core::{SinkError, SourcePosition, TxnPin};
+use deltalake::DeltaTableError;
 use deltalake::logstore::LogStore;
 use serde_json::Value;
+
+use crate::error::{permanent, sink_error};
 
 pub const POSITION_KEY: &str = "data-avalanche.committed_position";
 pub const EPOCH_KEY: &str = "data-avalanche.owner_epoch";
@@ -118,6 +121,25 @@ pub enum WalkBack {
     Gone,
 }
 
+/// Why the walk-back stopped without an answer (DA-SINK-24).
+#[derive(Debug)]
+pub enum WalkBackError {
+    /// A commit file couldn't be read (storage, network): retried like any storage error.
+    Read(DeltaTableError),
+    /// A commit in the walk doesn't parse (a line that isn't JSON, or an own commit's position or pin):
+    /// retrying reads the same bytes.
+    Marker(String),
+}
+
+impl From<WalkBackError> for SinkError {
+    fn from(e: WalkBackError) -> Self {
+        match e {
+            WalkBackError::Read(e) => sink_error(e),
+            WalkBackError::Marker(reason) => permanent(reason),
+        }
+    }
+}
+
 /// Reads commits from `latest` down and returns the newest one this pipeline positioned. It stops
 /// at `stop` (the version of the own commit the caller already knows), at version 0, at a commit
 /// file that is gone (expired-log cleanup) and after [`MAX_WALK_BACK`] commits.
@@ -126,7 +148,7 @@ pub async fn walk_back(
     latest: u64,
     stop: Option<u64>,
     pipeline_id: &str,
-) -> Result<WalkBack, String> {
+) -> Result<WalkBack, WalkBackError> {
     let mut version = latest;
     for _ in 0..MAX_WALK_BACK {
         if stop.is_some_and(|s| version <= s) {
@@ -135,11 +157,11 @@ pub async fn walk_back(
         let Some(bytes) = log
             .read_commit_entry(version)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(WalkBackError::Read)?
         else {
             return Ok(WalkBack::Gone);
         };
-        if let Some(stored) = own_marker(&bytes, pipeline_id)? {
+        if let Some(stored) = own_marker(&bytes, pipeline_id).map_err(WalkBackError::Marker)? {
             return Ok(WalkBack::Found { version, stored });
         }
         let Some(previous) = version.checked_sub(1) else {
@@ -155,6 +177,19 @@ mod tests {
     use data_avalanche_core::position::Lsn;
 
     use super::*;
+
+    #[test]
+    fn a_walk_back_error_is_transient_for_a_read_and_permanent_for_a_marker() {
+        let e = SinkError::from(WalkBackError::Read(DeltaTableError::ObjectStore {
+            source: deltalake::logstore::object_store::Error::Generic {
+                store: "S3",
+                source: "connection reset".into(),
+            },
+        }));
+        assert!(e.is_transient(), "{e}");
+        let e = SinkError::from(WalkBackError::Marker("x".into()));
+        assert!(matches!(e, SinkError::Permanent { .. }), "{e}");
+    }
 
     fn commit(info: Value) -> Vec<u8> {
         let mut out = br#"{"add":{"path":"x.parquet"}}"#.to_vec();

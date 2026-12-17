@@ -449,10 +449,7 @@ impl TableHandle {
         }
         let stop = self.known.as_ref().map(|k| k.version);
         let log = self.table.log_store();
-        match walk_back(log.as_ref(), latest, stop, pipeline_id)
-            .await
-            .map_err(permanent)?
-        {
+        match walk_back(log.as_ref(), latest, stop, pipeline_id).await? {
             WalkBack::Found { version, stored } => {
                 self.known = Some(Known {
                     table_id,
