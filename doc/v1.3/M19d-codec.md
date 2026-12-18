@@ -232,6 +232,8 @@ the row half of DA-SINK-19. The Debezium envelope moves to 1.4.0 (Oleksii, 2026-
 
 Decided before the plan (2026-12-18): **the Debezium envelope moves to 1.4.0** (D-M19d.1).
 
+The plan approved, and Q-M19d-1…4 decided as recommended (Oleksii, 2026-12-18).
+
 - **Q-M19d-1 — What the row envelope holds.** The research's `row` (§4) is the flat after-image
   plus lineage, Debezium's ExtractNewRecordState shape. This plan adds the before-image and the
   unchanged list (D-M19d.2), so a file holds exactly what the Delta changelog table holds.
