@@ -35,6 +35,11 @@ pub fn unchanged_field() -> Field {
 
 /// An event batch's unchanged masks as one list per event: the names of the masked columns, in
 /// the batch's column order, NULL when none.
+///
+/// # Panics
+///
+/// Panics when a column named with `UNCHANGED_MASK_PREFIX` isn't Boolean. Pipelines build masks
+/// with `unchanged_mask_field`, so this can't happen there.
 pub fn unchanged_names(batch: &RecordBatch) -> ArrayRef {
     let masks: Vec<(&str, &BooleanArray)> = batch
         .schema_ref()

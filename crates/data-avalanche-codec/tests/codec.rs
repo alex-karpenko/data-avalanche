@@ -291,6 +291,7 @@ fn a_json_array_holds_the_same_objects() {
         serde_json::from_slice(&encode(&l, Encoding::Jsona).unwrap()).unwrap();
     assert_eq!(array, serde_json::Value::Array(lines));
 }
+
 #[test]
 fn csv_has_a_header_and_the_json_text_of_each_value() {
     let l = log();
@@ -311,6 +312,7 @@ fn csv_has_a_header_and_the_json_text_of_each_value() {
     assert_eq!(&records[1][col("text")], "line\none \"quoted\", ünïcödé");
     assert_eq!(&records[0][col("money")], "-12.30");
     assert_eq!(&records[0][col("doc")], r#"{"a":[1,2],"b":{"c":"d"}}"#);
+    assert_eq!(&records[1][col("doc")], r#""just text""#);
     assert_eq!(&records[0][col("tags")], r#"["x",null]"#);
     assert_eq!(&records[1][col("uuid")], "");
     assert_eq!(&records[2][col("__data_avalanche_unchanged")], r#"["big"]"#);
@@ -383,6 +385,7 @@ fn cbor_keeps_integers_floats_decimals_and_tags() {
         Value::Array(vec![Value::Text("big".into())])
     );
 }
+
 #[test]
 fn an_avro_file_reads_back_every_event() {
     use arrow_avro::reader::ReaderBuilder;
@@ -456,6 +459,29 @@ fn a_parquet_file_holds_the_row_batches() {
         .unwrap();
     let got: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
     let want = row_batches(&l).unwrap();
+    // The format's own types: `uuid` and `json`, nested ones in the before-image too.
+    let metadata = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(
+        encode(&l, Encoding::Parquet).unwrap(),
+    ))
+    .unwrap()
+    .metadata()
+    .clone();
+    let logical = |path: &str| {
+        let column = metadata
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .find(|c| c.path().string() == path)
+            .unwrap_or_else(|| panic!("no column {path}"))
+            .clone();
+        column.logical_type_ref().cloned()
+    };
+    use parquet::basic::LogicalType;
+    for prefix in ["", "__data_avalanche_before."] {
+        assert_eq!(logical(&format!("{prefix}uuid")), Some(LogicalType::Uuid));
+        assert_eq!(logical(&format!("{prefix}doc")), Some(LogicalType::Json));
+    }
     assert_eq!(got.len(), want.len());
     for (g, w) in got.iter().zip(&want) {
         for (a, b) in g.columns().iter().zip(w.columns()) {
@@ -469,7 +495,8 @@ fn a_parquet_file_holds_the_row_batches() {
 fn same(a: &arrow_array::ArrayRef, b: &arrow_array::ArrayRef) -> bool {
     match (a.as_struct_opt(), b.as_struct_opt()) {
         (Some(x), Some(y)) => {
-            x.nulls() == y.nulls()
+            x.null_count() == y.null_count()
+                && (0..x.len()).all(|i| x.is_null(i) == y.is_null(i))
                 && x.columns().len() == y.columns().len()
                 && x.columns().iter().zip(y.columns()).all(|(c, d)| same(c, d))
         }
@@ -585,4 +612,104 @@ fn a_log_of_several_batches_keeps_their_order() {
     .map(|b| b.unwrap().num_rows())
     .sum();
     assert_eq!(rows, 10);
+}
+
+#[test]
+fn a_full_before_image_is_written_in_every_encoding() {
+    use arrow_avro::reader::ReaderBuilder;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let mut log = TableLog::new(table());
+    let mut after = typical(1);
+    after[1] = C::Bool(false);
+    log.apply(&event(
+        Op::Update,
+        Some(row(typical(1))),
+        Some(row(after)),
+        10,
+    ))
+    .unwrap();
+    log.commit_txn(
+        &SourcePosition::Pg(Lsn(1000)),
+        &SourcePosition::Pg(Lsn(1001)),
+        true,
+    );
+    let range = PositionRange {
+        start: SourcePosition::Pg(Lsn(1)),
+        end: SourcePosition::Pg(Lsn(2000)),
+        last_change: SourcePosition::Pg(Lsn(1001)),
+    };
+    let lineage = Lineage {
+        source_db: "shop".into(),
+        pipeline: "p1".into(),
+    };
+    let l = log.flush(&lineage, range, None);
+    let before_col = "__data_avalanche_before";
+
+    let jsonl = json_lines(&encode(&l, Encoding::Jsonl).unwrap());
+    assert_eq!(jsonl.len(), 1);
+    assert_eq!(jsonl[0][before_col]["money"], "-12.30");
+    assert_eq!(
+        jsonl[0][before_col]["uuid"],
+        "01234567-89ab-cdef-0123-456789abcdef"
+    );
+    assert_eq!(jsonl[0][before_col]["flag"], true);
+    assert_eq!(jsonl[0]["flag"], false);
+    let array: serde_json::Value =
+        serde_json::from_slice(&encode(&l, Encoding::Jsona).unwrap()).unwrap();
+    assert_eq!(array[0][before_col]["money"], "-12.30");
+
+    let bytes = encode(&l, Encoding::Parquet).unwrap();
+    let got: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let want = row_batches(&l).unwrap();
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        for (a, b) in g.columns().iter().zip(w.columns()) {
+            assert!(same(a, b), "{a:?} != {b:?}");
+        }
+    }
+
+    let avro: Vec<RecordBatch> = ReaderBuilder::new()
+        .build(Cursor::new(encode(&l, Encoding::Avro).unwrap()))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(avro.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert!(
+        avro[0]
+            .column_by_name(before_col)
+            .unwrap()
+            .as_struct()
+            .is_valid(0)
+    );
+
+    let bytes = encode(&l, Encoding::Cbor).unwrap();
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let Value::Map(m) = ciborium::from_reader::<Value, _>(&mut cursor).unwrap() else {
+        panic!("an event is a map");
+    };
+    assert_eq!(cursor.position() as usize, bytes.len(), "one event");
+    let before = &m
+        .iter()
+        .find(|(k, _)| k.as_text() == Some(before_col))
+        .unwrap()
+        .1;
+    assert!(matches!(before, Value::Map(f) if !f.is_empty()));
+
+    let bytes = encode(&l, Encoding::Csv).unwrap();
+    let mut r = csv::Reader::from_reader(bytes.as_slice());
+    let at = r
+        .headers()
+        .unwrap()
+        .iter()
+        .position(|h| h == before_col)
+        .unwrap();
+    let rec = r.records().next().unwrap().unwrap();
+    let before: serde_json::Value = serde_json::from_str(&rec[at]).unwrap();
+    assert!(before.is_object());
+    assert_eq!(before["money"], "-12.30");
 }

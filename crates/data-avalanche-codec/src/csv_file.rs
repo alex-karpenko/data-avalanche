@@ -1,6 +1,6 @@
 //! The row envelope as CSV (RFC 4180; Hop 3c, CSV column): a header of the row schema's column
 //! names, then one record per event. A cell holds the JSON text of its value, without the quotes
-//! of a JSON string; a NULL is an empty cell (CSV can't tell it from an empty string).
+//! of a JSON string (a `json` value keeps its JSON text whole); a NULL is an empty cell (CSV can't tell it from an empty string).
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -20,6 +20,12 @@ fn text(c: &Cell<'_>, column: &str) -> Result<String, CodecError> {
     Ok(match c {
         Cell::Null => String::new(),
         Cell::Text(s) => (*s).to_string(),
+        // A `json` value stays its JSON text, quotes included: `"123"` and `123` differ.
+        Cell::Json(_) => {
+            let mut out = Vec::new();
+            json::value(&mut out, c, column)?;
+            String::from_utf8(out).expect("JSON is UTF-8")
+        }
         _ => {
             let mut out = Vec::new();
             json::value(&mut out, c, column)?;

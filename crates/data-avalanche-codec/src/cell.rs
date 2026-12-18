@@ -131,6 +131,8 @@ pub fn cell<'a>(
 
 /// A JSON text without the whitespace between its tokens, its keys and their order as the text
 /// has them: a `json` value fits on one line of a JSON-lines file. Errors when it isn't JSON.
+/// Hop 1 already parses a `json` value into a `serde_json::Value`, so the text reaches the codec
+/// compact, its keys sorted and a duplicate key keeping its last value; this is a defence.
 pub fn minified_json(text: &str) -> Result<String, String> {
     serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|e| e.to_string())?;
     let mut out = String::with_capacity(text.len());

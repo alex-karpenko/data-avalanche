@@ -579,7 +579,7 @@ for every sink. Its columns, in order:
 A **delete** has its key in the source columns and the image the source sent in the before-image.
 A **truncate** has `_op` `T` and NULL source columns.
 
-| Logical type | JSON (CSV: the same text, unquoted) | CBOR (RFC 8949) | Avro | Parquet |
+| Logical type | JSON (CSV: the same text, unquoted; a `json` cell keeps its JSON text) | CBOR (RFC 8949) | Avro | Parquet |
 |--------------|-------------------------------------|-----------------|------|---------|
 | `bool` | `true` / `false` | boolean | `boolean` | `BOOLEAN` |
 | `int16` | number | integer | `int` (Avro has no 16-bit integer) | `INT(16)` |
@@ -589,7 +589,7 @@ A **truncate** has `_op` `T` and NULL source columns.
 | `float32` / `float64` | number, shortest round-trip form; NaN, `+∞`, `−∞` are the strings `"NaN"`, `"Infinity"`, `"-Infinity"` | float (a `float32` widens to a double), NaN and the infinities native | `float` / `double` | `FLOAT` / `DOUBLE` |
 | `decimal(p,s)` | string with `s` fraction digits (`"-12.30"`) | tag 4 over `[-s, mantissa]`; the mantissa is an integer, or a bignum (tag 2 or 3) past CBOR's 65-bit integers | `bytes`, logical `decimal(p,s)` | `DECIMAL(p,s)` |
 | `string` | string | text | `string` | `STRING` |
-| `json` | the value itself, embedded and minified | text (as the source wrote it) | `string` (the tag stays in the field's metadata) | `JSON` |
+| `json` | the value itself, embedded as Hop 1 parsed it (compact) | text (as Hop 1 wrote it) | a plain `string`, with no Avro logical type (the tag stays in the field's metadata) | `JSON` |
 | `binary` | standard base64 string | byte string | `bytes` | `BINARY` |
 | `uuid` | hyphenated lowercase string | tag 37 over 16 bytes | `string`, logical `uuid` | `UUID` |
 | `date` | `"2023-12-08"` | tag 1004 over the same text | `int`, logical `date` | `DATE` |
@@ -601,11 +601,15 @@ A **truncate** has `_op` `T` and NULL source columns.
 | unchanged column | `null`, and its name in `__data_avalanche_unchanged` | the same | the same | the same |
 
 - **JSON.** Object keys follow the row schema's order. A number JSON readers would parse as a
-  double (`uint64`, a decimal) is a string, so no digit is lost. `json` values are minified by
-  dropping the whitespace outside strings: their keys, key order and duplicate keys are kept, so a
-  value spans one line of a JSON-lines file. The before-image is an object.
+  double (`uint64`, a decimal) is a string, so no digit is lost. A `json` value is embedded as it
+  is: Hop 1 parses it into a `serde_json::Value`, so it reaches the codec compact, with its keys
+  sorted and a duplicate key keeping its last value (not the source's order or duplicates), and it
+  spans one line of a JSON-lines file. The codec's minifier, which drops the whitespace outside
+  strings, is a defence only. The before-image is an object.
 - **CSV.** A cell holds its value's JSON text with a JSON string's quotes and escapes removed: a
   `string` is written as it is, and a list, the before-image and the unchanged list are JSON text.
+  A `json` cell is the exception: it keeps its JSON text whole, quotes included, so the jsonb
+  `"123"` and the jsonb `123` stay apart and the cell always parses back as the exact value.
   The header is the row schema's column names.
 - **CBOR.** The file is a sequence of maps, one per event, with text keys in the row schema's
   order. Tag numbers: 0 (date/time string), 2 and 3 (bignums), 4 (decimal fraction), 37 (UUID) and
@@ -629,9 +633,18 @@ A **truncate** has `_op` `T` and NULL source columns.
   lossless: a reader with a schema parses them back), and native floats in CBOR, Avro and Parquet.
 - An empty log gives a valid empty file: no bytes for JSON lines and CBOR, `[]` for a JSON array,
   and the header alone for CSV, Avro and Parquet.
+- **A reader caveat.** MySQL's `time` beyond 24 hours or negative, and PostgreSQL's clamped
+  `±infinity` dates and timestamps (`i32` days, `i64` microseconds), are written raw into Avro's
+  and Parquet's time, date and timestamp types. Those types are defined for times of day and
+  ordinary dates, so a reader that converts them (Java's `LocalTime`, pandas nanoseconds, Spark)
+  may reject or overflow. The Delta sink clamps or halts instead. Probe O3 checks the common
+  readers before M19e.
 
 **What is lossy.**
-- CSV can't tell a NULL from an empty string: both are an empty cell.
+- CSV can't tell a NULL from an empty string: both are an empty cell. (Its `json` cell is
+  lossless: it keeps the value's JSON text.)
+- In JSON and JSON arrays, a jsonb `null` (a non-NULL SQL value) is embedded as `null`, so it
+  reads like a SQL NULL. CSV and CBOR keep them apart.
 - Avro widens `int16` to `int`, and reads a `UTC` time zone back as `+00:00`.
 - Hop 2 tags only top-level columns, so the elements of a `list<json>` are strings (quoted text in
   JSON, text in CBOR), not embedded values.

@@ -445,7 +445,7 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | K10 | MSK IAM / OAUTHBEARER callback; Event Hubs transactions (cloud, weekly) |
 | O1 | Object sink: deterministic overwrite + marker CAS under crash, on RustFS/Azurite/GCS |
 | O2 | Writers cover every logical type (parquet, arrow-json, arrow-avro, CBOR) |
-| O3 | Readers: DuckDB and Spark read the Hive layout across an added column |
+| O3 | Readers: DuckDB and Spark read the Hive layout across an added column; and the codec's Avro and Parquet files with the edge values (MySQL `time` beyond 24 hours or negative, clamped `±infinity` dates and timestamps) and the `uuid` and `json` types (Q-M19d-3) |
 | I1 | Iceberg: re-run G2/G2b on the newest iceberg-rust; G2c (a delete-capable commit) for mirror; its arrow line against the workspace's |
 
 ### 11.1 Results (2026-12-14, `prototypes/stream-capability/`)
@@ -464,8 +464,9 @@ The config stays backward compatible, so these are minor releases:
 - **1.3.0, the event path + object store:**
   - **M19a:** the changelog core (`EventBuffer`, `TableChangeLog`, the per-transaction guard, `Sink::append`, capabilities, PK-less tables).
   - **M19b:** Delta changelog mode (proves the path end to end, cheaply).
-  - **M19c:** `data-avalanche-codec` (`row` + `debezium` envelopes; json/jsonl/jsona/cbor/avro/parquet/csv).
-  - **M19d:** the object-store sink.
+  - **M19c:** snapshot events in the changelog.
+  - **M19d:** `data-avalanche-codec`, the `row` envelope in jsonl, jsona, cbor, avro, parquet and csv.
+  - **M19e:** the object-store sink.
 - **1.4.0, the Kafka sink:**
   - **M20a:** probes K1–K7, K9, and the research update; the `debezium` envelope with K7's golden tests (moved from 1.3.0's codec milestone, Oleksii, 2026-12-18).
   - **M20b:** producer, transactions, markers, topics.

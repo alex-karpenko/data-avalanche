@@ -213,8 +213,9 @@ the row half of DA-SINK-19. The Debezium envelope moves to 1.4.0 (Oleksii, 2026-
     crate, RFC 4180 quoting).
   - **A cell** holds its value's JSON text, with a JSON string's quotes and escapes removed. A
     `string` value is written as it is. A list, the before-image and the unchanged list are JSON
-    text.
+    text. A `json` value keeps its JSON text, quotes included.
   - **NULL** is an empty cell. CSV can't tell it from an empty string, which Hop 3c says.
+    (amended by the fix wave)
 - **D-M19d.8 — One file per call.** `encode` returns the whole file, because M19e writes one object
   per table per flush.
   - A log without events gives a valid empty file: no bytes for JSON lines and CBOR, `[]` for a
@@ -613,3 +614,17 @@ fn every_date_and_timestamp_has_a_text_form() {
   bytes`), and don't merge.
 - **At the merge:** the tracker's section marks DA-SINK-19 🔄. The row envelope and Hop 3c are
   done; the Debezium envelope is 1.4.0's, with K7.
+
+## Deviations during execution
+
+- **Ruling 1:** `serde_json` and `uuid` were dev-dependencies in Task 2 and moved to
+  `[dependencies]` in Task 3.
+- **Task 2:** `extension()` returned `name()` until Task 3 (clippy refuses a one-arm match).
+- **Task 4:** the dependency gate was the `cargo xtask deps` listing, not `--check` (npm drift is
+  the release's).
+- **The whole-branch review's fix wave:** the CSV `json` cell keeps its JSON text (D-M19d.7
+  amended); Hop 3c's `json`, lossy and edge-value notes; the added tests (the full before-image in
+  every encoding, Parquet's types, CBOR's edges).
+- **D-M19d.8 and M19e:** a flush whose events fall on two `dt=` days, or a layout partitioned by a
+  column, needs several files from one log. M19e decides whether to split the log or to expose an
+  encode over row batches. M19d keeps `encode(log)`.

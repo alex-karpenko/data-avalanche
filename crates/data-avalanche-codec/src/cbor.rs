@@ -113,3 +113,37 @@ pub fn sequence(batches: &[RecordBatch]) -> Result<Vec<u8>, CodecError> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data_avalanche_core::days_from_civil;
+
+    fn bignum(tag: u64, bytes: &[u8]) -> Value {
+        Value::Tag(tag, Box::new(Value::Bytes(bytes.to_vec())))
+    }
+
+    #[test]
+    fn integers_past_64_bits_are_bignums() {
+        let two64 = 1i128 << 64;
+        assert_eq!(integer(two64 - 1), Value::Integer(u64::MAX.into()));
+        assert_eq!(integer(two64), bignum(2, &[1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(
+            integer(-two64),
+            Value::Integer(Integer::try_from(-two64).unwrap())
+        );
+        assert_eq!(integer(-two64 - 1), bignum(3, &[1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let mut max = vec![0x7f];
+        max.extend([0xff; 15]);
+        assert_eq!(integer(i128::MAX), bignum(2, &max));
+        assert_eq!(integer(i128::MIN), bignum(3, &max));
+    }
+
+    #[test]
+    fn the_datetime_tags_cover_years_0_to_9999() {
+        assert!(rfc3339_year(days_from_civil(0, 1, 1)));
+        assert!(rfc3339_year(days_from_civil(9999, 12, 31)));
+        assert!(!rfc3339_year(days_from_civil(-1, 12, 31)));
+        assert!(!rfc3339_year(days_from_civil(10000, 1, 1)));
+    }
+}
