@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The object-store realization of the data-avalanche Sink trait: change events as files in a Hive layout."
+description = "The object-store sink: a table's change events as files in the bucket (Parquet, JSON lines, JSON arrays, CBOR, Avro or CSV), under a Hive layout by commit day."
 
 [lints]
 workspace = true

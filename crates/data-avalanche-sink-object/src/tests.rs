@@ -9,7 +9,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
     EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkError,
-    SourcePosition, SourceSeq, TableChangeLog, TableRef, TableSchema, TableSpec,
+    SourcePosition, SourceSeq, TableChangeLog, TableChangeSet, TableRef, TableSchema, TableSpec,
 };
 use data_avalanche_pipeline::{Lineage, TableLog};
 use object_store::memory::InMemory;
@@ -132,6 +132,11 @@ async fn ids(s: &ObjectSink) -> Vec<i64> {
         let bytes = s.read(&key).await.unwrap();
         if key.ends_with(".gz") {
             flate2::read::GzDecoder::new(&bytes[..])
+                .read_to_string(&mut text)
+                .unwrap();
+        } else if key.ends_with(".zst") {
+            zstd::stream::read::Decoder::new(&bytes[..])
+                .unwrap()
                 .read_to_string(&mut text)
                 .unwrap();
         } else {
@@ -326,6 +331,39 @@ async fn a_lost_commit_deletes_its_own_files() {
 }
 
 #[tokio::test]
+async fn a_lost_commit_that_landed_keeps_its_files() {
+    let store = memory();
+    let s = created(&store).await;
+    append(&s, log(&[(100, &[(1, "a")], 1)], false), 1).await;
+    // Our commit lands, its answer is lost, and a newer owner's intent follows before the
+    // re-read: the stored document differs from ours but already counts our files.
+    *s.after_files.lock().unwrap() = AfterFiles::Overtaken;
+    let l = log(&[(200, &[(2, "b")], 1)], false);
+    assert_eq!(
+        append(&s, l, 1).await,
+        CommitOutcome::Fenced { current_epoch: 2 }
+    );
+    assert_eq!(ids(&s).await, [1, 2], "the committed file stays");
+}
+
+#[tokio::test]
+async fn a_same_epoch_retry_after_a_crash_rewrites_its_own_file() {
+    let store = memory();
+    let s = created(&store).await;
+    *s.after_files.lock().unwrap() = AfterFiles::Crash;
+    let l = log(&[(100, &[(1, "a")], 1)], false);
+    let m = marker(1, &l);
+    assert!(s.append(l.clone(), m.clone()).await.is_err());
+    *s.after_files.lock().unwrap() = AfterFiles::Continue;
+    assert!(matches!(
+        s.append(l, m).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(s.files(&items()).await.unwrap().len(), 1);
+    assert_eq!(ids(&s).await, [1], "each id once");
+}
+
+#[tokio::test]
 async fn a_table_of_another_pipeline_is_refused() {
     let store = memory();
     created(&store).await;
@@ -340,7 +378,12 @@ async fn a_table_of_another_pipeline_is_refused() {
         matches!(&e, SinkError::Permanent { reason } if reason.contains("the marker is pipeline \"p\"'s, this sink writes for \"q\"")),
         "{e}"
     );
-    assert_eq!(other.table_state(&items()).await.unwrap().marker, None);
+    let (doc, _) = other.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!(
+        (doc.sequence, doc.position, doc.pending),
+        (0, None, None),
+        "the pipeline p's document is unchanged"
+    );
 }
 
 #[tokio::test]
@@ -363,16 +406,49 @@ async fn an_added_column_is_recorded_and_a_later_file_carries_it() {
             SchemaChange::DropColumn("doc".into()),
         ],
     };
-    assert!(matches!(
+    assert_eq!(
         s.evolve(&items(), &delta, 1).await.unwrap(),
-        EvolveOutcome::Degraded { warning } if warning.contains("later files don't carry it")
-    ));
+        EvolveOutcome::Degraded {
+            warning: r#"column "doc" dropped: later files don't carry it, earlier ones keep it"#
+                .into()
+        }
+    );
     let state = s.table_state(&items()).await.unwrap();
     assert!(state.schema.unwrap().field_with_name("note").is_ok());
     assert!(matches!(
         s.append(with_note, m).await.unwrap(),
         CommitOutcome::Committed { version: 2, .. }
     ));
+    let files = s.files(&items()).await.unwrap();
+    assert_eq!(files.len(), 2);
+    let first = String::from_utf8(s.read(&files[0]).await.unwrap().to_vec()).unwrap();
+    let later = String::from_utf8(s.read(&files[1]).await.unwrap().to_vec()).unwrap();
+    assert!(!first.contains("\"note\""), "{first}");
+    assert!(later.contains("\"note\""), "{later}");
+    let rename = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::RenameColumn {
+            from: "note".into(),
+            to: "memo".into(),
+            proven: true,
+        }],
+    };
+    assert_eq!(
+        s.evolve(&items(), &rename, 1).await.unwrap(),
+        EvolveOutcome::Degraded {
+            warning:
+                r#"column "note" renamed to "memo": later files carry "memo", earlier ones "note""#
+                    .into()
+        }
+    );
+    let schema = s.table_state(&items()).await.unwrap().schema.unwrap();
+    let (note, memo) = (
+        schema.field_with_name("note").unwrap(),
+        schema.field_with_name("memo").unwrap(),
+    );
+    assert!(memo.is_nullable());
+    assert_eq!(memo.metadata(), note.metadata());
+    assert_eq!(memo.data_type(), note.data_type());
     let changed = SchemaDelta {
         table: items(),
         changes: vec![SchemaChange::AddColumn(ColumnSchema::new(
@@ -400,15 +476,17 @@ async fn a_reposition_stores_its_own_position_and_writes_no_file() {
         SourcePosition::Pg(Lsn(5)),
         true,
     );
+    // A reposition takes no sequence: it writes no file a reader could count.
     assert!(matches!(
         append(&s, r, 1).await,
-        CommitOutcome::Committed { version: 2, .. }
+        CommitOutcome::Committed { version: 1, .. }
     ));
+    let (doc, _) = s.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!(doc.sequence, 1);
     let state = s.table_state(&items()).await.unwrap();
-    assert_eq!(
-        state.marker.unwrap().committed_position,
-        SourcePosition::Pg(Lsn(5))
-    );
+    let marker = state.marker.unwrap();
+    assert_eq!(marker.committed_position, SourcePosition::Pg(Lsn(5)));
+    assert_eq!(marker.pin, None);
     assert_eq!(s.files(&items()).await.unwrap().len(), 1);
 }
 
@@ -464,6 +542,15 @@ async fn a_compressed_file_carries_its_suffix() {
     assert_eq!(files.len(), 1);
     assert!(files[0].ends_with(".jsonl.gz"), "{files:?}");
     assert_eq!(ids(&s).await, [1, 2]);
+    let store = memory();
+    let z = sink_of(&store, "p", Compression::Zstd);
+    z.ensure_table(&TableSpec::new(&schema(false), vec![]).unwrap())
+        .await
+        .unwrap();
+    append(&z, log(&[(100, &[(1, "a"), (2, "b")], 1)], false), 1).await;
+    let files = z.files(&items()).await.unwrap();
+    assert!(files[0].ends_with(".jsonl.zst"), "{files:?}");
+    assert_eq!(ids(&z).await, [1, 2]);
 }
 
 #[tokio::test]
@@ -483,5 +570,35 @@ async fn a_mirror_commit_is_refused() {
         }],
     )
     .unwrap();
-    assert!(s.ensure_table(&partitioned).await.is_err());
+    let e = s.ensure_table(&partitioned).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        SinkError::Permanent {
+            reason: "table public.items: the object-store sink partitions by the commit day only"
+                .into()
+        }
+        .to_string()
+    );
+    let l = log(&[(100, &[(1, "a")], 1)], false);
+    let cs = TableChangeSet {
+        table: items(),
+        schema: data_avalanche_core::upsert_schema(&schema(false)),
+        identifier: vec!["id".into()],
+        truncate: false,
+        upserts: vec![],
+        deletes: vec![],
+        position: l.position.clone(),
+        split: None,
+        snapshot: false,
+        reposition: false,
+    };
+    let e = s.commit(cs, marker(1, &l)).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        SinkError::Permanent {
+            reason: "table public.items: the object-store sink appends only (write_mode changelog)"
+                .into()
+        }
+        .to_string()
+    );
 }

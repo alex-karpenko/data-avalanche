@@ -24,7 +24,7 @@ use data_avalanche_storage::{
     unescape_table_segment,
 };
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use crate::ObjectSinkConfig;
 use crate::layout::{data_key, marker_key, table_dir};
@@ -71,6 +71,9 @@ pub(crate) enum AfterFiles {
     Continue,
     Crash,
     Steal(u64),
+    /// Our own commit lands, then a newer owner's intent (the same sequence, epoch 2) replaces
+    /// it: the commit compare-and-swap then loses with a document that counts our files.
+    Overtaken,
 }
 
 /// What a compare-and-swap of the marker found.
@@ -206,10 +209,19 @@ impl ObjectSink {
                 .await
                 .map_err(transient)?;
         } else {
-            let upload = self.store.put_multipart(&path).await.map_err(transient)?;
-            let mut w = WriteMultipart::new_with_chunk_size(upload, MULTIPART_BYTES);
-            w.write(&bytes);
-            w.finish().await.map_err(transient)?;
+            let mut upload = self.store.put_multipart(&path).await.map_err(transient)?;
+            let written = async {
+                for chunk in bytes.chunks(MULTIPART_BYTES) {
+                    upload.put_part(PutPayload::from(chunk.to_vec())).await?;
+                }
+                upload.complete().await.map(|_| ())
+            }
+            .await;
+            if let Err(e) = written {
+                // Don't leave the parts behind; the failure is the one to report.
+                let _ = upload.abort().await;
+                return Err(transient(e));
+            }
         }
         Ok(())
     }
@@ -282,15 +294,18 @@ impl ObjectSink {
             return Ok(Some(CommitOutcome::SkippedCovered));
         }
         check_columns(&doc, &log)?;
-        let sequence = doc.sequence + 1;
-        let files = self.encode(&log, sequence, marker.owner_epoch)?;
+        let next = doc.sequence + 1;
+        let files = self.encode(&log, next, marker.owner_epoch)?;
+        // Only an append with files takes a sequence: a reposition's would leave a late zombie
+        // file the only one of a sequence the marker counts.
+        let sequence = if files.is_empty() { doc.sequence } else { next };
         let mut version = version;
         if !files.is_empty() {
             let intent = MarkerDoc {
                 owner_epoch: marker.owner_epoch,
                 pending: Some(Pending {
                     epoch: marker.owner_epoch,
-                    sequence,
+                    sequence: next,
                     files: files.iter().map(|(k, _)| k.clone()).collect(),
                 }),
                 ..doc.clone()
@@ -301,29 +316,6 @@ impl ObjectSink {
             };
             for (key, bytes) in files.iter().cloned() {
                 self.put(&key, bytes).await?;
-            }
-            #[cfg(test)]
-            {
-                let hook = *self.after_files.lock().unwrap();
-                match hook {
-                    AfterFiles::Continue => {}
-                    AfterFiles::Crash => {
-                        return Err(SinkError::Transient {
-                            reason: "crashed after the files (test)".into(),
-                        });
-                    }
-                    AfterFiles::Steal(epoch) => {
-                        let stolen = MarkerDoc {
-                            owner_epoch: epoch,
-                            pending: None,
-                            ..doc.clone()
-                        };
-                        self.docs
-                            .put(&marker_key(table), stolen.to_bytes())
-                            .await
-                            .map_err(store_error)?;
-                    }
-                }
             }
         }
         // The stored position is the union of the prior one and the log's end, or a
@@ -352,7 +344,62 @@ impl ObjectSink {
                 .clone()
                 .or_else(|| stored.and_then(|s| s.snapshot)),
         });
-        if self.swap_or_landed(table, &done, &version).await? {
+        #[cfg(test)]
+        {
+            let hook = *self.after_files.lock().unwrap();
+            match hook {
+                AfterFiles::Continue => {}
+                AfterFiles::Crash => {
+                    return Err(SinkError::Transient {
+                        reason: "crashed after the files (test)".into(),
+                    });
+                }
+                AfterFiles::Steal(epoch) => {
+                    let stolen = MarkerDoc {
+                        owner_epoch: epoch,
+                        pending: None,
+                        ..doc.clone()
+                    };
+                    self.docs
+                        .put(&marker_key(table), stolen.to_bytes())
+                        .await
+                        .map_err(store_error)?;
+                }
+                AfterFiles::Overtaken => {
+                    let Swap::Done(v) = self.swap(table, &done, &version).await? else {
+                        return Err(permanent("the test's commit lost"));
+                    };
+                    let newer = MarkerDoc {
+                        owner_epoch: 2,
+                        pending: Some(Pending {
+                            epoch: 2,
+                            sequence: done.sequence + 1,
+                            files: vec!["public/items/dt=2023-12-08/other".into()],
+                        }),
+                        ..done.clone()
+                    };
+                    self.docs
+                        .update(&marker_key(table), &v, newer.to_bytes())
+                        .await
+                        .map_err(store_error)?;
+                }
+            }
+        }
+        let landed = match self.swap(table, &done, &version).await? {
+            Swap::Done(_) => true,
+            Swap::Lost => match self.marker_doc(table).await? {
+                Some((stored, _)) if stored == done => true,
+                // A compare-and-swap's answer may be lost with the write done: a stored
+                // sequence at ours or above may count our files already, so keep them and read
+                // again (the guard then skips, or a newer owner fences). The sequence only
+                // grows, so a lower one proves our commit didn't land.
+                Some((stored, _)) if !files.is_empty() && stored.sequence >= sequence => {
+                    return Ok(None);
+                }
+                _ => false,
+            },
+        };
+        if landed {
             return Ok(Some(CommitOutcome::Committed {
                 version: sequence,
                 cost: CommitCost::default(),
