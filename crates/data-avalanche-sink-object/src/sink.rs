@@ -4,7 +4,8 @@
 //! 3. commits: a compare-and-swap of the marker with the new position and no `pending`.
 //!
 //! The next append deletes a `pending` it finds: a crashed or fenced attempt's files, which no
-//! committed marker counts. A file's name carries the append's sequence and the writer's epoch,
+//! committed marker counts. It claims the marker first (a compare-and-swap of its epoch), so the
+//! attempt's commit, if still in flight, can't land on the deleted files (S-M19e.6). A file's name carries the append's sequence and the writer's epoch,
 //! so a zombie's late write never replaces a committed file (probe O1).
 
 use std::collections::BTreeSet;
@@ -58,12 +59,22 @@ pub struct ObjectSink {
     store: Arc<dyn ObjectStore>,
     docs: ObjectStoreVersioned,
     capabilities: SinkCapabilities,
-    /// Tests: what happens between an append's files and its commit.
+    /// Tests: what happens just before an append's commit compare-and-swap (after its files,
+    /// when it has any).
     #[cfg(test)]
     pub(crate) after_files: std::sync::Mutex<AfterFiles>,
+    /// Tests: the commit an `AfterFiles::Hold` held back.
+    #[cfg(test)]
+    pub(crate) held: std::sync::Mutex<Option<HeldCommit>>,
+    /// Tests: a held commit that lands late, in the next append, just after it deleted the
+    /// pending files; whether it landed goes to `late_landed`.
+    #[cfg(test)]
+    pub(crate) late: std::sync::Mutex<Option<HeldCommit>>,
+    #[cfg(test)]
+    pub(crate) late_landed: std::sync::Mutex<Option<bool>>,
 }
 
-/// Tests: between an append's files and its commit, the append crashes, or a newer owner
+/// Tests: just before an append's commit compare-and-swap, the append crashes, or a newer owner
 /// (`Steal(epoch)`) writes the marker.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +85,20 @@ pub(crate) enum AfterFiles {
     /// Our own commit lands, then a newer owner's intent (the same sequence, epoch 2) replaces
     /// it: the commit compare-and-swap then loses with a document that counts our files.
     Overtaken,
+    /// The commit is sent but its answer never comes: the append reports `Transient`, and the
+    /// compare-and-swap is kept in `held`, to land later (`late`).
+    Hold,
+}
+
+/// Tests: an append's commit compare-and-swap, not yet landed.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct HeldCommit {
+    table: TableRef,
+    done: MarkerDoc,
+    version: ObjectVersion,
+    keys: Vec<String>,
+    sequence: u64,
 }
 
 /// What a compare-and-swap of the marker found.
@@ -100,6 +125,12 @@ impl ObjectSink {
             },
             #[cfg(test)]
             after_files: std::sync::Mutex::new(AfterFiles::Continue),
+            #[cfg(test)]
+            held: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            late: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            late_landed: std::sync::Mutex::new(None),
         })
     }
 
@@ -271,11 +302,28 @@ impl ObjectSink {
                 current_epoch: doc.owner_epoch,
             }));
         }
-        // A crashed or fenced attempt's files: no committed marker counts them, and every
-        // writer of an older epoch is fenced by now, so no reader may keep them (D-M19e.3).
-        if let Some(p) = &doc.pending {
-            self.docs.delete_many(&p.files).await.map_err(store_error)?;
-        }
+        // A crashed or fenced attempt's files: no committed marker counts them yet. Its commit
+        // compare-and-swap may still be in flight (an older owner's, or our own answered
+        // `Transient`), so first claim the marker: a write of our epoch, the pending kept (a crash
+        // after the claim still leaves it to clean). The version changes, so a late commit
+        // against the intent's loses, and then the files can go (S-M19e.6).
+        let (doc, version) = match &doc.pending {
+            Some(p) => {
+                let claim = MarkerDoc {
+                    owner_epoch: marker.owner_epoch,
+                    ..doc.clone()
+                };
+                let version = match self.swap(table, &claim, &version).await? {
+                    Swap::Done(v) => v,
+                    Swap::Lost => return Ok(None),
+                };
+                self.docs.delete_many(&p.files).await.map_err(store_error)?;
+                #[cfg(test)]
+                self.land_late().await?;
+                (claim, version)
+            }
+            None => (doc, version),
+        };
         let stored = doc.marker().map_err(permanent)?;
         let log = match &stored {
             Some(s) => log.clone().after(s)?,
@@ -345,10 +393,11 @@ impl ObjectSink {
                 .or_else(|| stored.and_then(|s| s.snapshot)),
         });
         #[cfg(test)]
+        let hook = *self.after_files.lock().unwrap();
+        #[cfg(test)]
         {
-            let hook = *self.after_files.lock().unwrap();
             match hook {
-                AfterFiles::Continue => {}
+                AfterFiles::Continue | AfterFiles::Hold => {}
                 AfterFiles::Crash => {
                     return Err(SinkError::Transient {
                         reason: "crashed after the files (test)".into(),
@@ -385,15 +434,43 @@ impl ObjectSink {
                 }
             }
         }
-        let landed = match self.swap(table, &done, &version).await? {
+        let keys: Vec<String> = files.into_iter().map(|(k, _)| k).collect();
+        #[cfg(test)]
+        if hook == AfterFiles::Hold {
+            *self.held.lock().unwrap() = Some(HeldCommit {
+                table: table.clone(),
+                done,
+                version,
+                keys,
+                sequence,
+            });
+            return Err(SinkError::Transient {
+                reason: "the commit's answer was lost (test)".into(),
+            });
+        }
+        self.commit_files(table, &done, &version, keys, sequence)
+            .await
+    }
+
+    /// The commit compare-and-swap of an append (`done`, against the intent's `version`) whose
+    /// files `keys` are written; `None` when it lost and the caller should read again.
+    async fn commit_files(
+        &self,
+        table: &TableRef,
+        done: &MarkerDoc,
+        version: &ObjectVersion,
+        keys: Vec<String>,
+        sequence: u64,
+    ) -> Result<Option<CommitOutcome>, SinkError> {
+        let landed = match self.swap(table, done, version).await? {
             Swap::Done(_) => true,
             Swap::Lost => match self.marker_doc(table).await? {
-                Some((stored, _)) if stored == done => true,
+                Some((stored, _)) if stored == *done => true,
                 // A compare-and-swap's answer may be lost with the write done: a stored
                 // sequence at ours or above may count our files already, so keep them and read
                 // again (the guard then skips, or a newer owner fences). The sequence only
                 // grows, so a lower one proves our commit didn't land.
-                Some((stored, _)) if !files.is_empty() && stored.sequence >= sequence => {
+                Some((stored, _)) if !keys.is_empty() && stored.sequence >= sequence => {
                     return Ok(None);
                 }
                 _ => false,
@@ -407,9 +484,22 @@ impl ObjectSink {
         }
         // Lost the commit: another writer has the marker. Our files are counted by no marker;
         // delete them, and let the next read decide (a newer owner fences us).
-        let keys: Vec<String> = files.into_iter().map(|(k, _)| k).collect();
         self.docs.delete_many(&keys).await.map_err(store_error)?;
         Ok(None)
+    }
+
+    /// Tests: a held commit lands now, if one is set.
+    #[cfg(test)]
+    async fn land_late(&self) -> Result<(), SinkError> {
+        let late = self.late.lock().unwrap().take();
+        if let Some(c) = late {
+            let landed = self
+                .commit_files(&c.table, &c.done, &c.version, c.keys, c.sequence)
+                .await?
+                .is_some();
+            *self.late_landed.lock().unwrap() = Some(landed);
+        }
+        Ok(())
     }
 }
 

@@ -346,6 +346,72 @@ async fn a_lost_commit_that_landed_keeps_its_files() {
     assert_eq!(ids(&s).await, [1, 2], "the committed file stays");
 }
 
+/// An older owner's commit compare-and-swap lands late, after the new owner read the marker and
+/// deleted the pending files (S-M19e.6). The new owner claims the marker before it deletes, so the
+/// late commit loses: it can never count deleted files.
+#[tokio::test]
+async fn a_late_commit_of_an_older_owner_loses_to_the_claim() {
+    let store = memory();
+    let old = created(&store).await;
+    append(&old, log(&[(100, &[(1, "a")], 1)], false), 1).await;
+    // Epoch 1 writes its intent and its file, and sends its commit: the answer never comes.
+    *old.after_files.lock().unwrap() = AfterFiles::Hold;
+    let l = log(&[(200, &[(2, "b")], 1)], false);
+    let m = marker(1, &l);
+    assert!(old.append(l, m).await.is_err());
+    // Epoch 2 takes over; epoch 1's commit lands just after epoch 2 deleted the pending file.
+    let owner = sink_of(&store, "p", Compression::None);
+    *owner.late.lock().unwrap() = old.held.lock().unwrap().take();
+    let l = log(&[(200, &[(2, "b")], 1), (300, &[(3, "c")], 1)], false);
+    let outcome = append(&owner, l, 2).await;
+    assert_eq!(ids(&owner).await, [1, 2, 3], "each event once");
+    assert_eq!(
+        *owner.late_landed.lock().unwrap(),
+        Some(false),
+        "the older owner's commit lost"
+    );
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { version: 2, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        owner.files(&items()).await.unwrap(),
+        [
+            "public/items/dt=2023-12-08/part-00000000000000000001-e0000000001.jsonl",
+            "public/items/dt=2023-12-08/part-00000000000000000002-e0000000002.jsonl",
+        ]
+    );
+    let (doc, _) = owner.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!((doc.owner_epoch, doc.sequence, doc.pending), (2, 2, None));
+}
+
+/// The same with one epoch: our own earlier commit, answered `Transient`, lands late in the
+/// writer's retry of the same log.
+#[tokio::test]
+async fn a_late_commit_of_our_own_loses_to_the_claim() {
+    let store = memory();
+    let s = created(&store).await;
+    append(&s, log(&[(100, &[(1, "a")], 1)], false), 1).await;
+    *s.after_files.lock().unwrap() = AfterFiles::Hold;
+    let l = log(&[(200, &[(2, "b")], 1)], false);
+    let m = marker(1, &l);
+    assert!(s.append(l.clone(), m.clone()).await.is_err());
+    *s.after_files.lock().unwrap() = AfterFiles::Continue;
+    let held = s.held.lock().unwrap().take();
+    *s.late.lock().unwrap() = held;
+    let outcome = s.append(l, m).await.unwrap();
+    assert_eq!(ids(&s).await, [1, 2], "each event once");
+    assert_eq!(
+        *s.late_landed.lock().unwrap(),
+        Some(false),
+        "the earlier commit lost"
+    );
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { version: 2, .. }),
+        "{outcome:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_same_epoch_retry_after_a_crash_rewrites_its_own_file() {
     let store = memory();
