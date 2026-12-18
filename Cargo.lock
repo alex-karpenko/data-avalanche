@@ -1782,9 +1782,13 @@ name = "data-avalanche"
 version = "1.2.2"
 dependencies = [
  "arrow-array",
+ "arrow-avro",
  "arrow-cast",
  "base64 0.23.1",
+ "bytes",
+ "ciborium",
  "clap",
+ "csv",
  "data-avalanche-api",
  "data-avalanche-cluster",
  "data-avalanche-codec",
@@ -1805,6 +1809,7 @@ dependencies = [
  "jsonwebtoken",
  "mysql_async",
  "object_store 0.14.2",
+ "parquet",
  "rcgen",
  "rustls",
  "serde_json",
@@ -1817,6 +1822,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "zstd 0.14.5",
 ]
 
 [[package]]

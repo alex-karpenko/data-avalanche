@@ -193,17 +193,17 @@ fn hooks() -> Result<Arc<dyn Hooks>, String> {
 
 impl WorkerFactory for Factory {
     fn build(&self, p: &Pipeline) -> Result<Parts, String> {
-        if p.sink.kind == SinkType::Iceberg {
-            return Err("the Iceberg sink ships in v2 (D-V1.4); other pipelines run".into());
-        }
-        let source: Arc<dyn SourceConnector> = match p.source.kind {
-            SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
-            SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
-        };
+        // The sink first: an Iceberg pipeline is refused before its source is built.
         let sink: Arc<dyn Sink> = match p.sink.kind {
             SinkType::Delta => Arc::new(self.delta_sink(p)?),
             SinkType::ObjectStore => Arc::new(self.object_sink(p)?),
-            SinkType::Iceberg => unreachable!("refused above"),
+            SinkType::Iceberg => {
+                return Err("the Iceberg sink ships in v2 (D-V1.4); other pipelines run".into());
+            }
+        };
+        let source: Arc<dyn SourceConnector> = match p.source.kind {
+            SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
+            SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
         };
         Ok(Parts {
             source,

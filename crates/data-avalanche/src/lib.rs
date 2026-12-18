@@ -13,4 +13,4 @@ mod wiring;
 
 pub use cli::{Cli, Command, LogFormatArg, RunArgs};
 pub use run::{Fatal, run};
-pub use wiring::{Factory, delta_config};
+pub use wiring::{Factory, delta_config, object_config};
