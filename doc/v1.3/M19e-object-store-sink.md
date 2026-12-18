@@ -804,7 +804,8 @@ this plan was presented. The patch is
     `a_lost_commit_that_landed_keeps_its_files`.
   - **A commit without files (a reposition) keeps the sequence** and returns `Committed {
     version: sequence }`. A sequence with no file of its own would let a zombie's late file of
-    that sequence pass the reader rule. Needs spec patch S-M19e.5 (the realization's diagram).
+    that sequence pass the reader rule. Spec patch S-M19e.5 (the realization's diagram and its
+    item 2, the lost commit) approved and applied (Oleksii, 2026-12-18).
   - Also in the round: the brief's missing assertions (rename, drop texts, the `note` file, the
     `.zst` read-back, the commit and partition refusal texts, the reposition's pin), the crate's
     description, `PinDoc`/`StepDoc` re-exported, a same-epoch retry test, a failed multipart
