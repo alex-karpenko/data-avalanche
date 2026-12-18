@@ -6,7 +6,8 @@ use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, StructAr
 use arrow_schema::extension::{Json, Uuid};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use data_avalanche_core::{
-    LOGICAL_TAG, TableChangeLog, log_schema, time_text, unchanged_field, unchanged_names,
+    LINEAGE_COLUMNS, LOGICAL_TAG, TableChangeLog, log_schema, time_text, unchanged_field,
+    unchanged_names,
 };
 
 use crate::CodecError;
@@ -97,6 +98,8 @@ fn portable_field(field: &Field, target: Target) -> Field {
         DataType::List(element) => DataType::List(Arc::new(portable_field(element, target))),
         DataType::Time64(TimeUnit::Microsecond) => DataType::Utf8,
         DataType::FixedSizeBinary(16) if target == Target::Parquet => DataType::Utf8,
+        // Every other type is kept, `LargeList` and `Map` included: no log builds them today,
+        // so a `time` or `uuid` inside one isn't rewritten.
         other => other.clone(),
     };
     let tag = field.metadata().get(LOGICAL_TAG).map(String::as_str);
@@ -146,6 +149,7 @@ fn portable_array(array: &ArrayRef, field: &Field, target: Target) -> ArrayRef {
                 u.iter()
                     .map(|v| {
                         v.map(|b| {
+                            // A FixedSizeBinary(16) value is always 16 bytes.
                             uuid::Uuid::from_slice(b)
                                 .expect("16 bytes")
                                 .hyphenated()
@@ -155,6 +159,7 @@ fn portable_array(array: &ArrayRef, field: &Field, target: Target) -> ArrayRef {
                     .collect::<StringArray>(),
             )
         }
+        // As in `portable_field`: `LargeList` and `Map` fall through unchanged.
         _ => array.clone(),
     }
 }
@@ -188,7 +193,8 @@ pub fn by_day(batches: &[RecordBatch]) -> Result<Vec<(i64, Vec<RecordBatch>)>, C
     Ok(days.into_iter().collect())
 }
 
-const TS_COLUMN: &str = "_ts";
+/// The commit time's lineage column, as core names it (`_op, _ts, _lsn, …`).
+const TS_COLUMN: &str = LINEAGE_COLUMNS[1];
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 #[cfg(test)]
