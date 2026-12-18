@@ -362,7 +362,7 @@ enum Empty {
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
     /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
     /// `job` (DA-SINK-23).
-    Truncate { job: Option<String> },
+    Truncate { job: String },
 }
 
 /// How the halt of a table whose reposition the sink refused begins (DA-SRC-32): the start
@@ -505,11 +505,7 @@ async fn commit_empty(
                     events: 1,
                 }];
                 log.snapshot = true;
-                // A truncate outside a job (none so far) carries no job: an empty id never
-                // matches another's.
-                log.step = Some(SnapshotStep::Truncate {
-                    job: job.clone().unwrap_or_default(),
-                });
+                log.step = Some(SnapshotStep::Truncate { job: job.clone() });
             }
             TableChanges::Log(log)
         }
@@ -1264,7 +1260,8 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         // schema always has a key (`Ok(false)` is a reposition's).
         // The job's id is the `T`'s step: a restart that repeats the truncate finds the table
         // holds it already (DA-SINK-23).
-        let job = truncating.get(schema.table()).cloned();
+        // Every table to empty was picked by `truncating.contains_key`.
+        let job = truncating[schema.table()].clone();
         commit_empty(
             core,
             &tuning,
@@ -2176,9 +2173,7 @@ mod tests {
                 &key,
                 &at,
                 None,
-                Empty::Truncate {
-                    job: Some(job.into()),
-                },
+                Empty::Truncate { job: job.into() },
             );
             assert!(empty.await.unwrap());
         }
@@ -2325,6 +2320,176 @@ mod tests {
         assert_eq!(events(&w, "a"), want);
     }
 
+    /// A MySQL (GTID) changelog or mirror pipeline `p` over the fake's `public.*`.
+    fn mysql_gtid(mode: &str, write_mode: &str) -> Pipeline {
+        let tables = format!("\n      snapshots: {{ {mode} }}");
+        let sink = format!("flush: {{ seconds: 0 }}{write_mode}");
+        Yaml {
+            mysql: Some(""),
+            tables: &tables,
+            sink: &sink,
+            ..Yaml::default()
+        }
+        .build()
+    }
+
+    /// A GTID world: the source speaks GTID positions, on a MySQL server, with `a` holding rows
+    /// 1 to 6.
+    fn gtid_world() -> World {
+        let w = World::new(&["a"]);
+        w.source.gtid_dialect();
+        w.source.set_server(Some(ServerIdentity::Mysql {
+            server_uuid: "00000000-0000-0000-0000-000000000001".into(),
+        }));
+        w.source.load(&t("a"), rows(1..=2));
+        w
+    }
+
+    /// A table `b` of six rows appears in the source: the next start snapshots it.
+    fn add_b(w: &World) {
+        w.source.create_table(schema("b"));
+        w.source.load(&t("b"), rows(1..=6));
+        w.source.report_added(&[t("b")]);
+    }
+
+    /// The commit's place the GTID tests report, and its `_seq` text.
+    const PLACE: SourceSeq = SourceSeq::Binlog {
+        file_index: 3,
+        end_log_pos: 880,
+        index: 0,
+    };
+    const PLACE_TEXT: &str = "0000000003:00000000000000000880:0000000000";
+
+    /// A changelog table's events as `(_op, id, _lsn, _seq)`, in append order.
+    fn placed(w: &World, table: &str) -> Vec<(String, Option<i64>, String, String)> {
+        use arrow_array::types::Int64Type;
+        w.sink
+            .log(&t(table))
+            .iter()
+            .flat_map(|b| {
+                let text = |c: &str| b.column_by_name(c).unwrap().as_string::<i32>().clone();
+                let (ops, lsns, seqs) = (text("_op"), text("_lsn"), text("_seq"));
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                (0..b.num_rows())
+                    .map(|i| {
+                        (
+                            ops.value(i).to_owned(),
+                            ids.is_valid(i).then(|| ids.value(i)),
+                            lsns.value(i).to_owned(),
+                            seqs.value(i).to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// DA-FLOW-10 on MySQL/MariaDB in GTID mode: the place a stream commit reports travels with the
+    /// checkpoint (the position document's `seq`) into a later run, which gives its snapshot rows
+    /// (`r`) and a job's `T` that place as `_seq`, and the checkpoint as `_lsn`: after every change
+    /// applied up to it, before every later one. Every wire of the chain is pinned by this test:
+    /// the commit's `_seq` to the position document (`Job::seq`), the document to the next run
+    /// (`resume_seq`) and to a job's start (`at_seq`), and from there to the rows the snapshot
+    /// emits (`made_order`).
+    #[tokio::test]
+    async fn a_gtid_snapshots_rows_and_a_jobs_truncate_stand_at_the_reported_commit() {
+        let w = gtid_world();
+        let p = mysql_gtid("mode: never, chunk_size: 3", ", write_mode: changelog");
+        // A stream commit reports its place.
+        let (end, _) = run(&w, &p, async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(9, "s"))
+                    .commit_seq(PLACE),
+            );
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        let doc = position(&w).await.unwrap();
+        assert_eq!(
+            doc.seq.as_deref(),
+            Some(PLACE_TEXT),
+            "the checkpoint's place"
+        );
+        let at = doc.position.untagged();
+        // A later run snapshots the table (chunks of three rows).
+        add_b(&w);
+        let p = mysql_gtid("mode: initial, chunk_size: 3", ", write_mode: changelog");
+        let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        let snapshot: Vec<_> = placed(&w, "b")
+            .into_iter()
+            .filter(|(op, ..)| op == "r")
+            .collect();
+        assert_eq!(snapshot.len(), 6, "{snapshot:?}");
+        for (_, id, lsn, seq) in &snapshot {
+            assert_eq!(
+                (lsn.as_str(), seq.as_str()),
+                (at.as_str(), PLACE_TEXT),
+                "row {id:?} stands at the checkpoint"
+            );
+        }
+        assert_eq!(
+            position(&w).await.unwrap().seq.as_deref(),
+            Some(PLACE_TEXT),
+            "a later run's checkpoint keeps the place"
+        );
+        // A job's truncate on a resume from that checkpoint takes the same place.
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("b")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        let (mut core, _control, _status) = w.core(&p, &["a", "b"]);
+        start(&mut core, None).await.unwrap();
+        let truncates: Vec<_> = placed(&w, "b")
+            .into_iter()
+            .filter(|(op, ..)| op == TRUNCATE_OP)
+            .collect();
+        assert_eq!(
+            truncates,
+            [(
+                TRUNCATE_OP.to_owned(),
+                None,
+                at.clone(),
+                PLACE_TEXT.to_owned()
+            )]
+        );
+    }
+
+    /// The mirror twin of the test above: a mirror pipeline records no `_seq` in its position
+    /// document and no run in its snapshot documents, so a 1.2 node reads its state (the rolling
+    /// upgrade's gate).
+    #[tokio::test]
+    async fn a_gtid_mirror_pipeline_records_no_seq_and_no_run() {
+        let w = gtid_world();
+        let p = mysql_gtid("mode: never, chunk_size: 3", "");
+        let (end, _) = run(&w, &p, async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(9, "s"))
+                    .commit_seq(PLACE),
+            );
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(position(&w).await.unwrap().seq, None);
+        add_b(&w);
+        let p = mysql_gtid("mode: initial, chunk_size: 3", "");
+        let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert_eq!(w.ids("b"), [1, 2, 3, 4, 5, 6]);
+        let snap = w.docs.table_snapshot(&t("b")).await.unwrap().unwrap().doc;
+        assert_eq!(snap.status, SnapshotStatus::Completed);
+        assert_eq!(snap.run, None);
+        assert_eq!(position(&w).await.unwrap().seq, None);
+    }
+
     /// DA-SINK-23, a job's `T`: a restart that repeats the job's truncate (it crashed before the
     /// job recorded the table running) finds the table holds it, and appends it once.
     #[tokio::test]
@@ -2358,6 +2523,11 @@ mod tests {
         }
         let truncates = events(&w, "a").iter().filter(|(op, _)| op == "T").count();
         assert_eq!(truncates, 1);
+        assert_eq!(
+            w.sink.skipped_appends(&t("a")),
+            1,
+            "the second start tried the truncate and the table skipped it as covered"
+        );
     }
 
     #[tokio::test]

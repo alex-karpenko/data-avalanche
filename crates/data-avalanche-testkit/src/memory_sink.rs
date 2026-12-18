@@ -31,6 +31,8 @@ struct MemTable {
     log: Vec<RecordBatch>,
     marker: Option<CommitMarker>,
     version: u64,
+    /// The appends the guards skipped as covered.
+    skipped: usize,
 }
 
 impl MemTable {
@@ -352,6 +354,12 @@ impl MemorySink {
             .unwrap_or_default()
     }
 
+    /// The number of appends the table skipped as covered (every event already stored, or its
+    /// snapshot step already taken): an append that was tried and had nothing to add.
+    pub fn skipped_appends(&self, table: &TableRef) -> usize {
+        self.tables().get(table).map_or(0, |t| t.skipped)
+    }
+
     /// The number of commits that wrote the table (skipped and fenced ones don't count).
     pub fn version(&self, table: &TableRef) -> Option<u64> {
         self.tables().get(table).map(|t| t.version)
@@ -414,6 +422,7 @@ impl Sink for MemorySink {
                 log: Vec::new(),
                 marker: None,
                 version: 0,
+                skipped: 0,
             });
         Ok(())
     }
@@ -575,6 +584,7 @@ impl Sink for MemorySink {
                 }
                 let log = log.after(stored)?;
                 if log.events.is_empty() && !log.reposition {
+                    t.skipped += 1;
                     return Ok(CommitOutcome::SkippedCovered);
                 }
                 log

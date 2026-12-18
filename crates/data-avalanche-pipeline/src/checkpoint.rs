@@ -88,7 +88,10 @@ impl Store {
     }
 
     /// `checkpoint` as this store's document, with its `_seq` where the store records one (the
-    /// position document; `None` writes none).
+    /// position document; `None` writes none). A binlog `_seq` of file index 0 is never recorded:
+    /// it is MariaDB's InnoDB binlog, whose offsets count from the connection's start, so a
+    /// restart on another connection can't place anything by it. The restart takes the lowest
+    /// `_seq`, as a fresh start does.
     ///
     /// # Errors
     /// A protocol error: a PostgreSQL checkpoint that isn't an LSN, or a MySQL one with no server.
@@ -119,7 +122,9 @@ impl Store {
             ) => Ok(Doc::Position(PositionDoc {
                 position: position.clone(),
                 server: server.clone(),
-                seq: seq.map(|s| s.lineage_text()),
+                seq: seq
+                    .filter(|s| !matches!(s, SourceSeq::Binlog { file_index: 0, .. }))
+                    .map(|s| s.lineage_text()),
             })),
             (Self::Position, c) => Err(protocol(format!(
                 "checkpoint {} names no server to record with it",
@@ -241,6 +246,34 @@ mod tests {
         let mut doc = d.position().await.unwrap().unwrap().doc;
         doc.seq = Some("nope".into());
         d.save_position(&doc).await.unwrap();
+        assert_eq!(store.load(&d).await.unwrap().unwrap().seq, None);
+    }
+
+    /// A binlog `_seq` of file index 0 (MariaDB's InnoDB binlog, whose offsets belong to one
+    /// connection) is not recorded: the document holds none, and a restart seeds none.
+    #[tokio::test]
+    async fn an_innodb_binlog_seq_is_not_recorded() {
+        let (d, _) = docs();
+        let store = Store::Position;
+        let at = Checkpoint {
+            position: SourcePosition::parse_tagged(
+                "mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
+            )
+            .unwrap(),
+            server: Some(mysql()),
+        };
+        let innodb = SourceSeq::Binlog {
+            file_index: 0,
+            end_log_pos: 880,
+            index: 0,
+        };
+        store
+            .doc(&at, Some(innodb))
+            .unwrap()
+            .save(&d)
+            .await
+            .unwrap();
+        assert_eq!(d.position().await.unwrap().unwrap().doc.seq, None);
         assert_eq!(store.load(&d).await.unwrap().unwrap().seq, None);
     }
 

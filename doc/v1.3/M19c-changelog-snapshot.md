@@ -635,3 +635,20 @@ add "─ changelog: past a chunk the table holds and the state doesn't record (i
   failed as planned, row 4 missing (`[r1 r2 r3 D2 r5 r6]`).
 - **E2E, 2026-12-17**: `changelog` 2/2 on `postgres-19`, `mysql-97`, `mysql-97-nogtid` and
   `mariadb-123`. The hermetic suite: 2,004 passed.
+- **Whole-branch review** (2026-12-18). The review's one important finding and its minors, in one
+  fix commit:
+  - **I-1, DA-FLOW-10 was not proven end to end.** Two worker tests over a fake source that speaks
+    GTID positions (`FakeSource::gtid_dialect`, `FakeTxn::commit_seq`): a commit's place reaches
+    the position document, the next run's snapshot rows (`r`) and a job's `T` as `_seq`, and the
+    mirror twin records no `_seq` and no run (the 1.2 rolling-upgrade gate). Each wire was reverted
+    in turn and the test failed. The E2E can't pin the placement: the restarted run's chunk reads
+    race the stream's replay, so its module doc says what it does show.
+  - **m-1:** a binlog `_seq` of file index 0 (MariaDB's InnoDB binlog) is not recorded in the
+    position document, so a restart takes the lowest `_seq`, as a fresh start does.
+  - **m-2:** documented, not seeded. Before a pipeline's first reported commit on a server `T` and
+    `r` take the lowest place (all zeros in GTID mode); seeding a GTID fresh start from the
+    server's binlog coordinates stays out of scope.
+  - **m-4:** in mirror mode a cursor that no longer fits is now saved at load, not with the first
+    chunk's progress. Benign (the same content, written earlier, under `may_write`); kept.
+  - **`Empty::Truncate { job: String }`:** D-M19c.5's `""` for a truncate outside a job is gone;
+    every truncate comes from a job.

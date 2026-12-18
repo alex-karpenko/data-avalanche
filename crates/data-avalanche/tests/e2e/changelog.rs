@@ -1,7 +1,13 @@
 //! M19b: a changelog pipeline into Delta. A transaction larger than a slice is appended in
 //! slices; a crash after the first leaves it in part, and the restart appends the rest: every
 //! event once, in source order. M19c: a snapshot chunk appended before a crash lands once
-//! (DA-SINK-23), and its `r` rows sort by `_seq` among the stream's events (DA-FLOW-10).
+//! (DA-SINK-23): every row once, and the rows of the chunk that landed before a later delete of
+//! one of them sort before it, in `_seq` order. This test doesn't pin where a snapshot row stands
+//! (DA-FLOW-10): the chunks the restarted run reads race the stream's replay of what committed
+//! while the pipeline was down, so whether a change to a row of a later chunk is applied before
+//! the chunk is emitted isn't fixed. The placement is pinned where it is deterministic: the
+//! worker tests of the GTID chain and the unit tests of `made_order`; the PostgreSQL
+//! `(_lsn, _seq)` order isn't exercised here, the events are read by `_seq` alone.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

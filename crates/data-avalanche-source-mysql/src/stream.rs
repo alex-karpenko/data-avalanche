@@ -974,31 +974,37 @@ fn rotate_at(innodb: bool, running: u64, rotate_pos: u64) -> u64 {
     if innodb { running } else { rotate_pos }
 }
 
+/// `base`, a change's `_seq` at its offset (index 0), as the change after `last` takes it: one
+/// index past `last` when it stands at the same file and offset, else `base` (DA-FLOW-9).
+fn indexed(base: SourceSeq, last: Option<SourceSeq>) -> SourceSeq {
+    match (base, last) {
+        (
+            SourceSeq::Binlog {
+                file_index,
+                end_log_pos,
+                ..
+            },
+            Some(SourceSeq::Binlog {
+                file_index: f,
+                end_log_pos: p,
+                index,
+            }),
+        ) if (f, p) == (file_index, end_log_pos) => SourceSeq::Binlog {
+            file_index,
+            end_log_pos,
+            index: index + 1,
+        },
+        _ => base,
+    }
+}
+
 impl MySqlStream {
     /// The `_seq` the next change ending at `end` takes, without taking it: index 0 at a new
     /// offset, one past the last one's at the same offset (a rows event's rows, a compressed
     /// payload's events; DA-FLOW-9).
     fn seq(&self, end: u64) -> Result<SourceSeq, SourceError> {
         let base = binlog_seq(self.innodb, self.offsets.file(), end)?;
-        Ok(match (base, self.last_seq) {
-            (
-                SourceSeq::Binlog {
-                    file_index,
-                    end_log_pos,
-                    ..
-                },
-                Some(SourceSeq::Binlog {
-                    file_index: f,
-                    end_log_pos: p,
-                    index,
-                }),
-            ) if (f, p) == (file_index, end_log_pos) => SourceSeq::Binlog {
-                file_index,
-                end_log_pos,
-                index: index + 1,
-            },
-            _ => base,
-        })
+        Ok(indexed(base, self.last_seq))
     }
 
     /// The next change's (or commit's) `_seq` ([`Self::seq`]), taken.
@@ -1734,6 +1740,60 @@ mod tests {
             }
         );
         assert_eq!(rotate_at(false, 104, 4), 4);
+    }
+
+    /// Takes each of `ends` as the next change (or commit): `indexed` over the last one taken.
+    fn take_all(ends: &[u64]) -> Vec<SourceSeq> {
+        let mut last = None;
+        ends.iter()
+            .map(|end| {
+                let seq = indexed(SourceSeq::binlog("binlog.000003", *end).unwrap(), last);
+                last = Some(seq);
+                seq
+            })
+            .collect()
+    }
+
+    fn at(end_log_pos: u64, index: u32) -> SourceSeq {
+        SourceSeq::Binlog {
+            file_index: 3,
+            end_log_pos,
+            index,
+        }
+    }
+
+    /// DA-FLOW-9: the rows of one rows event share its end offset and number from 0; the commit
+    /// ends at a later offset of its own, past every change.
+    #[test]
+    fn a_rows_events_rows_are_numbered_and_the_commit_stands_past_them() {
+        assert_eq!(
+            take_all(&[500, 500, 500, 640]),
+            [at(500, 0), at(500, 1), at(500, 2), at(640, 0)]
+        );
+        // The next transaction's rows at a new offset start over.
+        assert_eq!(take_all(&[640, 700]), [at(640, 0), at(700, 0)]);
+    }
+
+    /// A compressed transaction payload's events all end at the payload's offset, the commit
+    /// among them: it takes the index past the last change.
+    #[test]
+    fn a_compressed_payloads_events_and_commit_are_numbered_at_its_offset() {
+        let seqs = take_all(&[900, 900, 900, 900]);
+        assert_eq!(seqs, [at(900, 0), at(900, 1), at(900, 2), at(900, 3)]);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "ordered");
+        // Another file at the same offset starts over.
+        let other = indexed(
+            SourceSeq::binlog("binlog.000004", 900).unwrap(),
+            Some(at(900, 3)),
+        );
+        assert_eq!(
+            other,
+            SourceSeq::Binlog {
+                file_index: 4,
+                end_log_pos: 900,
+                index: 0
+            }
+        );
     }
 
     fn begin() -> StreamItem {

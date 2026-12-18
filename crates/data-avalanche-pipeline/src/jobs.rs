@@ -336,16 +336,29 @@ mod tests {
     }
 
     /// DA-SINK-23: a table two truncating jobs ask for is truncated as the lower id's, whichever
-    /// is listed first.
-    #[tokio::test]
-    async fn a_table_two_jobs_truncate_is_the_lower_ids() {
-        let w = World::new(&["a", "b"]);
-        ask_truncating(&w, "p~2", &["a", "b"]).await;
-        ask_truncating(&w, "p~1", &["a"]).await;
-        let jobs = Jobs::load(&w.docs).await.unwrap();
+    /// is listed first: the jobs are handed over in descending id order, so the first one listed
+    /// is the higher.
+    #[test]
+    fn a_table_two_jobs_truncate_is_the_lower_ids() {
+        let job = |id: &str, tables: &[&str]| {
+            SnapshotJobDoc::new(
+                id.into(),
+                tables.iter().map(|n| t(n)).collect(),
+                "ops".into(),
+                Timestamp::now(),
+            )
+            .truncating()
+        };
+        let jobs = Jobs {
+            jobs: vec![
+                job("p~3", &["a", "b"]),
+                job("p~2", &["a"]),
+                job("p~1", &["a"]),
+            ],
+        };
         assert_eq!(
             jobs.truncating(),
-            BTreeMap::from([(t("a"), "p~1".to_owned()), (t("b"), "p~2".to_owned())])
+            BTreeMap::from([(t("a"), "p~1".to_owned()), (t("b"), "p~3".to_owned())])
         );
     }
 

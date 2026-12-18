@@ -128,9 +128,11 @@ fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
 ///   frontier or past it. Its changes' own LSNs can be lower (it was open across the frontier), so
 ///   `_lsn` orders it, then `_seq`.
 /// - MySQL and MariaDB: `_seq` is `known`, the last commit's (`TransactionBoundary::commit_seq`),
-///   else in file/position mode the frontier's offset, else the lowest (nothing applied yet in
-///   GTID mode: then nothing precedes it); `_lsn` is the frontier. The binlog is in commit order,
-///   so `_seq` alone orders it.
+///   else in file/position mode the frontier's offset, else the lowest. Before the pipeline's
+///   first reported commit on a server, then, in GTID mode a `T` or `r` takes the all-zeros
+///   `_seq`, which can tie with the rows an earlier run wrote the same way (the `_op` order then
+///   decides); a moved start does the same. `_lsn` is the frontier. The binlog is in commit order,
+///   so `_seq` alone orders it within one server's log.
 pub(crate) fn made_order(
     frontier: &SourcePosition,
     known: Option<SourceSeq>,

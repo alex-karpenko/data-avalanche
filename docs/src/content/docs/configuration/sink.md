@@ -68,14 +68,19 @@ two more:
   The list is NULL when there are none.
 
 `_op` is `I`, `U`, `D` (a delete: its values are the before-image, which holds only what the
-source sent), `r` (a snapshot row) or `T` (a truncate, with no values). `_seq` orders every event.
-On MySQL and MariaDB it is `<binlog file index>:<end offset>:<index>`, the index being the change's
+source sent), `r` (a snapshot row) or `T` (a truncate, with no values). On MySQL and MariaDB `_seq`
+orders every event: it is `<binlog file index>:<end offset>:<index>`, the index being the change's
 place among those that share an offset (a rows event's rows, a compressed payload's events, from
-0), so every change has its own `_seq` and the order is total within one server's log. A snapshot
+0), so every change has its own `_seq` and the order is total within one server's log (on
+MariaDB's InnoDB binlog, within one connection to the server: see
+[MariaDB](/data-avalanche/configuration/sources/#mariadb)). A snapshot
 row (`r`) and the `T` a job with `"truncate": true` appends stand at the **frontier**: after every
 change the pipeline had applied before them, before every later one. On MySQL and MariaDB that
 is the last commit's `_seq` (a commit's `_seq` is its commit event's end, past its last change);
-on PostgreSQL it is the LSN just before the frontier. Read MySQL and MariaDB tables in `_seq`
+on PostgreSQL it is the LSN just before the frontier. Before the pipeline's first reported commit
+on a server they stand at the lowest place: all zeros in GTID mode, `<file>:<offset>:0` of the
+checkpoint in file mode; that can tie with the rows an earlier run wrote the same way, and a
+restart on the InnoDB binlog (whose offsets belong to one connection) starts there too. Read MySQL and MariaDB tables in `_seq`
 order. On PostgreSQL read in `_lsn` order, then `_seq`, compared as LSNs: `_seq` alone orders each
 key's stream events, but a transaction that was open across a chunk's read (or a job's start)
 commits after it with changes below it. At an equal place a job's `T` comes before its `r` rows.
@@ -151,7 +156,7 @@ Each table gets the source's columns, then six lineage columns:
 |---|---|
 | `_op` | `I` insert, `U` update, `r` a snapshot row (a delete removes the row) |
 | `_ts` | the source transaction's commit time |
-| `_lsn` | the source transaction: its commit LSN, or its GTID, or its binlog file and offset |
+| `_lsn` | the source transaction: its commit LSN, or its GTID, or its binlog file and offset; a snapshot row: the frontier's place (on PostgreSQL the LSN before it), from 1.3 |
 | `_seq` | the change's place in the source's order, as text that sorts the same way (on MariaDB's InnoDB binlog, within one connection to the server: see [MariaDB](/data-avalanche/configuration/sources/#mariadb)) |
 | `_source_db` | `host/database` of the source |
 | `_pipeline` | the pipeline's name |
