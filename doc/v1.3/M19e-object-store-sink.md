@@ -58,7 +58,7 @@ type's rules. Bucketless sinks and a non-database source stay 1.4.0's and 1.5.0'
 - Already in the tree: `flate2` (`.gz`), `base64`, `serde_json`.
 
 **Spec:**
-- **Patches drafted below, for approval** (S-M19e.1–4). They are applied as one `spec:` commit
+- **Patches S-M19e.1–4, approved and applied** (Oleksii, 2026-12-18) as one `spec:` commit
   before Task 1:
   - `Data-Flow.md` Phase 4: the object-store realization.
   - `Configuration_Specification.md`: §9.4, a new §9.4.4, §10 and §13.
@@ -278,7 +278,9 @@ type's rules. Bucketless sinks and a non-database source stay 1.4.0's and 1.5.0'
 
 ### Questions for Oleksii
 
-Decided before the plan (Oleksii, 2026-12-18), each as recommended:
+Decided before the plan (Oleksii, 2026-12-18), each as recommended. The plan and the spec
+patches S-M19e.1–4 approved (Oleksii, 2026-12-18); the patches are applied (the `spec:` commit
+before Task 1).
 
 - **Q-M19e-1 — `uuid` in Parquet.** Text, the hyphenated form. Spark refuses Parquet's `UUID`.
   Avro keeps its `uuid` string type.
@@ -289,7 +291,7 @@ Decided before the plan (Oleksii, 2026-12-18), each as recommended:
 - **Q-M19e-4 — Compression.** An option, `none` by default, for the text encodings only
   (D-M19e.6).
 
-### Spec patches (for approval)
+### Spec patches (approved 2026-12-18, applied)
 
 **S-M19e.1 — `Data-Flow.md` Phase 4.**
 - In "Sink contract (all sinks)", item 1, append: *"The object-store sink commits a table by its
