@@ -211,6 +211,53 @@ pub fn cases() -> Vec<Case> {
         case("V-143", Silent, "none with parquet", || {
             pg_object().set("/pipelines/p/sink/object_store/compression", json!("none"))
         }),
+        case("V-143", Silent, "gzip with jsona", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "jsona", "compression": "gzip"}),
+            )
+        }),
+        case("V-143", Silent, "gzip with cbor", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "cbor", "compression": "gzip"}),
+            )
+        }),
+        case("V-143", Silent, "gzip with csv", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "csv", "compression": "gzip"}),
+            )
+        }),
+        case("V-143", Silent, "none with avro", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "avro", "compression": "none"}),
+            )
+        }),
+        case(
+            "V-143",
+            Silent,
+            "gzip beside an invalid encoding: V-142's alone",
+            || {
+                pg_object().set(
+                    "/pipelines/p/sink/object_store",
+                    json!({"encoding": "orc", "compression": "gzip"}),
+                )
+            },
+        ),
+        case("V-142", Error, "orc with gzip", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "orc", "compression": "gzip"}),
+            )
+        }),
+        case(
+            "V-089",
+            Error,
+            "defaults' mirror merged into an object_store pipeline",
+            || pg_object().set("/defaults/sink/write_mode", json!("mirror")),
+        ),
         case("V-087", Silent, "time and uuid map to object_store", || {
             pg_object().set(
                 "/pipelines/p/tables/column_type_overrides",

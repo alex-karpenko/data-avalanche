@@ -312,7 +312,7 @@ fn tables(
                     &at.key("partitioning").key(key).index(i).key("transform"),
                     l.loc(),
                     format!(
-                        "the {sink_kind} sink does not support partition transform {} (Delta: identity only; object_store: none, its files are by commit day)",
+                        "the {sink_kind} sink does not support partition transform {} (Delta v1: identity only; object_store: none, its files are by commit day)",
                         shown_value(l, &tr)
                     ),
                 );
@@ -388,7 +388,7 @@ fn sink(s: &RawSink, at: &At, kind: Option<SinkType>, cloud: Option<Cloud>, ctx:
             "the object_store sink appends only: write_mode must be changelog",
         );
     }
-    // V-143: compression is for the text encodings
+    // V-143: compression is for the text encodings. An invalid encoding is V-142's alone.
     if kind == Some(SinkType::ObjectStore)
         && let Some(o) = &s.object_store
         && let Some(l) = o.compression.as_ref()
@@ -396,8 +396,13 @@ fn sink(s: &RawSink, at: &At, kind: Option<SinkType>, cloud: Option<Cloud>, ctx:
             .peek(&o.compression)
             .is_some_and(|c| c != ObjectCompression::None)
     {
-        let encoding = ctx.peek(&o.encoding).unwrap_or(ObjectEncoding::Parquet);
-        if matches!(encoding, ObjectEncoding::Parquet | ObjectEncoding::Avro) {
+        let encoding = match (&o.encoding, ctx.peek(&o.encoding)) {
+            (None, _) => Some(ObjectEncoding::Parquet),
+            (Some(_), peeked) => peeked,
+        };
+        if let Some(encoding) = encoding
+            && matches!(encoding, ObjectEncoding::Parquet | ObjectEncoding::Avro)
+        {
             ctx.error(
                 "V-143",
                 &at.key("object_store").key("compression"),

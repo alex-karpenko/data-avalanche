@@ -192,6 +192,18 @@ pub fn cases() -> Vec<Case> {
         case(
             "V-084",
             Silent,
+            "a defaults object_store block under a delta pipeline: not merged",
+            || pg_delta().set("/defaults/sink/object_store", json!({"encoding": "csv"})),
+        ),
+        case(
+            "V-084",
+            Silent,
+            "type object_store over a defaults delta block: not merged",
+            || pg_object().set("/defaults/sink", json!({"type": "delta", "delta": {}})),
+        ),
+        case(
+            "V-084",
+            Silent,
             "object_store block omitted: every field has a default",
             pg_object,
         ),
