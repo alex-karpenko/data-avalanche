@@ -130,8 +130,9 @@ Each append writes one file per UTC day of its changes' commit time (`_ts`):
 The sequence (20 digits) counts the table's appends that wrote files, so the names sort in append
 order; the epoch (10 digits) is the lease term that wrote the file. All the files of one append
 share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
-JSON document that records the table's last append: its sequence, the source position it covers,
-and the table's columns. It isn't data: read `dt=*/` only.
+JSON document that records the pipeline that writes the table and the table's last append: its
+sequence, the source position it covers, and the table's columns. It isn't data: read `dt=*/`
+only.
 
 Parquet files are zstd-compressed inside. Avro files are written uncompressed. `uuid` is written
 as its text in Parquet (Spark refuses a file with Parquet's `UUID` type) and kept as Avro's `uuid`,
@@ -142,11 +143,17 @@ time type holds). `json` columns are marked as JSON (Parquet's `JSON` type).
 
 ```sql
 SELECT * FROM read_parquet('s3://lake/shop/public/orders/dt=*/*.parquet',
-  hive_partitioning = true, union_by_name = true) ORDER BY _lsn, _seq;
+  hive_partitioning = true, union_by_name = true) ORDER BY _seq;
 ```
 
+`_seq` is text made to sort in the source's order. Don't sort by `_lsn` as text: a MySQL `_lsn` is
+a GTID or a binlog file and offset, and PostgreSQL's `X/Y` LSNs don't compare as text. On
+PostgreSQL `_seq` alone orders each key's stream events; around a snapshot the full order also
+compares `_lsn` as LSNs: see [Changelog mode](#changelog-mode).
+
 An encoding change applies to the next file only; a table's earlier files keep theirs. After a
-change the glob above misses the earlier files, so read each encoding with its own glob. A
+change the glob above misses the files of the other encodings, so read each encoding with its own
+glob. A
 compressed text table's glob ends in its suffix (`*.jsonl.gz`, `*.jsonl.zst`): DuckDB's `read_json`
 reads gzip and zstd by the extension.
 
@@ -158,8 +165,9 @@ spark.read.option("mergeSchema", "true").parquet("s3a://lake/shop/public/orders/
 
 Spark reads JSON lines as they are. Two readers go wrong across an
 added column: Spark's CSV reader takes every file's columns from one header, so a later file's
-values land in the wrong columns without an error, and Spark's Avro reader reads every file with
-one file's schema, so an added column is missing. Read CSV and Avro with DuckDB, or choose Parquet
+values land in the wrong columns without an error, and Spark's Avro reader doesn't merge the
+files' schemas: it reads every file with the schema of one of them, so an added column can be
+missing from the result. Read CSV and Avro with DuckDB, or choose Parquet
 or JSON lines. In CSV, JSON values are quoted with `"` (Spark: `escape='"'`). DuckDB refuses an
 Avro file with a `timestamp without time zone` column (`local-timestamp-micros`).
 
