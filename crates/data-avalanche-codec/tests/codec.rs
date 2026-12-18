@@ -455,8 +455,21 @@ fn a_parquet_file_holds_the_row_batches() {
     let bytes = bytes::Bytes::from(encode(&l, Encoding::Parquet).unwrap());
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
     let metadata = builder.metadata().clone();
+    let read_schema = builder.schema().clone();
     let got: Vec<RecordBatch> = builder.build().unwrap().map(Result::unwrap).collect();
     let want = row_batches(&l).unwrap();
+    for (name, tag) in [("uuid", "uuid"), ("clock", "time")] {
+        let field = read_schema.field_with_name(name).unwrap();
+        assert_eq!(field.data_type(), &arrow_schema::DataType::Utf8, "{name}");
+        assert_eq!(
+            field
+                .metadata()
+                .get(data_avalanche_core::LOGICAL_TAG)
+                .map(String::as_str),
+            Some(tag),
+            "{name}"
+        );
+    }
     let logical = |path: &str| {
         let column = metadata
             .file_metadata()
@@ -603,12 +616,12 @@ fn a_list_of_uuids_or_times_is_text_in_parquet() {
 
 #[test]
 fn a_log_is_split_by_the_utc_day_of_its_commit_time() {
-    // Insert 1 on 2023-12-07 at 23:59:59.999999 UTC, insert 2 and 3 on 2023-12-08, in one
-    // transaction each.
-    let day = 19_699_i64; // 2023-12-08
+    // Insert 1 on 2023-12-07 at 23:59:59.999999 UTC, insert 2 on 2023-12-08, insert 3 back on
+    // 2023-12-07 (a later run of the first day), in one transaction each.
+    let day = 19_700_i64; // 2023-12-08
     let midnight = day * 86_400_000_000;
     let mut tl = TableLog::new(table());
-    for (n, (id, ts)) in [(1, midnight - 1), (2, midnight), (3, midnight + 5)]
+    for (n, (id, ts)) in [(1, midnight - 1), (2, midnight), (3, midnight - 2)]
         .into_iter()
         .enumerate()
     {
@@ -638,8 +651,8 @@ fn a_log_is_split_by_the_utc_day_of_its_commit_time() {
             .map(|v| v["id"].as_i64().unwrap())
             .collect()
     };
-    assert_eq!(ids(&files[0].1), [1]);
-    assert_eq!(ids(&files[1].1), [2, 3]);
+    assert_eq!(ids(&files[0].1), [1, 3]);
+    assert_eq!(ids(&files[1].1), [2]);
     assert!(encode_days(&empty(), Encoding::Parquet).unwrap().is_empty());
 }
 

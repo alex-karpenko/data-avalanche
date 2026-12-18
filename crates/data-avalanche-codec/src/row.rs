@@ -190,3 +190,22 @@ pub fn by_day(batches: &[RecordBatch]) -> Result<Vec<(i64, Vec<RecordBatch>)>, C
 
 const TS_COLUMN: &str = "_ts";
 const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::TimestampMicrosecondArray;
+
+    use super::*;
+
+    #[test]
+    fn a_null_ts_is_a_shape_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            TS_COLUMN,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        )]));
+        let ts = TimestampMicrosecondArray::from(vec![Some(0), None]).with_timezone("UTC");
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ts)]).unwrap();
+        assert!(matches!(by_day(&[batch]), Err(CodecError::Shape(_))));
+    }
+}
