@@ -773,18 +773,19 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
 ├─► CAS marker: owner_epoch, pending { epoch, sequence + 1, files }   ← intent
 ├─► PUT <schema>/<table>/dt=<day>/part-<sequence+1>-e<epoch>.<ext>    ← one per UTC day of _ts
 └─► CAS marker: sequence + 1, position, pin, snapshot, pending: none  ← commit point
-    (a log with no row left: nothing; a reposition: the commit alone)
+    (a log with no row left: nothing; a reposition: the commit alone, its sequence unchanged)
 ```
 
 1. **Marker:** `<schema>/<table>/_data_avalanche/marker`, a JSON document beside the data,
    written by compare-and-swap. It holds the pipeline, the owner epoch, the append sequence, the
    position, pin and snapshot step, the table's key and schema, and the pending files. A table
    holding another pipeline's marker is refused (`SINK_REJECTED`).
-2. **Crash and zombie:** an append first deletes the pending files of an earlier attempt. A file's
-   name carries the writer's epoch, so a fenced writer's file never replaces the owner's. A
-   lister's committed files: those whose sequence is at most the marker's and, of those sharing a
-   sequence, the highest epoch's. Atomic visibility is given to readers of the marker, not to
-   readers that only list.
+2. **Crash and zombie:** an append first deletes the pending files of an earlier attempt. A commit
+   CAS whose outcome is unknown deletes its files only when the marker's sequence is below its
+   own: they may be committed. A file's name carries the writer's epoch, so a fenced writer's file
+   never replaces the owner's. A lister's committed files: those whose sequence is at most the
+   marker's and, of those sharing a sequence, the highest epoch's. Atomic visibility is given to
+   readers of the marker, not to readers that only list.
 3. **Files:** the row envelope (Hop 3c) in `sink.object_store.encoding`. `time` is text in
    Parquet and Avro, and `uuid` is text in Parquet.
 4. **Schema evolution:** an added column is in later files; drop and rename are `Degraded` (later
