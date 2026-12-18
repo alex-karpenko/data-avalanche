@@ -790,4 +790,24 @@ this plan was presented. The patch is
 
 ## Deviations during execution
 
-(none yet)
+- **Task 1:** a second commit (`2542075`), the task review's fix round. The day-split test now
+  runs day 19,699 → 19,700 → 19,699 (two files, ids `[1, 3]` and `[2]`). A NULL `_ts` → `Shape`
+  is a unit test in `row.rs` (`by_day` isn't re-exported, and a log's `_ts` can't be NULL). The
+  Parquet test asserts the logical tags `uuid` and `time` on the read-back fields.
+- **Task 2:** a second commit (`1013d64`), the task review's fix round. Two holes in D-M19e.3 as
+  planned:
+  - **A lost commit CAS keeps files it may have committed.** Storage's `Contention` leaves the
+    outcome unknown. So a stored document that differs from ours no longer proves our commit
+    didn't land: a newer owner's intent may have followed it. Our files are deleted only when
+    the re-read marker's `sequence` is below ours, since the sequence only grows. Otherwise the
+    attempt retries (`SkippedCovered` if ours landed, `Fenced` for a newer owner). Pinned by
+    `a_lost_commit_that_landed_keeps_its_files`.
+  - **A commit without files (a reposition) keeps the sequence** and returns `Committed {
+    version: sequence }`. A sequence with no file of its own would let a zombie's late file of
+    that sequence pass the reader rule. Needs spec patch S-M19e.5 (the realization's diagram).
+  - Also in the round: the brief's missing assertions (rename, drop texts, the `note` file, the
+    `.zst` read-back, the commit and partition refusal texts, the reposition's pin), the crate's
+    description, `PinDoc`/`StepDoc` re-exported, a same-epoch retry test, a failed multipart
+    upload aborted.
+- **The reader rule** holds per sequence across every day: a sequence's committed files are the
+  ones of its highest epoch. Task 6's docs say "the files", not "the one".
