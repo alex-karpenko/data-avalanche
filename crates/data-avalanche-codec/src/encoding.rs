@@ -10,6 +10,8 @@ pub enum Encoding {
     Jsonl,
     /// One JSON array of the events' objects.
     Jsona,
+    /// A CBOR sequence (RFC 8742): one map per event.
+    Cbor,
     /// An Avro object container file.
     Avro,
     /// A Parquet file (zstd).
@@ -19,9 +21,10 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    pub const ALL: [Encoding; 5] = [
+    pub const ALL: [Encoding; 6] = [
         Self::Jsonl,
         Self::Jsona,
+        Self::Cbor,
         Self::Avro,
         Self::Parquet,
         Self::Csv,
@@ -32,6 +35,7 @@ impl Encoding {
         match self {
             Self::Jsonl => "jsonl",
             Self::Jsona => "jsona",
+            Self::Cbor => "cbor",
             Self::Avro => "avro",
             Self::Parquet => "parquet",
             Self::Csv => "csv",
@@ -89,6 +93,7 @@ mod tests {
             [
                 ("jsonl", "jsonl"),
                 ("jsona", "json"),
+                ("cbor", "cbor"),
                 ("avro", "avro"),
                 ("parquet", "parquet"),
                 ("csv", "csv"),
@@ -100,7 +105,7 @@ mod tests {
         }
         assert_eq!(
             "json".parse::<Encoding>().unwrap_err().to_string(),
-            "unknown encoding \"json\": expected one of jsonl, jsona, avro, parquet, csv"
+            "unknown encoding \"json\": expected one of jsonl, jsona, cbor, avro, parquet, csv"
         );
     }
 }

@@ -4,6 +4,7 @@
 //! them), in one of the file [`Encoding`]s a sink writes.
 
 mod avro;
+mod cbor;
 mod cell;
 mod csv_file;
 mod encoding;
@@ -27,6 +28,7 @@ pub fn encode(log: &TableChangeLog, encoding: Encoding) -> Result<Vec<u8>, Codec
     match encoding {
         Encoding::Jsonl => json::lines(&batches),
         Encoding::Jsona => json::array(&batches),
+        Encoding::Cbor => cbor::sequence(&batches),
         Encoding::Avro => avro::container(&schema, &batches),
         Encoding::Parquet => parquet_file::file(&schema, &batches),
         Encoding::Csv => csv_file::file(&schema, &batches),

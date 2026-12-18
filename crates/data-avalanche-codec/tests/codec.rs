@@ -8,6 +8,7 @@ use std::io::Cursor;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, RecordBatch};
+use ciborium::value::{Integer, Value};
 use data_avalanche_codec::{CodecError, Encoding, encode, row_batches, row_schema};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
@@ -319,6 +320,70 @@ fn csv_has_a_header_and_the_json_text_of_each_value() {
 }
 
 #[test]
+fn cbor_keeps_integers_floats_decimals_and_tags() {
+    let bytes = encode(&log(), Encoding::Cbor).unwrap();
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let mut events = Vec::new();
+    while (cursor.position() as usize) < bytes.len() {
+        let Value::Map(m) = ciborium::from_reader::<Value, _>(&mut cursor).unwrap() else {
+            panic!("an event is a map");
+        };
+        events.push(m);
+    }
+    assert_eq!(events.len(), 5);
+    let get = |e: usize, k: &str| -> Value {
+        events[e]
+            .iter()
+            .find(|(n, _)| n.as_text() == Some(k))
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert_eq!(events[0][0].0, Value::Text("id".into()));
+    assert_eq!(get(1, "unsigned"), Value::Integer(Integer::from(u64::MAX)));
+    assert!(matches!(get(1, "double"), Value::Float(f) if f.is_nan()));
+    assert_eq!(get(1, "real"), Value::Float(f64::INFINITY));
+    assert_eq!(
+        get(0, "money"),
+        Value::Tag(
+            4,
+            Box::new(Value::Array(vec![
+                Value::Integer((-2).into()),
+                Value::Integer((-1230).into())
+            ]))
+        )
+    );
+    let Value::Tag(4, wide) = get(1, "wide") else {
+        panic!("a decimal fraction");
+    };
+    assert!(matches!(&*wide, Value::Array(a) if matches!(a[1], Value::Tag(3, _))));
+    assert!(
+        matches!(get(0, "uuid"), Value::Tag(37, b) if matches!(*b, Value::Bytes(ref v) if v.len() == 16))
+    );
+    assert_eq!(
+        get(0, "day"),
+        Value::Tag(1004, Box::new(Value::Text("2023-12-08".into())))
+    );
+    assert_eq!(get(1, "day"), Value::Text("-5877641-06-23".into()));
+    assert_eq!(
+        get(0, "at"),
+        Value::Tag(
+            0,
+            Box::new(Value::Text("2023-12-08T01:46:40.123456Z".into()))
+        )
+    );
+    assert_eq!(
+        get(1, "at"),
+        Value::Text("294247-01-10T04:00:54.775807Z".into())
+    );
+    assert_eq!(get(0, "bytes"), Value::Bytes(vec![0, 255, 16]));
+    assert_eq!(get(1, "uuid"), Value::Null);
+    assert_eq!(
+        get(2, "__data_avalanche_unchanged"),
+        Value::Array(vec![Value::Text("big".into())])
+    );
+}
+#[test]
 fn an_avro_file_reads_back_every_event() {
     use arrow_avro::reader::ReaderBuilder;
     let bytes = encode(&log(), Encoding::Avro).unwrap();
@@ -417,6 +482,7 @@ fn a_log_without_events_is_an_empty_file() {
     let l = empty();
     assert_eq!(encode(&l, Encoding::Jsonl).unwrap(), b"");
     assert_eq!(encode(&l, Encoding::Jsona).unwrap(), b"[]");
+    assert_eq!(encode(&l, Encoding::Cbor).unwrap(), b"");
     let csv = String::from_utf8(encode(&l, Encoding::Csv).unwrap()).unwrap();
     assert_eq!(csv.lines().count(), 1);
     let parquet = encode(&l, Encoding::Parquet).unwrap();
