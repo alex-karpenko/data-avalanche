@@ -236,6 +236,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-avro"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8132e6e1b7ae96eb6a2012a525c1cb41bf8f7c4c4679c09cfc6ff470e166f9d4"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "bytes",
+ "indexmap",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "strum_macros",
+ "uuid",
+]
+
+[[package]]
 name = "arrow-buffer"
 version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1843,6 +1861,22 @@ dependencies = [
  "tokio",
  "tracing",
  "xxhash-rust",
+]
+
+[[package]]
+name = "data-avalanche-codec"
+version = "1.2.2"
+dependencies = [
+ "arrow-array",
+ "arrow-avro",
+ "arrow-schema",
+ "bytes",
+ "data-avalanche-core",
+ "data-avalanche-pipeline",
+ "parquet",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

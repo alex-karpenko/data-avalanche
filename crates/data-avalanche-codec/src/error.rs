@@ -1,0 +1,18 @@
+use thiserror::Error;
+
+use crate::Encoding;
+
+/// Why a log couldn't be encoded. Every variant is permanent: the same log fails the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CodecError {
+    /// A column's values can't be written: its Arrow type isn't one the pipeline builds, or a
+    /// `json` value isn't JSON.
+    #[error("column {column:?}: {detail}")]
+    Value { column: String, detail: String },
+    /// The encoding refuses the table's shape (an Avro name), or its writer failed.
+    #[error("{encoding}: {detail}")]
+    Writer { encoding: Encoding, detail: String },
+    /// An event batch doesn't start with the log's schema.
+    #[error("the log's events don't fit its schema: {0}")]
+    Shape(String),
+}

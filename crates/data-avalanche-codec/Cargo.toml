@@ -1,0 +1,25 @@
+[package]
+name = "data-avalanche-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Change events as bytes: the data-avalanche row envelope in JSON lines, JSON arrays, CBOR, Avro, Parquet and CSV."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-avro = { workspace = true, features = ["canonical_extension_types"] }
+arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
+data-avalanche-core.workspace = true
+parquet = { workspace = true, features = ["arrow_canonical_extension_types"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+data-avalanche-pipeline.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
