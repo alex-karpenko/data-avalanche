@@ -105,8 +105,19 @@ export function at(t: string | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
-const SHORT = { postgres: 'PG', mysql: 'MY', delta: 'Δ', iceberg: 'Iceberg' } as const;
-const LONG = { postgres: 'PostgreSQL', mysql: 'MySQL', delta: 'Delta', iceberg: 'Iceberg' } as const;
+const SHORT = { postgres: 'PG', mysql: 'MY', delta: 'Δ', iceberg: 'Iceberg', object_store: 'files' } as const;
+const LONG = {
+  postgres: 'PostgreSQL',
+  mysql: 'MySQL',
+  delta: 'Delta',
+  iceberg: 'Iceberg',
+  object_store: 'Object store',
+} as const;
+
+/** A sink type's name: `Delta`, `Object store`. */
+export function sinkName(type: SinkAt['type']): string {
+  return LONG[type];
+}
 
 /** Where a pipeline reads and writes: `PG orders@pg-prod → Δ lake/orders`, the engines' names
  * written out with `long`. */

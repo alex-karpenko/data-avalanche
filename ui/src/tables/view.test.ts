@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { clock } from '../lib/format';
 import { NOW } from '../model/fixtures';
 import { tableDetail, tableFacts } from './fixtures';
-import { columnRows, copies, copyLines, FIXES, haltPanel, seedDetail, tableHeader } from './view';
+import { columnRows, copies, copyLines, FIXES, haltPanel, seedDetail, sinkOf, tableHeader } from './view';
 
 const MIN = 60_000;
 /** The table's live figures, streaming again. */
@@ -31,6 +31,16 @@ describe("a table's page", () => {
     });
     const none = tableDetail({ node: null, halt: null, live: null, delta: null, columns: [] });
     expect(tableHeader(none)).toEqual({ state: { label: 'not streamed now', tone: 'grey' }, where: 'in orders-pg · no Delta table yet' });
+  });
+
+  it("names the table's sink: an object-store table's files, a node before 1.3.0's Delta", () => {
+    const files = tableDetail({ sink_type: 'object_store', halt: null, live: streaming() });
+    expect(sinkOf(files)).toBe('Object store');
+    expect(tableHeader(files).where).toBe(
+      'in orders-pg (on n2) · Object store s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
+    );
+    expect(tableHeader({ ...files, delta: null }).where).toBe('in orders-pg (on n2) · no Object store table yet · key id');
+    expect(sinkOf(tableDetail({ sink_type: undefined }))).toBe('Delta');
   });
 
   it('says since when a halted table is halted, why, how to fix it, and what its copy brings back', () => {

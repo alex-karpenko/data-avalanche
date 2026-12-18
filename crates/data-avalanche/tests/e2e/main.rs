@@ -18,6 +18,7 @@ mod console_stream;
 mod crashes;
 mod events;
 mod failover;
+mod files;
 mod forwarder;
 mod guards;
 mod harness;

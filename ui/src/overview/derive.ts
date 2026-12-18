@@ -2,7 +2,7 @@
 
 import { ago, bytes, duration, span } from '../lib/format';
 import { lagTarget, lagTargets, thresholds, walPast } from './attention';
-import { at, lagOf, tablesOf, type Facts } from '../model/facts';
+import { at, lagOf, sinkName, tablesOf, type Facts } from '../model/facts';
 
 /** A state's colour; `blue` is a snapshot job's running. */
 export type Tone = 'normal' | 'green' | 'blue' | 'orange' | 'red' | 'grey';
@@ -162,7 +162,7 @@ export function rows(f: Facts, now: number): Row[] {
     const commits = mine.map((t) => at(t.last_commit)).filter((t): t is number => t !== null);
     return {
       id: p.id,
-      what: `${engine ? `${engine} → ` : ''}Delta · ${mine.length} ${mine.length === 1 ? 'table' : 'tables'}`,
+      what: `${engine ? `${engine} → ` : ''}${sinkName(p.sink.type)} · ${mine.length} ${mine.length === 1 ? 'table' : 'tables'}`,
       state,
       node,
       lag,

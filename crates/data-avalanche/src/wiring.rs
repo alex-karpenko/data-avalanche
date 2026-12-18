@@ -3,18 +3,21 @@
 use std::sync::Arc;
 
 use data_avalanche_cluster::{Parts, WorkerFactory};
+use data_avalanche_codec::Encoding;
 use data_avalanche_config::{
-    Globals, MergeConcurrency, Pipeline, SinkType, SourceType, TimestampNtzAs,
+    Globals, MergeConcurrency, ObjectCompression, ObjectEncoding, Pipeline, SinkType, SourceType,
+    TimestampNtzAs,
 };
-use data_avalanche_core::SourceConnector;
+use data_avalanche_core::{Sink, SourceConnector};
 use data_avalanche_pipeline::{Hooks, NoHooks};
 use data_avalanche_sink_delta::{
     DeltaLocation, DeltaSink, DeltaSinkConfig, MergeGate, MergeLimit, NtzAs, TableDefaults,
     node_memory,
 };
+use data_avalanche_sink_object::{Compression, ObjectSink, ObjectSinkConfig};
 use data_avalanche_source_mysql::MySqlConnector;
 use data_avalanche_source_pg::PgConnector;
-use data_avalanche_storage::Backend;
+use data_avalanche_storage::{Backend, BucketSpec, Timeouts, join, open_bucket};
 
 use crate::startup::backend;
 
@@ -56,6 +59,44 @@ pub fn delta_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, 
     })
 }
 
+/// The object-store sink of `p` (`sink.object_store`, config §9.4.4): change files at
+/// `<bucket>/<prefix>/<schema>/<table>/dt=<day>/…`.
+///
+/// # Errors
+/// The pipeline's sink isn't the object store.
+pub fn object_config(backend: &Backend, p: &Pipeline) -> Result<ObjectSinkConfig, String> {
+    let Some(o) = &p.sink.object_store else {
+        return Err(format!(
+            "pipeline {}: the sink isn't the object store",
+            p.name
+        ));
+    };
+    let scheme = match backend {
+        Backend::S3 => "s3",
+        Backend::Gcs => "gs",
+        Backend::Azure { .. } => "az",
+    };
+    let root = join(&[&p.sink.bucket, &p.sink.prefix]);
+    Ok(ObjectSinkConfig {
+        pipeline_id: p.id.clone(),
+        prefix: p.sink.prefix.clone(),
+        encoding: match o.encoding {
+            ObjectEncoding::Parquet => Encoding::Parquet,
+            ObjectEncoding::Jsonl => Encoding::Jsonl,
+            ObjectEncoding::Jsona => Encoding::Jsona,
+            ObjectEncoding::Cbor => Encoding::Cbor,
+            ObjectEncoding::Avro => Encoding::Avro,
+            ObjectEncoding::Csv => Encoding::Csv,
+        },
+        compression: match o.compression {
+            ObjectCompression::None => Compression::None,
+            ObjectCompression::Gzip => Compression::Gzip,
+            ObjectCompression::Zstd => Compression::Zstd,
+        },
+        location: format!("{scheme}://{root}/"),
+    })
+}
+
 /// `globals.sink.delta.merge_concurrency` (config §6.9) as the Delta sink's gate takes it.
 fn merge_limit(c: MergeConcurrency) -> MergeLimit {
     match c {
@@ -65,8 +106,8 @@ fn merge_limit(c: MergeConcurrency) -> MergeLimit {
     }
 }
 
-/// Builds the pipeline's source (`source.type`: PostgreSQL, or MySQL / MariaDB) and the Delta
-/// sink. Every sink MERGEs through the node's one gate.
+/// Builds the pipeline's source (`source.type`: PostgreSQL, or MySQL / MariaDB) and its sink
+/// (`sink.type`: Delta, or the object store). Every Delta sink MERGEs through the node's one gate.
 #[derive(Debug)]
 pub struct Factory {
     /// The store `globals.cloud` (and `azure.account_name`) names: both PROC (config §1.2), so
@@ -118,6 +159,22 @@ impl Factory {
     pub fn delta_sink(&self, p: &Pipeline) -> Result<DeltaSink, String> {
         Ok(DeltaSink::new(delta_config(&self.backend, p)?).with_merge_gate(self.gate()))
     }
+
+    /// The object-store sink of `p`, its bucket opened with the data timeouts.
+    ///
+    /// # Errors
+    /// The pipeline's sink isn't the object store, or its bucket can't be opened.
+    pub fn object_sink(&self, p: &Pipeline) -> Result<ObjectSink, String> {
+        let config = object_config(&self.backend, p)?;
+        let store = open_bucket(&BucketSpec {
+            backend: self.backend.clone(),
+            bucket: p.sink.bucket.clone(),
+            options: vec![],
+            timeouts: Timeouts::DATA,
+        })
+        .map_err(|e| e.to_string())?;
+        ObjectSink::new(store, config).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(feature = "e2e-hooks")]
@@ -143,10 +200,14 @@ impl WorkerFactory for Factory {
             SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
             SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
         };
-        let sink = self.delta_sink(p)?;
+        let sink: Arc<dyn Sink> = match p.sink.kind {
+            SinkType::Delta => Arc::new(self.delta_sink(p)?),
+            SinkType::ObjectStore => Arc::new(self.object_sink(p)?),
+            SinkType::Iceberg => unreachable!("refused above"),
+        };
         Ok(Parts {
             source,
-            sink: Arc::new(sink),
+            sink,
             hooks: Arc::clone(&self.hooks),
         })
     }
@@ -255,6 +316,45 @@ pipelines:
         c.globals.sink.delta.merge_concurrency = MergeConcurrency::Off;
         factory.reload(&c.globals);
         assert_eq!(factory.gate().limit(), MergeLimit::Off);
+    }
+
+    /// A `type: object_store` pipeline gets the object-store sink, with its encoding and
+    /// compression, at `<bucket>/<prefix>/`.
+    #[test]
+    fn an_object_store_pipeline_gets_its_sink() {
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  shop:
+    id: shop
+    source: { host: h, db: shop, user: u, password: pw, postgres: { publication: p, slot: s } }
+    tables: { include: ["public.*"] }
+    sink: { type: object_store, bucket: lake, prefix: cdc/shop, object_store: { encoding: jsonl, compression: zstd } }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let p = &c.pipelines["shop"];
+        let o = object_config(&Backend::Gcs, p).unwrap();
+        assert_eq!(o.pipeline_id, "shop");
+        assert_eq!(o.prefix, "cdc/shop");
+        assert_eq!(o.encoding, Encoding::Jsonl);
+        assert_eq!(o.compression, Compression::Zstd);
+        assert_eq!(o.location, "gs://lake/cdc/shop/");
+        let parts = Factory::new(&c.globals)
+            .unwrap()
+            .build(p)
+            .expect("the parts");
+        assert_eq!(
+            parts.sink.kind(),
+            data_avalanche_core::SinkKind::ObjectStore
+        );
+        assert!(delta_config(&Backend::S3, p).is_err());
     }
 
     #[test]

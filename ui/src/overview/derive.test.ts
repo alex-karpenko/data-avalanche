@@ -32,6 +32,12 @@ describe("the Overview's", () => {
     ]);
   });
 
+  it('a row names its sink', () => {
+    const f = facts();
+    f.pipelines[0].sink.type = 'object_store';
+    expect(rows(f, NOW).find((r) => r.id === 'orders-pg')?.what).toBe('PostgreSQL → Object store · 2 tables');
+  });
+
   it("rows of a node out of reach say it, and what was last known", () => {
     const f = facts();
     f.unreachable = { n1: NOW - 40_000 };

@@ -63,6 +63,9 @@ pub struct Options<'a> {
     pub tables: &'a str,
     /// `sink` entries, e.g. `, flush: { rows: 10 }`.
     pub sink: &'a str,
+    /// `sink.type: object_store` with these `sink.object_store` entries (the inside of a flow
+    /// map, e.g. `encoding: jsonl, compression: gzip`); `None` is the Delta sink.
+    pub object_store: Option<&'a str>,
     /// `source` keys beyond the connection, one YAML line, e.g. `timeouts: { command: 2s }`.
     pub source: &'a str,
     /// `source.postgres` entries, on PostgreSQL.
@@ -304,7 +307,7 @@ pipelines:
     id: {test}
 {source}
     tables: {{ include: ['{include}']{tables} }}
-    sink: {{ type: delta, bucket: {bucket}, prefix: {prefix}/lake, delta: {{}}{flush}{sink} }}
+    sink: {{ type: {sink_type}, bucket: {bucket}, prefix: {prefix}/lake, {sink_block}{flush}{sink} }}
     {pipeline}
 {more}
 "#,
@@ -315,6 +318,15 @@ pipelines:
             source = self.source_block("", o.port, o.source, o.postgres, o.mysql),
             tables = self.qualify(o.tables),
             sink = o.sink,
+            sink_type = if o.object_store.is_some() {
+                "object_store"
+            } else {
+                "delta"
+            },
+            sink_block = match o.object_store {
+                Some(entries) => format!("object_store: {{ {entries} }}"),
+                None => "delta: {}".to_owned(),
+            },
             pipeline = o.pipeline,
             cluster = o.cluster.replace(", ", "\n    "),
             lease = if o.defaults {
@@ -799,6 +811,44 @@ pipelines:
     /// The Delta table's commits in version order, each its actions.
     pub async fn log(&self, table: &str) -> Vec<Vec<serde_json::Value>> {
         self.log_in("lake", table).await
+    }
+
+    /// The events of an object-store table written as gzip'd JSON lines (`encoding: jsonl,
+    /// compression: gzip`), in the order they were appended: its files by their sequence, which
+    /// `part-<sequence>` leads with, whatever their day; each file's lines in order.
+    pub async fn files(&self, table: &str) -> Vec<serde_json::Value> {
+        use std::io::Read as _;
+        let store = self.store.objects();
+        let root = object_store::path::Path::from(self.table_root(table));
+        let mut files: Vec<_> = store
+            .list(Some(&root))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("the table lists")
+            .into_iter()
+            .map(|m| m.location)
+            .filter(|l| l.as_ref().contains("/dt=") && l.as_ref().ends_with(".jsonl.gz"))
+            .collect();
+        files.sort_by_key(|l| l.filename().map(str::to_owned));
+        let mut events = vec![];
+        for f in files {
+            let bytes = store
+                .get_opts(&f, object_store::GetOptions::default())
+                .await
+                .expect("a file")
+                .bytes()
+                .await
+                .expect("a file");
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut text)
+                .expect("gzip'd UTF-8");
+            events.extend(
+                text.lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("an event")),
+            );
+        }
+        events
     }
 
     /// [`Self::log`] in the lake `lake`.

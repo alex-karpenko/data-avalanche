@@ -44,6 +44,16 @@ impl Timeouts {
         retry_timeout: Duration::from_secs(5),
     };
 
+    /// For data files (the object-store sink's change files): a part may take a minute to
+    /// upload, and retries run as long as `object_store`'s own default (3 minutes), so a slow
+    /// store delays a flush rather than fail it.
+    pub const DATA: Self = Self {
+        request: Duration::from_secs(60),
+        connect: Duration::from_secs(5),
+        max_retries: 10,
+        retry_timeout: Duration::from_secs(180),
+    };
+
     fn retry(&self) -> RetryConfig {
         RetryConfig {
             backoff: BackoffConfig {
