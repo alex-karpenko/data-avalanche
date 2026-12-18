@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-17
+updated: 2026-12-18
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -558,7 +558,9 @@ For every `TableChangeSet` the sink must:
 
 1. **Commit atomically per table** — upserts and deletes land as one visible table version; a
    `truncate` clear precedes them in the same flush. Cross-table atomicity is not provided
-   (per-table commits).
+   (per-table commits). The object-store sink commits a table by its marker: a reader that lists
+   the files may see an uncommitted attempt's files until the table's next append deletes them
+   (Object-store realization).
 2. **Be idempotent under replay.** Mirror (`commit`): applying the same change set twice yields the
    same table content (PK-upsert semantics); idempotency is the correctness basis, and the position
    guard is an optimization. Changelog (`append`): an append isn't idempotent, so the
@@ -759,6 +761,36 @@ For each TableChangeLog (after the fence and the changelog guard):
    as in mirror mode.
 4. **Cost:** an append writes only its events: no file is read or rewritten, and the node's MERGE
    limit doesn't apply.
+
+### Object-store realization (`sink.type: object_store`)
+
+Change files in the bucket, changelog mode only (probes O1, O3; M19e). One append per table per
+flush:
+
+```
+For each TableChangeLog (after the fence, the pending cleanup and the changelog guard):
+│
+├─► CAS marker: owner_epoch, pending { epoch, sequence + 1, files }   ← intent
+├─► PUT <schema>/<table>/dt=<day>/part-<sequence+1>-e<epoch>.<ext>    ← one per UTC day of _ts
+└─► CAS marker: sequence + 1, position, pin, snapshot, pending: none  ← commit point
+    (a log with no row left: nothing; a reposition: the commit alone)
+```
+
+1. **Marker:** `<schema>/<table>/_data_avalanche/marker`, a JSON document beside the data,
+   written by compare-and-swap. It holds the pipeline, the owner epoch, the append sequence, the
+   position, pin and snapshot step, the table's key and schema, and the pending files. A table
+   holding another pipeline's marker is refused (`SINK_REJECTED`).
+2. **Crash and zombie:** an append first deletes the pending files of an earlier attempt. A file's
+   name carries the writer's epoch, so a fenced writer's file never replaces the owner's. A
+   lister's committed files: those whose sequence is at most the marker's and, of those sharing a
+   sequence, the highest epoch's. Atomic visibility is given to readers of the marker, not to
+   readers that only list.
+3. **Files:** the row envelope (Hop 3c) in `sink.object_store.encoding`. `time` is text in
+   Parquet and Avro, and `uuid` is text in Parquet.
+4. **Schema evolution:** an added column is in later files; drop and rename are `Degraded` (later
+   files lack or rename the column); any other change halts.
+5. **Cost:** an append writes its own events; no file is read or rewritten. Compaction and expiry
+   are external.
 
 ---
 

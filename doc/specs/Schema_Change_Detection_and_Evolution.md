@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-18
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -291,6 +291,19 @@ rename-column or type-widening operation. Hence:
 - **Rename** → **Degraded**: add the new column + soft-drop the old one; history remains under the
   old name (the same visible outcome as §6's unprovable-rename fallback).
 - **Type widening** → **Unsupported → halt** (the operator re-snapshots into a fresh table if needed).
+
+#### 7.1.3 Object store (change files)
+
+Each file carries its own schema; the table's marker document records the table's (M19e,
+`Data-Flow.md` Phase 4). Hence:
+
+- **Add column** → Applied (nullable): later files carry it.
+- **Drop column** → **Degraded**: later files lack it; earlier ones keep it.
+- **Rename** → **Degraded**: later files carry the new name; the marker keeps both.
+- **Type change** → **Unsupported → halt**.
+
+Readers that union by name read the result (DuckDB `union_by_name`, Spark `mergeSchema` on
+Parquet).
 
 ### 7.2 DDL classification table (the G-19 contract)
 

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-18
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -836,25 +836,26 @@ schema); **MySQL** matches against the bare table name (`payment_*` = every tabl
 
 ### 9.4 `sink`
 
-The pipeline's target table format and storage location. Common fields plus exactly one format block
-(`iceberg` xor `delta`), selected by `type`. One sink per pipeline. See
+The pipeline's target table format and storage location. Common fields plus at most one sink block
+(`iceberg`, `delta` or `object_store`), selected by `type`. One sink per pipeline. See
 `research/Multi_Sink_Architecture_and_Delta_Lake.md` (decisions D-MS.1–D-MS.15, R-1).
 
 ```yaml
 sink:
-  type: delta                 # REQUIRED — iceberg | delta; no default (V-091)
+  type: delta                 # REQUIRED — iceberg | delta | object_store; no default (V-091)
   write_mode: mirror          # mirror | changelog (if the sink declares it, V-089)
   bucket: lake-bucket
   prefix: orders
   flush: { seconds: 30, rows: 100000, bytes: 512MiB }
   iceberg: { ... }            # iff type = iceberg (§9.4.2)
   delta:   { ... }            # iff type = delta   (§9.4.3)
+  object_store: { ... }       # iff type = object_store (§9.4.4)
 ```
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `type` | enum `iceberg`\|`delta` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** only `delta` is implemented. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
-| `write_mode` | enum `mirror`\|`changelog` | no | `mirror` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. Tables need an identifier, as in mirror. |
+| `type` | enum `iceberg`\|`delta`\|`object_store` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** `delta` and (from 1.3.0) `object_store` are implemented. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
+| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. Tables need an identifier, as in mirror. `object_store` appends only: `mirror` is an error (V-089). |
 | `bucket` | string | yes (resolvable) | — | PR | Object-storage bucket (Azure: container). |
 | `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. |
 | `flush` | object | no | (below) | R | Flush triggers (§9.4.1). |
@@ -862,7 +863,7 @@ sink:
 | `max_transaction_buffer_bytes` | ByteSize | no | `1GiB` | R | Absolute per-transaction memory ceiling. Splitting disabled ⇒ reaching it **halts the pipeline** (never OOMs the worker); splitting enabled ⇒ an early flush trigger. ≥ 16 MiB (V-110). |
 | `buffer_capacity_rows` | integer | no | `200000` | R | Capacity of the bounded inter-task channels (G-27). All channels are bounded; on persistent sink failure the pipeline is **DEGRADED** — retries with backoff and stops consuming once buffers fill. ≥ 1 (V-111). |
 | `metrics.per_table` | bool | no | `false` | R | Add the `table` label to the per-table metrics: snapshot progress and state, the rows written and the MERGE cost (files rewritten, rows copied) (G-33). Default labels are `{pipeline, source_host, source_db}`; enabling this multiplies series count on large fleets. |
-| `iceberg` / `delta` | object | the one matching `type`; `delta` may be omitted | — | PR | Format block (§9.4.2 / §9.4.3). Every `delta` field has a default, so an absent `delta` block means all defaults; `iceberg` needs its `catalog`, so its block must be present. The foreign block is forbidden (V-084). |
+| `iceberg` / `delta` / `object_store` | object | the one matching `type`; `delta` and `object_store` may be omitted | — | PR | Sink block (§9.4.2 / §9.4.3 / §9.4.4). Every `delta` and `object_store` field has a default, so an absent `delta` or `object_store` block means all defaults; `iceberg` needs its `catalog`, so its block must be present. The foreign block is forbidden (V-084). |
 
 > **CHANGE (2026-09-26, multi-sink):** `sink.strategy` moved to `sink.iceberg.strategy`; the
 > pipeline-level `catalog` moved to `sink.iceberg.catalog` (§9.5); `catalog.schema_evolution` moved to
@@ -915,6 +916,16 @@ Settings apply when the sink **creates** a table; existing tables keep their pro
 
 Delta maintenance in v1: checkpoints + expired-log cleanup are built-in (post-commit hooks);
 OPTIMIZE and VACUUM are external (never delete data files — `System-Overview.md`).
+
+#### 9.4.4 `sink.object_store` (iff `type = object_store`)
+
+Change files in the bucket, changelog mode only (`Data-Flow.md` Phase 4, Object-store
+realization).
+
+| Field | Type | Required | Default | Mutability | Notes |
+|---|---|---|---|---|---|
+| `encoding` | enum `parquet`\|`jsonl`\|`jsona`\|`cbor`\|`avro`\|`csv` | no | `parquet` | PR | The files' format, the row envelope (Hop 3c). A change applies to the next file; a table's earlier files keep theirs. V-142. |
+| `compression` | enum `none`\|`gzip`\|`zstd` | no | `none` | PR | For `jsonl`, `jsona`, `cbor` and `csv` (`.gz` / `.zst`). Parquet compresses inside (zstd); Avro is written uncompressed. V-143. |
 
 ### 9.5 `sink.iceberg.catalog` (Iceberg sink only)
 
@@ -1063,6 +1074,10 @@ regardless of leading/trailing slashes in any segment. For **Azure**, `bucket` m
                           meta/   ← Iceberg metadata
     sink.type = delta:    _delta_log/          ← Delta transaction log + checkpoints
                           part-*.parquet       ← data files (partition dirs when partitioned)
+    sink.type = object_store:
+                          dt=<YYYY-MM-DD>/part-<sequence>-e<epoch>.<ext>[.gz|.zst]
+                                               ← change files, one per UTC day of an append
+                          _data_avalanche/marker   ← the marker document
 ```
 A table root that already holds the **other** format's metadata is refused at pipeline start
 (no silent format mixing).
@@ -1328,7 +1343,7 @@ errors.
 |---|---|---|---|---|
 | V-001 | `source` | After merge, the engine block matching `type` is present when that engine has required fields: `postgres` must be present; an absent `mysql` block means all defaults. (The foreign block: V-003.) | error | pipeline |
 | V-002 | `sink.iceberg.catalog` | Exactly one sub-block (`glue`/`hive`/`rest`); if `type` is set it must equal the present block. | error | pipeline |
-| V-084 | `sink.{iceberg,delta}` | After merge, the format block matching `sink.type` is present when that format has required fields: `iceberg` must be present; an absent `delta` block means all defaults. The foreign block is forbidden. | error | pipeline |
+| V-084 | `sink.{iceberg,delta,object_store}` | After merge, the block matching `sink.type` is present when that sink has required fields: `iceberg` must be present; an absent `delta` or `object_store` block means all defaults. A foreign block is forbidden. | error | pipeline |
 | V-003 | `source.{postgres,mysql}` | Engine block present must match `type`; the foreign engine block is forbidden. | error | pipeline |
 | V-004 | top | `pipelines` key present (may be `{}`). | error | config |
 | V-005 | top | `globals` present. | error | config |
@@ -1364,8 +1379,8 @@ errors.
 | V-021 | `source.mysql.replication_type` | ∈ {binlog, gtid}. | error | pipeline |
 | V-022 | `tables.snapshots.mode` (and overrides values) | ∈ {never, initial, always, dump_always, dump_initial}. | error | pipeline |
 | V-023 | `sink.iceberg.strategy` | ∈ {mor, cow}. | error | pipeline |
-| V-083 | `sink.type` | ∈ {iceberg, delta} **and** compiled into this binary (Cargo feature `sink-iceberg` / `sink-delta`). **v1:** `iceberg` is a known value this version does not implement; it passes V-083 and the pipeline is refused at start instead (§11.2, D-V1.4), so one Iceberg pipeline never rejects the whole config (§11). | error | pipeline |
-| V-089 | `sink.write_mode` | ∈ {mirror, changelog}. A sink that doesn't declare the mode refuses the pipeline at start (§11.2). | error | pipeline |
+| V-083 | `sink.type` | ∈ {iceberg, delta, object_store} **and** compiled into this binary (Cargo feature `sink-iceberg` / `sink-delta`). **v1:** `iceberg` is a known value this version does not implement; it passes V-083 and the pipeline is refused at start instead (§11.2, D-V1.4), so one Iceberg pipeline never rejects the whole config (§11). | error | pipeline |
+| V-089 | `sink.write_mode` | ∈ {mirror, changelog}; `mirror` with `sink.type: object_store` is an error. A sink that doesn't declare the mode refuses the pipeline at start (§11.2). | error | pipeline |
 | V-092 | `sink.delta.column_mapping` | ∈ {none, name}; `name` → `error` in v1 (delta-rs refuses ADD COLUMN under column mapping; R-1). | error | pipeline |
 | V-088 | `sink.delta.catalog.type` | ∈ {none, glue, unity, hive}; anything but `none` is reserved → `error` in v1 (D-MS.12). | error | pipeline |
 | V-025 | `sink.iceberg.catalog.hive.auth` / `sink.iceberg.catalog.rest.auth` | hive ∈ {none,ldap,kerberos}; rest ∈ {none,bearer,oauth2,sigv4}. | error | pipeline |
@@ -1399,6 +1414,8 @@ errors.
 | V-123 | `source.postgres.source_change_action` | ∈ {error, re_snapshot}. | error | pipeline |
 | V-140 | `lag_target` | 1 s – 24 h. | error | pipeline |
 | V-141 | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (`0` would admit no MERGE; `off` is no limit). | error | config |
+| V-142 | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. | error | pipeline |
+| V-143 | `sink.object_store.compression` | ∈ {none, gzip, zstd}; `gzip` or `zstd` only with encoding `jsonl`, `jsona`, `cbor` or `csv`. | error | pipeline |
 
 ### 13.4 Cross-field / conditional
 
@@ -1420,7 +1437,7 @@ errors.
 | V-117 | `tables.include`/`exclude` globs, when `source.type = postgres` | Must be `schema.table`: one `.` between a non-empty schema part and a non-empty table part (globs allowed within each part, e.g. `public.*`, `*.orders`). | error | pipeline |
 | V-064 | `tables.include`/`exclude` globs and `snapshots.overrides` keys, when `source.type = mysql` | Must be bare table names — no `.` namespace prefix (the database is fixed by `source.db`). | error | pipeline |
 | V-085 | `sink.iceberg.strategy` | Only meaningful with `write_mode: mirror`. | error | pipeline |
-| V-086 | `tables.partitioning` transforms | Each transform supported by the pipeline's sink (Delta v1: `identity` only). Active once `tables.partitioning` is promoted from §16. | error | pipeline |
+| V-086 | `tables.partitioning` transforms | Each transform supported by the pipeline's sink (Delta v1: `identity` only; `object_store`: none, its files are by commit day). Active once `tables.partitioning` is promoted from §16. | error | pipeline |
 | V-087 | `tables.column_type_overrides` values | Logical type mappable by the pipeline's sink. | error | pipeline |
 | V-093 | `sink.delta.table_properties` keys | A `delta.*` key must be on the §9.4.3 allow-list (7 keys); any other `delta.*` key is an error, including `delta.columnMapping.mode` / `delta.enableDeletionVectors` / `delta.appendOnly`, which the sink manages. Keys without the `delta.` prefix pass through. | error | pipeline |
 | V-096 | `globals.cluster.discovery = dns` | Requires `discovery_dns_name`. | error | config |
