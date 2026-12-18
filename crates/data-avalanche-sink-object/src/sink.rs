@@ -278,6 +278,17 @@ impl ObjectSink {
             .collect()
     }
 
+    /// Another pipeline's marker is refused: two pipelines never write one table (D-M19e.2).
+    fn check_pipeline(&self, table: &TableRef, doc: &MarkerDoc) -> Result<(), SinkError> {
+        if doc.pipeline != self.config.pipeline_id {
+            return Err(permanent(format!(
+                "table {table}: the marker is pipeline {:?}'s, this sink writes for {:?}",
+                doc.pipeline, self.config.pipeline_id
+            )));
+        }
+        Ok(())
+    }
+
     /// One try of [`Sink::append`] against the marker as read now; `None` when a
     /// compare-and-swap lost and the caller should read again.
     async fn append_attempt(
@@ -291,12 +302,7 @@ impl ObjectSink {
                 table: table.clone(),
             });
         };
-        if doc.pipeline != self.config.pipeline_id {
-            return Err(permanent(format!(
-                "table {table}: the marker is pipeline {:?}'s, this sink writes for {:?}",
-                doc.pipeline, self.config.pipeline_id
-            )));
-        }
+        self.check_pipeline(table, &doc)?;
         if doc.owner_epoch > marker.owner_epoch {
             return Ok(Some(CommitOutcome::Fenced {
                 current_epoch: doc.owner_epoch,
@@ -707,6 +713,7 @@ impl Sink for ObjectSink {
                     table: table.clone(),
                 });
             };
+            self.check_pipeline(table, &doc)?;
             if doc.owner_epoch > owner_epoch {
                 return Ok(EvolveOutcome::Fenced {
                     current_epoch: doc.owner_epoch,

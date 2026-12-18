@@ -453,6 +453,30 @@ async fn a_table_of_another_pipeline_is_refused() {
 }
 
 #[tokio::test]
+async fn evolve_refuses_a_table_of_another_pipeline() {
+    let store = memory();
+    created(&store).await;
+    let key = "lake/p/public/items/_data_avalanche/marker".into();
+    let before = store.get(&key).await.unwrap().bytes().await.unwrap();
+    let other = sink_of(&store, "q", Compression::None);
+    let delta = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::AddColumn(ColumnSchema::new(
+            "note",
+            V::Text,
+            "text",
+        ))],
+    };
+    let e = other.evolve(&items(), &delta, 1).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason == "table public.items: the marker is pipeline \"p\"'s, this sink writes for \"q\""),
+        "{e}"
+    );
+    let after = store.get(&key).await.unwrap().bytes().await.unwrap();
+    assert_eq!(before, after, "the pipeline p's marker is unchanged");
+}
+
+#[tokio::test]
 async fn an_added_column_is_recorded_and_a_later_file_carries_it() {
     let store = memory();
     let s = created(&store).await;
