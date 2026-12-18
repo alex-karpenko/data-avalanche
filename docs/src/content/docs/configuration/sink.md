@@ -1,13 +1,14 @@
 ---
 title: Sink and flushing
-description: The Delta sink's settings, when changes are committed, what a commit costs, and how source types land in Delta.
+description: The Delta and object-store sinks' settings, when changes are committed, what a commit costs, and how source types land in the lake.
 sidebar:
   order: 5
 ---
 
-Every pipeline names its table format with `sink.type`, which has no default. v1 writes Delta Lake
-(`delta`); `iceberg` is accepted by the config but refused at start ("the Iceberg sink ships in
-v2"), while the other pipelines run.
+Every pipeline names its sink with `sink.type`, which has no default: Delta Lake tables (`delta`),
+or change files in the bucket (`object_store`, from 1.3: [below](#the-object-store-sink)).
+`iceberg` is accepted by the config but refused at start ("the Iceberg sink ships in v2"), while
+the other pipelines run.
 
 ## Flushing
 
@@ -101,6 +102,75 @@ A table keeps the write mode it was created with. A pipeline whose `write_mode` 
 table's halts that table with `SINK_REJECTED`: point it at another `sink.prefix`, or drop the
 table and snapshot it again. A snapshot (the first one, or a job) appends the table's rows again as
 `r` events, and a job with `"truncate": true` appends a `T` event first.
+
+## The object-store sink
+
+`sink.type: object_store` appends each table's changes to files in the bucket, in a format any
+reader opens without a table format: the changelog of [Changelog mode](#changelog-mode), with the
+same columns and the same once-only guarantee. It only appends, so `write_mode` is `changelog`,
+its default here (`mirror` is refused, V-089).
+
+```yaml
+sink:
+  type: object_store
+  bucket: lake
+  prefix: shop
+  object_store:
+    encoding: parquet   # parquet (the default) | jsonl | jsona | cbor | avro | csv
+    compression: none   # none (the default) | gzip | zstd: jsonl, jsona, cbor and csv only (V-143)
+```
+
+Each append writes one file per UTC day of its changes' commit time (`_ts`):
+
+```
+<prefix>/<schema>/<table>/dt=<YYYY-MM-DD>/part-<sequence>-e<epoch>.<ext>[.gz|.zst]
+<prefix>/<schema>/<table>/_data_avalanche/marker
+```
+
+The sequence (20 digits) counts the table's appends that wrote files, so the names sort in append
+order; the epoch (10 digits) is the lease term that wrote the file. All the files of one append
+share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
+JSON document that records the table's last append: its sequence, the source position it covers,
+and the table's columns. It isn't data: read `dt=*/` only.
+
+Parquet files are zstd-compressed inside. Avro files are written uncompressed. `uuid` is written
+as its text in Parquet (Spark refuses a file with Parquet's `UUID` type) and kept as Avro's `uuid`,
+and `time` is always text, `HH:MM:SS.ffffff` (MySQL's `time` runs past a day, which no reader's
+time type holds). `json` columns are marked as JSON (Parquet's `JSON` type).
+
+**Reading.** DuckDB reads every encoding across days and added columns:
+
+```sql
+SELECT * FROM read_parquet('s3://lake/shop/public/orders/dt=*/*.parquet',
+  hive_partitioning = true, union_by_name = true) ORDER BY _lsn, _seq;
+```
+
+Spark reads Parquet with `mergeSchema` and JSON lines as they are. Two readers go wrong across an
+added column: Spark's CSV reader takes every file's columns from one header, so a later file's
+values land in the wrong columns without an error, and Spark's Avro reader reads every file with
+one file's schema, so an added column is missing. Read CSV and Avro with DuckDB, or choose Parquet
+or JSON lines. In CSV, JSON values are quoted with `"` (Spark: `escape='"'`). DuckDB refuses an
+Avro file with a `timestamp without time zone` column (`local-timestamp-micros`).
+
+**What a lister sees.** A file is visible once written, but the append commits only when the
+marker is updated after it. A crash in between leaves files the marker doesn't count; the table's
+next append deletes them and writes their events again. A stale node (one that lost its lease) can
+also write a file late, after the new owner cleaned up; that file stays. A reader that lists the
+files may see such files, and their events twice. To read only what committed, keep the files whose
+sequence is at most the marker's `sequence` and, of the files that share a sequence (across every
+day), the ones with the highest epoch.
+
+**Schema changes.** An added column is in the files written after it; earlier files lack it, and
+readers that union by name read it as NULL there. A dropped column is missing from later files,
+and a renamed one is written under its new name; both are reported as a degraded change. A type
+change halts the table. A table belongs to one pipeline: another pipeline that finds its marker
+halts the table with `SINK_REJECTED`.
+
+**Cost and housekeeping.** An append writes only its own events, so a flush costs what it carries.
+Every flush writes a file per table it changed (per day): raise `flush.seconds` for fewer, larger
+files. Compacting and expiring old files are yours (a bucket lifecycle rule, a compaction job). The
+table's page shows the table's root and its last sequence as its version. A reposition (moving the
+pipeline's position without data) writes no file and leaves the sequence as it is.
 
 ## Delta settings
 
