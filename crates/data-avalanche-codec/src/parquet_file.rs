@@ -1,5 +1,5 @@
-//! The row envelope as a Parquet file (Hop 3c, Parquet column): the row batches as they are,
-//! zstd-compressed. Parquet keeps every type (probe O2).
+//! The row envelope as a Parquet file (Hop 3c, Parquet column): the row batches in Parquet's
+//! portable types (`row::typed`), zstd-compressed.
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -17,7 +17,7 @@ fn writer_error(e: impl std::fmt::Display) -> CodecError {
 }
 
 pub fn file(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, CodecError> {
-    let (schema, batches) = crate::row::typed(batches, schema)?;
+    let (schema, batches) = crate::row::typed(batches, schema, crate::row::Target::Parquet)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .build();

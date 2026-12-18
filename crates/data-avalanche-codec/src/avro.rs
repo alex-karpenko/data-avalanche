@@ -42,7 +42,7 @@ pub fn container(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>,
             detail: format!("column {name:?} isn't an Avro name ([A-Za-z_][A-Za-z0-9_]*)"),
         });
     }
-    let (schema, batches) = crate::row::typed(batches, schema)?;
+    let (schema, batches) = crate::row::typed(batches, schema, crate::row::Target::Avro)?;
     let mut w = AvroWriter::new(Vec::new(), schema.as_ref().clone()).map_err(writer_error)?;
     for b in &batches {
         w.write(b).map_err(writer_error)?;
