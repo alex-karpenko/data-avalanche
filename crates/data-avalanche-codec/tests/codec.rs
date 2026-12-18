@@ -1,4 +1,4 @@
-//! The row envelope in the typed encodings (Avro, Parquet), from a log the pipeline's change-log buffer builds: every
+//! The row envelope in every encoding, from a log the pipeline's change-log buffer builds: every
 //! logical type, the edge values Hop 1 and Hop 2 let through (PostgreSQL's clamped infinities,
 //! MySQL's long `time`, `u64::MAX`, NaN), an update with an unchanged (TOAST) column, a delete
 //! with its key alone, and a truncate.
@@ -181,6 +181,14 @@ fn empty() -> TableChangeLog {
     l
 }
 
+fn json_lines(bytes: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 #[test]
 fn the_row_envelope_is_the_log_schema_and_the_unchanged_names() {
     let l = log();
@@ -215,6 +223,99 @@ fn the_row_envelope_is_the_log_schema_and_the_unchanged_names() {
         [false, false, true, false, false]
     );
     assert_eq!(unchanged.value(2).as_string::<i32>().value(0), "big");
+}
+
+#[test]
+fn json_lines_write_one_object_per_event_in_column_order() {
+    let bytes = encode(&log(), Encoding::Jsonl).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.ends_with('\n'));
+    assert!(text.starts_with(r#"{"id":1,"flag":true,"small":-7,"int":42,"unsigned":"7","#));
+    let events = json_lines(&bytes);
+    assert_eq!(events.len(), 5);
+    let ops: Vec<&str> = events.iter().map(|e| e["_op"].as_str().unwrap()).collect();
+    assert_eq!(ops, ["I", "I", "U", "D", "T"]);
+    let (typical, edge) = (&events[0], &events[1]);
+    assert_eq!(typical["money"], "-12.30");
+    assert_eq!(typical["wide"], "0.0000000005");
+    assert_eq!(typical["real"].to_string(), "1.5");
+    assert_eq!(typical["bytes"], "AP8Q");
+    assert_eq!(typical["at"], "2023-12-08T01:46:40.123456Z");
+    assert_eq!(typical["wall"], "2023-12-08T01:46:40.123456");
+    assert_eq!(typical["day"], "2023-12-08");
+    assert_eq!(typical["clock"], "12:34:56.000001");
+    assert_eq!(typical["uuid"], "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(
+        typical["doc"],
+        serde_json::json!({"a": [1, 2], "b": {"c": "d"}})
+    );
+    assert_eq!(typical["tags"], serde_json::json!(["x", null]));
+    assert_eq!(typical["_ts"], "2023-12-08T01:46:40.000000Z");
+    assert_eq!(typical["__data_avalanche_before"], serde_json::Value::Null);
+    assert_eq!(edge["unsigned"], "18446744073709551615");
+    assert_eq!(edge["real"], "Infinity");
+    assert_eq!(edge["double"], "NaN");
+    assert_eq!(edge["wide"], "-9999999999999999999999999999.9999999999");
+    assert_eq!(edge["text"], "line\none \"quoted\", ünïcödé");
+    assert_eq!(edge["bytes"], "");
+    assert_eq!(edge["at"], "294247-01-10T04:00:54.775807Z");
+    assert_eq!(edge["wall"], "-290308-12-21T19:59:05.224192");
+    assert_eq!(edge["day"], "-5877641-06-23");
+    assert_eq!(edge["clock"], "838:59:59.000000");
+    assert_eq!(edge["uuid"], serde_json::Value::Null);
+    assert_eq!(edge["doc"], "just text");
+    assert_eq!(edge["tags"], serde_json::json!([]));
+    let toasted = &events[2];
+    assert_eq!(toasted["big"], serde_json::Value::Null);
+    assert_eq!(
+        toasted["__data_avalanche_unchanged"],
+        serde_json::json!(["big"])
+    );
+    let delete = &events[3];
+    assert_eq!(delete["id"], 2);
+    assert_eq!(delete["__data_avalanche_before"]["id"], 2);
+    assert_eq!(
+        delete["__data_avalanche_before"]["text"],
+        serde_json::Value::Null
+    );
+    let truncate = &events[4];
+    assert_eq!(truncate["id"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_json_array_holds_the_same_objects() {
+    let l = log();
+    let lines = json_lines(&encode(&l, Encoding::Jsonl).unwrap());
+    let array: serde_json::Value =
+        serde_json::from_slice(&encode(&l, Encoding::Jsona).unwrap()).unwrap();
+    assert_eq!(array, serde_json::Value::Array(lines));
+}
+#[test]
+fn csv_has_a_header_and_the_json_text_of_each_value() {
+    let l = log();
+    let bytes = encode(&l, Encoding::Csv).unwrap();
+    let mut r = csv::Reader::from_reader(bytes.as_slice());
+    let header: Vec<String> = r.headers().unwrap().iter().map(String::from).collect();
+    let names: Vec<String> = row_schema(&l.schema)
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(header, names);
+    let records: Vec<csv::StringRecord> = r.records().map(Result::unwrap).collect();
+    assert_eq!(records.len(), 5);
+    let col = |name: &str| header.iter().position(|h| h == name).unwrap();
+    assert_eq!(&records[1][col("double")], "NaN");
+    assert_eq!(&records[1][col("unsigned")], "18446744073709551615");
+    assert_eq!(&records[1][col("text")], "line\none \"quoted\", ünïcödé");
+    assert_eq!(&records[0][col("money")], "-12.30");
+    assert_eq!(&records[0][col("doc")], r#"{"a":[1,2],"b":{"c":"d"}}"#);
+    assert_eq!(&records[0][col("tags")], r#"["x",null]"#);
+    assert_eq!(&records[1][col("uuid")], "");
+    assert_eq!(&records[2][col("__data_avalanche_unchanged")], r#"["big"]"#);
+    let before: serde_json::Value =
+        serde_json::from_str(&records[3][col("__data_avalanche_before")]).unwrap();
+    assert_eq!(before["id"], 2);
 }
 
 #[test]
@@ -314,6 +415,10 @@ fn same(a: &arrow_array::ArrayRef, b: &arrow_array::ArrayRef) -> bool {
 #[test]
 fn a_log_without_events_is_an_empty_file() {
     let l = empty();
+    assert_eq!(encode(&l, Encoding::Jsonl).unwrap(), b"");
+    assert_eq!(encode(&l, Encoding::Jsona).unwrap(), b"[]");
+    let csv = String::from_utf8(encode(&l, Encoding::Csv).unwrap()).unwrap();
+    assert_eq!(csv.lines().count(), 1);
     let parquet = encode(&l, Encoding::Parquet).unwrap();
     let rows: usize = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
         bytes::Bytes::from(parquet),
@@ -345,10 +450,65 @@ fn an_event_batch_that_lacks_the_log_schema_is_refused() {
 }
 
 #[test]
+fn odd_column_names_are_escaped_in_json_and_csv() {
+    let t = TableSchema::new(
+        TableRef::new("public", "odd"),
+        vec![
+            ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+            ColumnSchema::new("say \"hi\", ok", V::Text, "text"),
+        ],
+        vec!["id".into()],
+    )
+    .unwrap();
+    let mut log = TableLog::new(t);
+    let row = Row(vec![
+        ("id".into(), C::Int64(1)),
+        ("say \"hi\", ok".into(), C::Text("v".into())),
+    ]);
+    log.apply(&CdcEvent {
+        table: TableRef::new("public", "odd"),
+        ..event(Op::Insert, None, Some(row), 1)
+    })
+    .unwrap();
+    log.commit_txn(
+        &SourcePosition::Pg(Lsn(1000)),
+        &SourcePosition::Pg(Lsn(1001)),
+        true,
+    );
+    let range = PositionRange {
+        start: SourcePosition::Pg(Lsn(1)),
+        end: SourcePosition::Pg(Lsn(2000)),
+        last_change: SourcePosition::Pg(Lsn(1001)),
+    };
+    let lineage = Lineage {
+        source_db: "shop".into(),
+        pipeline: "p1".into(),
+    };
+    let l = log.flush(&lineage, range, None);
+    let events = json_lines(&encode(&l, Encoding::Jsonl).unwrap());
+    assert_eq!(events[0]["say \"hi\", ok"], "v");
+    let bytes = encode(&l, Encoding::Csv).unwrap();
+    let mut r = csv::Reader::from_reader(bytes.as_slice());
+    assert_eq!(&r.headers().unwrap()[1], "say \"hi\", ok");
+    assert_eq!(&r.records().next().unwrap().unwrap()[1], "v");
+}
+
+#[test]
 fn a_log_of_several_batches_keeps_their_order() {
     let mut l = log();
     let first = l.events[0].clone();
     l.events.push(first);
+    let ids = |e: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        e.iter().map(|v| v["id"].clone()).collect()
+    };
+    let events = json_lines(&encode(&l, Encoding::Jsonl).unwrap());
+    assert_eq!(
+        ids(&events),
+        serde_json::json!([1, 2, 1, 2, null, 1, 2, 1, 2, null])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
     let parquet = encode(&l, Encoding::Parquet).unwrap();
     let rows: usize = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
         bytes::Bytes::from(parquet),

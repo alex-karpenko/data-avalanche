@@ -14,12 +14,15 @@ workspace = true
 arrow-array.workspace = true
 arrow-avro = { workspace = true, features = ["canonical_extension_types"] }
 arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
+base64.workspace = true
+csv.workspace = true
 data-avalanche-core.workspace = true
 parquet = { workspace = true, features = ["arrow_canonical_extension_types"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
 data-avalanche-pipeline.workspace = true
-serde_json.workspace = true
-uuid.workspace = true

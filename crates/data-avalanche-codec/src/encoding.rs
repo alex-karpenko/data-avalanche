@@ -6,26 +6,44 @@ use thiserror::Error;
 /// A file encoding of the row envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
+    /// One JSON object per event, each on its own line (`\n`-terminated).
+    Jsonl,
+    /// One JSON array of the events' objects.
+    Jsona,
     /// An Avro object container file.
     Avro,
     /// A Parquet file (zstd).
     Parquet,
+    /// CSV (RFC 4180) with a header row.
+    Csv,
 }
 
 impl Encoding {
-    pub const ALL: [Encoding; 2] = [Self::Avro, Self::Parquet];
+    pub const ALL: [Encoding; 5] = [
+        Self::Jsonl,
+        Self::Jsona,
+        Self::Avro,
+        Self::Parquet,
+        Self::Csv,
+    ];
 
     /// The encoding's name, as configuration spells it.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Jsonl => "jsonl",
+            Self::Jsona => "jsona",
             Self::Avro => "avro",
             Self::Parquet => "parquet",
+            Self::Csv => "csv",
         }
     }
 
     /// The file-name extension of a file in the encoding (without the dot).
     pub fn extension(self) -> &'static str {
-        self.name()
+        match self {
+            Self::Jsona => "json",
+            other => other.name(),
+        }
     }
 }
 
@@ -66,14 +84,23 @@ mod tests {
             .iter()
             .map(|e| (e.name(), e.extension()))
             .collect();
-        assert_eq!(named, [("avro", "avro"), ("parquet", "parquet"),]);
+        assert_eq!(
+            named,
+            [
+                ("jsonl", "jsonl"),
+                ("jsona", "json"),
+                ("avro", "avro"),
+                ("parquet", "parquet"),
+                ("csv", "csv"),
+            ]
+        );
         for e in Encoding::ALL {
             assert_eq!(e.name().parse::<Encoding>(), Ok(e));
             assert_eq!(e.to_string(), e.name());
         }
         assert_eq!(
             "json".parse::<Encoding>().unwrap_err().to_string(),
-            "unknown encoding \"json\": expected one of avro, parquet"
+            "unknown encoding \"json\": expected one of jsonl, jsona, avro, parquet, csv"
         );
     }
 }
