@@ -22,7 +22,8 @@ pub mod table;
 pub mod value;
 
 pub use change_log::{
-    BEFORE_IMAGE_COLUMN, LogTxn, TRUNCATE_OP, TableChangeLog, TableChanges, log_schema,
+    BEFORE_IMAGE_COLUMN, LogTxn, TRUNCATE_OP, TableChangeLog, TableChanges, UNCHANGED_COLUMN,
+    log_schema, unchanged_field, unchanged_names,
 };
 pub use change_set::{ChangeSetError, PositionRange, SplitInfo, TableChangeSet};
 pub use classify::{DeltaClass, SchemaChange, SchemaDelta, classify};
@@ -51,4 +52,7 @@ pub use table::{
     INTERNAL_COLUMN_PREFIX, LINEAGE_COLUMNS, TableRef, differ_by_case_alone,
     first_reserved_collision, is_reserved_column,
 };
-pub use value::{ColumnValue, ColumnValueType, Row, row_bytes, time_text};
+pub use value::{
+    ColumnValue, ColumnValueType, Row, civil_from_days, date_text, days_from_civil, row_bytes,
+    time_text, timestamp_text,
+};

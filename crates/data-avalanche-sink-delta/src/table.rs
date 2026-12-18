@@ -34,9 +34,8 @@ pub const IDENTIFIER_KEY: &str = "data-avalanche.identifier";
 /// mirror table (every table made before 1.3.0 is one). A table keeps its mode for life.
 pub const WRITE_MODE_KEY: &str = "data-avalanche.write_mode";
 
-/// A changelog table's column naming the event's unchanged (TOAST) columns: a list of their
-/// names, NULL when there is none (the log's unchanged masks, Hop 3b).
-pub const UNCHANGED_COLUMN: &str = "__data_avalanche_unchanged";
+/// A changelog table's column naming the event's unchanged (TOAST) columns (core's, Hop 3b).
+pub use data_avalanche_core::UNCHANGED_COLUMN;
 
 /// What the walk-back tells of the pipeline's last positioned commit to a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
