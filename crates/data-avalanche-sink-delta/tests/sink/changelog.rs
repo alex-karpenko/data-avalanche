@@ -161,6 +161,7 @@ impl Both {
                 committed_position: log.position.end.clone(),
                 pipeline_id: "p".into(),
                 pin: log.pin(),
+                snapshot: None,
             };
             let m = self
                 .memory
@@ -241,6 +242,7 @@ async fn feed(
                 xid: t.xid,
                 commit_pos: SourcePosition::Pg(Lsn(t.commit)),
                 commit_ts_micros: 0,
+                commit_seq: None,
             },
             now,
         )

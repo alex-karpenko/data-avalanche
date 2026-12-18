@@ -76,14 +76,26 @@ impl Jobs {
         self.tables(JobTableStatus::Running)
     }
 
-    /// The asked tables of the jobs that empty their sink tables first (DA-SNAP-15).
-    pub fn truncating(&self) -> BTreeSet<TableRef> {
-        self.live()
-            .filter(|j| j.truncate)
-            .flat_map(|j| &j.tables)
-            .filter(|t| t.status == JobTableStatus::Queued)
-            .map(|t| t.table.clone())
-            .collect()
+    /// The asked tables of the jobs that empty their sink tables first (DA-SNAP-15), each with
+    /// the job whose truncate it is: of two such jobs, the one with the lower id (ids grow with
+    /// time, so a job asked later never takes it over, DA-SINK-23).
+    pub fn truncating(&self) -> BTreeMap<TableRef, String> {
+        let mut out: BTreeMap<TableRef, String> = BTreeMap::new();
+        for j in self.live().filter(|j| j.truncate) {
+            for t in j
+                .tables
+                .iter()
+                .filter(|t| t.status == JobTableStatus::Queued)
+            {
+                let job = out
+                    .entry(t.table.clone())
+                    .or_insert_with(|| j.job_id.clone());
+                if j.job_id < *job {
+                    *job = j.job_id.clone();
+                }
+            }
+        }
+        out
     }
 
     /// The running tables of the cancelled jobs that no live job asks for or runs (D-M13c.2):
@@ -321,6 +333,33 @@ mod tests {
         )
         .truncating();
         w.docs.create_snapshot_job(&doc).await.unwrap();
+    }
+
+    /// DA-SINK-23: a table two truncating jobs ask for is truncated as the lower id's, whichever
+    /// is listed first: the jobs are handed over in descending id order, so the first one listed
+    /// is the higher.
+    #[test]
+    fn a_table_two_jobs_truncate_is_the_lower_ids() {
+        let job = |id: &str, tables: &[&str]| {
+            SnapshotJobDoc::new(
+                id.into(),
+                tables.iter().map(|n| t(n)).collect(),
+                "ops".into(),
+                Timestamp::now(),
+            )
+            .truncating()
+        };
+        let jobs = Jobs {
+            jobs: vec![
+                job("p~3", &["a", "b"]),
+                job("p~2", &["a"]),
+                job("p~1", &["a"]),
+            ],
+        };
+        assert_eq!(
+            jobs.truncating(),
+            BTreeMap::from([(t("a"), "p~1".to_owned()), (t("b"), "p~3".to_owned())])
+        );
     }
 
     async fn job(w: &World, id: &str) -> SnapshotJobDoc {
@@ -929,6 +968,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1038,6 +1078,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1226,6 +1267,7 @@ mod tests {
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1277,6 +1319,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1402,6 +1445,7 @@ mod tests {
                 cursor: None,
                 row_count: Some(4),
                 completed_at: Some(Timestamp::now()),
+                run: None,
             })
             .await
             .unwrap();
@@ -1520,6 +1564,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1736,6 +1781,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();

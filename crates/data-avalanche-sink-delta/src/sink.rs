@@ -8,8 +8,9 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
-    SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeLog,
-    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin, WriteMode,
+    SinkCapabilities, SinkError, SinkKind, SinkTableState, SnapshotStep, SourcePosition,
+    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin,
+    WriteMode,
 };
 use deltalake::DeltaTableError;
 use deltalake::kernel::Transaction;
@@ -219,6 +220,7 @@ impl DeltaSink {
         txn_version: i64,
         position: Option<&SourcePosition>,
         pin: Option<&TxnPin>,
+        snapshot: Option<&SnapshotStep>,
     ) -> CommitProperties {
         CommitProperties::default()
             .with_application_transaction(Transaction::new(
@@ -230,6 +232,7 @@ impl DeltaSink {
                 owner_epoch,
                 position,
                 pin,
+                snapshot,
             ))
     }
 
@@ -264,6 +267,7 @@ impl DeltaSink {
                 committed_position: position.clone(),
                 pipeline_id: pipeline.clone(),
                 pin: None,
+                snapshot: None,
             };
             if stored_marker.covers(cs)? {
                 return Ok(Step::Done(CommitOutcome::SkippedCovered));
@@ -295,7 +299,7 @@ impl DeltaSink {
             // The clear carries the fence but no position: a crash before the MERGE replays both.
             table = match truncate(
                 table,
-                self.props(marker.owner_epoch, txn_version, None, None),
+                self.props(marker.owner_epoch, txn_version, None, None, None),
             )
             .await
             {
@@ -328,7 +332,7 @@ impl DeltaSink {
         }
         let before = table.version();
         if cs.upsert_rows() + cs.delete_rows() > 0 {
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None, None);
             let bytes = table
                 .snapshot()
                 .map_err(sink_error)?
@@ -355,7 +359,7 @@ impl DeltaSink {
             table.version().expect("a written table is loaded")
         } else {
             // Nothing changed a row: a marker-only commit still moves the position.
-            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None);
+            let props = self.props(marker.owner_epoch, txn_version, Some(&position), None, None);
             match marker_only(&table, props, &app_id(pipeline), txn_version).await {
                 Ok(v) => v,
                 Err(e) => return race_or_fail(e),
@@ -366,6 +370,7 @@ impl DeltaSink {
             Stored {
                 position,
                 pin: None,
+                snapshot: None,
             },
         );
         let files = table
@@ -422,6 +427,7 @@ impl Sink for DeltaSink {
                     committed_position: s.position,
                     pipeline_id: pipeline.clone(),
                     pin: s.pin,
+                    snapshot: s.snapshot,
                 }),
             })
         })
@@ -554,7 +560,7 @@ impl Sink for DeltaSink {
                 delta,
                 image,
                 self.config.table.timestamp_ntz_as,
-                self.props(owner_epoch, txn_version, None, None),
+                self.props(owner_epoch, txn_version, None, None, None),
             )
             .await?;
             h.set_table(t);
@@ -594,6 +600,12 @@ impl Sink for DeltaSink {
             return Err(permanent(format!(
                 "the marker's position {} isn't the log's end {}",
                 marker.committed_position, log.position.end
+            )));
+        }
+        if marker.snapshot != log.step {
+            return Err(permanent(format!(
+                "the marker's snapshot step {:?} isn't the log's {:?}",
+                marker.snapshot, log.step
             )));
         }
         if marker.pin != log.pin() {
@@ -704,6 +716,7 @@ impl DeltaSink {
                 committed_position: s.position.clone(),
                 pipeline_id: pipeline.clone(),
                 pin: s.pin.clone(),
+                snapshot: s.snapshot.clone(),
             })?,
             None => log.clone(),
         };
@@ -731,6 +744,12 @@ impl DeltaSink {
         } else {
             marker.pin.clone()
         };
+        // A snapshot log's own step, else the stored one carried on (DA-SINK-23): a commit
+        // between a snapshot append and the save of its progress keeps the guard.
+        let step = marker
+            .snapshot
+            .clone()
+            .or_else(|| stored.as_ref().and_then(|s| s.snapshot.clone()));
         let txn_version = i64::try_from(marker.owner_epoch)
             .map_err(|_| permanent(format!("owner epoch {}", marker.owner_epoch)))?;
         let props = self.props(
@@ -738,6 +757,7 @@ impl DeltaSink {
             txn_version,
             Some(&position),
             pin.as_ref(),
+            step.as_ref(),
         );
         let table = h.table().clone();
         let version = if batches.iter().any(|b| b.num_rows() > 0) {
@@ -760,7 +780,14 @@ impl DeltaSink {
                 Err(e) => return race_or_fail(e),
             }
         };
-        h.remember(version, Stored { position, pin });
+        h.remember(
+            version,
+            Stored {
+                position,
+                pin,
+                snapshot: step,
+            },
+        );
         let files = h
             .table()
             .snapshot()
@@ -972,7 +999,7 @@ mod tests {
             .commit(theirs.clone(), marker(6, &theirs))
             .await
             .unwrap();
-        let props = zombie.props(5, 5, None, None);
+        let props = zombie.props(5, 5, None, None, None);
         let err = evolve(stale, &add_note(), false, NtzAs::default(), props)
             .await
             .map(|(_, o)| o)
@@ -1009,6 +1036,55 @@ mod tests {
             .to_vec();
         ids.sort();
         ids
+    }
+
+    /// DA-SINK-23: a snapshot log's append records its step. Its retry (an append that landed but
+    /// whose reply was lost) is skipped as covered, a later stream append carries the step on, and
+    /// the next chunk of the run lands.
+    #[tokio::test]
+    async fn a_snapshot_append_lands_once_and_its_step_is_carried_on() {
+        use crate::test_support::log_marker;
+        let dir = tempfile::tempdir().unwrap();
+        let s = changelog_sink(&dir);
+        s.ensure_table(&spec(&orders())).await.unwrap();
+        let step = |rows_before| SnapshotStep::Chunk {
+            run: "r1".into(),
+            rows_before,
+            cursor: format!("{{\"after\":{rows_before}}}"),
+        };
+        let chunk = |id: i64, rows_before| {
+            let mut l = one_event(1, 20, id as u64, id);
+            l.snapshot = true;
+            l.step = Some(step(rows_before));
+            l
+        };
+        let first = chunk(1, 0);
+        let m = log_marker(1, &first);
+        let landed = s.append(first.clone(), m.clone()).await.unwrap();
+        assert!(
+            matches!(landed, CommitOutcome::Committed { .. }),
+            "{landed:?}"
+        );
+        assert_eq!(
+            s.append(first, m).await.unwrap(),
+            CommitOutcome::SkippedCovered
+        );
+        let stream = one_event(2, 30, 10, 7);
+        let m = log_marker(1, &stream);
+        s.append(stream, m).await.unwrap();
+        let held = s
+            .table_state(orders().table())
+            .await
+            .unwrap()
+            .marker
+            .unwrap();
+        assert_eq!(held.snapshot, Some(step(0)), "carried on");
+        let next = chunk(2, 1);
+        let m = log_marker(1, &next);
+        s.append(next, m).await.unwrap();
+        assert_eq!(event_ids(&s).await, [1, 2, 7]);
+        let held = sink(&dir).table_state(orders().table()).await.unwrap();
+        assert_eq!(held.marker.unwrap().snapshot, Some(step(1)), "read back");
     }
 
     /// A zombie append whose handle read the fence before the new owner's append: without a

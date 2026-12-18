@@ -32,14 +32,14 @@ pub use columnar::{
 };
 pub use convert::conversion;
 pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_PRECISION};
-pub use event::{CdcEvent, EventShapeError, Op, SourceSeq, TransactionBoundary};
+pub use event::{CdcEvent, EventShapeError, Op, SeqParseError, SourceSeq, TransactionBoundary};
 pub use logical::{LogicalType, LogicalTypeError, MAX_LIST_DEPTH};
 pub use position::{PositionError, SourcePosition};
 pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_compatible};
 pub use sink::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, PartitionField, PartitionTransform,
-    SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableFacts, TableSpec,
-    TransformKind, TxnPin, WriteMode,
+    SchemaOp, Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SnapshotStep,
+    TableFacts, TableSpec, TransformKind, TxnPin, WriteMode,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,

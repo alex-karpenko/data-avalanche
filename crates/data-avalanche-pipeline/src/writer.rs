@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use data_avalanche_core::{
     Checkpoint, CommitMarker, CommitOutcome, HaltReason, ServerIdentity, Sink, SinkError,
-    SourcePosition, TableChanges, TableRef, TableSchema,
+    SourcePosition, SourceSeq, TableChanges, TableRef, TableSchema,
 };
 use data_avalanche_state::{PipelineDocs, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -34,6 +34,9 @@ pub(crate) struct Job {
     pub pipeline: String,
     pub changes: Vec<TableChanges>,
     pub checkpoint: SourcePosition,
+    /// The checkpoint's `_seq`, recorded with it where the document holds one (DA-FLOW-10):
+    /// set by a changelog pipeline only.
+    pub seq: Option<SourceSeq>,
     /// Halts the event loop found since the last job, recorded before the checkpoint.
     pub halts: Vec<TableHalt>,
     /// Snapshot documents whose chunks this flush carries.
@@ -188,7 +191,7 @@ impl Writer {
         for halt in &halts {
             self.state(Write::Halt(halt)).await?;
         }
-        self.save_checkpoint(&job.checkpoint).await?;
+        self.save_checkpoint(&job.checkpoint, job.seq).await?;
         self.hook(HookPoint::CheckpointPersisted {
             position: job.checkpoint.clone(),
         })?;
@@ -240,6 +243,10 @@ impl Writer {
             pin: match &changes {
                 TableChanges::Set(_) => None,
                 TableChanges::Log(l) => l.pin(),
+            },
+            snapshot: match &changes {
+                TableChanges::Set(_) => None,
+                TableChanges::Log(l) => l.step.clone(),
             },
         };
         let observer = Arc::clone(&self.ctx.observer);
@@ -305,11 +312,18 @@ impl Writer {
         }
     }
 
-    async fn save_checkpoint(&mut self, checkpoint: &SourcePosition) -> Result<(), WorkerError> {
-        let doc = self.ctx.store.doc(&Checkpoint {
-            position: checkpoint.clone(),
-            server: self.ctx.server.clone(),
-        })?;
+    async fn save_checkpoint(
+        &mut self,
+        checkpoint: &SourcePosition,
+        seq: Option<SourceSeq>,
+    ) -> Result<(), WorkerError> {
+        let doc = self.ctx.store.doc(
+            &Checkpoint {
+                position: checkpoint.clone(),
+                server: self.ctx.server.clone(),
+            },
+            seq,
+        )?;
         if !self.ctx.guard.may_commit() {
             return Err(WorkerError::LeaseLost);
         }
@@ -492,6 +506,7 @@ mod tests {
             pipeline: "p".into(),
             changes,
             checkpoint,
+            seq: None,
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
@@ -507,6 +522,7 @@ mod tests {
             cursor: None,
             row_count: Some(1),
             completed_at: None,
+            run: None,
         }
     }
 
@@ -568,6 +584,7 @@ mod tests {
             pipeline: "p".into(),
             changes: vec![],
             checkpoint: at.clone(),
+            seq: None,
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
@@ -583,7 +600,8 @@ mod tests {
             doc,
             PositionDoc {
                 position: at,
-                server
+                server,
+                seq: None,
             }
         );
         assert!(r.docs.slot().await.unwrap().is_none(), "no slot document");
@@ -1075,6 +1093,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1113,6 +1132,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(300),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1153,6 +1173,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1187,6 +1208,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1234,6 +1256,7 @@ mod tests {
                     xid: 2,
                     commit_pos: lsn(300),
                     commit_ts_micros: 1,
+                    commit_seq: None,
                 },
                 Instant::now(),
             )
@@ -1263,6 +1286,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(320),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1290,6 +1314,7 @@ mod tests {
                 xid: 2,
                 commit_pos: lsn(320),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )
@@ -1341,6 +1366,7 @@ mod tests {
                     change_seq: SourceSeq::Binlog {
                         file_index: 1,
                         end_log_pos: 100 + seq,
+                        index: 0,
                     },
                     xid: 1,
                     commit_ts_micros: 1,
@@ -1357,6 +1383,7 @@ mod tests {
                 xid: 1,
                 commit_pos: gtid("1-6"),
                 commit_ts_micros: 1,
+                commit_seq: None,
             },
             Instant::now(),
         )

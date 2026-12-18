@@ -3,9 +3,9 @@
 //! in key order, up to `parallelism` tables at a time.
 //!
 //! A chunk is emitted between two stream transactions, as a transaction of its own at the
-//! frontier: its rows are `Op::Snapshot` events with the lowest `_seq`, so a stream change of the
-//! same key buffered with them wins. Before that, the reconciler drops the rows the stream holds
-//! newer changes for (DA-SNAP-9). The cursor is persisted once the flush that carries the chunk is
+//! frontier: its rows are `Op::Snapshot` events placed after every change applied so far and
+//! before every later one (`batch::made_order`, DA-FLOW-10). Before that, the reconciler drops
+//! the rows the stream holds newer changes for (DA-SNAP-9). The cursor is persisted once the flush that carries the chunk is
 //! durable. A table's completion is persisted the same way, and only then does a `dump_*` table
 //! stop streaming.
 //!
@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use data_avalanche_core::{
-    CdcEvent, Chunk, HaltReason, KeysetCursor, Op, SourceConnector, SourceError, TableRef,
-    TableSchema, TransactionBoundary,
+    CdcEvent, Chunk, HaltReason, KeysetCursor, Op, SnapshotStep, SourceConnector, SourceError,
+    TableRef, TableSchema, TransactionBoundary, WriteMode,
 };
-use data_avalanche_state::{SnapshotStatus, TableSnapshotDoc};
+use data_avalanche_state::{SnapshotCursor, SnapshotStatus, TableSnapshotDoc};
 use jiff::Timestamp;
 use tokio::task::JoinSet;
 use tracing::Instrument;
@@ -120,6 +120,12 @@ impl Snapshots {
                 }
                 SnapshotStatus::InProgress => {
                     let mut doc = v.doc;
+                    let loaded = doc.clone();
+                    if core.settings.write_mode == WriteMode::Changelog
+                        && roll_forward(core, &mut doc).await?
+                    {
+                        tracing::info!(pipeline = %core.settings.pipeline_id, "table {table}: the snapshot resumes after the chunk the sink table holds, which its progress didn't record yet");
+                    }
                     let cursor = match &doc.cursor {
                         None => None,
                         Some(c) => match cursor::from_doc(schema, c) {
@@ -128,12 +134,23 @@ impl Snapshots {
                                 warnings.push(format!(
                                     "table {table}: the snapshot starts over, its cursor doesn't fit: {why}"
                                 ));
-                                // Its rows done go with it: the count starts over too.
+                                // Its rows done go with it: the count starts over too, and a
+                                // changelog's run: its chunks start again (DA-SINK-23).
                                 doc.cursor = None;
+                                doc.run = None;
                                 None
                             }
                         },
                     };
+                    // A changelog's run, kept before any chunk of it is read: a chunk appended
+                    // under a run the state doesn't hold yet would be read again under another.
+                    if core.settings.write_mode == WriteMode::Changelog && doc.run.is_none() {
+                        doc.run = crate::worker::new_run(WriteMode::Changelog);
+                    }
+                    if doc != loaded {
+                        core.may_write()?;
+                        core.docs.save_table_snapshot(&doc).await?;
+                    }
                     snaps.tables.insert(
                         table.clone(),
                         Snap {
@@ -318,6 +335,42 @@ impl Snapshots {
         }
         out
     }
+}
+
+/// A changelog chunk the sink table holds and `doc` doesn't record yet: a crash between its append
+/// and the save of its progress (DA-SINK-23). The table's marker carries the chunk's step: the
+/// same run, starting where `doc` stands. `doc` takes the cursor after it, so the chunk isn't read
+/// and appended again. `true` when it moved.
+async fn roll_forward(core: &super::Core, doc: &mut TableSnapshotDoc) -> Result<bool, WorkerError> {
+    let Some(run) = doc.run.clone() else {
+        return Ok(false);
+    };
+    let state = crate::worker::sink_retry(
+        &core.tuning,
+        || Ok(()),
+        || core.sink.table_state(&doc.table),
+    )
+    .await?;
+    let Some(SnapshotStep::Chunk {
+        run: held,
+        rows_before,
+        cursor,
+    }) = state.marker.and_then(|m| m.snapshot)
+    else {
+        return Ok(false);
+    };
+    let done = doc.cursor.as_ref().map_or(0, |c| c.rows_done);
+    if held != run || rows_before != done {
+        return Ok(false);
+    }
+    let next: SnapshotCursor = serde_json::from_str(&cursor).map_err(|e| {
+        protocol(format!(
+            "table {}: the cursor the sink table holds for its snapshot doesn't parse: {e}",
+            doc.table
+        ))
+    })?;
+    doc.cursor = Some(next);
+    Ok(true)
 }
 
 fn micros_now() -> i64 {
@@ -551,7 +604,8 @@ impl Session<'_> {
         let Some(snap) = self.snaps.tables.get_mut(&table) else {
             return Ok(None);
         };
-        let rows_done = snap.doc.cursor.as_ref().map_or(0, |c| c.rows_done) + read;
+        let rows_before = snap.doc.cursor.as_ref().map_or(0, |c| c.rows_done);
+        let rows_done = rows_before + read;
         snap.cursor = chunk.next.clone();
         match &chunk.next {
             Some(next) => {
@@ -568,6 +622,31 @@ impl Session<'_> {
                 snap.doc.completed_at = Some(Timestamp::now());
             }
         }
+        // A changelog chunk's step: its run, where it starts, and the cursor after it, which a
+        // restart resumes from when the append lands and the progress doesn't (DA-SINK-23).
+        let step = match (&snap.doc.run, &snap.doc.cursor) {
+            (Some(run), Some(after)) if !kept.is_empty() => Some(SnapshotStep::Chunk {
+                run: run.clone(),
+                rows_before,
+                cursor: serde_json::to_string(after)
+                    .map_err(|e| protocol(format!("table {table}: its cursor: {e}")))?,
+            }),
+            (Some(_), None) if !kept.is_empty() => {
+                return Err(protocol(format!(
+                    "table {table}: a snapshot chunk with rows has no cursor after it"
+                )));
+            }
+            // Every in-progress changelog snapshot takes a run at its load: a chunk with none is
+            // a protocol error, not a stepless append the sink refuses (mirror mode has no run).
+            (None, _)
+                if !kept.is_empty() && self.core.settings.write_mode == WriteMode::Changelog =>
+            {
+                return Err(protocol(format!(
+                    "table {table}: a changelog snapshot chunk with rows has no run"
+                )));
+            }
+            _ => None,
+        };
         self.snaps.docs.insert(table.clone(), snap.doc.clone());
         self.core.update(|st| {
             st.snapshots.entry(table.clone()).or_default().rows_done = rows_done;
@@ -576,6 +655,9 @@ impl Session<'_> {
             self.flush()?;
         } else {
             let at = self.acc.frontier().clone();
+            // After every change applied up to the frontier, before every later one
+            // (DA-FLOW-10).
+            let (made_at, made_seq) = self.acc.made_order();
             // Chunk rows are bounded by `chunk_size`, not by the transaction limits: a slice
             // would be guarded, and the limit isn't meant for them.
             self.acc.set_txn_limits(TxnLimits {
@@ -590,8 +672,8 @@ impl Session<'_> {
                     table: table.clone(),
                     before: None,
                     after: Some(row),
-                    source_pos: at.clone(),
-                    change_seq: crate::batch::first_seq(&at),
+                    source_pos: made_at.clone(),
+                    change_seq: made_seq,
                     xid: 0,
                     commit_ts_micros: read_at_micros,
                 };
@@ -606,12 +688,13 @@ impl Session<'_> {
                 xid: 0,
                 commit_pos: at,
                 commit_ts_micros: read_at_micros,
+                commit_seq: None,
             };
             self.acc.commit(&b, Instant::now())?;
             let f = self.acc.flush();
             let (mut changes, checkpoint) = f.into_changes();
             for c in &mut changes {
-                c.set_snapshot();
+                c.set_snapshot(step.clone());
             }
             self.submit(changes, checkpoint)?;
         }
@@ -1048,6 +1131,7 @@ mod tests {
             }),
             row_count: None,
             completed_at: None,
+            run: None,
         };
         w.docs.save_table_snapshot(&d).await.unwrap();
         let (core, control, status) = w.core(&chunks_of(2), &["a"]);
@@ -1943,6 +2027,242 @@ mod tests {
         assert!(st.halted.is_empty(), "{st:?}");
     }
 
+    /// DA-SINK-23: a changelog snapshot that starts over (its cursor no longer fits) takes a new run,
+    /// and one whose document has none gets one; both are saved before any chunk is read, so a
+    /// chunk appended under the run is never read again under another.
+    #[tokio::test]
+    async fn a_restarted_snapshot_takes_a_new_run() {
+        let w = World::new(&["a", "b"]);
+        w.started(&["a", "b"]).await;
+        let misfit = SnapshotCursor {
+            key: vec![CursorKey {
+                col: "old_id".into(),
+                val: 2.into(),
+                ty: "bigint".into(),
+            }],
+            chunk_size: 2,
+            rows_done: 2,
+            collation: None,
+        };
+        for (table, cursor, run) in [("a", Some(misfit), Some("old")), ("b", None, None)] {
+            w.source.load(&t(table), rows(1..=3));
+            w.docs
+                .save_table_snapshot(&TableSnapshotDoc {
+                    table: t(table),
+                    status: SnapshotStatus::InProgress,
+                    start_position: None,
+                    cursor,
+                    row_count: None,
+                    completed_at: None,
+                    run: run.map(str::to_owned),
+                })
+                .await
+                .unwrap();
+        }
+        let (mut core, _control, _status) = w.core(&chunks_of(2), &["a", "b"]);
+        core.settings.write_mode = WriteMode::Changelog;
+        let session = Session::open(&mut core).await.unwrap().unwrap();
+        drop(session);
+        assert!(w.sink.log(&t("a")).is_empty(), "nothing is appended yet");
+        let a = doc(&w, "a").await;
+        assert_eq!(a.cursor, None);
+        let saved = a.run.clone().expect("a run");
+        assert_ne!(saved, "old", "{a:?}");
+        assert!(doc(&w, "b").await.run.is_some());
+        // The run that was saved is the one the chunks carry: the table's marker names it.
+        let (mut core, control, status) = w.core(&chunks_of(2), &["a", "b"]);
+        core.settings.write_mode = WriteMode::Changelog;
+        run(core, control, status, async |status| {
+            snapshot_done(&w, &status, "a").await;
+            snapshot_done(&w, &status, "b").await;
+        })
+        .await;
+        let marker = w.sink.marker(&t("a")).unwrap();
+        assert!(
+            matches!(&marker.snapshot, Some(SnapshotStep::Chunk { run: held, .. }) if *held == saved),
+            "{marker:?}"
+        );
+        assert_eq!(
+            doc(&w, "a").await.run,
+            Some(saved),
+            "kept through the snapshot"
+        );
+    }
+
+    /// DA-SINK-23: a changelog snapshot whose saved cursor fits keeps its run across a load, and
+    /// the load saves nothing: a run regenerated at every load would disarm the roll-forward and
+    /// the guard.
+    #[tokio::test]
+    async fn a_fitting_snapshot_keeps_its_run_across_a_load() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=4));
+        let fitting = TableSnapshotDoc {
+            table: t("a"),
+            status: SnapshotStatus::InProgress,
+            start_position: None,
+            cursor: Some(SnapshotCursor {
+                key: vec![CursorKey {
+                    col: "id".into(),
+                    val: 2.into(),
+                    ty: "bigint".into(),
+                }],
+                chunk_size: 2,
+                rows_done: 2,
+                collation: None,
+            }),
+            row_count: None,
+            completed_at: None,
+            run: Some("kept".into()),
+        };
+        w.docs.save_table_snapshot(&fitting).await.unwrap();
+        for _ in 0..2 {
+            let (mut core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+            core.settings.write_mode = WriteMode::Changelog;
+            let session = Session::open(&mut core).await.unwrap().unwrap();
+            drop(session);
+            assert_eq!(doc(&w, "a").await, fitting);
+        }
+    }
+
+    /// A step held by the table `a`'s marker, as an append of `step` leaves it.
+    async fn hold(w: &World, core: &Core, step: Option<SnapshotStep>) {
+        use data_avalanche_core::position::Lsn;
+        use data_avalanche_core::{
+            CommitMarker, Sink, SourcePosition, TableChangeLog, TableSpec, log_schema,
+            upsert_schema,
+        };
+        let upsert = upsert_schema(&crate::test_support::schema("a"));
+        let spec = TableSpec {
+            table: t("a"),
+            schema: log_schema(&upsert),
+            identifier: vec!["id".into()],
+            partition_by: vec![],
+        };
+        w.sink.ensure_table(&spec).await.unwrap();
+        let Some(step) = step else { return };
+        let at = SourcePosition::Pg(Lsn(0x200));
+        let mut log =
+            TableChangeLog::marker_only(t("a"), upsert, vec!["id".into()], at.clone(), false);
+        log.snapshot = true;
+        log.step = Some(step.clone());
+        let marker = CommitMarker {
+            owner_epoch: core.owner_epoch,
+            committed_position: at,
+            pipeline_id: core.settings.pipeline_id.clone(),
+            pin: None,
+            snapshot: Some(step),
+        };
+        w.sink.append(log, marker).await.unwrap();
+    }
+
+    fn snapshot_doc(run: Option<&str>, rows_done: u64) -> TableSnapshotDoc {
+        TableSnapshotDoc {
+            table: t("a"),
+            status: SnapshotStatus::InProgress,
+            start_position: None,
+            cursor: (rows_done > 0).then(|| SnapshotCursor {
+                key: vec![CursorKey {
+                    col: "id".into(),
+                    val: 2.into(),
+                    ty: "bigint".into(),
+                }],
+                chunk_size: 2,
+                rows_done,
+                collation: None,
+            }),
+            row_count: None,
+            completed_at: None,
+            run: run.map(str::to_owned),
+        }
+    }
+
+    /// DA-SINK-23: the roll-forward moves a snapshot past the chunk the table holds and its
+    /// progress doesn't, only for the same run starting where the document stands. Every other
+    /// case leaves the document alone: reading on from a chunk the table doesn't hold loses
+    /// nothing, moving past one it doesn't have loses rows.
+    #[tokio::test]
+    async fn the_roll_forward_moves_only_past_the_chunk_of_its_run_and_place() {
+        let after = SnapshotCursor {
+            key: vec![CursorKey {
+                col: "id".into(),
+                val: 4.into(),
+                ty: "bigint".into(),
+            }],
+            chunk_size: 2,
+            rows_done: 4,
+            collation: None,
+        };
+        let chunk = |run: &str, rows_before: u64, cursor: String| SnapshotStep::Chunk {
+            run: run.into(),
+            rows_before,
+            cursor,
+        };
+        let cursor = serde_json::to_string(&after).unwrap();
+        let w = World::new(&["a"]);
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        // No marker at all, no step, a job's `T`: nothing to roll past.
+        hold(&w, &core, None).await;
+        let mut doc = snapshot_doc(Some("r"), 2);
+        assert!(!roll_forward(&core, &mut doc).await.unwrap());
+        assert_eq!(doc, snapshot_doc(Some("r"), 2), "no stored step");
+        // A document without a run has nothing to match.
+        let w2 = World::new(&["a"]);
+        let (core2, _control, _status) = w2.core(&chunks_of(2), &["a"]);
+        hold(&w2, &core2, Some(chunk("r", 2, cursor.clone()))).await;
+        let mut doc = snapshot_doc(None, 2);
+        assert!(!roll_forward(&core2, &mut doc).await.unwrap());
+        assert_eq!(doc, snapshot_doc(None, 2), "no run");
+        // Another run's chunk, a chunk not starting at the document's rows, the same run's.
+        for (held, stands, moves) in [
+            (chunk("other", 2, cursor.clone()), 2, false),
+            (chunk("r", 2, cursor.clone()), 0, false),
+            (chunk("r", 2, cursor.clone()), 4, false),
+            (chunk("r", 2, cursor.clone()), 2, true),
+        ] {
+            let w = World::new(&["a"]);
+            let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+            hold(&w, &core, Some(held.clone())).await;
+            let mut doc = snapshot_doc(Some("r"), stands);
+            let before = doc.clone();
+            assert_eq!(
+                roll_forward(&core, &mut doc).await.unwrap(),
+                moves,
+                "{held:?}"
+            );
+            if moves {
+                assert_eq!(doc.cursor, Some(after.clone()));
+                assert_eq!(doc.run, before.run);
+            } else {
+                assert_eq!(doc, before, "{held:?}");
+            }
+        }
+        // A job's `T` holds no chunk.
+        let w = World::new(&["a"]);
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        hold(&w, &core, Some(SnapshotStep::Truncate { job: "j".into() })).await;
+        let mut doc = snapshot_doc(Some("r"), 2);
+        assert!(!roll_forward(&core, &mut doc).await.unwrap());
+        assert_eq!(doc, snapshot_doc(Some("r"), 2), "a truncate step");
+    }
+
+    /// A cursor the table holds that doesn't parse is a protocol error, not a silent skip: it
+    /// halts the start rather than reading on from the wrong place.
+    #[tokio::test]
+    async fn a_roll_forward_cursor_that_doesnt_parse_is_a_protocol_error() {
+        let w = World::new(&["a"]);
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let step = SnapshotStep::Chunk {
+            run: "r".into(),
+            rows_before: 2,
+            cursor: "not json".into(),
+        };
+        hold(&w, &core, Some(step)).await;
+        let mut doc = snapshot_doc(Some("r"), 2);
+        let e = roll_forward(&core, &mut doc).await.unwrap_err();
+        assert!(e.to_string().contains("doesn't parse"), "{e}");
+    }
+
     /// A saved cursor that no longer fits the table's identifier: the snapshot starts over, and
     /// so does its row count (final review M4).
     #[tokio::test]
@@ -1967,6 +2287,7 @@ mod tests {
                 }),
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await
             .unwrap();

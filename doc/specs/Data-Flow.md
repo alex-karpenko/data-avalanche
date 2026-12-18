@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-17
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -128,9 +128,17 @@ READ LOCK` model (which could not resume mid-table — an exported snapshot dies
                  a commit the binlog delivers before it is visible (semi-sync AFTER_SYNC
                  waiting for the replica ack, DA-SNAP-10, measured S-MY11).
    d. emit: flush the stream's buffered changes, then commit the chunk's surviving rows as their own
-            change set, flagged `snapshot` (Phase 4: the position guard never skips it).
+            change set, flagged `snapshot` (Phase 4: the position guard never skips it). Its rows
+            stand at the frontier: after every change applied before them, before every later
+            one (`_lsn`, `_seq`: Data Lineage). In changelog mode the append records the chunk's
+            step (its run, the rows the run had read before it, the cursor after it), so a retry
+            doesn't append it again (Phase 4).
    e. the cursor (last row's identifier tuple) is persisted with that flush's checkpoint, never
-      before the rows are committed.
+      before the rows are committed. In changelog mode a restart whose snapshot state lags the
+      table (a crash between the append and that save) takes the cursor the table's marker
+      records for the same run, starting where the state stands, and resumes after the chunk
+      instead of reading it again. A snapshot that starts over takes a new run, saved before its
+      first read.
 
 3. Last chunk done ⇒ table fully captured (snapshot_status = completed); streaming simply continues.
 ```
@@ -352,11 +360,13 @@ Connect
 ```
 
 Per-change order (`_seq`) in every MySQL mode is (binlog file index from the `.NNNNNN` suffix, the
-event's end offset in that file). The offset is the event header's `end_log_pos` where the server
+event's end offset in that file, the change's index among the changes that share that offset: a
+rows event's rows, a compressed payload's events, from 0). The offset is the event header's `end_log_pos` where the server
 sets it; otherwise the last set position plus the sizes of the events since. MariaDB 11.4 and later
 leave it 0 inside a transaction, and MySQL leaves it 0 for the events inside a compressed
 transaction payload, which all take the payload's offset (measured, S-MY10). It is totally ordered
-within one server's log, and equal only within one transaction, where the later change wins.
+within one server's log. A commit's `_seq` is the commit event's end, past its last change: the
+frontier's, where snapshot rows and a job's `T` stand.
 On MariaDB's InnoDB binlog (`binlog_storage_engine = innodb`, `gtid` mode only) the file index is
 0 and the offset counts from the start of the connection. The order holds within one connection; a
 reconnect counts from 0 again, and since each connection starts a fresh buffer from the checkpoint,
@@ -504,6 +514,8 @@ TableChangeLog {
     split:      Option<SplitInfo>,
     snapshot:   bool,
     reposition: bool,
+    step:       Option<SnapshotStep>, // a snapshot log's: Truncate { job } | Chunk { run,
+                                      // rows_before, cursor }
 }
 ```
 
@@ -553,7 +565,7 @@ For every `TableChangeSet` the sink must:
    per-transaction guard below is the correctness basis, and the events and the marker land in one
    atomic commit.
 3. **Fence zombies** — each commit carries a `CommitMarker { owner_epoch, committed_position,
-   pipeline_id, pin }` (`pin: Option<{ txn, events }>`, changelog only); the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
+   pipeline_id, pin, snapshot }` (`pin: Option<{ txn, events }>` and `snapshot: Option<SnapshotStep>`, changelog only); the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
    greater than `owner_epoch` (clustering sink-side fence, `Clustering_Architecture_Research.md` §5.5).
 4. **Read markers from the latest commit authored by this application** — foreign commits (external
    compaction/OPTIMIZE, expire) carry no marker; reading "the latest commit" would silently disarm the
@@ -617,7 +629,10 @@ transaction delivered before it and none delivered after it.
   transaction, its first `events` row events, counted from the transaction's first, are dropped.
   No other transaction is trimmed, whatever the log's range.
 
-Snapshot logs and repositions are never guarded. A log with nothing left is `SkippedCovered` and
+A reposition is never guarded. A snapshot log is guarded by its step, not its position (its rows
+are read now): it is dropped whole when the stored marker's step covers it, the same job's `T` or
+a chunk of the same run that doesn't start past the stored one's start. The stored step is the
+last snapshot log's: an append without one carries it on. A log with nothing left is `SkippedCovered` and
 changes nothing. Otherwise the stored position becomes the union of the prior one and the log's
 end (a reposition: its own), and the pin becomes the log's open transaction, with its row events
 up to the log's end, when the log ends in a slice, and none otherwise. A sink that doesn't declare
@@ -720,7 +735,9 @@ For each TableChangeLog (after the fence and the changelog guard):
       txn { app_id: "data-avalanche/<pipeline_id>/owner", version: owner_epoch }  ← fence
       commitInfo { "data-avalanche.committed_position", "data-avalanche.owner_epoch",
                    "data-avalanche.pipeline",
-                   "data-avalanche.pin": { "txn", "events" } }  ← position and pin carrier
+                   "data-avalanche.pin": { "txn", "events" },
+                   "data-avalanche.snapshot": { "job" } | { "run", "rows_before", "cursor" } }
+                                                        ← position, pin and snapshot step carrier
     (a log with no row left, a reposition: the txn and commitInfo alone)
 ```
 
@@ -731,6 +748,7 @@ For each TableChangeLog (after the fence and the changelog guard):
    records the mode; a table keeps it, and a commit or append of the other mode is refused
    (`SINK_REJECTED`).
 2. **Marker:** the pin is written only with a position, on an append that ends in a slice. The
+   snapshot step is written with a position too, and every later append carries it on. The
    walk-back reads both from the latest own `commitInfo`. When the log no longer holds an own
    commit (another writer's expired-log cleanup, or past the walk-back's 1000 commits), the append
    is refused (`SINK_REJECTED`): without the marker the guard can't tell what the table holds
@@ -868,7 +886,9 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
    none or can't say, which doesn't fail the start) and the halt it cleared. A `truncate` job first
    empties each of its tables' sink table: a snapshot change set with `truncate` and no rows,
    committed (fenced) before the start records the table running, so a crash in between empties
-   it again and a restart after it resumes the copy without emptying it.
+   it again and a restart after it resumes the copy without emptying it. In changelog mode the
+   emptying is a `T` event recorded with the job's id: a restart that repeats it finds the table
+   holds it and appends nothing (of two truncating jobs asking for a table, the lower id's).
 3. Tables not in the pipeline config: snapshot is written to the sink but the table is not added to
    the pipeline's streaming set. Such a table is described by its exact name and copied: read
    chunk by chunk, never streamed, so not reconciled.
@@ -989,6 +1009,7 @@ Worker killed during Phase 1 (snapshot)
     └─► Resume table scan from cursor (not from row 0)
         ─ completed tables skipped (snapshot_status = completed)
         ─ in-progress table resumes from last checkpointed page
+        ─ changelog: past a chunk the table holds and the state doesn't record (its marker's step)
 ```
 
 ---
@@ -1036,10 +1057,15 @@ Every row written to the sink carries these metadata columns in addition to the 
 |---|---|---|
 | `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot; in `changelog` mode also `D` delete (its values the before-image) and `T` truncate (no values). In mirror mode a delete removes the row. |
 | `_ts` | `TIMESTAMP WITH TIME ZONE` | source database commit timestamp |
-| `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode |
-| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>` (the rows event's end: the rows of one rows event share it, so it orders events, and each key's changes, but not the rows within one event; DA-FLOW-9) (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); keep-last dedup key (G-13) |
+| `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode; an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it) |
+| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>:<index, 10 digits>` (the change's index among those at the offset) (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it; MySQL/MariaDB: the last commit's); keep-last dedup key (G-13) |
 | `_source_db` | `VARCHAR` | `host/database` from pipeline source config |
 | `_pipeline` | `VARCHAR` | pipeline name from config |
+
+**Order.** MySQL and MariaDB: `_seq` orders every event. PostgreSQL: `_lsn`, then `_seq`,
+compared as LSNs; `_seq` alone orders each key's stream events, but a transaction open across a
+chunk's read or a job's start commits after it with changes below it. At an equal place a job's
+`T` comes before its `r` rows.
 
 These columns enable downstream consumers to reconstruct point-in-time state, detect duplicates (via `_lsn`), and audit change provenance.
 

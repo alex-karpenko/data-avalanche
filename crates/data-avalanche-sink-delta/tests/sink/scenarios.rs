@@ -406,6 +406,7 @@ fn change_log(
             xid,
             commit_pos: lsn(commit),
             commit_ts_micros: 0,
+            commit_seq: None,
         },
         now,
     )
@@ -423,6 +424,7 @@ async fn append(
         committed_position: log.position.end.clone(),
         pipeline_id: "p".into(),
         pin: log.pin(),
+        snapshot: None,
     };
     s.append(log, marker).await.unwrap()
 }

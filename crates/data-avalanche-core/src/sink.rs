@@ -170,6 +170,46 @@ pub struct TxnPin {
     pub events: u64,
 }
 
+/// What a changelog table's snapshot append records, so it lands once across a retry or a crash
+/// (DA-SINK-23): the position guard doesn't decide a snapshot log, whose rows are read now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotStep {
+    /// A truncating job's `T` event: the job's id.
+    Truncate { job: String },
+    /// A snapshot chunk: its run (one table's snapshot, from its first chunk to its last), the
+    /// rows the run had read before the chunk, and the run's cursor after it as the pipeline's
+    /// state writes it (opaque to the sink). A restart resumes the run from the cursor the table
+    /// records instead of reading the chunk again.
+    Chunk {
+        run: String,
+        rows_before: u64,
+        cursor: String,
+    },
+}
+
+impl SnapshotStep {
+    /// The stored step (`self`) says the table holds `step`: the same job's `T`, or a chunk of
+    /// the same run that doesn't start past the stored one's start.
+    pub fn covers(&self, step: &SnapshotStep) -> bool {
+        match (self, step) {
+            (Self::Truncate { job: a }, Self::Truncate { job: b }) => a == b,
+            (
+                Self::Chunk {
+                    run: a,
+                    rows_before: m,
+                    ..
+                },
+                Self::Chunk {
+                    run: b,
+                    rows_before: n,
+                    ..
+                },
+            ) => a == b && m >= n,
+            _ => false,
+        }
+    }
+}
+
 /// Written atomically with every commit, read back by `table_state` (Delivery §3, Clustering §19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitMarker {
@@ -179,6 +219,9 @@ pub struct CommitMarker {
     /// A changelog table's split transaction (S-M19a.3): set when the last append ended in a
     /// slice. `None` otherwise, and always for a mirror sink.
     pub pin: Option<TxnPin>,
+    /// A changelog table's last snapshot step (DA-SINK-23): the step of the last snapshot log
+    /// appended, which later appends carry on. `None` before any, and always for a mirror sink.
+    pub snapshot: Option<SnapshotStep>,
 }
 
 impl CommitMarker {
@@ -431,6 +474,7 @@ mod tests {
             committed_position: SourcePosition::Pg(Lsn(lsn)),
             pipeline_id: "p".into(),
             pin: None,
+            snapshot: None,
         }
     }
 

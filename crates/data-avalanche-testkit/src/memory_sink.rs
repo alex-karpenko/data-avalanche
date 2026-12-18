@@ -31,6 +31,8 @@ struct MemTable {
     log: Vec<RecordBatch>,
     marker: Option<CommitMarker>,
     version: u64,
+    /// The appends the guards skipped as covered.
+    skipped: usize,
 }
 
 impl MemTable {
@@ -352,6 +354,12 @@ impl MemorySink {
             .unwrap_or_default()
     }
 
+    /// The number of appends the table skipped as covered (every event already stored, or its
+    /// snapshot step already taken): an append that was tried and had nothing to add.
+    pub fn skipped_appends(&self, table: &TableRef) -> usize {
+        self.tables().get(table).map_or(0, |t| t.skipped)
+    }
+
     /// The number of commits that wrote the table (skipped and fenced ones don't count).
     pub fn version(&self, table: &TableRef) -> Option<u64> {
         self.tables().get(table).map(|t| t.version)
@@ -414,6 +422,7 @@ impl Sink for MemorySink {
                 log: Vec::new(),
                 marker: None,
                 version: 0,
+                skipped: 0,
             });
         Ok(())
     }
@@ -547,6 +556,12 @@ impl Sink for MemorySink {
                 marker.committed_position, log.position.end
             )));
         }
+        if marker.snapshot != log.step {
+            return Err(permanent(format!(
+                "the marker's snapshot step {:?} isn't the log's {:?}",
+                marker.snapshot, log.step
+            )));
+        }
         if marker.pin != log.pin() {
             return Err(permanent(format!(
                 "the marker pins {}, the log {}",
@@ -569,6 +584,7 @@ impl Sink for MemorySink {
                 }
                 let log = log.after(stored)?;
                 if log.events.is_empty() && !log.reposition {
+                    t.skipped += 1;
                     return Ok(CommitOutcome::SkippedCovered);
                 }
                 log
@@ -589,9 +605,14 @@ impl Sink for MemorySink {
             _ => marker.committed_position.clone(),
         };
         let pin = if log.reposition { None } else { marker.pin };
+        // A snapshot log's step, else the stored one carried on (DA-SINK-23).
+        let snapshot = marker
+            .snapshot
+            .or_else(|| t.marker.as_ref().and_then(|m| m.snapshot.clone()));
         t.marker = Some(CommitMarker {
             committed_position,
             pin,
+            snapshot,
             ..marker
         });
         Ok(CommitOutcome::Committed {
@@ -684,6 +705,7 @@ mod tests {
             committed_position: SourcePosition::Pg(Lsn(end)),
             pipeline_id: "p".into(),
             pin: None,
+            snapshot: None,
         }
     }
 
@@ -1171,6 +1193,7 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            step: None,
         }
     }
 
@@ -1196,6 +1219,7 @@ mod tests {
         let m = CommitMarker {
             committed_position: l.position.end.clone(),
             pin: l.pin(),
+            snapshot: l.step.clone(),
             ..marker(epoch, 0)
         };
         sink.append(l, m).await.unwrap()

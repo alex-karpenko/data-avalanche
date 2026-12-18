@@ -180,6 +180,7 @@ fn change_set(variant: i64) -> TableChangeSet {
             xid: 1,
             commit_pos: pos,
             commit_ts_micros: 0,
+            commit_seq: None,
         },
         now,
     )
@@ -237,6 +238,7 @@ async fn round_trip(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
             committed_position: cs.position.end.clone(),
             pipeline_id: "p".into(),
             pin: None,
+            snapshot: None,
         };
         sink.commit(cs.clone(), marker.clone()).await.unwrap();
         reference.commit(cs, marker).await.unwrap();
@@ -381,6 +383,7 @@ fn change_log() -> data_avalanche_core::TableChangeLog {
                 xid,
                 commit_pos: SourcePosition::Pg(Lsn(commit)),
                 commit_ts_micros: 0,
+                commit_seq: None,
             },
             now,
         )
@@ -409,6 +412,7 @@ async fn appended(location: DeltaLocation, ntz: NtzAs) -> DeltaSink {
         committed_position: log.position.end.clone(),
         pipeline_id: "p".into(),
         pin: None,
+        snapshot: None,
     };
     sink.append(log, marker).await.unwrap();
     sink

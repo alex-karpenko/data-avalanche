@@ -3,7 +3,7 @@
 //! records the server the position was read from with it (an older slot document has none: the
 //! next write records it).
 
-use data_avalanche_core::{Checkpoint, SourcePosition};
+use data_avalanche_core::{Checkpoint, SourcePosition, SourceSeq};
 use data_avalanche_state::{PipelineDocs, PositionDoc, SlotDoc, StateError};
 
 use crate::{AccumulatorError, WorkerError};
@@ -28,6 +28,9 @@ pub(crate) struct Stored {
     /// A slot intent: a first start recorded it and ended before the slot's position was
     /// recorded. Its checkpoint (`0/0`) is no stream position.
     pub intent: bool,
+    /// The checkpoint's `_seq` where the document records one (MySQL and MariaDB, changelog
+    /// mode, DA-FLOW-10); a text that doesn't parse counts as none.
+    pub seq: Option<SourceSeq>,
 }
 
 /// One checkpoint write, as the store's document.
@@ -47,8 +50,14 @@ impl Store {
                     position: SourcePosition::Pg(v.doc.confirmed_flush_lsn),
                     server: v.doc.server,
                 },
+                seq: None,
             }),
             Self::Position => docs.position().await?.map(|v| Stored {
+                seq: v
+                    .doc
+                    .seq
+                    .as_deref()
+                    .and_then(|t| SourceSeq::parse_lineage(t).ok()),
                 checkpoint: Checkpoint {
                     position: v.doc.position,
                     server: Some(v.doc.server),
@@ -78,11 +87,15 @@ impl Store {
         }
     }
 
-    /// `checkpoint` as this store's document.
+    /// `checkpoint` as this store's document, with its `_seq` where the store records one (the
+    /// position document; `None` writes none). A binlog `_seq` of file index 0 is never recorded:
+    /// it is MariaDB's InnoDB binlog, whose offsets count from the connection's start, so a
+    /// restart on another connection can't place anything by it. The restart takes the lowest
+    /// `_seq`, as a fresh start does.
     ///
     /// # Errors
     /// A protocol error: a PostgreSQL checkpoint that isn't an LSN, or a MySQL one with no server.
-    pub fn doc(&self, checkpoint: &Checkpoint) -> Result<Doc, WorkerError> {
+    pub fn doc(&self, checkpoint: &Checkpoint, seq: Option<SourceSeq>) -> Result<Doc, WorkerError> {
         let protocol = |detail: String| WorkerError::from(AccumulatorError::Protocol { detail });
         match (self, checkpoint) {
             (
@@ -109,6 +122,9 @@ impl Store {
             ) => Ok(Doc::Position(PositionDoc {
                 position: position.clone(),
                 server: server.clone(),
+                seq: seq
+                    .filter(|s| !matches!(s, SourceSeq::Binlog { file_index: 0, .. }))
+                    .map(|s| s.lineage_text()),
             })),
             (Self::Position, c) => Err(protocol(format!(
                 "checkpoint {} names no server to record with it",
@@ -156,12 +172,13 @@ mod tests {
         d.save_slot(&store.intent().unwrap()).await.unwrap();
         let intent = store.load(&d).await.unwrap().unwrap();
         assert!(intent.intent && intent.checkpoint == pg(0));
-        store.doc(&pg(0x200)).unwrap().save(&d).await.unwrap();
+        store.doc(&pg(0x200), None).unwrap().save(&d).await.unwrap();
         assert_eq!(
             store.load(&d).await.unwrap(),
             Some(Stored {
                 checkpoint: pg(0x200),
-                intent: false
+                intent: false,
+                seq: None
             })
         );
         let on = Checkpoint {
@@ -171,7 +188,7 @@ mod tests {
                 timeline: 2,
             }),
         };
-        store.doc(&on).unwrap().save(&d).await.unwrap();
+        store.doc(&on, None).unwrap().save(&d).await.unwrap();
         assert_eq!(store.load(&d).await.unwrap().unwrap().checkpoint, on);
         let unmanaged = Store::Slot {
             name: "p_slot".into(),
@@ -190,15 +207,74 @@ mod tests {
             position: SourcePosition::parse_tagged("binlog:mysql-bin.000003:154").unwrap(),
             server: Some(mysql()),
         };
-        store.doc(&at).unwrap().save(&d).await.unwrap();
+        store.doc(&at, None).unwrap().save(&d).await.unwrap();
         assert_eq!(
             store.load(&d).await.unwrap(),
             Some(Stored {
                 checkpoint: at,
-                intent: false
+                intent: false,
+                seq: None
             })
         );
         assert!(d.slot().await.unwrap().is_none(), "no slot document");
+    }
+
+    /// DA-FLOW-10: the position document records the checkpoint's `_seq` when it is given one, and
+    /// reads it back; a text that doesn't parse counts as none.
+    #[tokio::test]
+    async fn a_position_document_keeps_the_checkpoints_seq() {
+        let (d, _) = docs();
+        let store = Store::Position;
+        let at = Checkpoint {
+            position: SourcePosition::parse_tagged(
+                "mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
+            )
+            .unwrap(),
+            server: Some(mysql()),
+        };
+        let seq = SourceSeq::Binlog {
+            file_index: 3,
+            end_log_pos: 880,
+            index: 0,
+        };
+        store.doc(&at, Some(seq)).unwrap().save(&d).await.unwrap();
+        assert_eq!(
+            d.position().await.unwrap().unwrap().doc.seq.as_deref(),
+            Some("0000000003:00000000000000000880:0000000000")
+        );
+        assert_eq!(store.load(&d).await.unwrap().unwrap().seq, Some(seq));
+        let mut doc = d.position().await.unwrap().unwrap().doc;
+        doc.seq = Some("nope".into());
+        d.save_position(&doc).await.unwrap();
+        assert_eq!(store.load(&d).await.unwrap().unwrap().seq, None);
+    }
+
+    /// A binlog `_seq` of file index 0 (MariaDB's InnoDB binlog, whose offsets belong to one
+    /// connection) is not recorded: the document holds none, and a restart seeds none.
+    #[tokio::test]
+    async fn an_innodb_binlog_seq_is_not_recorded() {
+        let (d, _) = docs();
+        let store = Store::Position;
+        let at = Checkpoint {
+            position: SourcePosition::parse_tagged(
+                "mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
+            )
+            .unwrap(),
+            server: Some(mysql()),
+        };
+        let innodb = SourceSeq::Binlog {
+            file_index: 0,
+            end_log_pos: 880,
+            index: 0,
+        };
+        store
+            .doc(&at, Some(innodb))
+            .unwrap()
+            .save(&d)
+            .await
+            .unwrap();
+        assert_eq!(d.position().await.unwrap().unwrap().doc.seq, None);
+        assert_eq!(store.load(&d).await.unwrap().unwrap().seq, None);
     }
 
     #[test]
@@ -218,9 +294,9 @@ mod tests {
             intent: None,
         };
         let binlog = SourcePosition::parse_tagged("binlog:mysql-bin.000003:154").unwrap();
-        let e = slot.doc(&binlog.clone().into()).unwrap_err();
+        let e = slot.doc(&binlog.clone().into(), None).unwrap_err();
         assert!(e.to_string().contains("isn't a PostgreSQL position"), "{e}");
-        let e = Store::Position.doc(&binlog.into()).unwrap_err();
+        let e = Store::Position.doc(&binlog.into(), None).unwrap_err();
         assert!(e.to_string().contains("names no server"), "{e}");
     }
 }

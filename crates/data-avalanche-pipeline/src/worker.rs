@@ -12,9 +12,9 @@ use std::time::Instant;
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
-    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SourceConnector,
-    SourceError, SourcePosition, StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef,
-    TableSchema, TableSpec, WriteMode,
+    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SnapshotStep,
+    SourceConnector, SourceError, SourcePosition, SourceSeq, StartPlan, TableChangeLog,
+    TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -324,7 +324,7 @@ where
 
 /// A sink call, retried while it fails transiently. A write passes `Core::may_write` as
 /// `may_write`, asked before every try (as in [`write_retry`]); a read passes `|| Ok(())`.
-async fn sink_retry<T, G, F, Fut>(
+pub(crate) async fn sink_retry<T, G, F, Fut>(
     tuning: &Tuning,
     may_write: G,
     mut call: F,
@@ -347,15 +347,22 @@ where
     }
 }
 
+/// A new snapshot run's id (DA-SINK-23), for a changelog pipeline only: a 1.2 node refuses the
+/// field. Ids grow with time (UUID v7).
+pub(crate) fn new_run(mode: WriteMode) -> Option<String> {
+    (mode == WriteMode::Changelog).then(|| uuid::Uuid::now_v7().simple().to_string())
+}
+
 /// A change set that carries no rows, committed at Phase 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Empty {
     /// Moves the table's marker onto `at`, the new server's position (DA-SRC-20): the marker is
     /// replaced instead of joined. A table the lake holds no marker for has nothing to move.
     Reposition,
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
-    /// the marker joined with `at` as any commit's.
-    Truncate,
+    /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
+    /// `job` (DA-SINK-23).
+    Truncate { job: String },
 }
 
 /// How the halt of a table whose reposition the sink refused begins (DA-SRC-32): the start
@@ -430,6 +437,7 @@ async fn commit_empty(
     table: &TableRef,
     identifier: &[String],
     at: &SourcePosition,
+    at_seq: Option<SourceSeq>,
     kind: Empty,
 ) -> Result<bool, WorkerError> {
     let state = sink_retry(tuning, || core.may_write(), || core.sink.table_state(table)).await?;
@@ -451,7 +459,7 @@ async fn commit_empty(
             table: table.clone(),
             schema: columns,
             identifier,
-            truncate: kind == Empty::Truncate,
+            truncate: matches!(kind, Empty::Truncate { .. }),
             upserts: vec![],
             deletes: vec![],
             position: PositionRange {
@@ -461,7 +469,7 @@ async fn commit_empty(
             },
             split: None,
             // A truncate is never skipped as covered: the job asked for it now.
-            snapshot: kind == Empty::Truncate,
+            snapshot: matches!(kind, Empty::Truncate { .. }),
             reposition: kind == Empty::Reposition,
         }),
         // A changelog records a truncate as one event (D-M19a.6), a reposition as a bare marker.
@@ -475,11 +483,12 @@ async fn commit_empty(
                 at.clone(),
                 kind == Empty::Reposition,
             );
-            if kind == Empty::Truncate {
+            if let Empty::Truncate { job } = &kind {
                 let event = batch::truncate_event(
                     &log.schema,
                     &core.settings.lineage,
                     at,
+                    at_seq,
                     Timestamp::now().as_microsecond(),
                 )
                 .map_err(|e| {
@@ -496,6 +505,7 @@ async fn commit_empty(
                     events: 1,
                 }];
                 log.snapshot = true;
+                log.step = Some(SnapshotStep::Truncate { job: job.clone() });
             }
             TableChanges::Log(log)
         }
@@ -505,6 +515,10 @@ async fn commit_empty(
         committed_position: at.clone(),
         pipeline_id: core.settings.pipeline_id.clone(),
         pin: None,
+        snapshot: match &changes {
+            TableChanges::Log(l) => l.step.clone(),
+            TableChanges::Set(_) => None,
+        },
     };
     let committed = sink_retry(
         tuning,
@@ -695,6 +709,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
 
     // The stream position: prepare, or the one a mid-run recovery got.
     let intent = stored.as_ref().is_some_and(|s| s.intent);
+    let stored_seq = stored.as_ref().and_then(|s| s.seq);
     let checkpoint = stored.map(|s| s.checkpoint);
     let (plan, at, added, server) = match lost {
         Some(from) => (
@@ -756,10 +771,15 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     };
     // The checkpoint document now: written at a fresh start, and a check at a resume that the
     // source gave what the store records (a MySQL source names the server).
-    let doc = core.settings.checkpoint.doc(&Checkpoint {
-        position: at.clone(),
-        server: server.clone(),
-    })?;
+    // A fresh or moved start's document records no `_seq`: none is known at a new position, and
+    // another server's offsets aren't this one's.
+    let doc = core.settings.checkpoint.doc(
+        &Checkpoint {
+            position: at.clone(),
+            server: server.clone(),
+        },
+        None,
+    )?;
     let gap = matches!(
         plan,
         Plan::Fresh(
@@ -1086,6 +1106,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: new_run(core.settings.write_mode),
             })
             .await?;
         // A snapshot requested from scratch starts its `timeouts.snapshot` clock again at the
@@ -1103,6 +1124,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 cursor: None,
                 row_count: None,
                 completed_at: None,
+                run: None,
             })
             .await?;
     }
@@ -1117,6 +1139,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             .as_ref()
             .is_some_and(|c| c.server.is_some() && c.server != server);
     let fresh = (matches!(plan, Plan::Fresh(_)) || moved).then_some(doc);
+    // The `_seq` a job's `T` stands at (DA-FLOW-10): the checkpoint's, on a resume from it.
+    let at_seq = (matches!(plan, Plan::Resume) && !moved)
+        .then_some(stored_seq)
+        .flatten();
     // The schemas before a fresh start's checkpoint: a restart in between still finds the
     // checkpoint before it and starts fresh again. The other way round, it would resume from the
     // new checkpoint under the cache of before the baseline, as if the stream still held the
@@ -1159,7 +1185,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let truncating = jobs.truncating();
     let truncated: Vec<TableRef> = started
         .iter()
-        .filter(|t| truncating.contains(*t))
+        .filter(|t| truncating.contains_key(*t))
         .cloned()
         .collect();
     // Each table's key check comes first: a table that fails it isn't emptied, so its copy never
@@ -1232,13 +1258,18 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         // Under the key the sink table records (`commit_empty`), which is the session's here; for
         // a sink table that records none, under the session's. The result is `true`: a resolved
         // schema always has a key (`Ok(false)` is a reposition's).
+        // The job's id is the `T`'s step: a restart that repeats the truncate finds the table
+        // holds it already (DA-SINK-23).
+        // Every table to empty was picked by `truncating.contains_key`.
+        let job = truncating[schema.table()].clone();
         commit_empty(
             core,
             &tuning,
             schema.table(),
             schema.identifier(),
             &at,
-            Empty::Truncate,
+            at_seq,
+            Empty::Truncate { job },
         )
         .await?;
     }
@@ -1311,7 +1342,17 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 .get(table)
                 .or_else(|| resolved_tables.get(table))
                 .map_or(&[][..], |s| s.identifier());
-            match commit_empty(core, &tuning, table, identifier, &at, Empty::Reposition).await {
+            match commit_empty(
+                core,
+                &tuning,
+                table,
+                identifier,
+                &at,
+                None,
+                Empty::Reposition,
+            )
+            .await
+            {
                 Ok(true) => {}
                 Ok(false) => warnings.push(format!(
                     "table {table}: the lake holds it, but its table records no key and the \
@@ -1370,7 +1411,7 @@ mod tests {
         SchemaDelta, ServerIdentity, SourcePosition, TRUNCATE_OP, log_schema, unchanged_mask_field,
         upsert_schema,
     };
-    use data_avalanche_state::{PositionDoc, SlotDoc};
+    use data_avalanche_state::{JobTableStatus, PositionDoc, SlotDoc, SnapshotJobDoc};
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
     use super::*;
@@ -2124,16 +2165,20 @@ mod tests {
         w.sink.ensure_table(&spec).await.unwrap();
         let at = SourcePosition::Pg(Lsn(0x500));
         let (a, key) = (t("a"), ["id".to_owned()]);
-        for _ in 0..2 {
-            let empty = commit_empty(&core, &core.tuning, &a, &key, &at, Empty::Truncate);
+        for job in ["j1", "j1", "j2"] {
+            let empty = commit_empty(
+                &core,
+                &core.tuning,
+                &a,
+                &key,
+                &at,
+                None,
+                Empty::Truncate { job: job.into() },
+            );
             assert!(empty.await.unwrap());
         }
         let log = w.sink.log(&t("a"));
-        assert_eq!(
-            log.len(),
-            2,
-            "the second truncate at the same position isn't skipped"
-        );
+        assert_eq!(log.len(), 2, "j1's truncate lands once, j2's after it");
         let names =
             |s: &Schema| -> Vec<String> { s.fields().iter().map(|f| f.name().clone()).collect() };
         for b in &log {
@@ -2170,16 +2215,29 @@ mod tests {
                     .to_owned()
             };
             assert_eq!(
-                (text("_op"), text("_lsn")),
-                (TRUNCATE_OP.to_owned(), "0/500".to_owned())
+                (text("_op"), text("_lsn"), text("_seq")),
+                (
+                    TRUNCATE_OP.to_owned(),
+                    "0/4FF".to_owned(),
+                    "00000000/000004FF".to_owned()
+                )
             );
             assert!(b.column_by_name("id").unwrap().is_null(0));
         }
         let m = w.sink.marker(&t("a")).unwrap();
-        assert_eq!((m.committed_position, m.pin), (at, None));
+        let j2 = Some(SnapshotStep::Truncate { job: "j2".into() });
+        assert_eq!((m.committed_position, m.pin, m.snapshot), (at, None, j2));
 
         let back = SourcePosition::Pg(Lsn(0x100));
-        let empty = commit_empty(&core, &core.tuning, &a, &key, &back, Empty::Reposition);
+        let empty = commit_empty(
+            &core,
+            &core.tuning,
+            &a,
+            &key,
+            &back,
+            None,
+            Empty::Reposition,
+        );
         assert!(empty.await.unwrap());
         assert_eq!(
             w.sink.log(&t("a")).len(),
@@ -2187,7 +2245,289 @@ mod tests {
             "a reposition appends no event"
         );
         let m = w.sink.marker(&t("a")).unwrap();
-        assert_eq!((m.committed_position, m.pin), (back, None));
+        let j2 = Some(SnapshotStep::Truncate { job: "j2".into() });
+        assert_eq!((m.committed_position, m.pin, m.snapshot), (back, None, j2));
+    }
+
+    /// A changelog pipeline's mode, with `snapshots: { tables }`.
+    fn changelog(tables: &str) -> Pipeline {
+        let tables = format!("\n      snapshots: {{ {tables} }}");
+        Yaml {
+            tables: &tables,
+            sink: "flush: { seconds: 0 }, write_mode: changelog",
+            ..Yaml::default()
+        }
+        .build()
+    }
+
+    /// A changelog table's events as `(_op, id)`, in append order.
+    fn events(w: &World, table: &str) -> Vec<(String, i64)> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        w.sink
+            .log(&t(table))
+            .iter()
+            .flat_map(|b| {
+                let ops = b.column_by_name("_op").unwrap().as_string::<i32>();
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                (0..b.num_rows())
+                    .map(|i| (ops.value(i).to_owned(), ids.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// DA-SINK-23: a crash after a changelog chunk's append, before its progress is saved. The
+    /// restart resumes after the chunk the table holds: each row lands once as `r`. Reading the
+    /// chunk again would land it twice, and skipping a re-read chunk would lose row 4, which a
+    /// re-read after row 2's delete takes in.
+    #[tokio::test]
+    async fn a_chunk_appended_before_a_crash_lands_once() {
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=6));
+        let p = changelog("mode: initial, chunk_size: 3");
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+        let end = run_with(&p, crashing, async |_| {
+            wait_until("a chunk is appended", || !w.sink.log(&t("a")).is_empty()).await;
+        })
+        .await;
+        assert!(
+            matches!(
+                end,
+                Err(WorkerError::Crashed(HookPoint::SinkCommitted { .. }))
+            ),
+            "{end:?}"
+        );
+        let r = |ids: &[i64]| ids.iter().map(|i| ("r".to_owned(), *i)).collect::<Vec<_>>();
+        assert_eq!(events(&w, "a"), r(&[1, 2, 3]), "the first chunk landed");
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.cursor, None, "its progress didn't");
+        w.source.commit(FakeTxn::new().delete(&t("a"), row(2, "x")));
+        let (end, _) = run(&w, &p, async |status| {
+            wait_until("the snapshot is done", || {
+                let st = status.borrow();
+                st.snapshots.is_empty() && st.checkpoint.is_some()
+            })
+            .await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        let mut want = r(&[1, 2, 3]);
+        want.push(("D".to_owned(), 2));
+        want.extend(r(&[4, 5, 6]));
+        assert_eq!(events(&w, "a"), want);
+    }
+
+    /// A MySQL (GTID) changelog or mirror pipeline `p` over the fake's `public.*`.
+    fn mysql_gtid(mode: &str, write_mode: &str) -> Pipeline {
+        let tables = format!("\n      snapshots: {{ {mode} }}");
+        let sink = format!("flush: {{ seconds: 0 }}{write_mode}");
+        Yaml {
+            mysql: Some(""),
+            tables: &tables,
+            sink: &sink,
+            ..Yaml::default()
+        }
+        .build()
+    }
+
+    /// A GTID world: the source speaks GTID positions, on a MySQL server, with `a` holding rows
+    /// 1 to 6.
+    fn gtid_world() -> World {
+        let w = World::new(&["a"]);
+        w.source.gtid_dialect();
+        w.source.set_server(Some(ServerIdentity::Mysql {
+            server_uuid: "00000000-0000-0000-0000-000000000001".into(),
+        }));
+        w.source.load(&t("a"), rows(1..=2));
+        w
+    }
+
+    /// A table `b` of six rows appears in the source: the next start snapshots it.
+    fn add_b(w: &World) {
+        w.source.create_table(schema("b"));
+        w.source.load(&t("b"), rows(1..=6));
+        w.source.report_added(&[t("b")]);
+    }
+
+    /// The commit's place the GTID tests report, and its `_seq` text.
+    const PLACE: SourceSeq = SourceSeq::Binlog {
+        file_index: 3,
+        end_log_pos: 880,
+        index: 0,
+    };
+    const PLACE_TEXT: &str = "0000000003:00000000000000000880:0000000000";
+
+    /// A changelog table's events as `(_op, id, _lsn, _seq)`, in append order.
+    fn placed(w: &World, table: &str) -> Vec<(String, Option<i64>, String, String)> {
+        use arrow_array::types::Int64Type;
+        w.sink
+            .log(&t(table))
+            .iter()
+            .flat_map(|b| {
+                let text = |c: &str| b.column_by_name(c).unwrap().as_string::<i32>().clone();
+                let (ops, lsns, seqs) = (text("_op"), text("_lsn"), text("_seq"));
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                (0..b.num_rows())
+                    .map(|i| {
+                        (
+                            ops.value(i).to_owned(),
+                            ids.is_valid(i).then(|| ids.value(i)),
+                            lsns.value(i).to_owned(),
+                            seqs.value(i).to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// DA-FLOW-10 on MySQL/MariaDB in GTID mode: the place a stream commit reports travels with the
+    /// checkpoint (the position document's `seq`) into a later run, which gives its snapshot rows
+    /// (`r`) and a job's `T` that place as `_seq`, and the checkpoint as `_lsn`: after every change
+    /// applied up to it, before every later one. Every wire of the chain is pinned by this test:
+    /// the commit's `_seq` to the position document (`Job::seq`), the document to the next run
+    /// (`resume_seq`) and to a job's start (`at_seq`), and from there to the rows the snapshot
+    /// emits (`made_order`).
+    #[tokio::test]
+    async fn a_gtid_snapshots_rows_and_a_jobs_truncate_stand_at_the_reported_commit() {
+        let w = gtid_world();
+        let p = mysql_gtid("mode: never, chunk_size: 3", ", write_mode: changelog");
+        // A stream commit reports its place.
+        let (end, _) = run(&w, &p, async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(9, "s"))
+                    .commit_seq(PLACE),
+            );
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        let doc = position(&w).await.unwrap();
+        assert_eq!(
+            doc.seq.as_deref(),
+            Some(PLACE_TEXT),
+            "the checkpoint's place"
+        );
+        let at = doc.position.untagged();
+        // A later run snapshots the table (chunks of three rows).
+        add_b(&w);
+        let p = mysql_gtid("mode: initial, chunk_size: 3", ", write_mode: changelog");
+        let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        let snapshot: Vec<_> = placed(&w, "b")
+            .into_iter()
+            .filter(|(op, ..)| op == "r")
+            .collect();
+        assert_eq!(snapshot.len(), 6, "{snapshot:?}");
+        for (_, id, lsn, seq) in &snapshot {
+            assert_eq!(
+                (lsn.as_str(), seq.as_str()),
+                (at.as_str(), PLACE_TEXT),
+                "row {id:?} stands at the checkpoint"
+            );
+        }
+        assert_eq!(
+            position(&w).await.unwrap().seq.as_deref(),
+            Some(PLACE_TEXT),
+            "a later run's checkpoint keeps the place"
+        );
+        // A job's truncate on a resume from that checkpoint takes the same place.
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("b")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        let (mut core, _control, _status) = w.core(&p, &["a", "b"]);
+        start(&mut core, None).await.unwrap();
+        let truncates: Vec<_> = placed(&w, "b")
+            .into_iter()
+            .filter(|(op, ..)| op == TRUNCATE_OP)
+            .collect();
+        assert_eq!(
+            truncates,
+            [(
+                TRUNCATE_OP.to_owned(),
+                None,
+                at.clone(),
+                PLACE_TEXT.to_owned()
+            )]
+        );
+    }
+
+    /// The mirror twin of the test above: a mirror pipeline records no `_seq` in its position
+    /// document and no run in its snapshot documents, so a 1.2 node reads its state (the rolling
+    /// upgrade's gate).
+    #[tokio::test]
+    async fn a_gtid_mirror_pipeline_records_no_seq_and_no_run() {
+        let w = gtid_world();
+        let p = mysql_gtid("mode: never, chunk_size: 3", "");
+        let (end, _) = run(&w, &p, async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(9, "s"))
+                    .commit_seq(PLACE),
+            );
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(position(&w).await.unwrap().seq, None);
+        add_b(&w);
+        let p = mysql_gtid("mode: initial, chunk_size: 3", "");
+        let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert_eq!(w.ids("b"), [1, 2, 3, 4, 5, 6]);
+        let snap = w.docs.table_snapshot(&t("b")).await.unwrap().unwrap().doc;
+        assert_eq!(snap.status, SnapshotStatus::Completed);
+        assert_eq!(snap.run, None);
+        assert_eq!(position(&w).await.unwrap().seq, None);
+    }
+
+    /// DA-SINK-23, a job's `T`: a restart that repeats the job's truncate (it crashed before the
+    /// job recorded the table running) finds the table holds it, and appends it once.
+    #[tokio::test]
+    async fn a_jobs_truncate_repeated_by_a_restart_lands_once() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=2));
+        let p = changelog("mode: never");
+        let (mut core, _control, _status) = w.core(&p, &["a"]);
+        start(&mut core, None).await.unwrap();
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("a")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        for _ in 0..2 {
+            // The job's start; the second repeats it, as after a crash before the record.
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            start(&mut core, None).await.unwrap();
+            w.docs
+                .update_snapshot_job("p~job1", |j| {
+                    for t in &mut j.tables {
+                        t.status = JobTableStatus::Queued;
+                    }
+                })
+                .await
+                .unwrap();
+        }
+        let truncates = events(&w, "a").iter().filter(|(op, _)| op == "T").count();
+        assert_eq!(truncates, 1);
+        assert_eq!(
+            w.sink.skipped_appends(&t("a")),
+            1,
+            "the second start tried the truncate and the table skipped it as covered"
+        );
     }
 
     #[tokio::test]
@@ -2648,7 +2988,8 @@ mod tests {
             position(&w).await,
             Some(PositionDoc {
                 position: w.source.wal_end(),
-                server: server(1)
+                server: server(1),
+                seq: None,
             })
         );
         assert!(w.docs.slot().await.unwrap().is_none(), "no slot document");
@@ -3756,6 +4097,7 @@ mod tests {
                 committed_position: cs.position.end.clone(),
                 pipeline_id: core.settings.pipeline_id.clone(),
                 pin: None,
+                snapshot: None,
             };
             w.sink.commit(cs, marker).await.unwrap();
         }

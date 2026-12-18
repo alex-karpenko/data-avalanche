@@ -82,6 +82,8 @@ enum FakeOp {
 #[derive(Debug, Clone, Default)]
 pub struct FakeTxn {
     ops: Vec<FakeOp>,
+    /// The `_seq` its commit reports ([`Self::commit_seq`]).
+    commit_seq: Option<SourceSeq>,
 }
 
 impl FakeTxn {
@@ -117,6 +119,13 @@ impl FakeTxn {
 
     pub fn truncate(mut self, tables: &[TableRef]) -> Self {
         self.ops.push(FakeOp::Truncate(tables.to_vec()));
+        self
+    }
+
+    /// The `_seq` the transaction's commit reports (`TransactionBoundary::commit_seq`), as a
+    /// MySQL or MariaDB source reports its commit's place in the binlog; none by default.
+    pub fn commit_seq(mut self, seq: SourceSeq) -> Self {
+        self.commit_seq = Some(seq);
         self
     }
 }
@@ -164,6 +173,7 @@ enum WalEntry {
         /// The commit record's start: the transaction's identity, its changes' `source_pos`.
         commit_lsn: Lsn,
         commit: Lsn,
+        commit_seq: Option<SourceSeq>,
     },
     KeepAlive(Lsn),
 }
@@ -263,6 +273,8 @@ struct Db {
     opened: Vec<Checkpoint>,
     /// [`FakeSource::set_server`].
     server: Option<ServerIdentity>,
+    /// [`FakeSource::gtid_dialect`].
+    gtid: bool,
     /// [`FakeSource::halt_on_source_change`].
     source_change_halts: bool,
     /// [`FakeSource::promote_following`]: the slot followed the last server change.
@@ -298,9 +310,30 @@ pub struct FakeSource {
     wake: Arc<Notify>,
 }
 
+/// The fake's server UUID in [`FakeSource::gtid_dialect`].
+const GTID_UUID: &str = "00000000-0000-0000-0000-000000000001";
+
+/// `l` as a position of the source's dialect: PostgreSQL's LSN, or (with `gtid`) the GTID set
+/// `uuid:1-l`, which orders and covers as the LSN does.
+fn place(gtid: bool, l: Lsn) -> SourcePosition {
+    if gtid {
+        let set = format!("{GTID_UUID}:1-{}", l.0.max(1))
+            .parse()
+            .expect("a GTID set");
+        SourcePosition::MySqlGtid(set)
+    } else {
+        SourcePosition::Pg(l)
+    }
+}
+
 fn lsn(p: &SourcePosition) -> Lsn {
     match p {
         SourcePosition::Pg(l) => *l,
+        SourcePosition::MySqlGtid(set) => {
+            let text = set.to_string();
+            let top = text.rsplit(['-', ':']).next().expect("a number");
+            Lsn(top.parse().expect("a transaction number"))
+        }
         other => panic!("the fake source speaks PostgreSQL positions, not {other}"),
     }
 }
@@ -338,6 +371,7 @@ impl FakeSource {
             acknowledged: vec![],
             opened: vec![],
             server: None,
+            gtid: false,
             source_change_halts: false,
             followed: false,
             continuing: false,
@@ -738,12 +772,21 @@ impl FakeSource {
 
     /// The slot's confirmed position; `None` without a slot.
     pub fn slot(&self) -> Option<SourcePosition> {
-        self.db().slot.map(SourcePosition::Pg)
+        let db = self.db();
+        db.slot.map(|l| place(db.gtid, l))
+    }
+
+    /// From now on the source speaks MySQL GTID positions (`uuid:1-n`, ordered as the LSN `n`)
+    /// instead of PostgreSQL LSNs: its checkpoints, stream items and chunks' frontiers. Call it
+    /// before the first start.
+    pub fn gtid_dialect(&self) {
+        self.db().gtid = true;
     }
 
     /// The log's end.
     pub fn wal_end(&self) -> SourcePosition {
-        SourcePosition::Pg(self.db().wal_end)
+        let db = self.db();
+        place(db.gtid, db.wal_end)
     }
 
     /// `table`'s visible rows in key order.
@@ -904,6 +947,7 @@ impl Db {
                 }
             }
         }
+        let gtid = self.gtid;
         let commit_lsn = Lsn(next + 0x10);
         let commit = Lsn(next + 0x18);
         self.wal_end = commit;
@@ -911,7 +955,7 @@ impl Db {
             if let WalChange::Change { event, .. } = c {
                 event.xid = xid;
                 event.commit_ts_micros = ts;
-                event.source_pos = SourcePosition::Pg(commit_lsn);
+                event.source_pos = place(gtid, commit_lsn);
             }
         }
         self.wal.push(WalEntry::Txn {
@@ -920,6 +964,7 @@ impl Db {
             changes,
             commit_lsn,
             commit,
+            commit_seq: txn.commit_seq,
         });
         if stalled {
             self.stalled.insert(xid, undo);
@@ -1198,7 +1243,7 @@ impl SourceConnector for FakeSource {
                 db.slot_lost = false;
                 Prepared {
                     plan: StartPlan::Snapshot {
-                        from: SourcePosition::Pg(db.wal_end),
+                        from: place(db.gtid, db.wal_end),
                         reason,
                     },
                     added: vec![],
@@ -1216,7 +1261,7 @@ impl SourceConnector for FakeSource {
         db.slot = Some(db.wal_end);
         db.slot_lost = false;
         Ok(Checkpoint {
-            position: SourcePosition::Pg(db.wal_end),
+            position: place(db.gtid, db.wal_end),
             server: db.server.clone(),
         })
     }
@@ -1245,7 +1290,8 @@ impl SourceConnector for FakeSource {
 
     async fn current_position(&self) -> Result<SourcePosition, SourceError> {
         self.take_fault(Method::CurrentPosition)?;
-        Ok(SourcePosition::Pg(self.db().wal_end))
+        let db = self.db();
+        Ok(place(db.gtid, db.wal_end))
     }
 
     async fn row_estimates(
@@ -1376,6 +1422,7 @@ impl SourceConnector for FakeSource {
         }
         Ok(Box::new(FakeStream {
             source: self.clone(),
+            gtid: self.db().gtid,
             after: lsn(&from.position),
             next_entry: 0,
             pending: VecDeque::new(),
@@ -1470,6 +1517,7 @@ impl SourceConnector for FakeSource {
 /// The stream of one `open_stream`: the log after its start, then whatever is committed later.
 struct FakeStream {
     source: FakeSource,
+    gtid: bool,
     after: Lsn,
     next_entry: usize,
     pending: VecDeque<StreamItem>,
@@ -1487,7 +1535,7 @@ impl FakeStream {
             match entry {
                 WalEntry::KeepAlive(at) => {
                     self.pending
-                        .push_back(StreamItem::KeepAlive(SourcePosition::Pg(*at)));
+                        .push_back(StreamItem::KeepAlive(place(self.gtid, *at)));
                 }
                 WalEntry::Txn {
                     xid,
@@ -1495,11 +1543,12 @@ impl FakeStream {
                     changes,
                     commit_lsn,
                     commit,
+                    commit_seq,
                 } => {
                     self.pending.push_back(StreamItem::Begin {
                         xid: *xid,
                         commit_ts_micros: *ts,
-                        txn: SourcePosition::Pg(*commit_lsn),
+                        txn: place(self.gtid, *commit_lsn),
                     });
                     for c in changes {
                         match c {
@@ -1534,8 +1583,9 @@ impl FakeStream {
                     self.pending
                         .push_back(StreamItem::Commit(TransactionBoundary {
                             xid: *xid,
-                            commit_pos: SourcePosition::Pg(*commit),
+                            commit_pos: place(self.gtid, *commit),
                             commit_ts_micros: *ts,
+                            commit_seq: *commit_seq,
                         }));
                 }
             }
@@ -1573,7 +1623,7 @@ impl ChangeStream for FakeStream {
                         continue;
                     }
                     if db.flood {
-                        return Ok(StreamItem::KeepAlive(SourcePosition::Pg(db.wal_end)));
+                        return Ok(StreamItem::KeepAlive(place(self.gtid, db.wal_end)));
                     }
                 }
             }

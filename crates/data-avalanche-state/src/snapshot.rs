@@ -57,6 +57,11 @@ pub struct TableSnapshotDoc {
     pub cursor: Option<SnapshotCursor>,
     pub row_count: Option<u64>,
     pub completed_at: Option<Timestamp>,
+    /// The snapshot's run (DA-SINK-23): one id from the table's first chunk to its last, a new one
+    /// when the snapshot starts over. A changelog table's chunk append records it with the cursor
+    /// after the chunk. Written only by a changelog pipeline: a 1.2 reader refuses unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 impl Document for TableSnapshotDoc {
@@ -545,6 +550,7 @@ mod tests {
             }),
             row_count: None,
             completed_at: None,
+            run: None,
         }
     }
 

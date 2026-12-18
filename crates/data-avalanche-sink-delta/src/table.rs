@@ -691,6 +691,7 @@ mod tests {
                 epoch,
                 Some(&SourcePosition::Pg(Lsn(lsn))),
                 None,
+                None,
             ));
         let table = h
             .table()

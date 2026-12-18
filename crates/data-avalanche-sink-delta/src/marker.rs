@@ -5,13 +5,15 @@
 //!   version per app in the table state (checkpoints included), so a foreign commit can't hide it.
 //! - **Position:** the commit's `commitInfo` carries `data-avalanche.committed_position`,
 //!   `.owner_epoch` and `.pipeline`, and on a changelog table's append that ends in a slice
-//!   `.pin` (`{"txn": <tagged identity>, "events": <n>}`, S-M19a.3). `commitInfo` is per commit,
+//!   `.pin` (`{"txn": <tagged identity>, "events": <n>}`, S-M19a.3), and on a changelog table
+//!   once it has appended a snapshot log `.snapshot` (`{"job": <id>}` for a job's `T`, `{"run":
+//!   <id>, "rows_before": <n>, "cursor": <text>}` for a chunk, DA-SINK-23). `commitInfo` is per commit,
 //!   so the sink walks back from the latest version to the last commit of its own pipeline, past
 //!   foreign ones (an external OPTIMIZE; gap DA-X-10).
 
 use std::collections::HashMap;
 
-use data_avalanche_core::{SinkError, SourcePosition, TxnPin};
+use data_avalanche_core::{SinkError, SnapshotStep, SourcePosition, TxnPin};
 use deltalake::DeltaTableError;
 use deltalake::logstore::LogStore;
 use serde_json::Value;
@@ -22,6 +24,7 @@ pub const POSITION_KEY: &str = "data-avalanche.committed_position";
 pub const EPOCH_KEY: &str = "data-avalanche.owner_epoch";
 pub const PIPELINE_KEY: &str = "data-avalanche.pipeline";
 pub const PIN_KEY: &str = "data-avalanche.pin";
+pub const SNAPSHOT_KEY: &str = "data-avalanche.snapshot";
 
 /// How many commits a walk-back reads (the position, the pin, and an append's own-marker check)
 /// before giving up. Past it, the position is unknown and the guard skips nothing; a replay is
@@ -34,21 +37,24 @@ pub fn app_id(pipeline_id: &str) -> String {
     format!("data-avalanche/{pipeline_id}/owner")
 }
 
-/// What an own positioned commit recorded: its position and, on a changelog table, its pin.
+/// What an own positioned commit recorded: its position and, on a changelog table, its pin and
+/// its snapshot step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored {
     pub position: SourcePosition,
     pub pin: Option<TxnPin>,
+    pub snapshot: Option<SnapshotStep>,
 }
 
 /// The `commitInfo` entries of one commit. `position` is `None` on a commit that doesn't finish
 /// the change set (the truncate before its MERGE, an evolve), so the walk-back never stops there.
-/// `pin` is written only with a position.
+/// `pin` and `snapshot` are written only with a position.
 pub fn commit_metadata(
     pipeline_id: &str,
     owner_epoch: u64,
     position: Option<&SourcePosition>,
     pin: Option<&TxnPin>,
+    snapshot: Option<&SnapshotStep>,
 ) -> HashMap<String, Value> {
     let mut m = HashMap::from([
         (PIPELINE_KEY.to_string(), Value::from(pipeline_id)),
@@ -62,8 +68,40 @@ pub fn commit_metadata(
                 serde_json::json!({ "txn": pin.txn.to_tagged(), "events": pin.events }),
             );
         }
+        if let Some(step) = snapshot {
+            let value = match step {
+                SnapshotStep::Truncate { job } => serde_json::json!({ "job": job }),
+                SnapshotStep::Chunk {
+                    run,
+                    rows_before,
+                    cursor,
+                } => {
+                    serde_json::json!({ "run": run, "rows_before": rows_before, "cursor": cursor })
+                }
+            };
+            m.insert(SNAPSHOT_KEY.to_string(), value);
+        }
     }
     m
+}
+
+fn parse_snapshot(value: &Value) -> Result<SnapshotStep, String> {
+    let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned);
+    match (text("job"), text("run")) {
+        (Some(job), None) => Ok(SnapshotStep::Truncate { job }),
+        (None, Some(run)) => Ok(SnapshotStep::Chunk {
+            run,
+            rows_before: value
+                .get("rows_before")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("the snapshot step {value} has no rows_before"))?,
+            cursor: text("cursor")
+                .ok_or_else(|| format!("the snapshot step {value} has no cursor"))?,
+        }),
+        _ => Err(format!(
+            "the snapshot step {value} is neither a job's nor a run's"
+        )),
+    }
 }
 
 fn parse_pin(value: &Value) -> Result<TxnPin, String> {
@@ -100,7 +138,12 @@ pub fn own_marker(commit: &[u8], pipeline_id: &str) -> Result<Option<Stored>, St
         let position = SourcePosition::parse_tagged(tagged)
             .map_err(|e| format!("the committed position {tagged:?}: {e}"))?;
         let pin = info.get(PIN_KEY).map(parse_pin).transpose()?;
-        return Ok(Some(Stored { position, pin }));
+        let snapshot = info.get(SNAPSHOT_KEY).map(parse_snapshot).transpose()?;
+        return Ok(Some(Stored {
+            position,
+            pin,
+            snapshot,
+        }));
     }
     Ok(None)
 }
@@ -208,18 +251,19 @@ mod tests {
     fn own_commits_are_recognized_by_pipeline_and_position() {
         let pos = SourcePosition::Pg(Lsn(0x16B3748));
         let ours = commit(Value::Object(
-            commit_metadata("orders", 3, Some(&pos), None)
+            commit_metadata("orders", 3, Some(&pos), None, None)
                 .into_iter()
                 .collect(),
         ));
         let stored = Stored {
             position: pos.clone(),
             pin: None,
+            snapshot: None,
         };
         assert_eq!(own_marker(&ours, "orders").unwrap(), Some(stored));
         assert_eq!(own_marker(&ours, "other").unwrap(), None);
         let unpositioned = commit(Value::Object(
-            commit_metadata("orders", 3, None, None)
+            commit_metadata("orders", 3, None, None, None)
                 .into_iter()
                 .collect(),
         ));
@@ -230,7 +274,7 @@ mod tests {
 
     #[test]
     fn metadata_holds_the_tagged_position_and_the_epoch() {
-        let m = commit_metadata("p", 7, Some(&SourcePosition::Pg(Lsn(16))), None);
+        let m = commit_metadata("p", 7, Some(&SourcePosition::Pg(Lsn(16))), None, None);
         assert_eq!(m[POSITION_KEY], "pg:0/10");
         assert_eq!(m[EPOCH_KEY], 7);
         assert_eq!(m[PIPELINE_KEY], "p");
@@ -240,6 +284,38 @@ mod tests {
         );
     }
 
+    /// DA-SINK-23: a snapshot step is written with a position, and reads back; one that is
+    /// neither a job's nor a run's is corrupt.
+    #[test]
+    fn a_snapshot_step_reads_back() {
+        let pos = SourcePosition::Pg(Lsn(16));
+        for step in [
+            SnapshotStep::Truncate { job: "p~j".into() },
+            SnapshotStep::Chunk {
+                run: "r1".into(),
+                rows_before: 3,
+                cursor: r#"{"key":[]}"#.into(),
+            },
+        ] {
+            let m = commit_metadata("p", 1, Some(&pos), None, Some(&step));
+            let line = serde_json::json!({ "commitInfo": m }).to_string();
+            let stored = own_marker(line.as_bytes(), "p").unwrap().unwrap();
+            assert_eq!(stored.snapshot, Some(step.clone()));
+            let unpositioned = commit_metadata("p", 1, None, None, Some(&step));
+            assert!(!unpositioned.contains_key(SNAPSHOT_KEY));
+        }
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "run": "r" }),
+            serde_json::json!({ "job": "j", "run": "r" }),
+        ] {
+            let line = serde_json::json!({ "commitInfo": {
+                PIPELINE_KEY: "p", POSITION_KEY: "pg:0/10", SNAPSHOT_KEY: bad } })
+            .to_string();
+            assert!(own_marker(line.as_bytes(), "p").is_err(), "{line}");
+        }
+    }
+
     #[test]
     fn a_pinned_commit_reads_back_its_pin() {
         let pin = TxnPin {
@@ -247,7 +323,7 @@ mod tests {
             events: 2,
         };
         let pos = SourcePosition::Pg(Lsn(0x20));
-        let m = commit_metadata("p", 1, Some(&pos), Some(&pin));
+        let m = commit_metadata("p", 1, Some(&pos), Some(&pin), None);
         assert_eq!(
             m[PIN_KEY],
             serde_json::json!({ "txn": "pg:0/30", "events": 2 })
@@ -258,9 +334,10 @@ mod tests {
             Some(Stored {
                 position: pos,
                 pin: Some(pin.clone()),
+                snapshot: None,
             })
         );
-        let unpositioned = commit_metadata("p", 1, None, Some(&pin));
+        let unpositioned = commit_metadata("p", 1, None, Some(&pin), None);
         assert!(
             !unpositioned.contains_key(PIN_KEY),
             "a pin needs a position"

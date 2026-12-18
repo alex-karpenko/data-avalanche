@@ -126,6 +126,7 @@ pub(crate) fn marker(epoch: u64, cs: &TableChangeSet) -> CommitMarker {
         committed_position: cs.position.end.clone(),
         pipeline_id: "p".into(),
         pin: None,
+        snapshot: None,
     }
 }
 
@@ -307,6 +308,7 @@ impl Changelog {
                     xid,
                     commit_pos: SourcePosition::Pg(Lsn(commit)),
                     commit_ts_micros: 0,
+                    commit_seq: None,
                 },
                 std::time::Instant::now(),
             )
@@ -334,5 +336,6 @@ pub(crate) fn log_marker(epoch: u64, log: &data_avalanche_core::TableChangeLog) 
         committed_position: log.position.end.clone(),
         pipeline_id: "p".into(),
         pin: log.pin(),
+        snapshot: log.step.clone(),
     }
 }
