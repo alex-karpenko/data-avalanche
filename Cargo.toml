@@ -69,6 +69,12 @@ arrow-row = "59"
 arrow-schema = "59"
 arrow-select = "59"
 arrow-cast = "59"
+# The serialization crate (M19d, DA-SINK-19): Parquet and Avro files on the workspace's arrow line
+# (probe O2), CBOR through ciborium, CSV through the csv crate arrow-csv already uses.
+arrow-avro = { version = "59", default-features = false }
+parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
+ciborium = "0.2"
+csv = "1"
 # The Delta sink (roadmap §2.1). The direct `deltalake-core` pin keeps the engine the sink suite, the
 # E2E and the 1.1.0 bench ran on (1.1; the delta P1–P10 probes ran on 1.0, 2026-09-26).
 deltalake = { version = "=1.1.2", default-features = false, features = ["datafusion", "rustls", "s3", "gcs", "azure"] }

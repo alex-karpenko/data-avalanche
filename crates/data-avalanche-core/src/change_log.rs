@@ -5,16 +5,72 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::{
-    ChangeSetError, CommitMarker, LINEAGE_COLUMNS, PositionError, PositionRange, SnapshotStep,
-    SourcePosition, SplitInfo, TableChangeSet, TableRef, TxnPin, UNCHANGED_MASK_PREFIX,
+    ChangeSetError, CommitMarker, LINEAGE_COLUMNS, LIST_ELEMENT, PositionError, PositionRange,
+    SnapshotStep, SourcePosition, SplitInfo, TableChangeSet, TableRef, TxnPin,
+    UNCHANGED_MASK_PREFIX,
 };
 
 /// The nullable struct column of a log event holding the row's before-image.
 pub const BEFORE_IMAGE_COLUMN: &str = "__data_avalanche_before";
+
+/// The column a changelog event is written with that names its unchanged (TOAST) columns: a
+/// list of their names, NULL when there is none. Built from the log's unchanged masks
+/// ([`unchanged_names`]); a Delta changelog table and the codec's row envelope both carry it.
+pub const UNCHANGED_COLUMN: &str = "__data_avalanche_unchanged";
+
+/// The field of [`UNCHANGED_COLUMN`]: a nullable list of nullable strings.
+pub fn unchanged_field() -> Field {
+    Field::new(
+        UNCHANGED_COLUMN,
+        DataType::List(Arc::new(Field::new(LIST_ELEMENT, DataType::Utf8, true))),
+        true,
+    )
+}
+
+/// An event batch's unchanged masks as one list per event: the names of the masked columns, in
+/// the batch's column order, NULL when none.
+///
+/// # Panics
+///
+/// Panics when a column named with `UNCHANGED_MASK_PREFIX` isn't Boolean. Pipelines build masks
+/// with `unchanged_mask_field`, so this can't happen there.
+pub fn unchanged_names(batch: &RecordBatch) -> ArrayRef {
+    let masks: Vec<(&str, &BooleanArray)> = batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .filter_map(|(f, c)| {
+            f.name()
+                .strip_prefix(UNCHANGED_MASK_PREFIX)
+                .map(|name| (name, c.as_boolean()))
+        })
+        .collect();
+    let element = Arc::new(Field::new(LIST_ELEMENT, DataType::Utf8, true));
+    let mut list = ListBuilder::new(StringBuilder::new()).with_field(element);
+    for row in 0..batch.num_rows() {
+        let names: Vec<&str> = masks
+            .iter()
+            .filter(|(_, m)| m.is_valid(row) && m.value(row))
+            .map(|(n, _)| *n)
+            .collect();
+        if names.is_empty() {
+            list.append_null();
+        } else {
+            for n in names {
+                list.values().append_value(n);
+            }
+            list.append(true);
+        }
+    }
+    Arc::new(list.finish())
+}
 
 /// The `_op` of a truncate event.
 pub const TRUNCATE_OP: &str = "T";
@@ -373,6 +429,35 @@ mod tests {
 
     fn lsn(n: u64) -> SourcePosition {
         SourcePosition::Pg(Lsn(n))
+    }
+
+    #[test]
+    fn unchanged_names_list_each_events_masked_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            crate::unchanged_mask_field("a"),
+            crate::unchanged_mask_field("b"),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(BooleanArray::from(vec![false, true, true])),
+                Arc::new(BooleanArray::from(vec![false, false, true])),
+            ],
+        )
+        .unwrap();
+        let names = unchanged_names(&batch);
+        let list = names.as_list::<i32>();
+        assert!(list.is_null(0));
+        let row = |i: usize| -> Vec<String> {
+            let v = list.value(i);
+            let s = v.as_string::<i32>();
+            (0..s.len()).map(|j| s.value(j).to_string()).collect()
+        };
+        assert_eq!(row(1), ["a"]);
+        assert_eq!(row(2), ["a", "b"]);
+        assert_eq!(names.data_type(), unchanged_field().data_type());
     }
 
     fn table() -> TableSchema {

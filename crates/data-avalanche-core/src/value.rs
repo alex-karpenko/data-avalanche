@@ -128,6 +128,62 @@ pub fn time_text(micros: i64) -> String {
     )
 }
 
+/// Days since the Unix epoch → (year, month, day), proleptic Gregorian, for every `i64` (Howard
+/// Hinnant's `civil_from_days`).
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// The inverse of [`civil_from_days`].
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DD` for a date in days since the Unix epoch. A year outside 0…9999 prints all its
+/// digits, with a `-` for a negative year: every `Date32` has a text form, PostgreSQL's clamped
+/// `±infinity` included.
+pub fn date_text(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    let year = if y < 0 {
+        format!("-{:04}", -y)
+    } else {
+        format!("{y:04}")
+    };
+    format!("{year}-{m:02}-{d:02}")
+}
+
+/// `YYYY-MM-DD<separator>HH:MM:SS.ffffff` for a timestamp in microseconds since the Unix epoch
+/// (a wall clock, or a UTC instant), its date as [`date_text`]: every `i64` has a text form.
+pub fn timestamp_text(micros: i64, separator: char) -> String {
+    let (days, rem) = (
+        micros.div_euclid(86_400_000_000),
+        micros.rem_euclid(86_400_000_000),
+    );
+    let (secs, frac) = (rem / 1_000_000, rem % 1_000_000);
+    format!(
+        "{}{separator}{:02}:{:02}:{:02}.{frac:06}",
+        date_text(days),
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 /// A row image: `(column name, value)` pairs in source column order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row(pub Vec<(String, ColumnValue)>);
@@ -258,6 +314,33 @@ mod tests {
         assert_eq!(time_text(-5_400_500_000), "-01:30:00.500000");
         assert_eq!(time_text(0), "00:00:00.000000");
         assert_eq!(time_text(i64::MIN), "-2562047788:00:54.775808");
+    }
+
+    #[test]
+    fn every_date_and_timestamp_has_a_text_form() {
+        assert_eq!(date_text(0), "1970-01-01");
+        assert_eq!(date_text(-719_162), "0001-01-01");
+        assert_eq!(date_text(2_932_896), "9999-12-31");
+        assert_eq!(date_text(i32::MAX.into()), "5881580-07-11");
+        assert_eq!(date_text(i32::MIN.into()), "-5877641-06-23");
+        assert_eq!(timestamp_text(0, 'T'), "1970-01-01T00:00:00.000000");
+        assert_eq!(
+            timestamp_text(1_702_000_000_123_456, ' '),
+            "2023-12-08 01:46:40.123456"
+        );
+        assert_eq!(
+            timestamp_text(i64::MAX, 'T'),
+            "294247-01-10T04:00:54.775807"
+        );
+        assert_eq!(
+            timestamp_text(i64::MIN, 'T'),
+            "-290308-12-21T19:59:05.224192"
+        );
+        assert_eq!(timestamp_text(-1, 'T'), "1969-12-31T23:59:59.999999");
+        for days in [-1_000_000i64, -1, 0, 59, 60, 1_000_000] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days);
+        }
     }
 
     #[test]

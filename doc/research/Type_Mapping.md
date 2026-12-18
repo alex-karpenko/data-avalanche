@@ -1,8 +1,8 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-18
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc]
-resolves: [G-18, DA-TYPE-8]
+resolves: [G-18, DA-TYPE-8, DA-SINK-19]
 sources: []
 ---
 
@@ -555,6 +555,107 @@ timestamp | string` is the explicit escape hatch for legacy-reader estates (conf
   Hop 1 widens such a column to scale 0 so it never reaches the sink.
 - Hop 2 produces `FixedSizeBinary` only for uuid and no `Struct` or `Int8` (M3 D-M3.5), so those
   rows of the table above don't arise in v1.
+
+---
+
+## Hop 3c: Arrow → files (JSON, CBOR, Avro, Parquet, CSV) (DA-SINK-19)
+
+`data-avalanche-codec` turns a table's change log into the bytes of one file. It is not a sink's
+Hop 3: it reads the Hop 2 Arrow batches (and their logical tags, D-M19d.9) and writes the **row
+envelope** in one of six encodings: `jsonl` (JSON lines), `jsona` (one JSON array), `cbor` (a CBOR
+sequence, RFC 8742), `avro` (an object container file), `parquet` (zstd) and `csv` (RFC 4180, with
+a header). The text formats choose a representation per logical type; Parquet and Avro keep the
+Arrow types.
+
+**The row envelope (D-M19d.2)** is the Delta changelog table's row, so a reader learns one shape
+for every sink. Its columns, in order:
+- the table's **source columns**, all nullable;
+- the **lineage columns** `_op`, `_ts`, `_lsn`, `_seq`, `_source_db`, `_pipeline`;
+- `__data_avalanche_before`, a nullable struct of the source columns: the before-image;
+- `__data_avalanche_unchanged`, a nullable list of the names of the columns the source didn't
+  send (a TOAST value PostgreSQL left out). Such a column is NULL in its source column; the list
+  is NULL when no column is unchanged.
+
+A **delete** has its key in the source columns and the image the source sent in the before-image.
+A **truncate** has `_op` `T` and NULL source columns.
+
+| Logical type | JSON (CSV: the same text, unquoted; a `json` cell keeps its JSON text) | CBOR (RFC 8949) | Avro | Parquet |
+|--------------|-------------------------------------|-----------------|------|---------|
+| `bool` | `true` / `false` | boolean | `boolean` | `BOOLEAN` |
+| `int16` | number | integer | `int` (Avro has no 16-bit integer) | `INT(16)` |
+| `int32` | number | integer | `int` | `INT32` |
+| `int64` | number | integer | `long` | `INT64` |
+| `uint64` (`decimal(20,0)`, tag `uint64`) | string (`"18446744073709551615"`) | integer, up to `u64::MAX` | `bytes`, logical `decimal(20,0)` | `DECIMAL(20,0)` |
+| `float32` / `float64` | number, shortest round-trip form; NaN, `+∞`, `−∞` are the strings `"NaN"`, `"Infinity"`, `"-Infinity"` | float (a `float32` widens to a double), NaN and the infinities native | `float` / `double` | `FLOAT` / `DOUBLE` |
+| `decimal(p,s)` | string with `s` fraction digits (`"-12.30"`) | tag 4 over `[-s, mantissa]`; the mantissa is an integer, or a bignum (tag 2 or 3) past CBOR's 65-bit integers | `bytes`, logical `decimal(p,s)` | `DECIMAL(p,s)` |
+| `string` | string | text | `string` | `STRING` |
+| `json` | the value itself, embedded as Hop 1 parsed it (compact) | text (as Hop 1 wrote it) | a plain `string`, with no Avro logical type (the tag stays in the field's metadata) | `JSON` |
+| `binary` | standard base64 string | byte string | `bytes` | `BINARY` |
+| `uuid` | hyphenated lowercase string | tag 37 over 16 bytes | `string`, logical `uuid` | `UUID` |
+| `date` | `"2023-12-08"` | tag 1004 over the same text | `int`, logical `date` | `DATE` |
+| `time` | `"[-]HH:MM:SS.ffffff"` | the same text, untagged | `long`, logical `time-micros` | `TIME(µs)` |
+| `timestamp_tz` | `"2023-12-08T01:46:40.123456Z"` | tag 0 over the same text | `long`, logical `timestamp-micros` | `TIMESTAMP(µs, UTC)` |
+| `timestamp_ntz` | `"2023-12-08T01:46:40.123456"` | the same text, untagged | `long`, logical `local-timestamp-micros` | `TIMESTAMP(µs)`, not adjusted to UTC |
+| `list<T>` | array of `T`'s forms | array | `array` of nullable `T` | `LIST` |
+| NULL | `null` (CSV: an empty cell) | null | the union's `null` | a null |
+| unchanged column | `null`, and its name in `__data_avalanche_unchanged` | the same | the same | the same |
+
+- **JSON.** Object keys follow the row schema's order. A number JSON readers would parse as a
+  double (`uint64`, a decimal) is a string, so no digit is lost. A `json` value is embedded as it
+  is: Hop 1 parses it into a `serde_json::Value`, so it reaches the codec compact, with its keys
+  sorted and a duplicate key keeping its last value (not the source's order or duplicates), and it
+  spans one line of a JSON-lines file. The codec's minifier, which drops the whitespace outside
+  strings, is a defence only. The before-image is an object.
+- **CSV.** A cell holds its value's JSON text with a JSON string's quotes and escapes removed: a
+  `string` is written as it is, and a list, the before-image and the unchanged list are JSON text.
+  A `json` cell is the exception: it keeps its JSON text whole, quotes included, so the jsonb
+  `"123"` and the jsonb `123` stay apart and the cell always parses back as the exact value.
+  The header is the row schema's column names.
+- **CBOR.** The file is a sequence of maps, one per event, with text keys in the row schema's
+  order. Tag numbers: 0 (date/time string), 2 and 3 (bignums), 4 (decimal fraction), 37 (UUID) and
+  1004 (full-date string).
+- **Parquet and Avro** keep Arrow's types (D-M19d.5). `uuid` and `json` columns, at any depth,
+  carry Arrow's canonical `arrow.uuid` and `arrow.json` extension types, so Parquet writes its
+  `UUID` and `JSON` logical types and Avro writes `{"type":"string","logicalType":"uuid"}`. Avro is
+  uncompressed (the codecs are M19e's question).
+- **Avro names** (D-M19d.6): every field name, at any depth, must match `[A-Za-z_][A-Za-z0-9_]*`.
+  Otherwise `encode` fails with `CodecError::Writer` naming the column, because arrow-avro would
+  replace every other character with `_`, and `a b` and `a_b` would collide. Parquet, JSON, CBOR and
+  CSV carry any name, so such a table can choose another encoding.
+
+**Edge values.**
+- The text forms (`date_text`, `time_text`, `timestamp_text`) cover every `i64` of days and
+  microseconds. A year past 9999 or before 0 keeps all its digits, with `-` when negative:
+  `294247-01-10T04:00:54.775807Z`, `-5877641-06-23`. `time` reaches MySQL's ±838 hours.
+- CBOR's tags 0 and 1004 apply only for years 0–9999, the range of RFC 3339. Outside it the same
+  text goes untagged.
+- NaN and the infinities are strings in JSON and CSV (Jackson's and Debezium's convention, and
+  lossless: a reader with a schema parses them back), and native floats in CBOR, Avro and Parquet.
+- An empty log gives a valid empty file: no bytes for JSON lines and CBOR, `[]` for a JSON array,
+  and the header alone for CSV, Avro and Parquet.
+- **A reader caveat.** MySQL's `time` beyond 24 hours or negative, and PostgreSQL's clamped
+  `±infinity` dates and timestamps (`i32` days, `i64` microseconds), are written raw into Avro's
+  and Parquet's time, date and timestamp types. Those types are defined for times of day and
+  ordinary dates, so a reader that converts them (Java's `LocalTime`, pandas nanoseconds, Spark)
+  may reject or overflow. The Delta sink clamps or halts instead. Probe O3 checks the common
+  readers before M19e.
+
+**What is lossy.**
+- CSV can't tell a NULL from an empty string: both are an empty cell. (Its `json` cell is
+  lossless: it keeps the value's JSON text.)
+- In JSON and JSON arrays, a jsonb `null` (a non-NULL SQL value) is embedded as `null`, so it
+  reads like a SQL NULL. CSV and CBOR keep them apart.
+- Avro widens `int16` to `int`, and reads a `UTC` time zone back as `+00:00`.
+- Hop 2 tags only top-level columns, so the elements of a `list<json>` are strings (quoted text in
+  JSON, text in CBOR), not embedded values.
+- A `float32` is written as the double of the same value in CBOR, and its JSON number is the
+  shortest form of the `f32`.
+
+**The Debezium envelope** (`before` / `after` / `source` / `op` / `ts_ms`, for Flink, the JDBC sink,
+ClickHouse and Materialize) is **1.4.0's** (D-M19d.1), beside probe K7: its golden tests need Kafka
+Connect and Debezium running next to the test sources, and its `source` block needs data the log
+doesn't carry (PostgreSQL's xid, MySQL's server id and binlog file name). DA-SINK-19 stays partial
+until then.
 
 ---
 

@@ -4,13 +4,10 @@
 
 use std::sync::Arc;
 
-use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StructArray, new_null_array};
+use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema};
-use data_avalanche_core::{
-    BEFORE_IMAGE_COLUMN, LIST_ELEMENT, SinkError, TableChangeLog, UNCHANGED_MASK_PREFIX,
-};
+use data_avalanche_core::{BEFORE_IMAGE_COLUMN, SinkError, TableChangeLog, unchanged_names};
 use deltalake::kernel::{DataType as DeltaType, StructType};
 
 use crate::convert::to_delta;
@@ -107,39 +104,6 @@ fn before_image(batch: &RecordBatch, image: &StructType) -> Result<ArrayRef, Sin
     )))
 }
 
-/// The unchanged masks as one list per event: the names of the masked columns, NULL when none.
-fn unchanged(batch: &RecordBatch) -> ArrayRef {
-    let masks: Vec<(&str, &BooleanArray)> = batch
-        .schema_ref()
-        .fields()
-        .iter()
-        .zip(batch.columns())
-        .filter_map(|(f, c)| {
-            f.name()
-                .strip_prefix(UNCHANGED_MASK_PREFIX)
-                .map(|name| (name, c.as_boolean()))
-        })
-        .collect();
-    let element = Arc::new(Field::new(LIST_ELEMENT, DataType::Utf8, true));
-    let mut list = ListBuilder::new(StringBuilder::new()).with_field(element);
-    for row in 0..batch.num_rows() {
-        let names: Vec<&str> = masks
-            .iter()
-            .filter(|(_, m)| m.is_valid(row) && m.value(row))
-            .map(|(n, _)| *n)
-            .collect();
-        if names.is_empty() {
-            list.append_null();
-        } else {
-            for n in names {
-                list.values().append_value(n);
-            }
-            list.append(true);
-        }
-    }
-    Arc::new(list.finish())
-}
-
 /// The log's event batches in the table's physical types and column order, ready to write.
 pub fn event_batches(
     log: &TableChangeLog,
@@ -154,7 +118,7 @@ pub fn event_batches(
             let array = if column.name() == BEFORE_IMAGE_COLUMN {
                 before_image(batch, image)?
             } else if column.name() == UNCHANGED_COLUMN {
-                unchanged(batch)
+                unchanged_names(batch)
             } else {
                 match batch.schema_ref().column_with_name(column.name()) {
                     Some((i, f)) => {
