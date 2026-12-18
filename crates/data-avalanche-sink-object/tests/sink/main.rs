@@ -3,5 +3,6 @@
 
 mod changelog;
 mod common;
+mod faulty;
 mod scenarios;
 mod stores;

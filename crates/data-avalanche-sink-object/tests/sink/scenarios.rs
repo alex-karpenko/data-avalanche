@@ -1,21 +1,25 @@
 //! Scenarios on one store, under one prefix: what the store's conditional writes, listings and
 //! multipart uploads must do for the protocol (probe O1). `stores.rs` runs them on RustFS,
-//! Azurite and GCS; `local` runs them in memory.
+//! Azurite and GCS, and in memory.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use data_avalanche_codec::Encoding;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
-    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SourcePosition,
-    SourceSeq, TableChangeLog, TableRef, TableSchema, TableSpec,
+    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkError,
+    SourcePosition, SourceSeq, TableChangeLog, TableRef, TableSchema, TableSpec,
 };
 use data_avalanche_pipeline::{Lineage, TableLog};
 use data_avalanche_sink_object::{Compression, ObjectSink, ObjectSinkConfig};
+use futures_util::TryStreamExt;
 use object_store::ObjectStore;
+use object_store::path::Path;
 
-use crate::common::{events, items, schema, sink, spec};
+use crate::common::{committed_events, events, items, schema, sink, spec};
+use crate::faulty::Faulty;
 
 /// One committed transaction per `(commit, ids)`, each id an insert with `doc`, committed at
 /// `commit` hours past the epoch; the identity is the commit − 5.
@@ -59,6 +63,14 @@ pub fn log(table: &TableSchema, txns: &[(u64, Vec<i64>)], doc: &str) -> TableCha
 }
 
 pub async fn append(s: &ObjectSink, l: TableChangeLog, epoch: u64) -> CommitOutcome {
+    try_append(s, l, epoch).await.unwrap()
+}
+
+async fn try_append(
+    s: &ObjectSink,
+    l: TableChangeLog,
+    epoch: u64,
+) -> Result<CommitOutcome, SinkError> {
     let m = CommitMarker {
         owner_epoch: epoch,
         committed_position: l.position.end.clone(),
@@ -66,7 +78,7 @@ pub async fn append(s: &ObjectSink, l: TableChangeLog, epoch: u64) -> CommitOutc
         pin: l.pin(),
         snapshot: l.step.clone(),
     };
-    s.append(l, m).await.unwrap()
+    s.append(l, m).await
 }
 
 fn ids(batches: &[arrow_array::RecordBatch]) -> Vec<i64> {
@@ -84,7 +96,8 @@ fn ids(batches: &[arrow_array::RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-/// Appends across two days, a replay, a zombie, an added column.
+/// Appends across two days, a replay, a zombie fenced on append and on evolve, an added column,
+/// a reposition.
 pub async fn append_replay_fence_evolve(store: &Arc<dyn ObjectStore>, prefix: &str) {
     let s = sink(store, prefix);
     s.ensure_table(&spec()).await.unwrap();
@@ -111,6 +124,16 @@ pub async fn append_replay_fence_evolve(store: &Arc<dyn ObjectStore>, prefix: &s
             "text",
         ))],
     };
+    let before = owner.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!(
+        s.evolve(&items(), &delta, 1).await.unwrap(),
+        EvolveOutcome::Fenced { current_epoch: 2 }
+    );
+    assert_eq!(
+        owner.marker_doc(&items()).await.unwrap().unwrap(),
+        before,
+        "a fenced evolve writes nothing"
+    );
     assert_eq!(
         owner.evolve(&items(), &delta, 2).await.unwrap(),
         EvolveOutcome::Applied
@@ -123,10 +146,38 @@ pub async fn append_replay_fence_evolve(store: &Arc<dyn ObjectStore>, prefix: &s
         SourcePosition::Pg(Lsn(40))
     );
     assert_eq!(ids(&events(&fresh, &items()).await), [1, 2, 3, 4]);
+    // A reposition (back to 35) stores its own position and keeps the sequence: no file.
+    let shape = log(&schema(), &[], "");
+    let reposition = TableChangeLog::marker_only(
+        items(),
+        shape.schema.clone(),
+        shape.identifier.clone(),
+        SourcePosition::Pg(Lsn(35)),
+        true,
+    );
+    let files = fresh.files(&items()).await.unwrap();
+    assert!(matches!(
+        append(&fresh, reposition, 2).await,
+        CommitOutcome::Committed { version: 2, .. }
+    ));
+    let (doc, _) = fresh.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!((doc.sequence, doc.pending), (2, None));
+    let marker = fresh.table_state(&items()).await.unwrap().marker.unwrap();
+    assert_eq!(marker.committed_position, SourcePosition::Pg(Lsn(35)));
+    assert_eq!(marker.pin, None);
+    assert_eq!(
+        fresh.files(&items()).await.unwrap(),
+        files,
+        "no file written"
+    );
 }
 
-/// A file above the multipart threshold (16 MiB), and tables with names that need escaping.
+/// A file above the multipart threshold (16 MiB), written as a multipart upload: a failed one is
+/// aborted, the retry writes it whole. And tables with names that need escaping, their keys on
+/// the store in the Hive layout.
 pub async fn multipart_and_escaped_names(store: &Arc<dyn ObjectStore>, prefix: &str) {
+    let faulty = Arc::new(Faulty::new(Arc::clone(store)));
+    let counted: Arc<dyn ObjectStore> = faulty.clone();
     let odd = TableRef::new("a/b ~c", "d.e%f");
     let table = TableSchema::new(
         odd.clone(),
@@ -138,7 +189,7 @@ pub async fn multipart_and_escaped_names(store: &Arc<dyn ObjectStore>, prefix: &
     )
     .unwrap();
     let s = ObjectSink::new(
-        Arc::clone(store),
+        Arc::clone(&counted),
         ObjectSinkConfig {
             pipeline_id: "p".into(),
             prefix: prefix.into(),
@@ -155,9 +206,49 @@ pub async fn multipart_and_escaped_names(store: &Arc<dyn ObjectStore>, prefix: &
     // 2,000 rows of 10 KiB: a 20 MiB JSON lines file, written in parts.
     let doc = "x".repeat(10 * 1024);
     let big = log(&table, &[(10, (0..2000).collect())], &doc);
-    append(&s, big, 1).await;
+    faulty.fail_parts.store(true, Ordering::SeqCst);
+    let e = try_append(&s, big.clone(), 1).await.unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    assert_eq!(faulty.multipart.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        faulty.aborted.load(Ordering::SeqCst),
+        1,
+        "the upload is aborted"
+    );
+    assert!(
+        s.files(&odd).await.unwrap().is_empty(),
+        "no file is visible"
+    );
+    faulty.fail_parts.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        append(&s, big, 1).await,
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(
+        faulty.multipart.load(Ordering::SeqCst),
+        2,
+        "the file is written in parts"
+    );
+    // `/` and `~` escaped as `~XX` (and `%`, so no reader decodes a name), the rest kept.
+    let key = "a~2Fb ~7Ec/d.e~25f/dt=1970-01-01/part-00000000000000000001-e0000000001.jsonl";
     let files = s.files(&odd).await.unwrap();
-    assert_eq!(files.len(), 1);
+    assert_eq!(files, [key]);
+    let stored: Vec<String> = store
+        .list(Some(&Path::from(prefix)))
+        .map_ok(|m| m.location.to_string())
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        stored.contains(&format!("{prefix}/{key}")),
+        "the store's keys: {stored:?}"
+    );
+    assert!(
+        stored.contains(&format!(
+            "{prefix}/a~2Fb ~7Ec/d.e~25f/_data_avalanche/marker"
+        )),
+        "the store's keys: {stored:?}"
+    );
     let bytes = s.read(&files[0]).await.unwrap();
     assert!(
         bytes.len() > 16 * 1024 * 1024,
@@ -168,4 +259,94 @@ pub async fn multipart_and_escaped_names(store: &Arc<dyn ObjectStore>, prefix: &
     let mut held = s.held_tables().await.unwrap();
     held.sort_by_key(ToString::to_string);
     assert_eq!(held, [odd, items()]);
+}
+
+/// Two writers on one table: epoch 1, a node that lost its lease while stalled, and epoch 2, the
+/// new owner, append the same source at once. Once the owner writes the marker, every append of
+/// the zombie is fenced or loses; the table holds each event once (by the reader's rule). The
+/// owner reads 3 transactions past the zombie's, so it writes the marker at least once.
+pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
+    const ZOMBIE_TXNS: u64 = 12;
+    const TXNS: u64 = 15;
+    let zombie = Arc::new(sink(store, prefix));
+    zombie.ensure_table(&spec()).await.unwrap();
+    let owner = Arc::new(sink(store, prefix));
+    // Transaction i inserts id i, committed at 10 i hours: the files span days.
+    let txn = |i: u64| (10 * i, vec![i as i64]);
+    let z = {
+        let zombie = Arc::clone(&zombie);
+        tokio::spawn(async move {
+            let mut outcomes = vec![];
+            'source: for i in 1..=ZOMBIE_TXNS {
+                tokio::task::yield_now().await;
+                for _ in 0..3 {
+                    match try_append(&zombie, log(&schema(), &[txn(i)], "z"), 1).await {
+                        Ok(o @ CommitOutcome::Fenced { .. }) => {
+                            outcomes.push(o);
+                            break 'source;
+                        }
+                        Ok(o) => {
+                            outcomes.push(o);
+                            continue 'source;
+                        }
+                        Err(e) if e.is_transient() => {}
+                        Err(e) => panic!("the zombie's append: {e}"),
+                    }
+                }
+                break;
+            }
+            outcomes
+        })
+    };
+    let o = {
+        let owner = Arc::clone(&owner);
+        tokio::spawn(async move {
+            // The owner takes over once the zombie committed twice, and replays the source
+            // from the start, three transactions a flush.
+            for _ in 0..10_000 {
+                let (doc, _) = owner.marker_doc(&items()).await.unwrap().unwrap();
+                if doc.sequence >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            for first in (1..=TXNS).step_by(3) {
+                let txns: Vec<_> = (first..first + 3).map(txn).collect();
+                let mut tries = 0;
+                loop {
+                    match try_append(&owner, log(&schema(), &txns, "o"), 2).await {
+                        Ok(CommitOutcome::Fenced { current_epoch }) => {
+                            panic!("the owner fenced by {current_epoch}")
+                        }
+                        Ok(_) => break,
+                        Err(e) if e.is_transient() && tries < 20 => tries += 1,
+                        Err(e) => panic!("the owner's append: {e}"),
+                    }
+                }
+            }
+        })
+    };
+    let outcomes = z.await.unwrap();
+    o.await.unwrap();
+    // The zombie stops at its first fence; nothing it did after is counted.
+    assert!(
+        outcomes[..outcomes.len().saturating_sub(1)]
+            .iter()
+            .all(|o| !matches!(o, CommitOutcome::Fenced { .. })),
+        "{outcomes:?}"
+    );
+    let (doc, _) = owner.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!((doc.owner_epoch, doc.pending), (2, None));
+    let state = owner.table_state(&items()).await.unwrap();
+    assert_eq!(
+        state.marker.unwrap().committed_position,
+        SourcePosition::Pg(Lsn(10 * TXNS))
+    );
+    let mut got = ids(&committed_events(&owner, &items()).await);
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        (1..=TXNS as i64).collect::<Vec<_>>(),
+        "each event once"
+    );
 }

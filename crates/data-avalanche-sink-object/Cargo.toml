@@ -31,6 +31,7 @@ arrow-array.workspace = true
 arrow-cast.workspace = true
 data-avalanche-pipeline.workspace = true
 data-avalanche-testkit.workspace = true
+futures-util.workspace = true
 parquet.workspace = true
 proptest.workspace = true
 tokio.workspace = true

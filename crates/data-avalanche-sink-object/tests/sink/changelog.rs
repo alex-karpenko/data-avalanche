@@ -1,10 +1,14 @@
 //! M19e: an object-store table holds exactly the events the reference sink (`MemorySink`)
-//! holds, each once, across a crash and its replay (M19b's property, on the object-store sink). Random transactions (puts, unchanged-TOAST
-//! updates, deletes, key moves, truncates) run through the accumulator in changelog mode under
-//! random flush and split schedules; the process "crashes" after some flush, maybe before that
-//! flush's checkpoint was saved, and a fresh accumulator replays the source from the checkpoint.
+//! holds, each once, across a crash and its replay (M19b's property, on the object-store sink).
+//! Random transactions (puts, unchanged-TOAST updates, deletes, key moves, truncates) run through
+//! the accumulator in changelog mode under random flush and split schedules; the process
+//! "crashes" after some flush, maybe before that flush's checkpoint was saved, and a fresh
+//! accumulator replays the source from the checkpoint. One append's marker commit may fail once,
+//! leaving its files pending: the writer retries it, or the process crashes there and the
+//! restart's first append cleans them.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow_array::cast::AsArray;
@@ -27,6 +31,7 @@ use proptest::prelude::*;
 use std::sync::Arc;
 
 use crate::common::{events, items, schema, sink, spec};
+use crate::faulty::Faulty;
 
 #[derive(Debug, Clone)]
 enum Action {
@@ -152,31 +157,74 @@ fn script(txns: &[Vec<Action>], flush_after: &[bool]) -> Vec<Txn> {
 struct Both {
     memory: MemorySink,
     object: ObjectSink,
+    /// The store under `object`.
+    faulty: Arc<Faulty>,
+    /// The owner epoch of this process's appends.
+    epoch: u64,
+    /// The append (counted from 0) whose marker commit fails once.
+    fail_at: Option<usize>,
+    /// After that failure, the append is retried (as the writer does); else the process
+    /// crashes there, its files pending.
+    retry: bool,
+    appends: AtomicUsize,
+    /// The process crashed at the failed commit.
+    crashed: AtomicBool,
 }
 
 impl Both {
-    /// Appends a flush's logs to both sinks; they must agree on what they skipped.
-    async fn append(&self, flush: Flush) {
+    fn new(faulty: &Arc<Faulty>, epoch: u64, fail_at: Option<usize>, retry: bool) -> Self {
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        Self {
+            memory: MemorySink::new(),
+            object: sink(&store, "lake"),
+            faulty: Arc::clone(faulty),
+            epoch,
+            fail_at,
+            retry,
+            appends: AtomicUsize::new(0),
+            crashed: AtomicBool::new(false),
+        }
+    }
+
+    /// Appends a flush's logs to both sinks; they must agree on what they skipped. `false` when
+    /// the process crashed at a failed commit (the reference sink then hasn't the flush either).
+    async fn append(&self, flush: Flush) -> bool {
         for changes in flush.into_changes().0 {
             let TableChanges::Log(log) = changes else {
                 panic!("a changelog pipeline flushes logs")
             };
             let marker = CommitMarker {
-                owner_epoch: 1,
+                owner_epoch: self.epoch,
                 committed_position: log.position.end.clone(),
                 pipeline_id: "p".into(),
                 pin: log.pin(),
                 snapshot: None,
             };
-            let m = self
-                .memory
-                .append(log.clone(), marker.clone())
-                .await
-                .unwrap();
-            let d = self.object.append(log, marker).await.unwrap();
+            let armed = self.fail_at == Some(self.appends.fetch_add(1, Ordering::SeqCst));
+            if armed {
+                self.faulty.fail_commits.store(1, Ordering::SeqCst);
+            }
+            let d = self.object.append(log.clone(), marker.clone()).await;
+            self.faulty.fail_commits.store(0, Ordering::SeqCst);
+            let d = match d {
+                Ok(d) => d,
+                Err(e) if armed && e.is_transient() => {
+                    if !self.retry {
+                        self.crashed.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    self.object
+                        .append(log.clone(), marker.clone())
+                        .await
+                        .unwrap()
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let m = self.memory.append(log, marker).await.unwrap();
             let skipped = |o: &CommitOutcome| matches!(o, CommitOutcome::SkippedCovered);
             assert_eq!(skipped(&m), skipped(&d), "{m:?} vs {d:?}");
         }
+        true
     }
 }
 
@@ -214,7 +262,9 @@ async fn feed(
             }
             let flush: Flush = $flush;
             let checkpoint = flush.checkpoint.clone();
-            both.append(flush).await;
+            if !both.append(flush).await {
+                return done;
+            }
             done.push(checkpoint);
         }};
     }
@@ -260,8 +310,9 @@ async fn feed(
     done
 }
 
-/// Each event as `_op|_seq|id|doc|before.id|before.doc|unchanged`, in `_seq` order. The reference
-/// sink keeps the unchanged masks; the files, the list of their names.
+/// Each event as `_op|_seq|id|doc|before.id|before.doc|unchanged`, sorted by `_seq` as text (its
+/// form is made to sort as text). The reference sink keeps the unchanged masks; the files, the
+/// list of their names.
 fn canonical(batches: &[RecordBatch]) -> Vec<String> {
     let opts = FormatOptions::default().with_null("-");
     let mut out = Vec::new();
@@ -325,14 +376,17 @@ async fn run(
     split_rows: Option<u64>,
     crash_after: usize,
     unsaved: bool,
+    fail_at: Option<usize>,
+    retry: bool,
 ) {
     let script = script(&txns, &flush_after);
     // What the table must hold: one run, no crash, on sinks of its own.
-    let reference_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let reference = Both {
-        memory: MemorySink::new(),
-        object: sink(&reference_store, "lake"),
-    };
+    let reference = Both::new(
+        &Arc::new(Faulty::new(Arc::new(InMemory::new()))),
+        1,
+        None,
+        false,
+    );
     reference.memory.ensure_table(&spec()).await.unwrap();
     reference.object.ensure_table(&spec()).await.unwrap();
     feed(
@@ -345,15 +399,19 @@ async fn run(
     .await;
     let want = canonical(&reference.memory.log(&items()));
 
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let both = Both {
-        memory: MemorySink::new(),
-        object: sink(&store, "lake"),
-    };
+    let faulty = Arc::new(Faulty::new(Arc::new(InMemory::new())));
+    let both = Both::new(&faulty, 1, fail_at, retry);
     both.memory.ensure_table(&spec()).await.unwrap();
     both.object.ensure_table(&spec()).await.unwrap();
     let start = SourcePosition::Pg(Lsn(0));
     let done = feed(&both, &script, start.clone(), split_rows, Some(crash_after)).await;
+    if both.crashed.load(Ordering::SeqCst) {
+        let (doc, _) = both.object.marker_doc(&items()).await.unwrap().unwrap();
+        assert!(
+            doc.pending.is_some(),
+            "the failed commit left its files pending"
+        );
+    }
     // The checkpoint the restart reads: the last delivered flush's, or the one before when the
     // crash came between the append and the save.
     let saved = match (done.len(), unsaved) {
@@ -367,11 +425,11 @@ async fn run(
         unreachable!()
     };
     let rest: Vec<Txn> = script.iter().filter(|t| t.commit > at).cloned().collect();
-    // The restart is a new process: a fresh sink over the same store reads the position and
-    // the pin back from the table's marker.
+    // The restart is a new process, a new owner (epoch 2): a fresh sink over the same store
+    // reads the position and the pin back from the table's marker.
     let both = Both {
         memory: both.memory,
-        object: sink(&store, "lake"),
+        ..Both::new(&faulty, 2, None, false)
     };
     feed(&both, &rest, saved, split_rows, None).await;
 
@@ -382,7 +440,7 @@ async fn run(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
 
     #[test]
     fn an_object_store_table_holds_each_event_once_across_a_crash(
@@ -391,8 +449,10 @@ proptest! {
         split_rows in prop::option::of(1..4u64),
         crash_after in 0..6usize,
         unsaved in any::<bool>(),
+        fail_at in prop::option::of(0..6usize),
+        retry in any::<bool>(),
     ) {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        rt.block_on(run(txns, flush_after, split_rows, crash_after, unsaved));
+        rt.block_on(run(txns, flush_after, split_rows, crash_after, unsaved, fail_at, retry));
     }
 }

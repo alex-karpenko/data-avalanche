@@ -2017,6 +2017,7 @@ dependencies = [
  "data-avalanche-storage",
  "data-avalanche-testkit",
  "flate2",
+ "futures-util",
  "object_store 0.14.2",
  "parquet",
  "proptest",
