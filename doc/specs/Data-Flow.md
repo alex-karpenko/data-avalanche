@@ -565,7 +565,8 @@ For every `TableChangeSet` the sink must:
    same table content (PK-upsert semantics); idempotency is the correctness basis, and the position
    guard is an optimization. Changelog (`append`): an append isn't idempotent, so the
    per-transaction guard below is the correctness basis, and the events and the marker land in one
-   atomic commit.
+   atomic commit (object store: the marker's commit CAS is the commit point; the files land before
+   it).
 3. **Fence zombies** — each commit carries a `CommitMarker { owner_epoch, committed_position,
    pipeline_id, pin, snapshot }` (`pin: Option<{ txn, events }>` and `snapshot: Option<SnapshotStep>`, changelog only); the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
    greater than `owner_epoch` (clustering sink-side fence, `Clustering_Architecture_Research.md` §5.5).
@@ -780,12 +781,14 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
    written by compare-and-swap. It holds the pipeline, the owner epoch, the append sequence, the
    position, pin and snapshot step, the table's key and schema, and the pending files. A table
    holding another pipeline's marker is refused (`SINK_REJECTED`).
-2. **Crash and zombie:** an append first deletes the pending files of an earlier attempt. A commit
-   CAS whose outcome is unknown deletes its files only when the marker's sequence is below its
-   own: they may be committed. A file's name carries the writer's epoch, so a fenced writer's file
-   never replaces the owner's. A lister's committed files: those whose sequence is at most the
-   marker's and, of those sharing a sequence, the highest epoch's. Atomic visibility is given to
-   readers of the marker, not to readers that only list.
+2. **Crash and zombie:** an append that finds the pending files of an earlier attempt first claims
+   the marker (a CAS of its own owner epoch, the pending kept), then deletes them, so no writer of
+   an older epoch can still commit them. A commit CAS whose outcome is unknown deletes its files
+   only when the marker's sequence is below its own: they may be committed. A file's name carries
+   the writer's epoch, so a fenced writer's file never replaces the owner's. A lister's committed
+   files: those whose sequence is at most the marker's and, of those sharing a sequence, the
+   highest epoch's. Atomic visibility is given to readers of the marker, not to readers that only
+   list.
 3. **Files:** the row envelope (Hop 3c) in `sink.object_store.encoding`. `time` is text in
    Parquet and Avro, and `uuid` is text in Parquet.
 4. **Schema evolution:** an added column is in later files; drop and rename are `Degraded` (later
