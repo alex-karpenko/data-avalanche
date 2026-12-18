@@ -145,7 +145,18 @@ SELECT * FROM read_parquet('s3://lake/shop/public/orders/dt=*/*.parquet',
   hive_partitioning = true, union_by_name = true) ORDER BY _lsn, _seq;
 ```
 
-Spark reads Parquet with `mergeSchema` and JSON lines as they are. Two readers go wrong across an
+An encoding change applies to the next file only; a table's earlier files keep theirs. After a
+change the glob above misses the earlier files, so read each encoding with its own glob. A
+compressed text table's glob ends in its suffix (`*.jsonl.gz`, `*.jsonl.zst`): DuckDB's `read_json`
+reads gzip and zstd by the extension.
+
+Spark reads Parquet with `mergeSchema` (it takes the `dt=` folders as a partition column):
+
+```python
+spark.read.option("mergeSchema", "true").parquet("s3a://lake/shop/public/orders/")
+```
+
+Spark reads JSON lines as they are. Two readers go wrong across an
 added column: Spark's CSV reader takes every file's columns from one header, so a later file's
 values land in the wrong columns without an error, and Spark's Avro reader reads every file with
 one file's schema, so an added column is missing. Read CSV and Avro with DuckDB, or choose Parquet
