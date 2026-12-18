@@ -1,0 +1,661 @@
+//! The `Sink` realization (D-M19e.3). An append, after the fence and the changelog guard:
+//! 1. records its files in the marker (`pending`, a compare-and-swap);
+//! 2. writes them, one per UTC day of its events' commit time;
+//! 3. commits: a compare-and-swap of the marker with the new position and no `pending`.
+//!
+//! The next append deletes a `pending` it finds: a crashed or fenced attempt's files, which no
+//! committed marker counts. A file's name carries the append's sequence and the writer's epoch,
+//! so a zombie's late write never replaces a committed file (probe O1).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow_schema::{Field, Schema, SchemaRef};
+use async_trait::async_trait;
+use bytes::Bytes;
+use data_avalanche_codec::encode_days;
+use data_avalanche_core::{
+    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
+    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableChangeLog, TableChangeSet,
+    TableFacts, TableRef, TableSpec, WriteMode, added_column_field,
+};
+use data_avalanche_storage::{
+    COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore, join,
+    unescape_table_segment,
+};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
+
+use crate::ObjectSinkConfig;
+use crate::layout::{data_key, marker_key, table_dir};
+use crate::marker::{MarkerDoc, Pending, with_fields};
+
+/// How many times an append retries a lost compare-and-swap before it reports `Transient`.
+pub const APPEND_ATTEMPTS: usize = 5;
+
+/// A file above this size is written as a multipart upload, in parts of this size.
+const MULTIPART_BYTES: usize = 16 * 1024 * 1024;
+
+fn permanent(reason: impl Into<String>) -> SinkError {
+    SinkError::Permanent {
+        reason: reason.into(),
+    }
+}
+
+fn store_error(e: StoreError) -> SinkError {
+    match e {
+        StoreError::Permanent { .. } => permanent(e.to_string()),
+        e => SinkError::Transient {
+            reason: e.to_string(),
+        },
+    }
+}
+
+/// The pipeline's tables under `sink.prefix` in one store.
+#[derive(Debug)]
+pub struct ObjectSink {
+    config: ObjectSinkConfig,
+    store: Arc<dyn ObjectStore>,
+    docs: ObjectStoreVersioned,
+    capabilities: SinkCapabilities,
+    /// Tests: what happens between an append's files and its commit.
+    #[cfg(test)]
+    pub(crate) after_files: std::sync::Mutex<AfterFiles>,
+}
+
+/// Tests: between an append's files and its commit, the append crashes, or a newer owner
+/// (`Steal(epoch)`) writes the marker.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterFiles {
+    Continue,
+    Crash,
+    Steal(u64),
+}
+
+/// What a compare-and-swap of the marker found.
+enum Swap {
+    Done(ObjectVersion),
+    /// Another write came first: read the marker again.
+    Lost,
+}
+
+impl ObjectSink {
+    /// # Errors
+    /// `Permanent` when the prefix isn't a valid key prefix.
+    pub fn new(store: Arc<dyn ObjectStore>, config: ObjectSinkConfig) -> Result<Self, SinkError> {
+        let docs = ObjectStoreVersioned::new(Arc::clone(&store), &config.prefix)
+            .map_err(|e| permanent(e.to_string()))?;
+        Ok(Self {
+            config,
+            store,
+            docs,
+            capabilities: SinkCapabilities {
+                write_modes: [WriteMode::Changelog].into(),
+                schema_ops: [SchemaOp::AddColumn].into(),
+                partition_transforms: BTreeSet::new(),
+            },
+            #[cfg(test)]
+            after_files: std::sync::Mutex::new(AfterFiles::Continue),
+        })
+    }
+
+    pub fn config(&self) -> &ObjectSinkConfig {
+        &self.config
+    }
+
+    /// The bytes of a stored file (`key` relative to `sink.prefix`), for tests and tools.
+    ///
+    /// # Errors
+    /// The store failed.
+    pub async fn read(&self, key: &str) -> Result<Bytes, SinkError> {
+        let path = Path::parse(join(&[&self.config.prefix, key]))
+            .map_err(|e| permanent(format!("invalid key {key}: {e}")))?;
+        let transient = |e: object_store::Error| SinkError::Transient {
+            reason: format!("reading {key}: {e}"),
+        };
+        self.store
+            .get(&path)
+            .await
+            .map_err(transient)?
+            .bytes()
+            .await
+            .map_err(transient)
+    }
+
+    /// The table's marker document and its version; `None` when the table is absent.
+    ///
+    /// # Errors
+    /// The store failed, or the document is corrupt (`Permanent`).
+    pub async fn marker_doc(
+        &self,
+        table: &TableRef,
+    ) -> Result<Option<(MarkerDoc, ObjectVersion)>, SinkError> {
+        let Some((bytes, version)) = self
+            .docs
+            .get(&marker_key(table))
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(None);
+        };
+        let doc = MarkerDoc::parse(&bytes).map_err(|e| permanent(format!("table {table}: {e}")))?;
+        Ok(Some((doc, version)))
+    }
+
+    /// The keys of the table's data files, in name order (each day's files by sequence).
+    ///
+    /// # Errors
+    /// The store failed.
+    pub async fn files(&self, table: &TableRef) -> Result<Vec<String>, SinkError> {
+        let dir = table_dir(table);
+        let marker_dir = format!("{dir}/{}/", crate::MARKER_DIR);
+        Ok(self
+            .docs
+            .list(&dir)
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .filter(|k| !k.starts_with(&marker_dir))
+            .collect())
+    }
+
+    async fn swap(
+        &self,
+        table: &TableRef,
+        doc: &MarkerDoc,
+        expected: &ObjectVersion,
+    ) -> Result<Swap, SinkError> {
+        match self
+            .docs
+            .update(&marker_key(table), expected, doc.to_bytes())
+            .await
+        {
+            Ok(v) => Ok(Swap::Done(v)),
+            Err(StoreError::Conflict { .. } | StoreError::Contention { .. }) => Ok(Swap::Lost),
+            Err(e) => Err(store_error(e)),
+        }
+    }
+
+    /// A compare-and-swap whose answer may have been lost: a `Lost` whose re-read finds `doc`
+    /// stored (an earlier try landed, its answer didn't) counts as done.
+    async fn swap_or_landed(
+        &self,
+        table: &TableRef,
+        doc: &MarkerDoc,
+        expected: &ObjectVersion,
+    ) -> Result<bool, SinkError> {
+        match self.swap(table, doc, expected).await? {
+            Swap::Done(_) => Ok(true),
+            Swap::Lost => Ok(self
+                .marker_doc(table)
+                .await?
+                .is_some_and(|(stored, _)| stored == *doc)),
+        }
+    }
+
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), SinkError> {
+        let path = Path::parse(join(&[&self.config.prefix, key]))
+            .map_err(|e| permanent(format!("invalid key {key}: {e}")))?;
+        let transient = |e: object_store::Error| SinkError::Transient {
+            reason: format!("writing {key}: {e}"),
+        };
+        if bytes.len() <= MULTIPART_BYTES {
+            self.store
+                .put(&path, PutPayload::from(bytes))
+                .await
+                .map_err(transient)?;
+        } else {
+            let upload = self.store.put_multipart(&path).await.map_err(transient)?;
+            let mut w = WriteMultipart::new_with_chunk_size(upload, MULTIPART_BYTES);
+            w.write(&bytes);
+            w.finish().await.map_err(transient)?;
+        }
+        Ok(())
+    }
+
+    /// The log's files, named for append `sequence` by `epoch`: one per UTC day of its events.
+    fn encode(
+        &self,
+        log: &TableChangeLog,
+        sequence: u64,
+        epoch: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, SinkError> {
+        let c = self.config.compression;
+        encode_days(log, self.config.encoding)
+            .map_err(|e| permanent(format!("table {}: {e}", log.table)))?
+            .into_iter()
+            .map(|(day, bytes)| {
+                let key = data_key(&log.table, day, sequence, epoch, self.config.encoding, c);
+                let bytes = c
+                    .apply(bytes)
+                    .map_err(|e| permanent(format!("compressing {key}: {e}")))?;
+                Ok((key, bytes))
+            })
+            .collect()
+    }
+
+    /// One try of [`Sink::append`] against the marker as read now; `None` when a
+    /// compare-and-swap lost and the caller should read again.
+    async fn append_attempt(
+        &self,
+        log: &TableChangeLog,
+        marker: &CommitMarker,
+    ) -> Result<Option<CommitOutcome>, SinkError> {
+        let table = &log.table;
+        let Some((doc, version)) = self.marker_doc(table).await? else {
+            return Err(SinkError::NoTable {
+                table: table.clone(),
+            });
+        };
+        if doc.pipeline != self.config.pipeline_id {
+            return Err(permanent(format!(
+                "table {table}: the marker is pipeline {:?}'s, this sink writes for {:?}",
+                doc.pipeline, self.config.pipeline_id
+            )));
+        }
+        if doc.owner_epoch > marker.owner_epoch {
+            return Ok(Some(CommitOutcome::Fenced {
+                current_epoch: doc.owner_epoch,
+            }));
+        }
+        // A crashed or fenced attempt's files: no committed marker counts them, and every
+        // writer of an older epoch is fenced by now, so no reader may keep them (D-M19e.3).
+        if let Some(p) = &doc.pending {
+            self.docs.delete_many(&p.files).await.map_err(store_error)?;
+        }
+        let stored = doc.marker().map_err(permanent)?;
+        let log = match &stored {
+            Some(s) => log.clone().after(s)?,
+            None => log.clone(),
+        };
+        if log.events.is_empty() && !log.reposition {
+            if doc.pending.is_some() {
+                let clean = MarkerDoc {
+                    pending: None,
+                    ..doc.clone()
+                };
+                if !self.swap_or_landed(table, &clean, &version).await? {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(CommitOutcome::SkippedCovered));
+        }
+        check_columns(&doc, &log)?;
+        let sequence = doc.sequence + 1;
+        let files = self.encode(&log, sequence, marker.owner_epoch)?;
+        let mut version = version;
+        if !files.is_empty() {
+            let intent = MarkerDoc {
+                owner_epoch: marker.owner_epoch,
+                pending: Some(Pending {
+                    epoch: marker.owner_epoch,
+                    sequence,
+                    files: files.iter().map(|(k, _)| k.clone()).collect(),
+                }),
+                ..doc.clone()
+            };
+            version = match self.swap(table, &intent, &version).await? {
+                Swap::Done(v) => v,
+                Swap::Lost => return Ok(None),
+            };
+            for (key, bytes) in files.iter().cloned() {
+                self.put(&key, bytes).await?;
+            }
+            #[cfg(test)]
+            {
+                let hook = *self.after_files.lock().unwrap();
+                match hook {
+                    AfterFiles::Continue => {}
+                    AfterFiles::Crash => {
+                        return Err(SinkError::Transient {
+                            reason: "crashed after the files (test)".into(),
+                        });
+                    }
+                    AfterFiles::Steal(epoch) => {
+                        let stolen = MarkerDoc {
+                            owner_epoch: epoch,
+                            pending: None,
+                            ..doc.clone()
+                        };
+                        self.docs
+                            .put(&marker_key(table), stolen.to_bytes())
+                            .await
+                            .map_err(store_error)?;
+                    }
+                }
+            }
+        }
+        // The stored position is the union of the prior one and the log's end, or a
+        // reposition's own; the pin is the log's (none for a reposition); the snapshot step is
+        // the log's, else the stored one carried on (DA-SINK-23).
+        let committed_position = match &stored {
+            Some(s) if !log.reposition => s.committed_position.union(&marker.committed_position)?,
+            _ => marker.committed_position.clone(),
+        };
+        let mut done = MarkerDoc {
+            sequence,
+            pending: None,
+            ..doc.clone()
+        };
+        done.set_marker(&CommitMarker {
+            owner_epoch: marker.owner_epoch,
+            committed_position,
+            pipeline_id: marker.pipeline_id.clone(),
+            pin: if log.reposition {
+                None
+            } else {
+                marker.pin.clone()
+            },
+            snapshot: marker
+                .snapshot
+                .clone()
+                .or_else(|| stored.and_then(|s| s.snapshot)),
+        });
+        if self.swap_or_landed(table, &done, &version).await? {
+            return Ok(Some(CommitOutcome::Committed {
+                version: sequence,
+                cost: CommitCost::default(),
+            }));
+        }
+        // Lost the commit: another writer has the marker. Our files are counted by no marker;
+        // delete them, and let the next read decide (a newer owner fences us).
+        let keys: Vec<String> = files.into_iter().map(|(k, _)| k).collect();
+        self.docs.delete_many(&keys).await.map_err(store_error)?;
+        Ok(None)
+    }
+}
+
+/// The log's key and columns against the table's (as the reference sink checks): the identifier
+/// it was created with, and every source column in the recorded schema with the same type.
+fn check_columns(doc: &MarkerDoc, log: &TableChangeLog) -> Result<(), SinkError> {
+    if log.identifier != doc.identifier {
+        return Err(permanent(format!(
+            "table {}: the log is keyed by {:?}, the table by {:?}",
+            log.table, log.identifier, doc.identifier
+        )));
+    }
+    let schema = doc.table_schema().map_err(permanent)?;
+    for f in log.schema.fields() {
+        match schema.field_with_name(f.name()) {
+            Ok(t) if t.data_type() == f.data_type() => {}
+            Ok(t) => {
+                return Err(permanent(format!(
+                    "table {}: column {:?} is {} in the table but {} in the log",
+                    log.table,
+                    f.name(),
+                    t.data_type(),
+                    f.data_type()
+                )));
+            }
+            Err(_) => {
+                return Err(permanent(format!(
+                    "table {}: column {:?} isn't in the table (evolve first)",
+                    log.table,
+                    f.name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The recorded schema with `delta` applied (D-M19e.5), and the warnings of what it degraded;
+/// `Err` holds the refusal.
+fn evolved(
+    schema: &Schema,
+    delta: &SchemaDelta,
+) -> Result<(Option<SchemaRef>, Vec<String>), EvolveOutcome> {
+    let mut added: Vec<Field> = Vec::new();
+    let mut warnings = Vec::new();
+    let has = |name: &str, added: &[Field]| {
+        schema
+            .field_with_name(name)
+            .ok()
+            .cloned()
+            .or_else(|| added.iter().find(|f| f.name() == name).cloned())
+    };
+    for change in &delta.changes {
+        match change {
+            SchemaChange::AddColumn(column) => {
+                let field = added_column_field(column);
+                match has(&column.name, &added) {
+                    Some(existing) if existing.data_type() != field.data_type() => {
+                        return Err(EvolveOutcome::Unsupported {
+                            reason: format!(
+                                "column {:?} exists as {}, the source added it as {}",
+                                column.name,
+                                existing.data_type(),
+                                field.data_type()
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                    None => added.push(field),
+                }
+            }
+            SchemaChange::DropColumn(name) => {
+                warnings.push(format!(
+                    "column {name:?} dropped: later files don't carry it, earlier ones keep it"
+                ));
+            }
+            SchemaChange::RenameColumn { from, to, .. } => {
+                let old = has(from, &added).ok_or_else(|| EvolveOutcome::Unsupported {
+                    reason: format!("renamed column {from:?} isn't in the table"),
+                })?;
+                if has(to, &added).is_none() {
+                    let mut new = old.clone().with_name(to).with_nullable(true);
+                    new.set_metadata(old.metadata().clone());
+                    added.push(new);
+                }
+                warnings.push(format!(
+                    "column {from:?} renamed to {to:?}: later files carry {to:?}, earlier ones {from:?}"
+                ));
+            }
+            SchemaChange::SetNotNull(_)
+            | SchemaChange::DropNotNull(_)
+            | SchemaChange::EnumValuesAppended(_)
+            | SchemaChange::NoTargetEffect(_) => {}
+            other => {
+                return Err(EvolveOutcome::Unsupported {
+                    reason: format!("{other:?} isn't supported by the object-store sink"),
+                });
+            }
+        }
+    }
+    let schema = (!added.is_empty()).then(|| with_fields(schema, added));
+    Ok((schema, warnings))
+}
+
+#[async_trait]
+impl Sink for ObjectSink {
+    fn kind(&self) -> SinkKind {
+        SinkKind::ObjectStore
+    }
+
+    fn capabilities(&self) -> &SinkCapabilities {
+        &self.capabilities
+    }
+
+    async fn table_state(&self, table: &TableRef) -> Result<SinkTableState, SinkError> {
+        Ok(match self.marker_doc(table).await? {
+            None => SinkTableState {
+                exists: false,
+                schema: None,
+                marker: None,
+                identifier: vec![],
+            },
+            Some((doc, _)) => SinkTableState {
+                exists: true,
+                schema: Some(doc.table_schema().map_err(permanent)?),
+                marker: if doc.pipeline == self.config.pipeline_id {
+                    doc.marker().map_err(permanent)?
+                } else {
+                    None
+                },
+                identifier: doc.identifier.clone(),
+            },
+        })
+    }
+
+    async fn facts(&self, table: &TableRef) -> Result<Option<TableFacts>, SinkError> {
+        Ok(self.marker_doc(table).await?.map(|(doc, _)| TableFacts {
+            location: Some(format!("{}{}/", self.config.location, table_dir(table))),
+            version: doc.sequence,
+            files: None,
+            bytes: None,
+            rows: None,
+        }))
+    }
+
+    async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {
+        let mut out = Vec::new();
+        for segment in self.docs.folders("").await.map_err(store_error)? {
+            if segment == COLOCATED_STATE_DIR {
+                continue;
+            }
+            let Some(schema) = unescape_table_segment(&segment) else {
+                continue;
+            };
+            for name in self.docs.folders(&segment).await.map_err(store_error)? {
+                let Some(name) = unescape_table_segment(&name) else {
+                    continue;
+                };
+                let table = TableRef::new(&schema, &name);
+                if self
+                    .docs
+                    .get(&marker_key(&table))
+                    .await
+                    .map_err(store_error)?
+                    .is_some()
+                {
+                    out.push(table);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn ensure_table(&self, spec: &TableSpec) -> Result<(), SinkError> {
+        if !spec.partition_by.is_empty() {
+            return Err(permanent(format!(
+                "table {}: the object-store sink partitions by the commit day only",
+                spec.table
+            )));
+        }
+        if self.marker_doc(&spec.table).await?.is_some() {
+            return Ok(());
+        }
+        let doc = MarkerDoc::new(&self.config.pipeline_id, &spec.schema, &spec.identifier)
+            .map_err(permanent)?;
+        match self
+            .docs
+            .create(&marker_key(&spec.table), doc.to_bytes())
+            .await
+        {
+            Ok(_) | Err(StoreError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(store_error(e)),
+        }
+    }
+
+    async fn evolve(
+        &self,
+        table: &TableRef,
+        delta: &SchemaDelta,
+        owner_epoch: u64,
+    ) -> Result<EvolveOutcome, SinkError> {
+        for _ in 0..APPEND_ATTEMPTS {
+            let Some((doc, version)) = self.marker_doc(table).await? else {
+                return Err(SinkError::NoTable {
+                    table: table.clone(),
+                });
+            };
+            if doc.owner_epoch > owner_epoch {
+                return Ok(EvolveOutcome::Fenced {
+                    current_epoch: doc.owner_epoch,
+                });
+            }
+            let schema = doc.table_schema().map_err(permanent)?;
+            let (schema, warnings) = match evolved(&schema, delta) {
+                Ok(r) => r,
+                Err(refusal) => return Ok(refusal),
+            };
+            let outcome = if warnings.is_empty() {
+                EvolveOutcome::Applied
+            } else {
+                EvolveOutcome::Degraded {
+                    warning: warnings.join("; "),
+                }
+            };
+            let Some(schema) = schema else {
+                return Ok(outcome);
+            };
+            let mut next = MarkerDoc {
+                owner_epoch,
+                ..doc.clone()
+            };
+            next.set_schema(&schema).map_err(permanent)?;
+            if self.swap_or_landed(table, &next, &version).await? {
+                return Ok(outcome);
+            }
+        }
+        Err(SinkError::Transient {
+            reason: format!("table {table}: the marker changed under {APPEND_ATTEMPTS} evolves"),
+        })
+    }
+
+    async fn commit(
+        &self,
+        cs: TableChangeSet,
+        _marker: CommitMarker,
+    ) -> Result<CommitOutcome, SinkError> {
+        Err(permanent(format!(
+            "table {}: the object-store sink appends only (write_mode changelog)",
+            cs.table
+        )))
+    }
+
+    async fn append(
+        &self,
+        log: TableChangeLog,
+        marker: CommitMarker,
+    ) -> Result<CommitOutcome, SinkError> {
+        log.validate()?;
+        if marker.committed_position != log.position.end {
+            return Err(permanent(format!(
+                "the marker's position {} isn't the log's end {}",
+                marker.committed_position, log.position.end
+            )));
+        }
+        if marker.snapshot != log.step {
+            return Err(permanent(format!(
+                "the marker's snapshot step {:?} isn't the log's {:?}",
+                marker.snapshot, log.step
+            )));
+        }
+        if marker.pin != log.pin() {
+            return Err(permanent(format!(
+                "the marker's pin {:?} isn't the log's {:?}",
+                marker.pin,
+                log.pin()
+            )));
+        }
+        if marker.pipeline_id != self.config.pipeline_id {
+            return Err(permanent(format!(
+                "the marker is pipeline {:?}'s, this sink writes for {:?}",
+                marker.pipeline_id, self.config.pipeline_id
+            )));
+        }
+        for _ in 0..APPEND_ATTEMPTS {
+            if let Some(outcome) = self.append_attempt(&log, &marker).await? {
+                return Ok(outcome);
+            }
+        }
+        Err(SinkError::Transient {
+            reason: format!(
+                "table {}: the marker changed under {APPEND_ATTEMPTS} appends",
+                log.table
+            ),
+        })
+    }
+}

@@ -1,0 +1,36 @@
+[package]
+name = "data-avalanche-sink-object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The object-store realization of the data-avalanche Sink trait: change events as files in a Hive layout."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+data-avalanche-codec.workspace = true
+data-avalanche-core.workspace = true
+data-avalanche-storage.workspace = true
+flate2.workspace = true
+object_store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+arrow-array.workspace = true
+arrow-cast.workspace = true
+data-avalanche-pipeline.workspace = true
+data-avalanche-testkit.workspace = true
+parquet.workspace = true
+proptest.workspace = true
+tokio.workspace = true
