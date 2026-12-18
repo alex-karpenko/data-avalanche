@@ -812,3 +812,11 @@ this plan was presented. The patch is
     upload aborted.
 - **The reader rule** holds per sequence across every day: a sequence's committed files are the
   ones of its highest epoch. Task 6's docs say "the files", not "the one".
+- **The whole-branch review** found the pending cleanup unfenced: an append deleted
+  `doc.pending`'s files before any marker write, so an older writer's commit CAS, landing late on
+  the same marker version (`Timeouts::DATA` outlasts the lease), could count files already
+  deleted. D-M19e.3 step 3 and D-M19e.9 ("the lease is the fence") don't hold for this step. The
+  fix wave claims the marker first: a CAS of the new owner epoch, the pending kept, then the
+  delete; the same on the guard-skip and reposition paths. Spec patch S-M19e.6 (the
+  realization's item 2, and Phase 4 contract item 2: the object store's commit point is the
+  marker's commit CAS) approved and applied (Oleksii, 2026-12-18).
