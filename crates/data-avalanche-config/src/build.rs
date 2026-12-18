@@ -1122,7 +1122,12 @@ fn partition_field(f: &RawPartitionField, at: &At, ctx: &mut Ctx) -> Option<Part
 
 fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx) -> Option<Sink> {
     let kind = req(ctx, &s.kind, at, "type");
-    let write_mode = or(ctx, &s.write_mode, at, "write_mode", WriteMode::Mirror);
+    // An object-store sink appends only, so its write mode defaults to changelog (§9.4).
+    let default_mode = match ctx.peek(&s.kind) {
+        Some(SinkType::ObjectStore) => WriteMode::Changelog,
+        _ => WriteMode::Mirror,
+    };
+    let write_mode = or(ctx, &s.write_mode, at, "write_mode", default_mode);
     let bucket = req(ctx, &s.bucket, at, "bucket");
     let prefix = opt(ctx, &s.prefix, at, "prefix");
     let f = s.flush.clone().unwrap_or_default();
@@ -1181,10 +1186,19 @@ fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx)
         &at.key("delta"),
         ctx,
     );
+    // Every `object_store` field has a default too.
+    let object_store = object_store(
+        s.object_store
+            .as_ref()
+            .unwrap_or(&RawObjectStore::default()),
+        &at.key("object_store"),
+        ctx,
+    );
     let kind = kind?;
-    let (iceberg, delta) = match kind {
-        SinkType::Iceberg => (Some(iceberg??), None),
-        SinkType::Delta => (None, Some(delta?)),
+    let (iceberg, delta, object_store) = match kind {
+        SinkType::Iceberg => (Some(iceberg??), None, None),
+        SinkType::Delta => (None, Some(delta?), None),
+        SinkType::ObjectStore => (None, None, Some(object_store?)),
     };
     Some(Sink {
         kind,
@@ -1204,6 +1218,7 @@ fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx)
         },
         iceberg,
         delta,
+        object_store,
     })
 }
 
@@ -1491,6 +1506,21 @@ fn rest(r: &RawRest, at: &At, ctx: &mut Ctx) -> Option<Rest> {
         oauth2,
         sigv4,
         tls_ca: tls_ca?,
+    })
+}
+
+fn object_store(o: &RawObjectStore, at: &At, ctx: &mut Ctx) -> Option<ObjectStore> {
+    let encoding = or(ctx, &o.encoding, at, "encoding", ObjectEncoding::Parquet);
+    let compression = or(
+        ctx,
+        &o.compression,
+        at,
+        "compression",
+        ObjectCompression::None,
+    );
+    Some(ObjectStore {
+        encoding: encoding?,
+        compression: compression?,
     })
 }
 

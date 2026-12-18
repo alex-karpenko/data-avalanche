@@ -461,6 +461,12 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx, cross_field: bool) {
     // V-089: the value only; a sink that doesn't append refuses changelog at start (its
     // capabilities), not here (S-M19a.2)
     val(ctx, &s.write_mode, &at.key("write_mode"));
+    // V-142, V-143: the values
+    if let Some(o) = &s.object_store {
+        let o_at = at.key("object_store");
+        val(ctx, &o.encoding, &o_at.key("encoding"));
+        val(ctx, &o.compression, &o_at.key("compression"));
+    }
     // V-109
     let rows_at = at.key("max_transaction_batch_rows");
     if let Some(Some(l)) = &s.max_transaction_batch_rows

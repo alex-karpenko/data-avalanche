@@ -115,8 +115,18 @@ config_enum!(Transform, rule = "V-107", {
     Year => "year", Month => "month", Day => "day", Hour => "hour",
 });
 config_enum!(
-    /// Both values are valid config; v1 refuses an `iceberg` pipeline at start (D-V1.4), not here.
-    SinkType, rule = "V-083", { Iceberg => "iceberg", Delta => "delta" }
+    /// Every value is valid config; v1 refuses an `iceberg` pipeline at start (D-V1.4), not here.
+    SinkType, rule = "V-083", { Iceberg => "iceberg", Delta => "delta", ObjectStore => "object_store" }
+);
+config_enum!(
+    /// `sink.object_store.encoding`: the row envelope's file encoding (`data-avalanche-codec`).
+    ObjectEncoding, rule = "V-142", {
+        Parquet => "parquet", Jsonl => "jsonl", Jsona => "jsona", Cbor => "cbor", Avro => "avro", Csv => "csv",
+    }
+);
+config_enum!(
+    /// `sink.object_store.compression`: a text encoding's file compression (V-143).
+    ObjectCompression, rule = "V-143", { None => "none", Gzip => "gzip", Zstd => "zstd" }
 );
 config_enum!(
     /// `changelog` runs on a sink that declares it (`SinkCapabilities::write_modes`), checked at start.

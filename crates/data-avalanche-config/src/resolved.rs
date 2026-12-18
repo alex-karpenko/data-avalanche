@@ -443,6 +443,15 @@ pub struct Sink {
     pub iceberg: Option<Iceberg>,
     /// Set iff `type = delta`.
     pub delta: Option<Delta>,
+    /// Set iff `type = object_store`.
+    pub object_store: Option<ObjectStore>,
+}
+
+/// `sink.object_store` (§9.4.4): every field has a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ObjectStore {
+    pub encoding: ObjectEncoding,
+    pub compression: ObjectCompression,
 }
 
 /// Flush triggers (§9.4.1); `None` = that trigger is disabled.

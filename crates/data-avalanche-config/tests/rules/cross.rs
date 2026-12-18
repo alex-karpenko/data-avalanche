@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg};
+use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_object};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -176,6 +176,45 @@ pub fn cases() -> Vec<Case> {
             pg_iceberg().set(
                 "/pipelines/p/tables/partitioning",
                 json!({"public.orders": [{"column": "_ts", "transform": "day"}]}),
+            )
+        }),
+        case("V-086", Error, "identity on object_store", || {
+            pg_object().set(
+                "/pipelines/p/tables/partitioning",
+                json!({"public.orders": [{"column": "region", "transform": "identity"}]}),
+            )
+        }),
+        case("V-089", Error, "mirror on object_store", || {
+            pg_object().set("/pipelines/p/sink/write_mode", json!("mirror"))
+        }),
+        case(
+            "V-089",
+            Silent,
+            "object_store defaults to changelog",
+            pg_object,
+        ),
+        case("V-143", Error, "gzip with parquet", || {
+            pg_object().set("/pipelines/p/sink/object_store/compression", json!("gzip"))
+        }),
+        case("V-143", Error, "zstd with avro", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "avro", "compression": "zstd"}),
+            )
+        }),
+        case("V-143", Silent, "zstd with jsonl", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store",
+                json!({"encoding": "jsonl", "compression": "zstd"}),
+            )
+        }),
+        case("V-143", Silent, "none with parquet", || {
+            pg_object().set("/pipelines/p/sink/object_store/compression", json!("none"))
+        }),
+        case("V-087", Silent, "time and uuid map to object_store", || {
+            pg_object().set(
+                "/pipelines/p/tables/column_type_overrides",
+                json!({"public.orders.t": "time", "public.orders.u": "list<uuid>"}),
             )
         }),
         case("V-087", Silent, "time and uuid map to delta", || {

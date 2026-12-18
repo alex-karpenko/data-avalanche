@@ -25,21 +25,23 @@ pub(crate) const DELTA_PROPERTY_ALLOW_LIST: [&str; 7] = [
     "delta.checkpoint.writeStatsAsStruct",
 ];
 
-/// Whether `sink` can map `t` (V-087). In v1 both sinks map every type of the grammar: Delta has no
+/// Whether `sink` can map `t` (V-087). Every sink maps every type of the grammar: Delta has no
 /// `uuid` or `time` and stores them as strings (Type_Mapping Hop 3b), Iceberg stores `json` as a
-/// string (Hop 3a).
+/// string (Hop 3a), the object-store sink's files carry every type (Hop 3c).
 pub(crate) fn sink_maps(sink: SinkType, t: &LogicalType) -> bool {
     match (sink, t) {
         (_, LogicalType::List(inner)) => sink_maps(sink, inner),
-        (SinkType::Delta | SinkType::Iceberg, _) => true,
+        (SinkType::Delta | SinkType::Iceberg | SinkType::ObjectStore, _) => true,
     }
 }
 
-/// Whether `sink` supports partition transform `t` (V-086; Delta v1: `identity` only).
+/// Whether `sink` supports partition transform `t` (V-086; Delta v1: `identity` only; the
+/// object-store sink partitions by the commit day only, so none).
 pub(crate) fn sink_partitions(sink: SinkType, t: Transform) -> bool {
     match sink {
         SinkType::Iceberg => true,
         SinkType::Delta => t == Transform::Identity,
+        SinkType::ObjectStore => false,
     }
 }
 
@@ -310,7 +312,7 @@ fn tables(
                     &at.key("partitioning").key(key).index(i).key("transform"),
                     l.loc(),
                     format!(
-                        "the {sink_kind} sink does not support partition transform {} (v1 Delta: identity only)",
+                        "the {sink_kind} sink does not support partition transform {} (Delta: identity only; object_store: none, its files are by commit day)",
                         shown_value(l, &tr)
                     ),
                 );
@@ -375,6 +377,37 @@ fn sink(s: &RawSink, at: &At, kind: Option<SinkType>, cloud: Option<Cloud>, ctx:
             l.loc(),
             "sink.iceberg.strategy applies only to write_mode mirror",
         );
+    }
+    // V-089: an object-store sink appends only
+    if kind == Some(SinkType::ObjectStore) && ctx.peek(&s.write_mode) == Some(WriteMode::Mirror) {
+        let l = s.write_mode.as_ref().expect("peek returned Some");
+        ctx.error(
+            "V-089",
+            &at.key("write_mode"),
+            l.loc(),
+            "the object_store sink appends only: write_mode must be changelog",
+        );
+    }
+    // V-143: compression is for the text encodings
+    if kind == Some(SinkType::ObjectStore)
+        && let Some(o) = &s.object_store
+        && let Some(l) = o.compression.as_ref()
+        && ctx
+            .peek(&o.compression)
+            .is_some_and(|c| c != ObjectCompression::None)
+    {
+        let encoding = ctx.peek(&o.encoding).unwrap_or(ObjectEncoding::Parquet);
+        if matches!(encoding, ObjectEncoding::Parquet | ObjectEncoding::Avro) {
+            ctx.error(
+                "V-143",
+                &at.key("object_store").key("compression"),
+                l.loc(),
+                format!(
+                    "compression applies to jsonl, jsona, cbor and csv; {} files are written as the format compresses them",
+                    encoding.as_str()
+                ),
+            );
+        }
     }
     // V-093
     if kind == Some(SinkType::Delta)
