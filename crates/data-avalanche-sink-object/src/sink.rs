@@ -24,6 +24,7 @@ use data_avalanche_storage::{
     COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore, join,
     unescape_table_segment,
 };
+use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
@@ -36,6 +37,9 @@ pub const APPEND_ATTEMPTS: usize = 5;
 
 /// A file above this size is written as a multipart upload, in parts of this size.
 const MULTIPART_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many markers `held_tables` reads at once.
+const MARKER_READS: usize = 16;
 
 fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
@@ -141,20 +145,24 @@ impl ObjectSink {
     /// The bytes of a stored file (`key` relative to `sink.prefix`), for tests and tools.
     ///
     /// # Errors
-    /// The store failed.
+    /// The store failed (`Transient`), or the file isn't there (`Permanent`: reading again won't
+    /// find it).
     pub async fn read(&self, key: &str) -> Result<Bytes, SinkError> {
         let path = Path::parse(join(&[&self.config.prefix, key]))
             .map_err(|e| permanent(format!("invalid key {key}: {e}")))?;
-        let transient = |e: object_store::Error| SinkError::Transient {
-            reason: format!("reading {key}: {e}"),
+        let failed = |e: object_store::Error| match e {
+            object_store::Error::NotFound { .. } => permanent(format!("reading {key}: {e}")),
+            e => SinkError::Transient {
+                reason: format!("reading {key}: {e}"),
+            },
         };
         self.store
             .get(&path)
             .await
-            .map_err(transient)?
+            .map_err(failed)?
             .bytes()
             .await
-            .map_err(transient)
+            .map_err(failed)
     }
 
     /// The table's marker document and its version; `None` when the table is absent.
@@ -234,6 +242,7 @@ impl ObjectSink {
         let transient = |e: object_store::Error| SinkError::Transient {
             reason: format!("writing {key}: {e}"),
         };
+        let bytes = Bytes::from(bytes);
         if bytes.len() <= MULTIPART_BYTES {
             self.store
                 .put(&path, PutPayload::from(bytes))
@@ -242,8 +251,10 @@ impl ObjectSink {
         } else {
             let mut upload = self.store.put_multipart(&path).await.map_err(transient)?;
             let written = async {
-                for chunk in bytes.chunks(MULTIPART_BYTES) {
-                    upload.put_part(PutPayload::from(chunk.to_vec())).await?;
+                // Each part a slice of the one buffer, not a copy.
+                for at in (0..bytes.len()).step_by(MULTIPART_BYTES) {
+                    let part = bytes.slice(at..bytes.len().min(at + MULTIPART_BYTES));
+                    upload.put_part(PutPayload::from(part)).await?;
                 }
                 upload.complete().await.map(|_| ())
             }
@@ -652,7 +663,7 @@ impl Sink for ObjectSink {
     }
 
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {
-        let mut out = Vec::new();
+        let mut candidates = Vec::new();
         for segment in self.docs.folders("").await.map_err(store_error)? {
             if segment == COLOCATED_STATE_DIR {
                 continue;
@@ -661,21 +672,22 @@ impl Sink for ObjectSink {
                 continue;
             };
             for name in self.docs.folders(&segment).await.map_err(store_error)? {
-                let Some(name) = unescape_table_segment(&name) else {
-                    continue;
-                };
-                let table = TableRef::new(&schema, &name);
-                if self
-                    .docs
-                    .get(&marker_key(&table))
-                    .await
-                    .map_err(store_error)?
-                    .is_some()
-                {
-                    out.push(table);
+                if let Some(name) = unescape_table_segment(&name) {
+                    candidates.push(TableRef::new(&schema, &name));
                 }
             }
         }
+        // One marker read per table, up to MARKER_READS at once.
+        let mut out: Vec<TableRef> = stream::iter(candidates)
+            .map(|table| async move {
+                let found = self.docs.get(&marker_key(&table)).await;
+                found.map(|doc| doc.map(|_| table)).map_err(store_error)
+            })
+            .buffer_unordered(MARKER_READS)
+            .try_filter_map(|held| async move { Ok(held) })
+            .try_collect()
+            .await?;
+        out.sort_by_key(ToString::to_string);
         Ok(out)
     }
 

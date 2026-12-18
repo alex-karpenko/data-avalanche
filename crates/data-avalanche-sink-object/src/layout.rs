@@ -26,6 +26,11 @@ pub fn marker_key(table: &TableRef) -> String {
 /// plus `.gz` or `.zst` when compressed: an append's file for one UTC day. The sequence orders a
 /// table's files by append; the epoch keeps a zombie's file from replacing the new owner's
 /// (probe O1).
+///
+/// Two attempts of one epoch at one sequence get the same names: a retry overwrites the earlier
+/// attempt's file. That is harmless while a retry re-sends the identical log, as the writer's
+/// retry loop does. It would matter only if a session restarted under the same lease and
+/// accumulated a larger log for the same sequence.
 pub fn data_key(
     table: &TableRef,
     day: i64,

@@ -621,6 +621,17 @@ async fn held_tables_are_the_ones_with_a_marker() {
 }
 
 #[tokio::test]
+async fn reading_a_missing_file_is_permanent() {
+    let store = memory();
+    let s = created(&store).await;
+    let e = s
+        .read("public/items/dt=2023-12-08/missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+}
+
+#[tokio::test]
 async fn a_compressed_file_carries_its_suffix() {
     let store = memory();
     let s = sink_of(&store, "p", Compression::Gzip);
