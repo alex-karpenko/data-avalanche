@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-14
+updated: 2026-12-18
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -455,8 +455,8 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | K9 | ✅ PostgreSQL 19 (pgoutput v1, with spill to disk), MySQL 9.7 and MariaDB 12.3 (file binlog): a transaction's row events are the same, in the same order, on a second read and on a replay from an earlier transaction's end. **Count row changes, not messages:** PostgreSQL re-sends a table's Relation message in a new decoding session, so the replay held one more message than the first read's suffix. MariaDB's InnoDB binlog was not probed |
 | O2 | ✅ Parquet: every type exact. ✅ Avro (`arrow-avro` 59): container files and Confluent-framed rows carry every value; int16 comes back as int, list elements unnamed, UTC as `+00:00`. ✅ CBOR (`ciborium`): `u64::MAX`, 38-digit decimals (tag 4 + bignum), NaN and infinity, RFC 3339 time. ⚠️ `arrow-json` 59: NaN and ±infinity written as `null`, silently; decimals and `u64::MAX` as bare JSON numbers (exact with the schema, rounded by readers that parse doubles); bytes and uuids as hex. The codec needs its own JSON encoder for the `row` envelope (§4); arrow-json needs arrow's `chrono-tz` for `"UTC"` timestamps (the workspace has it) |
 
-O1, O3 and the Kafka probes are still to run (O1 and O3 before M19d's plan; K1–K8 and K10 in
-1.4.0).
+O1, O3 and the Kafka probes are still to run (O1 and O3 before M19e's plan, the object-store
+sink; K1–K8 and K10 in 1.4.0).
 
 ## 12. Proposed rollout (each release by `doc/v1.0/README.md`, a milestone per PR)
 
@@ -467,7 +467,7 @@ The config stays backward compatible, so these are minor releases:
   - **M19c:** `data-avalanche-codec` (`row` + `debezium` envelopes; json/jsonl/jsona/cbor/avro/parquet/csv).
   - **M19d:** the object-store sink.
 - **1.4.0, the Kafka sink:**
-  - **M20a:** probes K1–K7, K9, and the research update.
+  - **M20a:** probes K1–K7, K9, and the research update; the `debezium` envelope with K7's golden tests (moved from 1.3.0's codec milestone, Oleksii, 2026-12-18).
   - **M20b:** producer, transactions, markers, topics.
   - **M20c:** registry, Avro and Protobuf.
   - **M20d:** mirror upsert topics.
