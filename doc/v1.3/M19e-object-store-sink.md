@@ -149,7 +149,9 @@ type's rules. Bucketless sinks and a non-database source stay 1.4.0's and 1.5.0'
 
 1. **A crash between the files and the commit, or a lost commit.** The files are visible, but no
    committed marker counts them. Expected: the next append deletes them and writes their events
-   once. A lost commit CAS deletes its own files. Pinned by:
+   once. A lost commit CAS deletes its own files. (Changed in execution: a lost commit keeps
+   files it may have committed, and an append claims the marker before it deletes a pending's
+   files. See Deviations: Task 2 and the whole-branch review.) Pinned by:
    - `a_crash_after_the_files_is_cleaned_up_by_the_next_append`;
    - `a_lost_commit_deletes_its_own_files` (Task 2);
    - the property `an_object_store_table_holds_each_event_once_across_a_crash` (Task 3);
@@ -214,7 +216,7 @@ type's rules. Bucketless sinks and a non-database source stay 1.4.0's and 1.5.0'
   1. Read the marker. None → `NoTable`. Another pipeline's → `Permanent`.
   2. Fence: the marker's `owner_epoch` above ours → `Fenced`.
   3. Delete the files of any `pending`. Every older-epoch writer is fenced by now, and no
-     committed marker counts those files.
+     committed marker counts those files. (Superseded: see Deviations — claim before delete.)
   4. Run the guard, `log.after(stored)`. Empty and not a reposition → `SkippedCovered`. When a
      `pending` existed, first CAS it away.
   5. `check_columns` (the key, then each column's type against the marker's schema).
@@ -269,7 +271,7 @@ type's rules. Bucketless sinks and a non-database source stay 1.4.0's and 1.5.0'
   60 s, connect 5 s, 10 retries, retry timeout 180 s. A file part may take a minute; the
   coordination timeouts (8 s in all) would fail a flush on a slow store. The marker shares the
   data store, so its CAS has the same bounds. The lease is the fence, so a slow marker write
-  can't break it.
+  can't break it. (Superseded: see Deviations — claim before delete.)
 - **D-M19e.10 — The console labels by sink type.**
   - `sinkName(type)` gives `Delta`, `Iceberg` or `Object store`; the short route names `files`.
   - The labels changed: the overview row, the route, the table header and its schema panel.
