@@ -262,7 +262,7 @@ sink:
 ```
 
 **The commit protocol (exactly-once):**
-1. Name the object `<layout>/<first-txn-pos-text>[-s<slice>].<ext>`. The first transaction after the stored marker is the same on a replay, so a retry or replay **overwrites** the same object.
+1. Name the object `<layout>/<first-txn-pos-text>[-s<slice>]-e<owner-epoch>.<ext>`. The first transaction after the stored marker is the same on a replay. **The owner epoch is in the name (probe O1):** named by the first transaction alone, a zombie whose PUT lands after the new owner's commit replaces the committed file with fewer transactions, and its lost CAS doesn't bring them back. With the epoch, a replay by a new owner writes its own object, and after its CAS it deletes the other epochs' objects at the same first transaction; a zombie whose CAS loses deletes its own (§11.1).
 2. PUT the object (atomic per object on S3, GCS and Azure).
 3. CAS the per-table marker document in pipeline state (`version` precondition plus `owner_epoch`). This is the commit point, and the fence: a zombie's CAS loses.
 
@@ -448,15 +448,17 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | O3 | Readers: DuckDB and Spark read the Hive layout across an added column; and the codec's Avro and Parquet files with the edge values (MySQL `time` beyond 24 hours or negative, clamped `±infinity` dates and timestamps) and the `uuid` and `json` types (Q-M19d-3) |
 | I1 | Iceberg: re-run G2/G2b on the newest iceberg-rust; G2c (a delete-capable commit) for mirror; its arrow line against the workspace's |
 
-### 11.1 Results (2026-12-14, `prototypes/stream-capability/`)
+### 11.1 Results (2026-12-14 and 2026-12-18, `prototypes/stream-capability/`)
 
 | Probe | Result |
 |---|---|
 | K9 | ✅ PostgreSQL 19 (pgoutput v1, with spill to disk), MySQL 9.7 and MariaDB 12.3 (file binlog): a transaction's row events are the same, in the same order, on a second read and on a replay from an earlier transaction's end. **Count row changes, not messages:** PostgreSQL re-sends a table's Relation message in a new decoding session, so the replay held one more message than the first read's suffix. MariaDB's InnoDB binlog was not probed |
 | O2 | ✅ Parquet: every type exact. ✅ Avro (`arrow-avro` 59): container files and Confluent-framed rows carry every value; int16 comes back as int, list elements unnamed, UTC as `+00:00`. ✅ CBOR (`ciborium`): `u64::MAX`, 38-digit decimals (tag 4 + bignum), NaN and infinity, RFC 3339 time. ⚠️ `arrow-json` 59: NaN and ±infinity written as `null`, silently; decimals and `u64::MAX` as bare JSON numbers (exact with the schema, rounded by readers that parse doubles); bytes and uuids as hex. The codec needs its own JSON encoder for the `row` envelope (§4); arrow-json needs arrow's `chrono-tz` for `"UTC"` timestamps (the workspace has it) |
 
-O1, O3 and the Kafka probes are still to run (O1 and O3 before M19e's plan, the object-store
-sink; K1–K8 and K10 in 1.4.0).
+| O1 (2026-12-18) | ✅ on RustFS 1.0.7 and Azurite 3.38.0 (`object_store` 0.14.2): overwrites atomic for readers (one PUT and multipart; on RustFS a read cut by an overwrite fails, never splices); create-only and version-checked updates refuse the loser, one of 8 racers wins; listings consistent at once; a crash before the CAS and its replay land every transaction once. ❌ **A file named by its first transaction alone loses data to a zombie** whose PUT lands after the new owner's commit; with the owner epoch in the name nothing is lost (§6 step 1 amended). Real GCS and S3 not in the table (cloud gates) |
+| O3 (2026-12-18) | DuckDB 2.0.1 reads all four encodings (Parquet, JSON lines, CSV, Avro) by name across an added column; Spark 4.3.0 reads Parquet (`mergeSchema`) and JSON lines, ❌ CSV by position (silently wrong), ⚠️ Avro with one file's schema (the new column hidden). ❌ Spark refuses a Parquet file with a `UUID` column, and by default any file with a `time` column. ❌ `time` beyond a day is refused by every reader. ❌ DuckDB's `avro` refuses `local-timestamp-micros`. The clamped `±infinity` dates and timestamps read without an error, as extreme values. M19e's choices: `uuid` in Parquet, long `time`, CSV and Avro across schema changes |
+
+The Kafka probes are still to run (K1–K8 and K10 in 1.4.0).
 
 ## 12. Proposed rollout (each release by `doc/v1.0/README.md`, a milestone per PR)
 

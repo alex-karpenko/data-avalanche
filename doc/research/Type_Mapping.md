@@ -637,8 +637,12 @@ A **truncate** has `_op` `T` and NULL source columns.
   `±infinity` dates and timestamps (`i32` days, `i64` microseconds), are written raw into Avro's
   and Parquet's time, date and timestamp types. Those types are defined for times of day and
   ordinary dates, so a reader that converts them (Java's `LocalTime`, pandas nanoseconds, Spark)
-  may reject or overflow. The Delta sink clamps or halts instead. Probe O3 checks the common
-  readers before M19e.
+  may reject or overflow. The Delta sink clamps or halts instead. **Probe O3 (2026-12-18):** a
+  `time` beyond a day is refused by DuckDB 2.0.1 and Spark 4.3.0 in both formats, so M19e decides
+  how such a column is written; the clamped infinities read without an error, as the extreme dates
+  and times. O3 also found two reader gaps for M19e: Spark 4.3 refuses a Parquet file with a `UUID`
+  column (and by default any `time` column), and DuckDB's `avro` extension refuses
+  `local-timestamp-micros` (`prototypes/stream-capability/README.md`, O3).
 
 **What is lossy.**
 - CSV can't tell a NULL from an empty string: both are an empty cell. (Its `json` cell is
