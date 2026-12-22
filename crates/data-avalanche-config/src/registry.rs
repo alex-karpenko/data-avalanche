@@ -722,15 +722,15 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.type"#,
-        r#"∈ {iceberg, delta} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value this version …"#,
+        r#"∈ {iceberg, delta, object_store} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value …"#,
     ),
     rule(
         "V-084",
         Error,
         L::Pipeline,
         Config,
-        r#"sink.{iceberg,delta}"#,
-        r#"After merge, the format block matching sink.type is present when that format has required fields: iceberg must be present; an absent delta block means all defaults. The foreign block is forbidden."#,
+        r#"sink.{iceberg,delta,object_store}"#,
+        r#"After merge, the block matching sink.type is present when that sink has required fields: iceberg must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden."#,
     ),
     rule(
         "V-085",
@@ -746,7 +746,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"tables.partitioning transforms"#,
-        r#"Each transform supported by the pipeline's sink (Delta v1: identity only). Active once tables.partitioning is promoted from §16."#,
+        r#"Each transform supported by the pipeline's sink (Delta v1: identity only; object_store: none). Active once tables.partitioning is promoted …"#,
     ),
     rule(
         "V-087",
@@ -770,7 +770,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.write_mode"#,
-        r#"∈ {mirror, changelog}; a sink whose capabilities lack changelog refuses the pipeline at start (S-M19a.2)."#,
+        r#"∈ {mirror, changelog}; mirror with sink.type object_store is an error (the sink appends only); a sink whose capabilities lack the mode …"#,
     ),
     rule(
         "V-091",
@@ -1180,6 +1180,22 @@ pub const RULES: &[RuleMeta] = &[
         r#"globals.sink.delta.merge_concurrency"#,
         r#"An integer is 1 – 1024 (0 would admit no MERGE; off is no limit)."#,
     ),
+    rule(
+        "V-142",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.object_store.encoding"#,
+        r#"∈ {parquet, jsonl, jsona, cbor, avro, csv}."#,
+    ),
+    rule(
+        "V-143",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.object_store.compression"#,
+        r#"∈ {none, gzip, zstd}; gzip or zstd only with encoding jsonl, jsona, cbor or csv (parquet compresses inside the file, avro is written uncompressed)."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1193,7 +1209,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 135);
+        assert_eq!(RULES.len(), 137);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

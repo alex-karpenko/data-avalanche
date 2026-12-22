@@ -14,7 +14,7 @@ export interface SourceAt {
 
 /** Where a pipeline writes: its config's `sink`. */
 export interface SinkAt {
-  type: 'delta' | 'iceberg';
+  type: 'delta' | 'iceberg' | 'object_store';
   bucket: string;
   prefix: string;
 }
@@ -457,7 +457,9 @@ export interface TableDetail {
   live_error: { code?: number; error: string; node?: string | null } | null;
   /** Its recorded halt; `copy` for a halt a job's copy caused. */
   halt: { code: string; detail: string; at: string; since: string | null; copy: boolean } | null;
-  /** The Delta table, read on request (kept 30 s); `null` when there is none, or it couldn't be read. */
+  /** The pipeline's `sink.type`; absent from a node before 1.3.0 (Delta's). */
+  sink_type?: SinkAt['type'];
+  /** The sink's table (named `delta` for every sink type), read on request (kept 30 s); `null` when there is none, or it couldn't be read. */
   delta: {
     location: string | null;
     version: number;

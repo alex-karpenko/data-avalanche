@@ -24,13 +24,34 @@ use data_avalanche_core::TableChangeLog;
 /// alone for CSV, Avro and Parquet.
 pub fn encode(log: &TableChangeLog, encoding: Encoding) -> Result<Vec<u8>, CodecError> {
     let schema = row_schema(&log.schema);
-    let batches = row_batches(log)?;
+    write(&schema, &row_batches(log)?, encoding)
+}
+
+/// The log's events as one file per UTC day of their commit time (`_ts`, the object-store
+/// layout's `dt=`, D-M19e.4), the days in order, each day's events in source order. A log without
+/// events gives no file.
+pub fn encode_days(
+    log: &TableChangeLog,
+    encoding: Encoding,
+) -> Result<Vec<(i64, Vec<u8>)>, CodecError> {
+    let schema = row_schema(&log.schema);
+    row::by_day(&row_batches(log)?)?
+        .into_iter()
+        .map(|(day, batches)| Ok((day, write(&schema, &batches, encoding)?)))
+        .collect()
+}
+
+fn write(
+    schema: &arrow_schema::SchemaRef,
+    batches: &[arrow_array::RecordBatch],
+    encoding: Encoding,
+) -> Result<Vec<u8>, CodecError> {
     match encoding {
-        Encoding::Jsonl => json::lines(&batches),
-        Encoding::Jsona => json::array(&batches),
-        Encoding::Cbor => cbor::sequence(&batches),
-        Encoding::Avro => avro::container(&schema, &batches),
-        Encoding::Parquet => parquet_file::file(&schema, &batches),
-        Encoding::Csv => csv_file::file(&schema, &batches),
+        Encoding::Jsonl => json::lines(batches),
+        Encoding::Jsona => json::array(batches),
+        Encoding::Cbor => cbor::sequence(batches),
+        Encoding::Avro => avro::container(schema, batches),
+        Encoding::Parquet => parquet_file::file(schema, batches),
+        Encoding::Csv => csv_file::file(schema, batches),
     }
 }

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-18
 domain: Architecture
 tags: [architecture, design, system, multi-sink, iceberg, delta-lake, v1-scope]
 sources: []
@@ -32,7 +32,7 @@ MySQL / MariaDB (binlog / GTID)               ─┘        │
 ## Scope (v1)
 
 - **Sources:** PostgreSQL (logical replication, `pgoutput`), MySQL (8.4 and 9.7 LTS), and MariaDB (binlog, row-based, GTID-positioned — both GTID dialects).
-- **Sink:** Delta Lake only (mirror mode: upserts + deletes via one MERGE per table per flush). `sink.type: iceberg` stays a valid config value, but such a pipeline is **refused at start** ("the Iceberg sink ships in v2") while other pipelines keep running — so v1 → v2 needs no config migration. The Iceberg design and probes carry over as the v2 backlog.
+- **Sink:** Delta Lake only (mirror mode: upserts + deletes via one MERGE per table per flush). `sink.type: iceberg` stays a valid config value, but such a pipeline is **refused at start** ("the Iceberg sink ships in v2") while other pipelines keep running — so v1 → v2 needs no config migration. The Iceberg design and probes carry over as the v2 backlog. From 1.3.0: change files in the bucket (`sink.type: object_store`, changelog mode only).
 - **Replication-lag targets** (at default config; measured by `data_avalanche_replication_lag_seconds`): steady-state **p99 ≤ 60s**; after an owner failure, back under that target within **2 min**. Initial/re-snapshot backfill, a single transaction larger than the flush bounds, and heavy random-key MERGE churn on large tables are excluded.
 - **Out of v1 scope** (deferred, with a reopen path): external secret-manager integration (a sidecar writing the credential file is the supported pattern), the `kubernetes` lock backend, per-source-endpoint takeover limits, spill-to-disk for oversized transactions, and atomic visibility **across** tables (each table commits atomically on its own).
 
@@ -52,7 +52,7 @@ Decisions: `research/V1_Scope_Decisions.md`.
 	- config data model: `Configuration_Specification.md`
 - Data replication entity is `pipeline`, it defines:
 	- `source`: database attributes to source data from (type, hostname, credentials, publication and replication slot name, ssl mode, etc.), without tables definition (see below)
-	- `sink`:  target table format and cloud storage attributes where to store data to: `type` (`iceberg` | `delta` — **mandatory, no default**, so a pipeline's target format never changes implicitly when the binary's compiled-in sink set changes), write mode, bucket name, prefix, flush criteria, and one format-specific block:
+	- `sink`:  target table format and cloud storage attributes where to store data to: `type` (`iceberg` | `delta` | `object_store` — **mandatory, no default**, so a pipeline's target format never changes implicitly when the binary's compiled-in sink set changes), write mode, bucket name, prefix, flush criteria, and one format-specific block:
 		- `iceberg`: write strategy (MOR/COW) and `catalog` — where table schemas/metadata are registered (Glue, Hive Metastore, REST)
 		- `delta`: table-creation properties; Delta tables are path-based (no catalog registration in v1)
 	- `schema_evolution`:  how to handle source schema changes (sink-neutral policy; the sink applies it within its declared capabilities)
@@ -79,7 +79,7 @@ Decisions: `research/V1_Scope_Decisions.md`.
 	- capture, decode, accumulation and per-key collapse are sink-independent; only the commit to the target table format is sink-specific
 	- every sink declares its capabilities (write modes, schema-evolution operations, partition transforms, logical types); a pipeline whose configuration needs a capability its sink lacks is **refused at pipeline start** with the named capability (e.g. Iceberg mirror mode until iceberg-rust gains a delete-capable commit)
 	- a table location holding another format's metadata, or pipeline state recorded under a different sink type, is a hard error (no silent format mixing); changing `sink.type` re-seeds the pipeline's tables
-	- **v1:** only `delta` is implemented; `sink.type: iceberg` is refused at pipeline start, naming v2 (see [Scope (v1)](#scope-v1))
+	- **v1:** `delta` and (from 1.3.0) `object_store` are implemented; `sink.type: iceberg` is refused at pipeline start, naming v2 (see [Scope (v1)](#scope-v1))
 	- table maintenance is **external** in v1: compaction / OPTIMIZE, snapshot or version expiry, and data-file removal (VACUUM, orphan cleanup) are run by the operator's engine (Spark, Trino, Databricks, delta-rs tooling). The app does only the format-internal housekeeping the format itself requires (Delta checkpoints and transaction-log cleanup) and exposes the when-needed signals as metrics (see [Observability](#observability-catalogue)). A built-in scheduler is reserved (`sink.delta.maintenance` / `sink.iceberg.maintenance`, disabled in v1).
 - Clustering:
 	- app (Kubernetes pod(s), standalone container(s), standalone Linux service(s)) may be running in one or more instances

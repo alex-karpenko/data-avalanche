@@ -22,6 +22,7 @@ use crate::{
 pub enum SinkKind {
     Delta,
     Iceberg,
+    ObjectStore,
 }
 
 impl SinkKind {
@@ -29,6 +30,7 @@ impl SinkKind {
         match self {
             Self::Delta => "delta",
             Self::Iceberg => "iceberg",
+            Self::ObjectStore => "object_store",
         }
     }
 }
@@ -506,6 +508,7 @@ mod tests {
     fn sink_kind_text_is_the_recorded_sink_type() {
         assert_eq!(SinkKind::Delta.to_string(), "delta");
         assert_eq!(SinkKind::Iceberg.as_str(), "iceberg");
+        assert_eq!(SinkKind::ObjectStore.as_str(), "object_store");
     }
 
     #[test]

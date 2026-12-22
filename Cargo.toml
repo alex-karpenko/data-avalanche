@@ -25,6 +25,8 @@ data-avalanche-storage = { path = "crates/data-avalanche-storage" }
 data-avalanche-state = { path = "crates/data-avalanche-state" }
 data-avalanche-pipeline = { path = "crates/data-avalanche-pipeline" }
 data-avalanche-sink-delta = { path = "crates/data-avalanche-sink-delta" }
+data-avalanche-sink-object = { path = "crates/data-avalanche-sink-object" }
+data-avalanche-codec = { path = "crates/data-avalanche-codec" }
 data-avalanche-source-pg = { path = "crates/data-avalanche-source-pg" }
 data-avalanche-source-mysql = { path = "crates/data-avalanche-source-mysql" }
 data-avalanche-telemetry = { path = "crates/data-avalanche-telemetry" }
@@ -45,6 +47,7 @@ mysql_async = { version = "=0.37.1", default-features = false, features = ["defa
 # `recursive-protection`, whose stack growth builds C code: the parser's recursion limit bounds it).
 mysql_common = { version = "=0.37.3", default-features = false }
 flate2 = "1"
+zstd = "0.14"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
@@ -69,6 +72,7 @@ arrow-row = "59"
 arrow-schema = "59"
 arrow-select = "59"
 arrow-cast = "59"
+arrow-ipc = "59"
 # The serialization crate (M19d, DA-SINK-19): Parquet and Avro files on the workspace's arrow line
 # (probe O2), CBOR through ciborium, CSV through the csv crate arrow-csv already uses.
 arrow-avro = { version = "59", default-features = false }

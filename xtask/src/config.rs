@@ -125,6 +125,10 @@ const BLOCKS: &[(&str, &str)] = &[
         "Catalog registration of the Delta tables.",
     ),
     (
+        "pipelines.*.sink.object_store",
+        "Change files in the bucket (`type: object_store`): every change appended, under `<prefix>/<schema>/<table>/dt=<day>/`.",
+    ),
+    (
         "pipelines.*.state",
         "Where the pipeline keeps its state, when not beside its tables.",
     ),

@@ -202,6 +202,24 @@ fn parse_key(key: &str) -> Result<Path, StoreError> {
     Path::parse(key).map_err(|e| invalid(format!("invalid key: {e}")))
 }
 
+/// Whether retrying won't fix `e`: a permission, an authentication, an operation the store
+/// doesn't support, an invalid path, a missing object, or a conditional read's `NotModified`.
+/// Everything else is a conflict (a failed precondition, an existing object) or may succeed on
+/// retry (a network failure, a server error).
+pub fn is_permanent_error(e: &object_store::Error) -> bool {
+    use object_store::Error as E;
+    matches!(
+        e,
+        E::PermissionDenied { .. }
+            | E::Unauthenticated { .. }
+            | E::NotSupported { .. }
+            | E::NotImplemented { .. }
+            | E::InvalidPath { .. }
+            | E::NotFound { .. }
+            | E::NotModified { .. }
+    )
+}
+
 fn map_error(op: Op, key: &str, e: object_store::Error) -> StoreError {
     use object_store::Error as E;
     let key = key.to_owned();
@@ -210,13 +228,7 @@ fn map_error(op: Op, key: &str, e: object_store::Error) -> StoreError {
         E::AlreadyExists { .. } => StoreError::Contention { key },
         E::Precondition { .. } => StoreError::Conflict { key },
         E::NotFound { .. } if op == Op::Update => StoreError::Conflict { key },
-        e @ (E::PermissionDenied { .. }
-        | E::Unauthenticated { .. }
-        | E::NotSupported { .. }
-        | E::NotImplemented { .. }
-        | E::InvalidPath { .. }
-        | E::NotFound { .. }
-        | E::NotModified { .. }) => StoreError::Permanent {
+        e if is_permanent_error(&e) => StoreError::Permanent {
             key,
             reason: e.to_string(),
         },
@@ -343,6 +355,20 @@ mod tests {
 
     fn b(s: &'static str) -> Bytes {
         Bytes::from_static(s.as_bytes())
+    }
+
+    #[test]
+    fn a_permission_is_permanent_a_server_error_not() {
+        let denied = object_store::Error::PermissionDenied {
+            path: "k".into(),
+            source: "denied".into(),
+        };
+        let server = object_store::Error::Generic {
+            store: "s",
+            source: "503".into(),
+        };
+        assert!(is_permanent_error(&denied));
+        assert!(!is_permanent_error(&server));
     }
 
     #[tokio::test]

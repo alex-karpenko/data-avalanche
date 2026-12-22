@@ -343,6 +343,14 @@ pub(crate) struct RawSink {
     pub metrics: Option<RawSinkMetrics>,
     pub iceberg: Option<RawIceberg>,
     pub delta: Option<RawDelta>,
+    pub object_store: Option<RawObjectStore>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawObjectStore {
+    pub encoding: L<ObjectEncoding>,
+    pub compression: L<ObjectCompression>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -69,6 +69,7 @@ impl Settings {
             sink_kind: match p.sink.kind {
                 SinkType::Delta => SinkKind::Delta,
                 SinkType::Iceberg => SinkKind::Iceberg,
+                SinkType::ObjectStore => SinkKind::ObjectStore,
             },
             lineage: Lineage {
                 source_db: format!("{}/{}", p.source.host, p.source.db),

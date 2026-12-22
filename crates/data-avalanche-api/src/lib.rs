@@ -435,7 +435,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                 "GET",
                 "/v1/pipelines/{id}/tables/{table}",
                 Viewer,
-                "A table of the pipeline, named as its config names it: what the worker shows of it, its halt and when it began, the Delta table's facts (read on request, kept 30 s), its columns at the source against Delta's, and the snapshot jobs that copied it",
+                "A table of the pipeline, named as its config names it: what the worker shows of it, its halt and when it began, its sink type and the sink table's facts (`delta`, for every sink type: read on request, kept 30 s), its columns at the source against the sink's, and the snapshot jobs that copied it",
                 &[
                     (200, "the table"),
                     (400, "a table name not in the source's form"),

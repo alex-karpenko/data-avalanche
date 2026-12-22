@@ -13,7 +13,7 @@
   import { activity, marks } from '../pipelines/detail';
   import { HISTORY_SINCE_S, TABLE_PART_NAMES, TABLE_PARTS, type TablePage } from './page.svelte';
   import { jobHref } from '../snapshots/rows';
-  import { columnRows, copies, copyLines, haltPanel, RUNBOOK, tableHeader } from './view';
+  import { columnRows, copies, copyLines, haltPanel, RUNBOOK, sinkOf, tableHeader } from './view';
 
   interface Props {
     page: TablePage;
@@ -32,6 +32,7 @@
 
   const d = $derived(page.detail);
   const head = $derived(d === null ? null : tableHeader(d));
+  const sink = $derived(d === null ? 'Delta' : sinkOf(d));
   const halt = $derived(d === null ? null : haltPanel(d, now));
   const columns = $derived(d === null ? [] : columnRows(d.columns));
   const jobs = $derived(d === null ? [] : copies(d.jobs, now));
@@ -159,9 +160,9 @@
 
   <div class="cols">
     <section class="panel" class:stale>
-      <h3>Schema · source vs Delta</h3>
+      <h3>Schema · source vs {sink}</h3>
       <table class="columns">
-        <thead><tr><th>Column</th><th>Source</th><th>Delta</th><th></th></tr></thead>
+        <thead><tr><th>Column</th><th>Source</th><th>{sink}</th><th></th></tr></thead>
         <tbody>
           {#each columns as c (c.name)}
             <tr>

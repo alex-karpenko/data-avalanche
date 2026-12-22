@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg};
+use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_object};
 
 fn catalog(value: Value) -> Value {
     pg_iceberg().set("/pipelines/p/sink/iceberg/catalog", value)
@@ -762,6 +762,18 @@ pub fn cases() -> Vec<Case> {
         }),
         case("V-089", Silent, "mirror", || {
             pg_delta().set("/pipelines/p/sink/write_mode", json!("mirror"))
+        }),
+        case("V-142", Error, "orc", || {
+            pg_object().set("/pipelines/p/sink/object_store/encoding", json!("orc"))
+        }),
+        case("V-142", Silent, "csv", || {
+            pg_object().set("/pipelines/p/sink/object_store/encoding", json!("csv"))
+        }),
+        case("V-143", Error, "brotli", || {
+            pg_object().set(
+                "/pipelines/p/sink/object_store/compression",
+                json!("brotli"),
+            )
         }),
         case("V-092", Error, "column mapping name", || {
             pg_delta().set("/pipelines/p/sink/delta/column_mapping", json!("name"))

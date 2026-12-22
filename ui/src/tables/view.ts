@@ -4,7 +4,7 @@
 
 import { ago, bytes, clock, duration } from '../lib/format';
 import { compact } from '../lib/series';
-import { at, tablesOf, type Facts } from '../model/facts';
+import { at, sinkName, tablesOf, type Facts } from '../model/facts';
 import type { Column, TableDetail, TableJob } from '../model/types';
 import { shortJob } from '../overview/attention';
 import type { Tone } from '../overview/derive';
@@ -58,11 +58,17 @@ export function seedDetail(f: Facts, pipeline: string, table: string): TableDeta
     live: { ...t },
     live_error: null,
     halt: t.halt === null ? null : { ...t.halt, at: '', copy: false },
+    sink_type: f.pipelines.find((p) => p.id === pipeline)?.sink.type,
     delta: t.version === null ? null : { location: null, version: t.version, files: t.files, bytes: null, rows: null, read_at: '' },
     delta_error: null,
     columns: [],
     jobs: [],
   };
+}
+
+/** The name of the table's sink: `Delta` (a node before 1.3.0 says none), `Object store`. */
+export function sinkOf(d: TableDetail): string {
+  return sinkName(d.sink_type ?? 'delta');
 }
 
 export function tableHeader(d: TableDetail): TableHeader {
@@ -83,12 +89,13 @@ export function tableHeader(d: TableDetail): TableHeader {
               : { label: 'running', tone: 'green' };
   const parts = [`in ${d.pipeline}${d.node === null ? '' : ` (on ${d.node})`}`];
   const lake = d.delta;
+  const sink = sinkOf(d);
   if (lake !== null) {
-    parts.push(lake.location === null ? 'Delta' : `Delta ${lake.location}`, `version ${lake.version}`);
+    parts.push(lake.location === null ? sink : `${sink} ${lake.location}`, `version ${lake.version}`);
     if (lake.rows !== null) parts.push(`${compact(lake.rows)} rows`);
     if (lake.files !== null) parts.push(`${lake.files} files${lake.bytes === null ? '' : `, ${bytes(lake.bytes)}`}`);
   } else {
-    parts.push(d.delta_error === null ? 'no Delta table yet' : `Delta couldn't be read: ${d.delta_error}`);
+    parts.push(d.delta_error === null ? `no ${sink} table yet` : `${sink} couldn't be read: ${d.delta_error}`);
   }
   const keys = d.columns.filter((c) => c.key).map((c) => c.name);
   if (keys.length > 0) parts.push(`key ${keys.join(', ')}`);

@@ -4,7 +4,7 @@ use serde_json::json;
 
 use data_avalanche_config::PARSE;
 
-use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg};
+use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_object};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -180,6 +180,33 @@ pub fn cases() -> Vec<Case> {
         case("V-084", Error, "iceberg block on a delta sink", || {
             pg_delta().set("/pipelines/p/sink/iceberg", json!({}))
         }),
+        case(
+            "V-084",
+            Error,
+            "delta block on an object_store sink",
+            || pg_object().set("/pipelines/p/sink/delta", json!({})),
+        ),
+        case("V-084", Error, "object_store block on a delta sink", || {
+            pg_delta().set("/pipelines/p/sink/object_store", json!({}))
+        }),
+        case(
+            "V-084",
+            Silent,
+            "a defaults object_store block under a delta pipeline: not merged",
+            || pg_delta().set("/defaults/sink/object_store", json!({"encoding": "csv"})),
+        ),
+        case(
+            "V-084",
+            Silent,
+            "type object_store over a defaults delta block: not merged",
+            || pg_object().set("/defaults/sink", json!({"type": "delta", "delta": {}})),
+        ),
+        case(
+            "V-084",
+            Silent,
+            "object_store block omitted: every field has a default",
+            pg_object,
+        ),
         case(
             "V-084",
             Silent,

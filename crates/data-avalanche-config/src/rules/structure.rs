@@ -249,7 +249,7 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
             "V-091",
             &at.key("type"),
             None,
-            "sink.type is required (iceberg or delta; there is no default)",
+            "sink.type is required (iceberg, delta or object_store; there is no default)",
         );
     }
     if missing(ctx, &s.bucket, &at.key("bucket")) {
@@ -264,11 +264,19 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
     let Some(kind) = ctx.peek(&s.kind) else {
         return;
     };
-    let (own, foreign, own_present, foreign_present) = match kind {
-        SinkType::Iceberg => ("iceberg", "delta", s.iceberg.is_some(), s.delta.is_some()),
-        SinkType::Delta => ("delta", "iceberg", s.delta.is_some(), s.iceberg.is_some()),
+    let own = match kind {
+        SinkType::Iceberg => "iceberg",
+        SinkType::Delta => "delta",
+        SinkType::ObjectStore => "object_store",
     };
-    // Every `delta` field has a default, so only a missing `iceberg` block is an error (D-M1.5).
+    let blocks = [
+        ("iceberg", s.iceberg.is_some()),
+        ("delta", s.delta.is_some()),
+        ("object_store", s.object_store.is_some()),
+    ];
+    let own_present = blocks.iter().any(|(b, present)| *b == own && *present);
+    // Every `delta` and `object_store` field has a default, so only a missing `iceberg` block is
+    // an error (D-M1.5).
     if !own_present && kind == SinkType::Iceberg {
         ctx.error(
             "V-084",
@@ -277,10 +285,10 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
             "sink.type is iceberg but there is no sink.iceberg block (catalog is required)",
         );
     }
-    if foreign_present {
+    for (foreign, _) in blocks.iter().filter(|(b, present)| *b != own && *present) {
         ctx.error(
             "V-084",
-            &at.key(foreign),
+            &at.key(*foreign),
             None,
             format!("sink.{foreign} is not allowed when sink.type is {own}"),
         );

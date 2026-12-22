@@ -350,8 +350,8 @@ The table format and where the tables are written.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `type` | `iceberg` \| `delta` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The table format: `delta`. Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
-| `write_mode` | `mirror` \| `changelog` | `mirror` | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. |
+| `type` | `iceberg` \| `delta` \| `object_store` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables) or `object_store` (change files). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
+| `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. |
 | `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) | The bucket (Azure: container) of the pipeline's tables. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |
@@ -400,6 +400,17 @@ Catalog registration of the Delta tables.
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `type` | `none` \| `glue` \| `unity` \| `hive` | `none` | pipeline restart | [V-088](/data-avalanche/reference/validation-rules/#v-088) | Catalog registration of the Delta tables: `none` (path-based). The others are reserved. |
+
+## `pipelines.<name>.sink.object_store`
+
+Change files in the bucket (`type: object_store`): every change appended, under `<prefix>/<schema>/<table>/dt=<day>/`.
+
+Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v-084).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `encoding` | `parquet` \| `jsonl` \| `jsona` \| `cbor` \| `avro` \| `csv` | `parquet` | pipeline restart | [V-142](/data-avalanche/reference/validation-rules/#v-142) | The file format of the change files: `parquet`, `jsonl`, `jsona`, `cbor`, `avro` or `csv`. |
+| `compression` | `none` \| `gzip` \| `zstd` | `none` | pipeline restart | [V-143](/data-avalanche/reference/validation-rules/#v-143) | Compression of a `jsonl`, `jsona`, `cbor` or `csv` file: `none`, `gzip` (`.gz`) or `zstd` (`.zst`). Parquet compresses inside the file (zstd); Avro files are written uncompressed. |
 
 ## `pipelines.<name>.state`
 

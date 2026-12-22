@@ -89,13 +89,13 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-080"></span>V-080 | error | `source.toast_strategy` | ∈ {carry_forward, re_query} (PostgreSQL only; ignored for MySQL). research/Type_Mapping.md. |
 | <span id="v-081"></span>V-081 | error | `source.mysql.tinyint1_detection` | ∈ {information_schema, none}. |
 | <span id="v-082"></span>V-082 | error | `tables.numeric_overflow_action` | ∈ {string, error}. |
-| <span id="v-083"></span>V-083 | error | `sink.type` | ∈ {iceberg, delta} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value this version … |
-| <span id="v-084"></span>V-084 | error | `sink.{iceberg,delta}` | After merge, the format block matching sink.type is present when that format has required fields: iceberg must be present; an absent delta block means all defaults. The foreign block is forbidden. |
+| <span id="v-083"></span>V-083 | error | `sink.type` | ∈ {iceberg, delta, object_store} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value … |
+| <span id="v-084"></span>V-084 | error | `sink.{iceberg,delta,object_store}` | After merge, the block matching sink.type is present when that sink has required fields: iceberg must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden. |
 | <span id="v-085"></span>V-085 | error | `sink.iceberg.strategy` | Only meaningful with write_mode: mirror. |
-| <span id="v-086"></span>V-086 | error | `tables.partitioning transforms` | Each transform supported by the pipeline's sink (Delta v1: identity only). Active once tables.partitioning is promoted from §16. |
+| <span id="v-086"></span>V-086 | error | `tables.partitioning transforms` | Each transform supported by the pipeline's sink (Delta v1: identity only; object_store: none). Active once tables.partitioning is promoted … |
 | <span id="v-087"></span>V-087 | error | `tables.column_type_overrides values` | Logical type mappable by the pipeline's sink. |
 | <span id="v-088"></span>V-088 | error | `sink.delta.catalog.type` | ∈ {none, glue, unity, hive}; anything but none is reserved → error in v1 (D-MS.12). |
-| <span id="v-089"></span>V-089 | error | `sink.write_mode` | ∈ {mirror, changelog}; a sink whose capabilities lack changelog refuses the pipeline at start (S-M19a.2). |
+| <span id="v-089"></span>V-089 | error | `sink.write_mode` | ∈ {mirror, changelog}; mirror with sink.type object_store is an error (the sink appends only); a sink whose capabilities lack the mode … |
 | <span id="v-091"></span>V-091 | error | `sink.type` | Present after merge (pipeline or defaults). No implicit default. |
 | <span id="v-092"></span>V-092 | error | `sink.delta.column_mapping` | ∈ {none, name}; name → error in v1 (delta-rs refuses ADD COLUMN under column mapping; R-1). |
 | <span id="v-093"></span>V-093 | error | `sink.delta.table_properties keys` | Only allow-listed delta.* keys; delta.columnMapping.mode / delta.enableDeletionVectors / delta.appendOnly are managed by the sink and … |
@@ -147,3 +147,5 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-139"></span>V-139 | error | `globals.console.attention` | lag_rising_over 1 min – 1 h; wal_share over 0, at most 1; wal_without_limit ≥ 64 MiB; paused_for 1 min – 7 days; failed_jobs_within 1 h – 30 days; lease_losses_within 1 min – 24 h; unheld_for 5 s – 10 min; removal_pending_for 30 s – 1 h. |
 | <span id="v-140"></span>V-140 | error | `lag_target` | 1 s – 24 h. |
 | <span id="v-141"></span>V-141 | error | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (0 would admit no MERGE; off is no limit). |
+| <span id="v-142"></span>V-142 | error | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. |
+| <span id="v-143"></span>V-143 | error | `sink.object_store.compression` | ∈ {none, gzip, zstd}; gzip or zstd only with encoding jsonl, jsona, cbor or csv (parquet compresses inside the file, avro is written uncompressed). |

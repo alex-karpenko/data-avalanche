@@ -28,4 +28,6 @@ pub use paths::{
     COLOCATED_STATE_DIR, Location, colocated_state, escape_segment, escape_table_segment,
     explicit_state, globals_state, join, table_root, unescape_table_segment,
 };
-pub use store::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
+pub use store::{
+    ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore, is_permanent_error,
+};

@@ -398,6 +398,7 @@ pub(crate) async fn get(
                 "since": halts.since(&table),
                 "copy": h.copy,
             })),
+            "sink_type": p.sink.kind.as_str(),
             "delta": delta,
             "delta_error": delta_error,
             "columns": columns(cached.as_ref(), delta_columns, fold),
@@ -743,6 +744,7 @@ mod tests {
         assert_eq!(v["live"]["state"], "halted");
         assert_eq!(v["halt"]["code"], "TABLE_DROPPED");
         assert!(v["halt"]["since"].is_string(), "{v}");
+        assert_eq!(v["sink_type"], "delta");
         assert_eq!(
             (&v["delta"]["version"], &v["delta"]["rows"]),
             (&json!(0), &json!(0))

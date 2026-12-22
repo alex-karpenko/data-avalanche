@@ -63,6 +63,9 @@ pub struct Options<'a> {
     pub tables: &'a str,
     /// `sink` entries, e.g. `, flush: { rows: 10 }`.
     pub sink: &'a str,
+    /// `sink.type: object_store` with these `sink.object_store` entries (the inside of a flow
+    /// map, e.g. `encoding: jsonl, compression: gzip`); `None` is the Delta sink.
+    pub object_store: Option<&'a str>,
     /// `source` keys beyond the connection, one YAML line, e.g. `timeouts: { command: 2s }`.
     pub source: &'a str,
     /// `source.postgres` entries, on PostgreSQL.
@@ -304,7 +307,7 @@ pipelines:
     id: {test}
 {source}
     tables: {{ include: ['{include}']{tables} }}
-    sink: {{ type: delta, bucket: {bucket}, prefix: {prefix}/lake, delta: {{}}{flush}{sink} }}
+    sink: {{ type: {sink_type}, bucket: {bucket}, prefix: {prefix}/lake, {sink_block}{flush}{sink} }}
     {pipeline}
 {more}
 "#,
@@ -315,6 +318,15 @@ pipelines:
             source = self.source_block("", o.port, o.source, o.postgres, o.mysql),
             tables = self.qualify(o.tables),
             sink = o.sink,
+            sink_type = if o.object_store.is_some() {
+                "object_store"
+            } else {
+                "delta"
+            },
+            sink_block = match o.object_store {
+                Some(entries) => format!("object_store: {{ {entries} }}"),
+                None => "delta: {}".to_owned(),
+            },
             pipeline = o.pipeline,
             cluster = o.cluster.replace(", ", "\n    "),
             lease = if o.defaults {
@@ -799,6 +811,37 @@ pipelines:
     /// The Delta table's commits in version order, each its actions.
     pub async fn log(&self, table: &str) -> Vec<Vec<serde_json::Value>> {
         self.log_in("lake", table).await
+    }
+
+    /// The events of an object-store table, in the order they were appended: its files by their
+    /// sequence, which `part-<sequence>` leads with, whatever their day; each file's events in
+    /// order. Every encoding the sink writes is read (`.gz` and `.zst` too): a JSON one as its
+    /// objects, CSV as its cells' JSON text, CBOR as JSON, Parquet and Avro as each column's text.
+    pub async fn files(&self, table: &str) -> Vec<serde_json::Value> {
+        let store = self.store.objects();
+        let root = object_store::path::Path::from(self.table_root(table));
+        let mut files: Vec<_> = store
+            .list(Some(&root))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("the table lists")
+            .into_iter()
+            .map(|m| m.location)
+            .filter(|l| l.as_ref().contains("/dt="))
+            .collect();
+        files.sort_by_key(|l| l.filename().map(str::to_owned));
+        let mut events = vec![];
+        for f in files {
+            let bytes = store
+                .get_opts(&f, object_store::GetOptions::default())
+                .await
+                .expect("a file")
+                .bytes()
+                .await
+                .expect("a file");
+            events.extend(file_events(f.as_ref(), bytes));
+        }
+        events
     }
 
     /// [`Self::log`] in the lake `lake`.
@@ -1396,10 +1439,205 @@ impl Drop for Proc {
     }
 }
 
+/// The events of one object-store file, by its name's extension (see [`E2e::files`]).
+fn file_events(name: &str, bytes: bytes::Bytes) -> Vec<serde_json::Value> {
+    use std::io::Read as _;
+    let (name, bytes) = if let Some(n) = name.strip_suffix(".gz") {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_ref())
+            .read_to_end(&mut out)
+            .expect("gzip");
+        (n, bytes::Bytes::from(out))
+    } else if let Some(n) = name.strip_suffix(".zst") {
+        (
+            n,
+            bytes::Bytes::from(zstd::decode_all(bytes.as_ref()).expect("zstd")),
+        )
+    } else {
+        (name, bytes)
+    };
+    let json = |b: &[u8]| -> serde_json::Value { serde_json::from_slice(b).expect("JSON") };
+    match name.rsplit('.').next() {
+        Some("jsonl") => bytes
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(json)
+            .collect(),
+        Some("json") => match json(&bytes) {
+            serde_json::Value::Array(events) => events,
+            other => panic!("a JSON array file holds {other}"),
+        },
+        Some("cbor") => {
+            let mut cursor = std::io::Cursor::new(bytes.as_ref());
+            let mut out = vec![];
+            while (cursor.position() as usize) < bytes.len() {
+                let v: ciborium::value::Value =
+                    ciborium::from_reader(&mut cursor).expect("a CBOR event");
+                out.push(serde_json::to_value(&v).expect("CBOR as JSON"));
+            }
+            out
+        }
+        Some("csv") => {
+            let mut r = csv::Reader::from_reader(bytes.as_ref());
+            let header = r.headers().expect("a CSV header").clone();
+            r.records()
+                .map(|rec| {
+                    let rec = rec.expect("a CSV record");
+                    let cells = header.iter().zip(rec.iter()).map(|(h, c)| {
+                        // A cell is its value's JSON text; a bare string is its text.
+                        let v = match c {
+                            "" => serde_json::Value::Null,
+                            c => serde_json::from_str(c)
+                                .unwrap_or_else(|_| serde_json::Value::String(c.into())),
+                        };
+                        (h.to_owned(), v)
+                    });
+                    serde_json::Value::Object(cells.collect())
+                })
+                .collect()
+        }
+        Some("parquet") => batch_events(
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .expect("a Parquet file")
+                .build()
+                .expect("a Parquet reader")
+                .map(|b| b.expect("a Parquet batch")),
+        ),
+        Some("avro") => batch_events(
+            arrow_avro::reader::ReaderBuilder::new()
+                .build(std::io::Cursor::new(bytes))
+                .expect("an Avro file")
+                .map(|b| b.expect("an Avro batch")),
+        ),
+        other => panic!("an object-store file of an unknown encoding: {other:?} ({name})"),
+    }
+}
+
+/// Each row as an object of its columns' text (a NULL as `null`).
+fn batch_events(batches: impl Iterator<Item = RecordBatch>) -> Vec<serde_json::Value> {
+    let opts = FormatOptions::default();
+    let mut out = vec![];
+    for b in batches {
+        let schema = b.schema();
+        let formatters: Vec<_> = b
+            .columns()
+            .iter()
+            .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts).expect("a formatter"))
+            .collect();
+        for r in 0..b.num_rows() {
+            let cells = schema
+                .fields()
+                .iter()
+                .zip(b.columns())
+                .zip(&formatters)
+                .map(|((f, c), fmt)| {
+                    let v = if c.is_null(r) {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(fmt.value(r).to_string())
+                    };
+                    (f.name().clone(), v)
+                });
+            out.push(serde_json::Value::Object(cells.collect()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every encoding the object-store sink writes, plain and compressed, reads back as the
+    /// events' `_op` and `id` (the E2E's `events` reads an `id` as a number or its text).
+    #[test]
+    fn every_object_store_encoding_reads_back() {
+        use std::io::Write as _;
+
+        use data_avalanche_codec::{Encoding, encode};
+        use data_avalanche_core::position::Lsn;
+        use data_avalanche_core::{
+            CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, Op, PositionRange, Row,
+            SourceSeq, TableSchema,
+        };
+        use data_avalanche_pipeline::{Lineage, TableLog};
+
+        let table = TableRef::new("public", "items");
+        let schema = TableSchema::new(
+            table.clone(),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ColumnSchema::new("doc", V::Text, "text"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        let mut tl = TableLog::new(schema);
+        let txn = SourcePosition::Pg(Lsn(95));
+        for (i, id) in [3i64, 1, 2].into_iter().enumerate() {
+            tl.apply(&CdcEvent {
+                op: Op::Insert,
+                table: table.clone(),
+                before: None,
+                after: Some(Row(vec![
+                    ("id".into(), C::Int64(id)),
+                    ("doc".into(), C::Text(format!("d{id}"))),
+                ])),
+                source_pos: txn.clone(),
+                change_seq: SourceSeq::Pg(Lsn(1000 + i as u64)),
+                xid: 100,
+                commit_ts_micros: 0,
+            })
+            .unwrap();
+        }
+        tl.commit_txn(&txn, &SourcePosition::Pg(Lsn(100)), true);
+        let log = tl.flush(
+            &Lineage {
+                source_db: "db".into(),
+                pipeline: "p".into(),
+            },
+            PositionRange {
+                start: SourcePosition::Pg(Lsn(1)),
+                end: SourcePosition::Pg(Lsn(100)),
+                last_change: SourcePosition::Pg(Lsn(100)),
+            },
+            None,
+        );
+        for encoding in Encoding::ALL {
+            let plain = encode(&log, encoding).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(&plain).unwrap();
+            let files = [
+                (format!("part.{}", encoding.extension()), plain.clone()),
+                (
+                    format!("part.{}.gz", encoding.extension()),
+                    gz.finish().unwrap(),
+                ),
+                (
+                    format!("part.{}.zst", encoding.extension()),
+                    zstd::encode_all(plain.as_slice(), 0).unwrap(),
+                ),
+            ];
+            for (name, bytes) in files {
+                let got: Vec<(String, i64)> = file_events(&name, bytes.into())
+                    .iter()
+                    .map(|v| {
+                        let id = v["id"]
+                            .as_i64()
+                            .or_else(|| v["id"].as_str().and_then(|s| s.parse().ok()))
+                            .unwrap_or_else(|| panic!("{name}: an id in {v}"));
+                        (v["_op"].as_str().unwrap().to_owned(), id)
+                    })
+                    .collect();
+                let want: Vec<(String, i64)> = [3, 1, 2]
+                    .into_iter()
+                    .map(|id| ("I".to_owned(), id))
+                    .collect();
+                assert_eq!(got, want, "{name}");
+            }
+        }
+    }
 
     fn transient() -> StateError {
         StateError::Store(StoreError::Transient {

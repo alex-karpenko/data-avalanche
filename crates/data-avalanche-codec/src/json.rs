@@ -55,6 +55,7 @@ pub fn value(out: &mut Vec<u8>, c: &Cell<'_>, column: &str) -> Result<(), CodecE
             out.extend_from_slice(text.as_bytes());
         }
         Cell::Bytes(b) => string(out, &base64::engine::general_purpose::STANDARD.encode(b)),
+        // A `Cell::Uuid` comes from a FixedSizeBinary(16) column: always 16 bytes.
         Cell::Uuid(b) => string(
             out,
             &uuid::Uuid::from_slice(b)

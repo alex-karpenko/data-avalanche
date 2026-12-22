@@ -185,6 +185,10 @@ merge_struct!(RawDelta {
     merge_memory_limit
 });
 merge_struct!(RawDeltaCatalog { kind });
+merge_struct!(RawObjectStore {
+    encoding,
+    compression
+});
 merge_struct!(RawSchemaEvolution {
     enabled,
     rescan_interval
@@ -239,10 +243,23 @@ impl Merge for Option<RawSink> {
     fn merge(base: Self, over: Self, ctx: &Ctx) -> Self {
         let (b, o) = both(base, over)?;
         let kind = Merge::merge(b.kind, o.kind, ctx);
-        let (iceberg, delta) = match ctx.peek(&kind) {
-            Some(SinkType::Iceberg) => (Merge::merge(b.iceberg, o.iceberg, ctx), o.delta),
-            Some(SinkType::Delta) => (o.iceberg, Merge::merge(b.delta, o.delta, ctx)),
-            None => (o.iceberg, o.delta),
+        let (iceberg, delta, object_store) = match ctx.peek(&kind) {
+            Some(SinkType::Iceberg) => (
+                Merge::merge(b.iceberg, o.iceberg, ctx),
+                o.delta,
+                o.object_store,
+            ),
+            Some(SinkType::Delta) => (
+                o.iceberg,
+                Merge::merge(b.delta, o.delta, ctx),
+                o.object_store,
+            ),
+            Some(SinkType::ObjectStore) => (
+                o.iceberg,
+                o.delta,
+                Merge::merge(b.object_store, o.object_store, ctx),
+            ),
+            None => (o.iceberg, o.delta, o.object_store),
         };
         Some(RawSink {
             kind,
@@ -264,6 +281,7 @@ impl Merge for Option<RawSink> {
             metrics: Merge::merge(b.metrics, o.metrics, ctx),
             iceberg,
             delta,
+            object_store,
         })
     }
 }

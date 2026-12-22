@@ -463,7 +463,8 @@ walk_fields!(RawSink {
     buffer_capacity_rows,
     metrics,
     iceberg,
-    delta
+    delta,
+    object_store
 });
 walk_fields!(RawCatalog {
     kind,

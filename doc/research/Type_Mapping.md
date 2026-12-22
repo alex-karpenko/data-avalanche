@@ -565,7 +565,7 @@ Hop 3: it reads the Hop 2 Arrow batches (and their logical tags, D-M19d.9) and w
 envelope** in one of six encodings: `jsonl` (JSON lines), `jsona` (one JSON array), `cbor` (a CBOR
 sequence, RFC 8742), `avro` (an object container file), `parquet` (zstd) and `csv` (RFC 4180, with
 a header). The text formats choose a representation per logical type; Parquet and Avro keep the
-Arrow types.
+Arrow types, except `time` (both) and `uuid` (Parquet), written as text from 1.3.0 (D-M19e.1).
 
 **The row envelope (D-M19d.2)** is the Delta changelog table's row, so a reader learns one shape
 for every sink. Its columns, in order:
@@ -591,9 +591,9 @@ A **truncate** has `_op` `T` and NULL source columns.
 | `string` | string | text | `string` | `STRING` |
 | `json` | the value itself, embedded as Hop 1 parsed it (compact) | text (as Hop 1 wrote it) | a plain `string`, with no Avro logical type (the tag stays in the field's metadata) | `JSON` |
 | `binary` | standard base64 string | byte string | `bytes` | `BINARY` |
-| `uuid` | hyphenated lowercase string | tag 37 over 16 bytes | `string`, logical `uuid` | `UUID` |
+| `uuid` | hyphenated lowercase string | tag 37 over 16 bytes | `string`, logical `uuid` | `STRING`, the hyphenated text (D-M19e.1: Spark refuses `UUID`) |
 | `date` | `"2023-12-08"` | tag 1004 over the same text | `int`, logical `date` | `DATE` |
-| `time` | `"[-]HH:MM:SS.ffffff"` | the same text, untagged | `long`, logical `time-micros` | `TIME(µs)` |
+| `time` | `"[-]HH:MM:SS.ffffff"` | the same text, untagged | `string`, the same text (D-M19e.1) | `STRING`, the same text (D-M19e.1) |
 | `timestamp_tz` | `"2023-12-08T01:46:40.123456Z"` | tag 0 over the same text | `long`, logical `timestamp-micros` | `TIMESTAMP(µs, UTC)` |
 | `timestamp_ntz` | `"2023-12-08T01:46:40.123456"` | the same text, untagged | `long`, logical `local-timestamp-micros` | `TIMESTAMP(µs)`, not adjusted to UTC |
 | `list<T>` | array of `T`'s forms | array | `array` of nullable `T` | `LIST` |
@@ -614,10 +614,14 @@ A **truncate** has `_op` `T` and NULL source columns.
 - **CBOR.** The file is a sequence of maps, one per event, with text keys in the row schema's
   order. Tag numbers: 0 (date/time string), 2 and 3 (bignums), 4 (decimal fraction), 37 (UUID) and
   1004 (full-date string).
-- **Parquet and Avro** keep Arrow's types (D-M19d.5). `uuid` and `json` columns, at any depth,
-  carry Arrow's canonical `arrow.uuid` and `arrow.json` extension types, so Parquet writes its
-  `UUID` and `JSON` logical types and Avro writes `{"type":"string","logicalType":"uuid"}`. Avro is
-  uncompressed (the codecs are M19e's question).
+- **Parquet and Avro** keep Arrow's types (D-M19d.5), with two exceptions from 1.3.0 (D-M19e.1,
+  after probe O3): a `time` column, at any depth, is written as its text in both, since MySQL's
+  `time` runs past a day and no reader's time type holds it (Spark refuses any `time` by default);
+  and a `uuid` column is written as its hyphenated text in Parquet, since Spark 4.3 refuses a file
+  with Parquet's `UUID` type. Each such field keeps its logical tag in its metadata. `json` columns
+  carry Arrow's canonical `arrow.json` extension type (Parquet's `JSON`), and Avro's `uuid` keeps
+  `arrow.uuid` (`{"type":"string","logicalType":"uuid"}`), which every reader O3 tried reads.
+  Avro is uncompressed; the object-store sink compresses only the text encodings (D-M19e.6).
 - **Avro names** (D-M19d.6): every field name, at any depth, must match `[A-Za-z_][A-Za-z0-9_]*`.
   Otherwise `encode` fails with `CodecError::Writer` naming the column, because arrow-avro would
   replace every other character with `_`, and `a b` and `a_b` would collide. Parquet, JSON, CBOR and
@@ -638,11 +642,11 @@ A **truncate** has `_op` `T` and NULL source columns.
   and Parquet's time, date and timestamp types. Those types are defined for times of day and
   ordinary dates, so a reader that converts them (Java's `LocalTime`, pandas nanoseconds, Spark)
   may reject or overflow. The Delta sink clamps or halts instead. **Probe O3 (2026-12-18):** a
-  `time` beyond a day is refused by DuckDB 2.0.1 and Spark 4.3.0 in both formats, so M19e decides
-  how such a column is written; the clamped infinities read without an error, as the extreme dates
-  and times. O3 also found two reader gaps for M19e: Spark 4.3 refuses a Parquet file with a `UUID`
-  column (and by default any `time` column), and DuckDB's `avro` extension refuses
-  `local-timestamp-micros` (`prototypes/stream-capability/README.md`, O3).
+  `time` beyond a day is refused by DuckDB 2.0.1 and Spark 4.3.0 in both formats; the clamped
+  infinities read without an error, as the extreme dates and times. M19e writes `time` as text in
+  both formats and `uuid` as text in Parquet (D-M19e.1). DuckDB's `avro` extension still refuses
+  `local-timestamp-micros`: the docs send such tables to Parquet or Spark
+  (`prototypes/stream-capability/README.md`, O3).
 
 **What is lossy.**
 - CSV can't tell a NULL from an empty string: both are an empty cell. (Its `json` cell is

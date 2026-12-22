@@ -561,10 +561,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             s.sink_kind
         )));
     }
-    let sink_type = match s.sink_kind {
-        SinkKind::Delta => "delta",
-        SinkKind::Iceberg => "iceberg",
-    };
+    let sink_type = s.sink_kind.as_str();
     core.may_write()?;
     match core.docs.open(&s.pipeline_id, sink_type).await {
         Ok(_) => {}

@@ -104,11 +104,20 @@ pub fn pg_iceberg() -> Value {
     )
 }
 
+/// PostgreSQL → object-store change files, pipeline `p` (every `object_store` field defaulted).
+pub fn pg_object() -> Value {
+    pg_delta().set(
+        "/pipelines/p/sink",
+        json!({ "type": "object_store", "bucket": "lake" }),
+    )
+}
+
 pub fn bases() -> Vec<(&'static str, Value)> {
     vec![
         ("pg_delta", pg_delta()),
         ("mysql_delta", mysql_delta()),
         ("pg_iceberg", pg_iceberg()),
+        ("pg_object", pg_object()),
     ]
 }
 

@@ -657,11 +657,11 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.type",
         Required,
-        "The table format: `delta`. Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
+        "The sink: `delta` (Delta Lake tables) or `object_store` (change files). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
     ),
     f(
         "pipelines.*.sink.write_mode",
-        Value("mirror"),
+        Note("mirror; changelog for object_store"),
         "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start.",
     ),
     f(
@@ -910,6 +910,16 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "The memory ceiling of one table's MERGE; at least `16MiB` when set. A MERGE over it halts the table `SINK_REJECTED`.",
     ),
     f(
+        "pipelines.*.sink.object_store.encoding",
+        Value("parquet"),
+        "The file format of the change files: `parquet`, `jsonl`, `jsona`, `cbor`, `avro` or `csv`.",
+    ),
+    f(
+        "pipelines.*.sink.object_store.compression",
+        Value("none"),
+        "Compression of a `jsonl`, `jsona`, `cbor` or `csv` file: `none`, `gzip` (`.gz`) or `zstd` (`.zst`). Parquet compresses inside the file (zstd); Avro files are written uncompressed.",
+    ),
+    f(
         "pipelines.*.state.bucket",
         Note("sink.bucket"),
         "The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`.",
@@ -991,6 +1001,11 @@ pipelines:
     source: { host: h, db: d, user: u, password: p, postgres: { publication: pg2, slot: sg } }
     tables: { include: ["public.*"] }
     sink: { type: iceberg, bucket: lake, iceberg: { catalog: { glue: { name: "1" } } } }
+  files:
+    id: files
+    source: { host: h, db: d, user: u, password: p, postgres: { publication: pf, slot: sf } }
+    tables: { include: ["public.*"] }
+    sink: { type: object_store, bucket: lake, object_store: {} }
 "#;
 
     fn at<'a>(root: &'a Json, path: &str) -> Option<&'a Json> {

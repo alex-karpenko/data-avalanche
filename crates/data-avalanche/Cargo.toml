@@ -13,11 +13,13 @@ workspace = true
 [dependencies]
 clap.workspace = true
 data-avalanche-api.workspace = true
+data-avalanche-codec.workspace = true
 data-avalanche-cluster.workspace = true
 data-avalanche-config.workspace = true
 data-avalanche-core.workspace = true
 data-avalanche-pipeline.workspace = true
 data-avalanche-sink-delta.workspace = true
+data-avalanche-sink-object.workspace = true
 data-avalanche-source-mysql.workspace = true
 data-avalanche-source-pg.workspace = true
 data-avalanche-state.workspace = true
@@ -39,18 +41,24 @@ e2e-hooks = []
 
 [dev-dependencies]
 arrow-array.workspace = true
+arrow-avro.workspace = true
 arrow-cast.workspace = true
 base64.workspace = true
+bytes.workspace = true
+ciborium.workspace = true
+csv.workspace = true
 data-avalanche-testkit.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 jsonwebtoken.workspace = true
 mysql_async.workspace = true
+parquet.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 tikv-jemalloc-ctl.workspace = true
 tokio-postgres.workspace = true
 tokio-rustls.workspace = true
+zstd.workspace = true
 
 [[test]]
 name = "e2e"

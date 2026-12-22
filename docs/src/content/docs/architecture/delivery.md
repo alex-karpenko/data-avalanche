@@ -53,6 +53,21 @@ commits after it. Its next change then halts the table with `SINK_REJECTED` inst
 duplicate ([A halted table](/data-avalanche/runbooks/halted-table/)). Keep the log retention of
 changelog tables longer than their quietest stretch.
 
+## Object-store files
+
+The object-store sink ([The object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink))
+keeps each table's guard in a marker document beside its files. An append first records the files
+it is about to write in the marker (a conditional write), then writes them, then records their
+sequence and the source position they cover (a conditional write again). A replay skips what the
+marker covers, as for a changelog table. A newer lease term's append refuses an older one: the
+marker records the term, and a node whose conditional write finds a newer one stops.
+
+The files of an append that didn't commit (a crash) are deleted by the table's next append. A
+stale node that lost its lease can write a file late, after the new owner cleaned up; that file
+stays, and the reader's rule excludes it: of the files that share a sequence, only the highest
+epoch's count. Until the cleanup a reader that lists the files may see such files; the marker says
+which sequence committed. A reposition writes no file and keeps the sequence.
+
 ## What stops a table instead
 
 When a change can't be applied correctly (an unsafe schema change, a value the table can't hold,

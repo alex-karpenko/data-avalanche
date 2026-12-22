@@ -9,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, RecordBatch};
 use ciborium::value::{Integer, Value};
-use data_avalanche_codec::{CodecError, Encoding, encode, row_batches, row_schema};
+use data_avalanche_codec::{CodecError, Encoding, encode, encode_days, row_batches, row_schema};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, Decimal, Op, PositionRange,
@@ -452,20 +452,24 @@ fn avro_refuses_a_column_name_it_cant_carry() {
 fn a_parquet_file_holds_the_row_batches() {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let l = log();
-    let bytes = encode(&l, Encoding::Parquet).unwrap();
-    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
-        .unwrap()
-        .build()
-        .unwrap();
-    let got: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
+    let bytes = bytes::Bytes::from(encode(&l, Encoding::Parquet).unwrap());
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    let metadata = builder.metadata().clone();
+    let read_schema = builder.schema().clone();
+    let got: Vec<RecordBatch> = builder.build().unwrap().map(Result::unwrap).collect();
     let want = row_batches(&l).unwrap();
-    // The format's own types: `uuid` and `json`, nested ones in the before-image too.
-    let metadata = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(
-        encode(&l, Encoding::Parquet).unwrap(),
-    ))
-    .unwrap()
-    .metadata()
-    .clone();
+    for (name, tag) in [("uuid", "uuid"), ("clock", "time")] {
+        let field = read_schema.field_with_name(name).unwrap();
+        assert_eq!(field.data_type(), &arrow_schema::DataType::Utf8, "{name}");
+        assert_eq!(
+            field
+                .metadata()
+                .get(data_avalanche_core::LOGICAL_TAG)
+                .map(String::as_str),
+            Some(tag),
+            "{name}"
+        );
+    }
     let logical = |path: &str| {
         let column = metadata
             .file_metadata()
@@ -478,16 +482,178 @@ fn a_parquet_file_holds_the_row_batches() {
         column.logical_type_ref().cloned()
     };
     use parquet::basic::LogicalType;
+    // D-M19e.1: `uuid` and `time` as text, nested ones in the before-image too; `json` as JSON.
     for prefix in ["", "__data_avalanche_before."] {
-        assert_eq!(logical(&format!("{prefix}uuid")), Some(LogicalType::Uuid));
+        assert_eq!(logical(&format!("{prefix}uuid")), Some(LogicalType::String));
+        assert_eq!(
+            logical(&format!("{prefix}clock")),
+            Some(LogicalType::String)
+        );
         assert_eq!(logical(&format!("{prefix}doc")), Some(LogicalType::Json));
     }
+    let texts = |name: &str| -> Vec<Option<String>> {
+        got.iter()
+            .flat_map(|b| {
+                b.column_by_name(name)
+                    .unwrap()
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let uuid = Some("01234567-89ab-cdef-0123-456789abcdef".to_owned());
+    assert_eq!(texts("uuid"), [uuid.clone(), None, uuid, None, None]);
+    let clock = Some("12:34:56.000001".to_owned());
+    assert_eq!(
+        texts("clock"),
+        [
+            clock.clone(),
+            Some("838:59:59.000000".into()),
+            clock,
+            None,
+            None
+        ]
+    );
+    // Every other column as the row batches have it.
+    let retyped = ["uuid", "clock", "__data_avalanche_before"];
     assert_eq!(got.len(), want.len());
     for (g, w) in got.iter().zip(&want) {
-        for (a, b) in g.columns().iter().zip(w.columns()) {
-            assert!(same(a, b), "{a:?} != {b:?}");
+        for (f, b) in w.schema().fields().iter().zip(w.columns()) {
+            if retyped.contains(&f.name().as_str()) {
+                continue;
+            }
+            let a = g.column_by_name(f.name()).unwrap();
+            assert!(same(a, b), "{}: {a:?} != {b:?}", f.name());
         }
     }
+}
+
+#[test]
+fn an_avro_file_writes_time_as_text_and_keeps_the_uuid_type() {
+    use arrow_avro::reader::ReaderBuilder;
+    let bytes = encode(&log(), Encoding::Avro).unwrap();
+    let header = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(header.contains(r#""logicalType":"uuid""#));
+    assert!(!header.contains("time-micros"), "no Avro time type");
+    let batches: Vec<RecordBatch> = ReaderBuilder::new()
+        .build(Cursor::new(bytes))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let clock = batches[0]
+        .column_by_name("clock")
+        .unwrap()
+        .as_string::<i32>();
+    assert_eq!(clock.value(1), "838:59:59.000000");
+}
+
+#[test]
+fn a_list_of_uuids_or_times_is_text_in_parquet() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let t = TableSchema::new(
+        TableRef::new("public", "lists"),
+        vec![
+            ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+            ColumnSchema::new("ids", V::Array(Box::new(V::Uuid)), "uuid[]"),
+            ColumnSchema::new("at", V::Array(Box::new(V::Time)), "time[]"),
+        ],
+        vec!["id".into()],
+    )
+    .unwrap();
+    let mut tl = TableLog::new(t);
+    let row = Row(vec![
+        ("id".into(), C::Int64(1)),
+        (
+            "ids".into(),
+            C::Array {
+                element_type: V::Uuid,
+                values: vec![C::Uuid(uuid::Uuid::from_u128(1)), C::Null],
+            },
+        ),
+        (
+            "at".into(),
+            C::Array {
+                element_type: V::Time,
+                values: vec![C::Time(-3_020_399_000_000)],
+            },
+        ),
+    ]);
+    let mut e = event(Op::Insert, None, Some(row), 10);
+    e.table = TableRef::new("public", "lists");
+    tl.apply(&e).unwrap();
+    tl.commit_txn(
+        &SourcePosition::Pg(Lsn(1000)),
+        &SourcePosition::Pg(Lsn(1001)),
+        true,
+    );
+    let range = PositionRange {
+        start: SourcePosition::Pg(Lsn(1)),
+        end: SourcePosition::Pg(Lsn(2000)),
+        last_change: SourcePosition::Pg(Lsn(1001)),
+    };
+    let lineage = Lineage {
+        source_db: "shop".into(),
+        pipeline: "p1".into(),
+    };
+    let l = tl.flush(&lineage, range, None);
+    let bytes = bytes::Bytes::from(encode(&l, Encoding::Parquet).unwrap());
+    let b = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let ids = b.column_by_name("ids").unwrap().as_list::<i32>().value(0);
+    let ids = ids.as_string::<i32>();
+    assert_eq!(ids.value(0), "00000000-0000-0000-0000-000000000001");
+    assert!(ids.is_null(1));
+    let at = b.column_by_name("at").unwrap().as_list::<i32>().value(0);
+    assert_eq!(at.as_string::<i32>().value(0), "-838:59:59.000000");
+}
+
+#[test]
+fn a_log_is_split_by_the_utc_day_of_its_commit_time() {
+    // Insert 1 on 2023-12-07 at 23:59:59.999999 UTC, insert 2 on 2023-12-08, insert 3 back on
+    // 2023-12-07 (a later run of the first day), in one transaction each.
+    let day = 19_700_i64; // 2023-12-08
+    let midnight = day * 86_400_000_000;
+    let mut tl = TableLog::new(table());
+    for (n, (id, ts)) in [(1, midnight - 1), (2, midnight), (3, midnight - 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut e = event(Op::Insert, None, Some(row(typical(id))), 10 + n as u64);
+        e.commit_ts_micros = ts;
+        e.source_pos = SourcePosition::Pg(Lsn(1000 + n as u64));
+        tl.apply(&e).unwrap();
+        let at = SourcePosition::Pg(Lsn(1000 + n as u64));
+        tl.commit_txn(&at, &SourcePosition::Pg(Lsn(1001 + n as u64)), true);
+    }
+    let range = PositionRange {
+        start: SourcePosition::Pg(Lsn(1)),
+        end: SourcePosition::Pg(Lsn(2000)),
+        last_change: SourcePosition::Pg(Lsn(1003)),
+    };
+    let lineage = Lineage {
+        source_db: "shop".into(),
+        pipeline: "p1".into(),
+    };
+    let l = tl.flush(&lineage, range, None);
+    let files = encode_days(&l, Encoding::Jsonl).unwrap();
+    let days: Vec<i64> = files.iter().map(|(d, _)| *d).collect();
+    assert_eq!(days, [day - 1, day]);
+    let ids = |bytes: &[u8]| -> Vec<i64> {
+        json_lines(bytes)
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect()
+    };
+    assert_eq!(ids(&files[0].1), [1, 3]);
+    assert_eq!(ids(&files[1].1), [2]);
+    assert!(encode_days(&empty(), Encoding::Parquet).unwrap().is_empty());
 }
 
 /// Equal values: a struct's children compared one by one, without their fields' metadata (the
@@ -665,13 +831,20 @@ fn a_full_before_image_is_written_in_every_encoding() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    let want = row_batches(&l).unwrap();
-    assert_eq!(got.len(), want.len());
-    for (g, w) in got.iter().zip(&want) {
-        for (a, b) in g.columns().iter().zip(w.columns()) {
-            assert!(same(a, b), "{a:?} != {b:?}");
-        }
-    }
+    let before = got[0].column_by_name(before_col).unwrap().as_struct();
+    assert!(before.is_valid(0));
+    let text = |name: &str| {
+        before
+            .column_by_name(name)
+            .unwrap()
+            .as_string::<i32>()
+            .value(0)
+            .to_owned()
+    };
+    assert_eq!(text("uuid"), "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(text("clock"), "12:34:56.000001");
+    let flag = before.column_by_name("flag").unwrap().as_boolean();
+    assert!(flag.value(0));
 
     let avro: Vec<RecordBatch> = ReaderBuilder::new()
         .build(Cursor::new(encode(&l, Encoding::Avro).unwrap()))
