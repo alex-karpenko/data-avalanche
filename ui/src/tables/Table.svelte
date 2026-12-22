@@ -9,6 +9,7 @@
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
   import type { Session } from '../lib/session';
+  import { reportsMergeCost } from '../model/facts';
   import type { Model } from '../model/model.svelte';
   import { activity, marks } from '../pipelines/detail';
   import { HISTORY_SINCE_S, TABLE_PART_NAMES, TABLE_PARTS, type TablePage } from './page.svelte';
@@ -33,6 +34,10 @@
   const d = $derived(page.detail);
   const head = $derived(d === null ? null : tableHeader(d));
   const sink = $derived(d === null ? 'Delta' : sinkOf(d));
+  // The MERGE's files over a day: Delta's only (M19g).
+  const merges = $derived(
+    reportsMergeCost(d?.sink_type ?? model.facts.pipelines.find((p) => p.id === page.pipeline)?.sink.type),
+  );
   const halt = $derived(d === null ? null : haltPanel(d, now));
   const columns = $derived(d === null ? [] : columnRows(d.columns));
   const jobs = $derived(d === null ? [] : copies(d.jobs, now));
@@ -133,17 +138,19 @@
         onHover={(k) => (hovered = k)}
         height={120}
       />
-      <Chart
-        label="Files rewritten / MERGE, 24 h"
-        unit="files"
-        points={series('files_rewritten')}
-        {since}
-        until={now / 1000}
-        marks={drawn}
-        {hovered}
-        onHover={(k) => (hovered = k)}
-        height={120}
-      />
+      {#if merges}
+        <Chart
+          label="Files rewritten / MERGE, 24 h"
+          unit="files"
+          points={series('files_rewritten')}
+          {since}
+          until={now / 1000}
+          marks={drawn}
+          {hovered}
+          onHover={(k) => (hovered = k)}
+          height={120}
+        />
+      {/if}
       <Chart
         label="Commit duration, 24 h"
         unit="seconds"

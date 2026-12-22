@@ -11,7 +11,7 @@
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
-  import { at } from '../model/facts';
+  import { at, reportsMergeCost } from '../model/facts';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
   import { activity, header, marks, snapshotPanel, sourceLines, tableLines } from './detail';
@@ -35,6 +35,8 @@
   const lease = $derived(model.facts.cluster?.pipelines.find((l) => l.id === id));
   const head = $derived(header(page.detail, item, page.figures, lease, now, model.read.cluster));
   const tables = $derived(tableLines(id, page.figures, page.detail, page.events, now));
+  // Delta's version and MERGE files; another sink's tables show their version only (M19g).
+  const merges = $derived(reportsMergeCost(page.detail?.sink.type ?? item?.sink.type));
   const source = $derived(sourceLines(page.figures, thresholds(model.facts)));
   const snap = $derived(snapshotPanel(page.jobs, now));
   const lines = $derived(activity(page.events, now));
@@ -166,7 +168,7 @@
       <h3>Tables · {tables.length}</h3>
       <table>
         <thead>
-          <tr><th>Table</th><th>State</th><th class="tick w8">Changes/min</th><th class="tick w10">Last commit</th><th>Delta v</th><th>Files / MERGE</th><th>Schema</th></tr>
+          <tr><th>Table</th><th>State</th><th class="tick w8">Changes/min</th><th class="tick w10">Last commit</th><th>{merges ? 'Delta v' : 'Version'}</th>{#if merges}<th>Files / MERGE</th>{/if}<th>Schema</th></tr>
         </thead>
         <tbody>
           {#each tables as t (t.table)}
@@ -176,11 +178,11 @@
               <td class="tick">{t.changes ?? '—'}</td>
               <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
-              <td>{t.files ?? '—'}</td>
+              {#if merges}<td>{t.files ?? '—'}</td>{/if}
               <td class="schema">{t.schema}</td>
             </tr>
           {:else}
-            <tr><td colspan="7" class="muted">No table known yet: no worker runs it, and none is halted.</td></tr>
+            <tr><td colspan={merges ? 7 : 6} class="muted">No table known yet: no worker runs it, and none is halted.</td></tr>
           {/each}
         </tbody>
       </table>

@@ -7,6 +7,18 @@ import { schemaEvents, tableFacts } from './fixtures';
 const MIN = 60_000;
 
 describe('the table list', () => {
+  it("leaves Delta's MERGE files out of another sink's tables, and never calls them costly", () => {
+    const f = tableFacts();
+    f.pipelines.find((p) => p.id === 'billing-mysql')!.sink.type = 'object_store';
+    expect(tableRows(f, [], {}, NOW).map((r) => [r.key, r.files, r.costly, r.merges])).toEqual([
+      ['orders-pg/public.refunds', null, false, true],
+      ['billing-mysql/invoices', null, false, false],
+      ['customers/public.customers', null, false, true],
+      ['inventory/public.items', '300 of 400', true, true],
+      ['orders-pg/public.orders', '6 of 820', false, true],
+    ]);
+  });
+
   it('lists every table worst first, as fresh as what lake readers see', () => {
     const rows = tableRows(tableFacts(), [], {}, NOW);
     expect(rows.map((r) => [r.key, r.state.label, r.state.tone, r.fresh])).toEqual([
@@ -136,8 +148,15 @@ describe('the table list', () => {
     expect(view(all, { ...q, show: 'all', pipeline: null, text: 'invoic', sort: null }).map((r) => r.table)).toEqual(['invoices']);
   });
 
+  it("ranks another sink's table by its state, never as a costly MERGE", () => {
+    const t = tableFacts().tables.find((x) => x.files_rewritten === 300 && x.files === 400)!;
+    expect(t.state).toBe('streaming');
+    expect(listedAs(t)).toBe('costly');
+    expect(listedAs(t, false)).toBe('streaming');
+  });
+
   it('ranks a table as the server lists it', () => {
     const t = tableFacts().tables;
-    expect(t.map(listedAs)).toEqual(['streaming', 'halted', 'snapshot', 'stale', 'costly']);
+    expect(t.map((x) => listedAs(x))).toEqual(['streaming', 'halted', 'snapshot', 'stale', 'costly']);
   });
 });

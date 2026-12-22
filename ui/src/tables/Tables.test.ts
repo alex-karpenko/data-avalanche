@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Client } from '../lib/api';
 import { clock } from '../lib/format';
 import { Router } from '../lib/router.svelte';
-import { NOW } from '../model/fixtures';
+import { facts, NOW } from '../model/fixtures';
 import { Model } from '../model/model.svelte';
 import { schemaEvents, tableFacts } from './fixtures';
 import { TableLines } from './lines.svelte';
@@ -20,11 +20,14 @@ const client: Client = {
   send: async <T,>() => ({}) as T,
 };
 
-function render(over: { path?: string; read?: Partial<Model['read']>; unreachable?: boolean; stale?: boolean } = {}) {
+function render(
+  over: { path?: string; read?: Partial<Model['read']>; unreachable?: boolean; stale?: boolean; objectStore?: string[] } = {},
+) {
   history.replaceState(null, '', over.path ?? '/ui/tables');
   const router = new Router();
   const model = new Model(client);
   model.facts = tableFacts();
+  for (const p of model.facts.pipelines) if (over.objectStore?.includes(p.id)) p.sink.type = 'object_store';
   if (over.unreachable) model.facts.tablesUnreachable = [{ pipeline: 'inventory', error: "n3 doesn't answer", code: 503, node: 'n3' }];
   Object.assign(model.read, over.read ?? {});
   const lines = new TableLines(client, () => 'postgres');
@@ -92,5 +95,39 @@ describe('the Tables page', () => {
       `Not current: as of ${clock(NOW - 15_000, true)} · 15 s old`,
       "Couldn't be read; showing what was last read: the tables (the server answered 503), last read 1 min ago",
     ]);
+  });
+
+  it("names the version a sink's, and leaves Delta's MERGE files out of another sink's tables", () => {
+    const heads = (t: HTMLElement) => [...t.querySelectorAll('thead th')].map((h) => h.textContent?.trim());
+    let { t } = render({ objectStore: ['billing-mysql'] });
+    expect(heads(t)).toEqual(['Table', 'Pipeline', 'State', 'Fresh as of', 'Changes/min, 6 h', 'Version', 'Files rewritten / MERGE', 'Schema']);
+    const rows = [...t.querySelectorAll('tbody tr')];
+    expect(cells(rows[1])).toEqual(['invoices', 'billing-mysql', 'stale', '1 min ago', '1120', '9812', '—', expect.stringContaining('evolved in part')]);
+    expect(rows[1].querySelector('td.files')?.classList.contains('orange')).toBe(false);
+    expect(cells(rows[3])[6]).toBe('300 of 400');
+    unmount(mounted!);
+    ({ t } = render({ objectStore: facts().pipelines.map((p) => p.id) }));
+    expect(heads(t)).toEqual(['Table', 'Pipeline', 'State', 'Fresh as of', 'Changes/min, 6 h', 'Version', 'Schema']);
+    expect([...t.querySelectorAll('tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([7, 7, 7, 7, 7]);
+  });
+
+  it('keeps the columns of the whole list when a filter shows no table', () => {
+    const heads = (t: HTMLElement) => [...t.querySelectorAll('thead th')].map((h) => h.textContent?.trim());
+    const empty = (t: HTMLElement) => {
+      const rows = [...t.querySelectorAll('tbody tr')];
+      expect(rows).toHaveLength(1);
+      const tds = rows[0].querySelectorAll('td');
+      expect(tds).toHaveLength(1);
+      return [tds[0].getAttribute('colspan'), tds[0].textContent?.trim()];
+    };
+    let { t } = render({ path: '/ui/tables?q=no-such-table', objectStore: facts().pipelines.map((p) => p.id) });
+    expect(heads(t)).toHaveLength(7);
+    expect(heads(t)).not.toContain('Files rewritten / MERGE');
+    expect(empty(t)).toEqual(['7', 'No table shown: change the filters.']);
+    unmount(mounted!);
+    ({ t } = render({ path: '/ui/tables?q=no-such-table', objectStore: ['billing-mysql'] }));
+    expect(heads(t)).toHaveLength(8);
+    expect(heads(t)).toContain('Files rewritten / MERGE');
+    expect(empty(t)).toEqual(['8', 'No table shown: change the filters.']);
   });
 });

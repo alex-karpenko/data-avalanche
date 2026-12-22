@@ -2,7 +2,7 @@
 // asks of it: how fresh it is. Its filters and sort live in the address, as the pipeline list's.
 
 import { ago, clock, duration } from '../lib/format';
-import { at, tablesOf, type Facts } from '../model/facts';
+import { at, reportsMergeCost, tablesOf, type Facts } from '../model/facts';
 import type { EventItem, TableItem } from '../model/types';
 import type { Tone } from '../overview/derive';
 
@@ -16,12 +16,16 @@ export const SCHEMA_SHOWN_S = 86_400;
 const costlyOf = (t: Pick<TableItem, 'files_rewritten' | 'files'>) =>
   t.files_rewritten !== null && t.files !== null && t.files > 0 && t.files_rewritten * 2 > t.files;
 
-export function listedAs(t: TableItem): Listed {
+/**
+ * `merges`: whether the table's sink reports a MERGE's cost (`reportsMergeCost`); `true` is
+ * Delta's.
+ */
+export function listedAs(t: TableItem, merges = true): Listed {
   if (t.halt !== null || t.state === 'halted') return 'halted';
   if (t.stale) return 'stale';
   if (t.state === 'snapshot') return 'snapshot';
   if (t.state === 'copied') return 'copied';
-  return costlyOf(t) ? 'costly' : 'streaming';
+  return merges && costlyOf(t) ? 'costly' : 'streaming';
 }
 
 export type Show = 'all' | 'halted' | 'stale' | 'schema' | 'costly' | 'snapshot';
@@ -113,9 +117,11 @@ export interface TableRow {
   /** Its changes a minute over 6 hours. */
   points: [number, number][];
   version: number | null;
-  /** The last MERGE's files rewritten, of the table's. */
+  /** The last MERGE's files rewritten, of the table's; `null` for a sink without a MERGE. */
   files: string | null;
   costly: boolean;
+  /** Its sink reports a MERGE's cost and a Delta version (Delta's); `false` for another sink. */
+  merges: boolean;
   schema: string;
   /** Its schema changed in the last 24 h. */
   changed: boolean;
@@ -154,6 +160,7 @@ export function tableRows(
 ): TableRow[] {
   const mysql = new Set(f.pipelines.filter((p) => p.source.type === 'mysql').map((p) => p.id));
   const unreachable = new Set(f.tablesUnreachable.map((u) => u.pipeline));
+  const sinks = new Map(f.pipelines.map((p) => [p.id, p.sink.type]));
   const recent = schema.filter((e) => e.kind.startsWith('schema.') && now - (at(e.at) ?? 0) < SCHEMA_SHOWN_S * 1000);
   // Each pipeline's changes, newest first, found once a call and not once a table.
   const byPipeline = new Map<string, EventItem[]>();
@@ -164,14 +171,17 @@ export function tableRows(
   }
   const rank = (l: Listed) => LISTED.indexOf(l);
   return tablesOf(f)
-    .map((t) => ({ t, listed: listedAs(t) }))
+    .map((t) => {
+      const merges = reportsMergeCost(sinks.get(t.pipeline));
+      return { t, merges, listed: listedAs(t, merges) };
+    })
     .sort(
       (a, b) =>
         rank(a.listed) - rank(b.listed) ||
         a.t.pipeline.localeCompare(b.t.pipeline) ||
         a.t.table.localeCompare(b.t.table),
     )
-    .map(({ t, listed }, order) => {
+    .map(({ t, merges, listed }, order) => {
       const fresh = at(t.fresh_as_of);
       const behind = fresh === null ? null : Math.max(0, (now - fresh) / 1000);
       const change = byPipeline.get(t.pipeline)?.find((e) => names(mysql.has(t.pipeline), e.object, t.table));
@@ -202,8 +212,10 @@ export function tableRows(
         changes: unreachable.has(t.pipeline) ? null : t.changes_per_minute,
         points: lines[lineKey(t.pipeline, t.table)] ?? [],
         version: t.version,
-        files: t.files_rewritten === null ? null : `${t.files_rewritten}${t.files === null ? '' : ` of ${t.files}`}`,
-        costly: costlyOf(t),
+        files:
+          !merges || t.files_rewritten === null ? null : `${t.files_rewritten}${t.files === null ? '' : ` of ${t.files}`}`,
+        costly: merges && costlyOf(t),
+        merges,
         schema: schemaText,
         changed: change !== undefined,
       };

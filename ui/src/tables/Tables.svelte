@@ -47,16 +47,20 @@
   onMount(() => void lines.ensure());
 
   // `width`: a column whose value ticks keeps that width (app.css), so the table stays still.
-  const headings: { column: Column | null; label: string; width?: string }[] = [
+  // Every sink's tables in one list: "Delta version" while all are Delta's, else "Version"; the
+  // MERGE's files while any is Delta's, its cell empty on another sink's row (M19g).
+  const allDelta = $derived(all.every((r) => r.merges));
+  const anyDelta = $derived(all.length === 0 || all.some((r) => r.merges));
+  const headings: { column: Column | null; label: string; width?: string }[] = $derived([
     { column: 'table', label: 'Table' },
     { column: 'pipeline', label: 'Pipeline' },
     { column: null, label: 'State' },
     { column: 'fresh', label: 'Fresh as of', width: 'w20' },
     { column: 'changes', label: 'Changes/min, 6 h', width: 'ws8' },
-    { column: 'version', label: 'Delta version' },
-    { column: null, label: 'Files rewritten / MERGE' },
+    { column: 'version', label: allDelta ? 'Delta version' : 'Version' },
+    ...(anyDelta ? [{ column: null, label: 'Files rewritten / MERGE' }] : []),
     { column: null, label: 'Schema' },
-  ];
+  ]);
 </script>
 
 <h2>Tables</h2>
@@ -126,11 +130,11 @@
           {r.changes ?? '—'}
         </td>
         <td>{r.version ?? '—'}</td>
-        <td class="files" class:orange={r.costly}>{r.files ?? '—'}</td>
+        {#if anyDelta}<td class="files" class:orange={r.costly}>{r.files ?? '—'}</td>{/if}
         <td class="schema" class:red={r.listed === 'halted'}>{r.schema}</td>
       </tr>
     {:else}
-      <tr><td colspan="8" class="muted">No table shown: change the filters.</td></tr>
+      <tr><td colspan={anyDelta ? 8 : 7} class="muted">No table shown: change the filters.</td></tr>
     {/each}
   </tbody>
 </table>

@@ -2,6 +2,7 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '../lib/api';
 import type { Role, Session } from '../lib/session';
+import type { SinkAt } from '../model/types';
 import { facts, NOW } from '../model/fixtures';
 import { Model } from '../model/model.svelte';
 import { detail, events, jobs, liveFigures } from './fixtures';
@@ -53,17 +54,18 @@ function client(): Client & { sent: unknown[][] } {
 const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
 
 async function render(
-  over: { role?: Role; offline?: boolean; missing?: boolean; stale?: boolean; last?: number | null; read?: Partial<PipelinePage['read']>; cluster?: Model['read']['cluster']; api?: Client } = {},
+  over: { role?: Role; offline?: boolean; missing?: boolean; stale?: boolean; last?: number | null; read?: Partial<PipelinePage['read']>; cluster?: Model['read']['cluster']; api?: Client; sink?: SinkAt['type'] } = {},
 ) {
   const api = over.api ?? client();
   const page = new PipelinePage(api, 'orders-pg', liveFigures(), () => NOW);
-  page.detail = detail();
+  page.detail = detail(over.sink === undefined ? {} : { sink: { ...facts().pipelines[0].sink, type: over.sink } });
   page.jobs = jobs();
   page.events = events();
   page.missing = over.missing ?? false;
   Object.assign(page.read, over.read ?? {});
   const model = new Model(api);
   model.facts = facts();
+  if (over.sink !== undefined) model.facts.pipelines[0].sink.type = over.sink;
   if (over.cluster !== undefined) model.read.cluster = over.cluster;
   const target = document.createElement('div');
   document.body.replaceChildren(target);
@@ -261,5 +263,15 @@ describe("a pipeline's page", () => {
   it("shows how old the source's read is, under its lines", async () => {
     const t = await render();
     expect(t.querySelector('aside')?.textContent).toContain('read 4 s ago');
+  });
+
+  it("shows another sink's tables by their version, without Delta's MERGE files", async () => {
+    const heads = (t: HTMLElement) => [...t.querySelectorAll('.cols table thead th')].map((h) => h.textContent);
+    let t = await render();
+    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Delta v', 'Files / MERGE', 'Schema']);
+    unmount(mounted!);
+    t = await render({ sink: 'object_store' });
+    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Version', 'Schema']);
+    expect([...t.querySelectorAll('.cols table tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([6, 6]);
   });
 });

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '../lib/api';
 import { Router } from '../lib/router.svelte';
 import type { Role, Session } from '../lib/session';
+import type { SinkAt } from '../model/types';
 import { facts, NOW } from '../model/fixtures';
 import { Model } from '../model/model.svelte';
 import { tableDetail, tableEvents, tableFacts } from './fixtures';
@@ -57,6 +58,9 @@ function render(
     seed?: boolean;
     /** Its detail failed to read, or isn't read yet. */
     noDetail?: boolean;
+    sink?: SinkAt['type'];
+    /** Only the pipeline list's sink type, not the table's detail. */
+    listSink?: SinkAt['type'];
   } = {},
 ) {
   history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
@@ -65,8 +69,11 @@ function render(
   const model = new Model(api);
   model.facts = facts();
   model.facts.pipelines[0].desired_state = over.desired ?? 'running';
+  if (over.sink !== undefined) model.facts.pipelines[0].sink.type = over.sink;
+  if (over.listSink !== undefined) model.facts.pipelines[0].sink.type = over.listSink;
   const page = new TablePage(api, 'orders-pg', 'public.refunds');
   page.detail = over.missing || over.noDetail ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
+  if (over.sink !== undefined && page.detail !== null) page.detail.sink_type = over.sink;
   page.missing = over.missing ?? false;
   page.events = tableEvents();
   Object.assign(page.read, over.read ?? {});
@@ -164,5 +171,23 @@ describe("a table's page", () => {
     expect(text(t.querySelector('.notice.failing'))).toBe(
       "Couldn't be read; showing what was last read: its charts (the server answered 503), last read 1 min ago",
     );
+  });
+
+  it("draws Delta's MERGE files only for a Delta table, before its detail is read too", () => {
+    const captions = (t: HTMLElement) => [...t.querySelectorAll('figure.chart figcaption')].map((c) => c.textContent?.split(' ·')[0].trim());
+    let { t } = render({ sink: 'object_store' });
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Commit duration, 24 h']);
+    unmount(mounted!);
+    ({ t } = render({ sink: 'object_store', noDetail: true }));
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Commit duration, 24 h']);
+  });
+
+  it("takes the sink type from the table's detail over the pipeline list", () => {
+    const captions = (t: HTMLElement) => [...t.querySelectorAll('figure.chart figcaption')].map((c) => c.textContent?.split(' ·')[0].trim());
+    let { t } = render({ sink: 'object_store', listSink: 'delta' });
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Commit duration, 24 h']);
+    unmount(mounted!);
+    ({ t } = render({ sink: 'delta', listSink: 'object_store' }));
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Files rewritten / MERGE, 24 h', 'Commit duration, 24 h']);
   });
 });
