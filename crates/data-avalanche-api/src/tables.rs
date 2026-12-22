@@ -37,6 +37,12 @@ pub const FACTS_FOR: Duration = Duration::from_secs(30);
 /// facts (`delta_error`), and the read goes on, kept for the next request once it ends.
 pub const FACTS_WITHIN: Duration = Duration::from_secs(10);
 
+/// How long a read of a table's facts and columns may run in all, the page waiting or not: past
+/// it the read fails (not kept), its key is freed, and the next request reads again. Bounds what
+/// the sink's store timeouts don't (two sink calls in a row, a cloud SDK's credential lookup;
+/// DA-API-22).
+pub const FACTS_READ_BOUND: Duration = Duration::from_secs(30);
+
 /// What the sink holds of a table, read at `at`.
 #[derive(Debug, Clone)]
 struct Read {
@@ -62,6 +68,8 @@ pub struct Lake {
     reading: Mutex<HashMap<Key, Reading>>,
     /// How long a request waits for a read: [`FACTS_WITHIN`].
     within: Duration,
+    /// How long a read may run in all: [`FACTS_READ_BOUND`].
+    ends_within: Duration,
 }
 
 impl Default for Lake {
@@ -74,10 +82,17 @@ impl Lake {
     /// A lake whose requests wait `within` for a read.
     #[must_use]
     pub(crate) fn with_bound(within: Duration) -> Self {
+        Self::with_bounds(within, FACTS_READ_BOUND)
+    }
+
+    /// A lake whose requests wait `within` for a read, and whose reads end in `ends_within`.
+    #[must_use]
+    pub(crate) fn with_bounds(within: Duration, ends_within: Duration) -> Self {
         Self {
             read: Mutex::default(),
             reading: Mutex::default(),
             within,
+            ends_within,
         }
     }
 
@@ -97,7 +112,8 @@ impl Lake {
     /// The sink's facts and columns of `table`: kept ones while fresh, else the read in flight,
     /// else a new one through a sink built for the pipeline now. A request waits for it
     /// [`FACTS_WITHIN`]; the read runs on its own task, so neither the bound nor a dropped request
-    /// ends it, and it is kept when it ends. A failed read isn't kept.
+    /// ends it, and it is kept when it ends. The read is bounded at [`FACTS_READ_BOUND`] in all,
+    /// the request waiting or not. A failed read isn't kept.
     async fn read(
         self: &Arc<Self>,
         factory: &Arc<dyn WorkerFactory>,
@@ -134,7 +150,8 @@ impl Lake {
             table.clone(),
         );
         let ended = key.clone();
-        // A read that never ends holds its key: the reader's store timeouts end it (DA-API-22).
+        // A read that never ends is ended at `FACTS_READ_BOUND`, so it can't hold its key for good
+        // (DA-API-22).
         let task = tokio::spawn(async move {
             // Leaves the flight however the read ends, a panic included: the next request reads
             // again.
@@ -142,7 +159,17 @@ impl Lake {
                 lake: Arc::clone(&lake),
                 key: ended,
             };
-            let r = read_sink(&*factory, &p, &table, generation).await;
+            let r = tokio::time::timeout(
+                lake.ends_within,
+                read_sink(&*factory, &p, &table, generation),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "not read within {} s",
+                    lake.ends_within.as_secs_f64()
+                ))
+            });
             // Kept before the read leaves the flight: a request in between finds one or the
             // other, and never reads again.
             if let Ok(r) = &r {
@@ -873,6 +900,19 @@ mod tests {
         watch::Sender<bool>,
         Arc<AtomicUsize>,
     ) {
+        gated_in(Lake::with_bound(bound)).await
+    }
+
+    /// [`gated`] with the lake given.
+    async fn gated_in(
+        lake: Lake,
+    ) -> (
+        std::net::SocketAddr,
+        crate::test_support::Lone,
+        tempfile::TempDir,
+        watch::Sender<bool>,
+        Arc<AtomicUsize>,
+    ) {
         let (gate, opened) = watch::channel(false);
         let builds = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&builds);
@@ -882,7 +922,7 @@ mod tests {
                 gate: opened,
                 builds: counted,
             });
-            n.lake = Arc::new(Lake::with_bound(bound));
+            n.lake = Arc::new(lake);
         })
         .await;
         (addr, lone, dir, gate, builds)
@@ -933,6 +973,29 @@ mod tests {
             builds.load(Ordering::SeqCst),
             1,
             "one read, ended in the background"
+        );
+    }
+
+    /// A read that never ends is ended at its bound, whoever waits: it leaves the flight, and the
+    /// next request reads again.
+    #[tokio::test]
+    async fn a_read_that_never_ends_is_ended_at_its_bound() {
+        let lake = Lake::with_bounds(Duration::from_millis(100), Duration::from_millis(300));
+        let (addr, lone, _dir, _gate, builds) = gated_in(lake).await;
+        let docs = (lone.node.docs)(&config().pipelines["orders"]).unwrap();
+        docs.save_table_schema(&schema("orders", false))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (code, v) = page(addr, "public.orders").await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(&v["delta_error"], &json!("not read within 0.1 s"));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "the first read ended at its bound, the second request read again"
         );
     }
 

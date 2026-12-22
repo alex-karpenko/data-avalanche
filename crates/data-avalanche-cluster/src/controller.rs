@@ -60,9 +60,9 @@ pub trait WorkerFactory: Send + Sync + Debug {
     fn build(&self, pipeline: &Pipeline) -> Result<Parts, String>;
 
     /// The pipeline's sink alone, for a read that isn't a worker's: the admin API's table page
-    /// (D-M13d.7). It builds no source, and the binary's sink is on the read timeouts, so a hung
-    /// store ends the read soon after the page stops waiting (DA-API-22). The default is
-    /// `build`'s sink.
+    /// (D-M13d.7). The binary's reader is the sink alone, built on the read timeouts, so a hung
+    /// store ends the read soon after the page stops waiting (DA-API-22). The default is the
+    /// worker's sink (`build`'s), source and all.
     ///
     /// # Errors
     /// The sink can't be built from the config.

@@ -11,7 +11,7 @@ resolves: [DA-API-22]
 
 **Goal:** fix DA-API-22 in 1.3.0 (Oleksii, 2026-12-22). The table page reads a table's facts and
 columns through the sink alone, never the worker's parts, and every request that read makes is
-bounded by a read profile of timeouts. A store that hangs then ends the read within about 25 s,
+bounded by a read profile of timeouts. A store that hangs then ends the read within 30 s,
 not the minutes it takes today.
 
 **Architecture:**
@@ -52,6 +52,9 @@ binary. deltalake 1.1.2 / deltalake-core 1.1.5 (`object_store` 0.13.2 under it),
   `DATA`): `request` 15 s, `connect` 2 s, `max_retries` 2, `retry_timeout` 10 s. Its doc: a hung or
   failing store surfaces within about `retry_timeout + request` = 25 s, so a read the page stopped
   waiting for (10 s) ends soon after. Q-M19f-1.
+- **`FACTS_READ_BOUND`** (`crates/data-avalanche-api/src/tables.rs`, beside `FACTS_FOR` and
+  `FACTS_WITHIN`): 30 s, how long a read may run in all. A `Lake` field (`ends_within`), applied
+  in the spawned read task around `read_sink`; past it the read fails and leaves the flight.
 - **`DeltaLocation::with_timeouts(self, timeouts: &Timeouts) -> Self`** (`#[must_use]`,
   `sink-delta/src/config.rs`). A `Bucket` appends these four options after its own, so they win in
   `storage_options` (the last value of a key wins):
@@ -134,7 +137,7 @@ binary. deltalake 1.1.2 / deltalake-core 1.1.5 (`object_store` 0.13.2 under it),
 | `crates/data-avalanche-cluster/src/controller.rs` | 2 | `WorkerFactory::reader` |
 | `crates/data-avalanche/src/wiring.rs` | 2 | `delta_reader_config`, `ICEBERG_IN_V2`, `object_sink_with`, `Factory::reader`; tests |
 | `crates/data-avalanche-api/src/tables.rs` | 2 | `read_sink` through `reader`; test `the_page_reads_through_the_reader` |
-| `docs/src/content/docs/runbooks/pipeline-figures.md` | 2 | a hung store ends the read within about 25 s |
+| `docs/src/content/docs/runbooks/pipeline-figures.md` | 2, fix wave | a read ends within 30 s in all (`FACTS_READ_BOUND`) |
 | `doc/v1.3/M19f-table-reads.md`, `doc/v1.3/README.md` | plan | this plan; the index row and "For 1.3.0" |
 | `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | merge | DA-API-22 ✅, a dated section (its own gap PR) |
 
@@ -310,4 +313,9 @@ committed:
 
 ## Deviations during execution
 
-None yet.
+- **The page's read on a hung store took about 30 s (up to about 50 s), not the 25 s planned.** The
+  whole-branch review measured it: `facts` and `table_state` run one after the other through the
+  Delta sink's per-table lock, and each waits out the timeouts. The fix wave bounds the whole read
+  at `FACTS_READ_BOUND` (30 s; Oleksii, 2026-12-22), with the test
+  `a_read_that_never_ends_is_ended_at_its_bound`. Also: `WorkerFactory::reader`'s doc, and the
+  runbook's wrap.
