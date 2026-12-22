@@ -780,8 +780,9 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
 1. **Marker:** `<schema>/<table>/_data_avalanche/marker`, a JSON document beside the data,
    written by compare-and-swap. It holds the pipeline, the owner epoch, the append sequence, the
    position, pin and snapshot step, the table's key and schema, the pending files, and a claim
-   count, raised by every claim: an S3 version is the content's hash, so a claim must change the
-   document's bytes. A table holding another pipeline's marker is refused (`SINK_REJECTED`).
+   count, raised by every claim and every reposition: an S3 version is the content's hash, so
+   neither may write bytes the document held before. A table holding another pipeline's marker is
+   refused (`SINK_REJECTED`).
 2. **Crash and zombie:** an append that finds the pending files of an earlier attempt first claims
    the marker (a CAS of its own owner epoch and a raised claim count, the pending kept), then
    deletes them, so no writer of an older epoch can still commit them. A commit CAS whose outcome
