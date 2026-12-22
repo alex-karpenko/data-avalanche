@@ -146,7 +146,7 @@ committed, `npm ci` in `ui/` and `docs/`:
 **Interfaces:**
 - Produces: `reportsMergeCost`, `TableRow.merges` (Global Constraints).
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - **`Pipeline.test.ts`:** `render` takes `sink?: SinkAt['type']`. It sets `page.detail` to
     `detail({ sink: { ...facts().pipelines[0].sink, type: over.sink } })` and
     `model.facts.pipelines[0].sink.type`. The test, `shows another sink's tables by their version,
@@ -184,12 +184,12 @@ committed, `npm ci` in `ui/` and `docs/`:
     `sink: 'object_store'`, and again with `noDetail: true` as well, the charts' captions are
     `['Changes/min, 24 h', 'Commit duration, 24 h']`.
 
-- [ ] **Step 2: Run them to see them fail.**
+- [x] **Step 2: Run them to see them fail.**
   `npx vitest run src/pipelines/Pipeline.test.ts src/tables` in `ui/`. Expected: the four new
   tests fail (Delta's headings, a files cell and `merges` missing, a third chart), and the other
   49 pass.
 
-- [ ] **Step 3: Implement** as the Global Constraints say. Then:
+- [x] **Step 3: Implement** as the Global Constraints say. Then:
   - **`console.md`:**
     - the pipeline's page: after "last schema change" add "(on another sink, the version alone:
       it rewrites no files)";
@@ -203,12 +203,12 @@ committed, `npm ci` in `ui/` and `docs/`:
     `Version` (the list once any such table is listed), and leave out the last MERGE's files (the
     list's cell empty), and its page draws no files-rewritten chart." Bump `updated:`.
 
-- [ ] **Step 4: Run them to see them pass.**
+- [x] **Step 4: Run them to see them pass.**
   - The same command. Expected: 53 passed.
   - Then the gates: in `ui/`, `npm run check` (0 errors, 0 warnings), `npm test` (397 passed),
     `npm run build`; in `docs/`, `npm run build`; the cargo gates.
 
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `fix(ui): another sink's tables show their version, without Delta's MERGE cost (DA-API-23)`.
 
 ## After the last task
@@ -222,4 +222,23 @@ committed, `npm ci` in `ui/` and `docs/`:
 
 ## Deviations during execution
 
-None yet.
+- **Executed 2026-12-22:** Task 1 in `222f37e`, reviewed with no Critical or Important finding.
+  The whole-branch review (no Critical or Important either) left six minors. The fix wave
+  (`2d21e51`), with a scoped re-review, took three of them:
+  - `listedAs` takes the sink's `merges` (default `true`), so another sink's table is never ranked
+    `costly`. Today it couldn't be (the object-store sink reports no file count); a later sink
+    that reports one without a MERGE would have been. The existing test's `t.map(listedAs)` became
+    `t.map((x) => listedAs(x))`, since `map` would pass the index as `merges`.
+  - `console.md`'s clauses moved next to what each describes; the Tables page says the files
+    column is left out when no Delta table is listed.
+  - Tests of which sink type wins on the table's page (the detail's, over the pipeline list's) and
+    of a filtered empty view of the Tables page (its columns follow the whole list).
+- **Left, by ruling:** a cold deep link to an object-store table draws the empty files chart (and
+  the pipeline page its columns) for the fraction of a second before the pipeline list arrives;
+  the table page's chart grid keeps its `three` class with two charts, and `files_rewritten` is
+  still fetched for a chart not drawn.
+- **For DA-API-24 (1.4.0), beside Q-M19g-1's wording:** the "Costly MERGE" chip and the Tables
+  page's footnote still show when no Delta table is listed.
+- **Verified at `2d21e51`:** in `ui/`, `npm run check` 0 errors and 0 warnings, `npm test` 400
+  passed, the build; the docs site 33 pages; fmt and both clippy runs clean, `cargo test
+  --workspace` 2077 passed (the fixer's run).
