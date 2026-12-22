@@ -119,11 +119,11 @@
 </nav>
 
 {#if tab === 'running'}
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     {#if current === undefined}
       <p class="muted">{page.read.generations.error === null ? 'Reading the generations…' : 'No generation could be read.'}</p>
     {:else}
-      {@const l = generationLines(current, now)}
+      {const l = $derived(generationLines(current, now))}
       <h3>Generation {l.title}</h3>
       <p class="muted">{l.from}. Secrets are masked: a <code>${'{VAR}'}</code> as written, a literal as the start of its fingerprint.</p>
       {#if running === null}
@@ -135,12 +135,12 @@
   </section>
 {:else if tab === 'generations'}
   <div class="split">
-    <section class="panel list" class:stale>
+    <section class={['panel list', { stale }]}>
       <p class="muted">Click one, then shift-click another to compare.</p>
       <ul>
         {#each page.generations as g (g.generation)}
-          {@const l = generationLines(g, now)}
-          <li class:picked={shown !== null && (g.generation === shown.from || g.generation === shown.to)}>
+          {const l = $derived(generationLines(g, now))}
+          <li class={{ picked: shown !== null && (g.generation === shown.from || g.generation === shown.to) }}>
             <a href="/ui/config/generations?to={g.generation}" onclick={(e) => choose(e, g.generation)}>
               <b>{l.title}</b>{#if g.current}{' '}<span class="chip green">running</span>{/if}
               <span class="muted">{l.from}</span>
@@ -152,7 +152,7 @@
         <button type="button" onclick={() => void page.more()}>Older generations</button>
       {/if}
     </section>
-    <section class="panel diff" class:stale>
+    <section class={['panel diff', { stale }]}>
       {#if shown === null}
         <p class="muted">Pick two generations to compare.</p>
       {:else if diff === null}
@@ -182,7 +182,7 @@
     </section>
   </div>
 {:else if tab === 'nodes'}
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     <table class="nodes">
       <thead><tr><th>Node</th><th>Runs</th><th>Its file</th><th>Restart pending</th></tr></thead>
       <tbody>
@@ -267,7 +267,7 @@
         </table>
       {/if}
       {#if 'checked' in result}
-        {@const lines = wouldChange(result.checked)}
+        {const lines = $derived(wouldChange(result.checked))}
         {#if !result.checked.secrets_compared}
           <p class="muted">Its secrets weren't compared with the running ones: a pasted text's never are.</p>
         {/if}
@@ -282,7 +282,7 @@
           </tbody>
         </table>
         {#if fromNode !== null}
-          {@const next = result.checked.against_generation + 1}
+          {const next = $derived(result.checked.against_generation + 1)}
           {#if needsAccept(result.checked)}
             <label class="accept">
               <input type="checkbox" bind:checked={accept} />

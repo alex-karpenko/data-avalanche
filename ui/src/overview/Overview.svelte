@@ -42,7 +42,7 @@
 {#if list.length === 0}
   <p class="muted">Nothing needs attention.</p>
 {:else}
-  <ul class="att" class:stale>
+  <ul class={['att', { stale }]}>
     {#each list as a (a.severity + a.what + a.href)}
       <li>
         <span class="dot {a.severity}" title={a.severity}></span>
@@ -64,7 +64,7 @@
 <div class="two">
   <section>
     <h3>Pipelines</h3>
-    <table class:stale>
+    <table class={{ stale }}>
       <thead>
         <tr><th>Pipeline</th><th>State</th><th>Node</th><th class="tick ws8">Lag, last hour</th><th class="tick w10">Last commit</th></tr>
       </thead>
@@ -89,7 +89,7 @@
   </section>
   <section>
     <h3>Recent events</h3>
-    <ul class="ev" class:stale>
+    <ul class={['ev', { stale }]}>
       {#each events as e (e.key)}
         <li>
           <span class="t">{clock(Date.parse(e.at))}</span>

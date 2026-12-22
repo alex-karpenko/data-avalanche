@@ -122,7 +122,7 @@
     <p class="notice failing" role="alert">{failing}</p>
   {/if}
 
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     <h3>Tables</h3>
     <table class="tables">
       <thead><tr><th>Table</th><th class="w14">State</th><th class="tick w14">Rows</th><th class="w14">Copy</th><th class="w16">Lake readers see</th></tr></thead>
@@ -146,7 +146,7 @@
     {/if}
   </section>
 
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     <h3>Effect on the pipeline, since the start</h3>
     <div class="two">
       <Chart
@@ -190,13 +190,12 @@
         {/each}
       </dl>
     </section>
-    <section class="panel" class:stale>
+    <section class={['panel', { stale }]}>
       <h3>Job events</h3>
       <ul class="events">
         {#each lines as e (e.key)}
           <li
-            class:on={e.key === hovered}
-            class={e.severity}
+            class={[e.severity, { on: e.key === hovered }]}
             onmouseenter={() => (hovered = e.key)}
             onmouseleave={() => (hovered = null)}
           >

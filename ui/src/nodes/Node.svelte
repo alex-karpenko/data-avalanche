@@ -113,7 +113,7 @@
     <p class="notice failing" role="alert">{failing}</p>
   {/if}
 
-  <section class="panel pipelines" class:stale>
+  <section class={['panel pipelines', { stale }]}>
     <h3>Pipelines on this node · {held.length}</h3>
     <table>
       <thead>
@@ -137,7 +137,7 @@
     </table>
   </section>
 
-  <section class="panel charts" class:stale>
+  <section class={['panel charts', { stale }]}>
     <h3>This node, 6 h</h3>
     <div class="three">
       <div>
@@ -172,7 +172,7 @@
   </section>
 
   <div class="cols">
-    <section class="panel" class:stale>
+    <section class={['panel', { stale }]}>
       <h3>Activity on this node</h3>
       <ul class="activity">
         {#each lines as e (e.key)}
@@ -186,7 +186,7 @@
       </ul>
       <a href="/ui/events?node={encodeURIComponent(name)}">All its events →</a>
     </section>
-    <section class="panel gossip" class:stale>
+    <section class={['panel gossip', { stale }]}>
       <h3>Gossip</h3>
       {#if live === null}
         <p class="muted">Not read yet.</p>
@@ -202,8 +202,8 @@
   </div>
 
   {#if acting !== null}
-    {@const v = acting}
-    {@const target = nodeTarget(name, model.facts, via)}
+    {const v = $derived(acting)}
+    {const target = $derived(nodeTarget(name, model.facts, via))}
     <Dialog
       title={NODE_ACTIONS[v].title(name)}
       lines={NODE_ACTIONS[v].lines(target)}

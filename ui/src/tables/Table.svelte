@@ -124,7 +124,7 @@
     </section>
   {/if}
 
-  <section class="panel charts" class:stale>
+  <section class={['panel charts', { stale }]}>
     <h3>This table, 24 h</h3>
     <div class="three">
       <Chart
@@ -166,7 +166,7 @@
   </section>
 
   <div class="cols">
-    <section class="panel" class:stale>
+    <section class={['panel', { stale }]}>
       <h3>Schema · source vs {sink}</h3>
       <table class="columns">
         <thead><tr><th>Column</th><th>Source</th><th>{sink}</th><th></th></tr></thead>
@@ -190,13 +190,12 @@
     </section>
 
     <aside>
-      <section class="panel" class:stale>
+      <section class={['panel', { stale }]}>
         <h3>History of this table</h3>
         <ul class="history">
           {#each lines as e (e.key)}
             <li
-              class:on={e.key === hovered}
-              class={e.severity}
+              class={[e.severity, { on: e.key === hovered }]}
               onmouseenter={() => (hovered = e.key)}
               onmouseleave={() => (hovered = null)}
             >
@@ -208,7 +207,7 @@
           {/each}
         </ul>
       </section>
-      <section class="panel" class:stale>
+      <section class={['panel', { stale }]}>
         <h3>Snapshot jobs that copied it</h3>
         <ul class="copies">
           {#each jobs as j (j.href)}
