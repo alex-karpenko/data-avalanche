@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-22
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -779,16 +779,17 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
 
 1. **Marker:** `<schema>/<table>/_data_avalanche/marker`, a JSON document beside the data,
    written by compare-and-swap. It holds the pipeline, the owner epoch, the append sequence, the
-   position, pin and snapshot step, the table's key and schema, and the pending files. A table
-   holding another pipeline's marker is refused (`SINK_REJECTED`).
+   position, pin and snapshot step, the table's key and schema, the pending files, and a claim
+   count, raised by every claim: an S3 version is the content's hash, so a claim must change the
+   document's bytes. A table holding another pipeline's marker is refused (`SINK_REJECTED`).
 2. **Crash and zombie:** an append that finds the pending files of an earlier attempt first claims
-   the marker (a CAS of its own owner epoch, the pending kept), then deletes them, so no writer of
-   an older epoch can still commit them. A commit CAS whose outcome is unknown deletes its files
-   only when the marker's sequence is below its own: they may be committed. A file's name carries
-   the writer's epoch, so a fenced writer's file never replaces the owner's. A lister's committed
-   files: those whose sequence is at most the marker's and, of those sharing a sequence, the
-   highest epoch's. Atomic visibility is given to readers of the marker, not to readers that only
-   list.
+   the marker (a CAS of its own owner epoch and a raised claim count, the pending kept), then
+   deletes them, so no writer of an older epoch can still commit them. A commit CAS whose outcome
+   is unknown deletes its files only when the marker's sequence is below its own: they may be
+   committed. A file's name carries the writer's epoch, so a fenced writer's file never replaces
+   the owner's. A lister's committed files: those whose sequence is at most the marker's and, of
+   those sharing a sequence, the highest epoch's. Atomic visibility is given to readers of the
+   marker, not to readers that only list.
 3. **Files:** the row envelope (Hop 3c) in `sink.object_store.encoding`. `time` is text in
    Parquet and Avro, and `uuid` is text in Parquet.
 4. **Schema evolution:** an added column is in later files; drop and rename are `Degraded` (later
