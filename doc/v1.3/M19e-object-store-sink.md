@@ -828,3 +828,8 @@ this plan was presented. The patch is
   D-M19e.2's marker gains `claims`, a count every claim raises and every later write carries.
   Spec patch S-M19e.7 (the realization's items 1 and 2) approved and applied (Oleksii,
   2026-12-22).
+- **Fix wave 2's re-review** found a reposition able to repeat an earlier document: it writes no
+  claim and keeps the sequence, so two opposite repositions in one epoch (p1 → p2 → p1) rewrite
+  the bytes of the first, and on S3 a delayed reposition CAS could land and move the position
+  back. A reposition raises the claim count too. Spec patch S-M19e.8 (item 1) approved and
+  applied (Oleksii, 2026-12-22).
