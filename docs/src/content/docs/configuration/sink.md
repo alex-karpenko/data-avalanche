@@ -153,9 +153,8 @@ compares `_lsn` as LSNs: see [Changelog mode](#changelog-mode).
 
 An encoding change applies to the next file only; a table's earlier files keep theirs. After a
 change the glob above misses the files of the other encodings, so read each encoding with its own
-glob. A
-compressed text table's glob ends in its suffix (`*.jsonl.gz`, `*.jsonl.zst`): DuckDB's `read_json`
-reads gzip and zstd by the extension.
+glob. A compressed text table's glob ends in its suffix (`*.jsonl.gz`, `*.jsonl.zst`): DuckDB's
+`read_json` reads gzip and zstd by the extension.
 
 Spark reads Parquet with `mergeSchema` (it takes the `dt=` folders as a partition column):
 

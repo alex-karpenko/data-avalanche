@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use data_avalanche_codec::Encoding;
@@ -820,6 +821,79 @@ async fn reading_a_missing_file_is_permanent() {
         .await
         .unwrap_err();
     assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+}
+
+/// A store that refuses every request: a permission the node lacks.
+#[derive(Debug)]
+struct Denied;
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Denied")
+    }
+}
+
+fn denied(at: &Path) -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: at.to_string(),
+        source: "access denied (test)".into(),
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Denied {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        _: PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Err(denied(location))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Err(denied(location))
+    }
+
+    async fn get_opts(&self, location: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+        Err(denied(location))
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations.map(|p| p.and_then(|p| Err(denied(&p)))).boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let e = denied(&prefix.cloned().unwrap_or_default());
+        futures_util::stream::once(async move { Err(e) }).boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        Err(denied(&prefix.cloned().unwrap_or_default()))
+    }
+
+    async fn copy_opts(&self, from: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        Err(denied(from))
+    }
+}
+
+#[tokio::test]
+async fn reading_a_denied_file_is_permanent() {
+    let store: Arc<dyn ObjectStore> = Arc::new(Denied);
+    let s = sink_of(&store, "p", Compression::None);
+    let e = s
+        .read("public/items/dt=2023-12-08/denied")
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+    assert!(e.to_string().contains("access denied"), "{e}");
 }
 
 #[tokio::test]

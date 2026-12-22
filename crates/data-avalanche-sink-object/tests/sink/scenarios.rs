@@ -292,7 +292,8 @@ pub async fn a_late_commit_of_our_own(store: &Arc<dyn ObjectStore>, prefix: &str
 
 /// Two writers on one table: epoch 1, a node that lost its lease while stalled, and epoch 2, the
 /// new owner, append the same source at once. Once the owner writes the marker, every append of
-/// the zombie is fenced or loses; the table holds each event once (by the reader's rule). The
+/// the zombie is fenced or loses, and the zombie must reach its fence; the table holds each event
+/// once (by the reader's rule). The
 /// owner reads 3 transactions past the zombie's, so it writes the marker at least once.
 pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
     const ZOMBIE_TXNS: u64 = 12;
@@ -308,7 +309,8 @@ pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
             let mut outcomes = vec![];
             'source: for i in 1..=ZOMBIE_TXNS {
                 tokio::task::yield_now().await;
-                for _ in 0..3 {
+                let mut tries = 0;
+                loop {
                     match try_append(&zombie, log(&schema(), &[txn(i)], "z"), 1).await {
                         Ok(o @ CommitOutcome::Fenced { .. }) => {
                             outcomes.push(o);
@@ -318,11 +320,25 @@ pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
                             outcomes.push(o);
                             continue 'source;
                         }
-                        Err(e) if e.is_transient() => {}
+                        // A lost race; a run of them fails the test, it doesn't end the zombie.
+                        Err(e) if e.is_transient() && tries < 20 => tries += 1,
                         Err(e) => panic!("the zombie's append: {e}"),
                     }
                 }
-                break;
+            }
+            // Its source done before the owner caught up (the owner's flushes the zombie
+            // covered are skipped, unwritten), the stalled zombie sends its last flush again
+            // until the owner's term reaches the marker: it must end fenced.
+            let mut tries = 0;
+            while !matches!(outcomes.last(), Some(CommitOutcome::Fenced { .. })) {
+                match try_append(&zombie, log(&schema(), &[txn(ZOMBIE_TXNS)], "z"), 1).await {
+                    Ok(o @ CommitOutcome::Fenced { .. }) => outcomes.push(o),
+                    Ok(CommitOutcome::SkippedCovered) if tries < 2_000 => tries += 1,
+                    Err(e) if e.is_transient() && tries < 2_000 => tries += 1,
+                    Ok(o) => panic!("the zombie's replay, not fenced: {o:?}"),
+                    Err(e) => panic!("the zombie's replay: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             outcomes
         })
@@ -357,7 +373,11 @@ pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
     };
     let outcomes = z.await.unwrap();
     o.await.unwrap();
-    // The zombie stops at its first fence; nothing it did after is counted.
+    // The zombie is fenced, and stops at its first fence; nothing it did after is counted.
+    assert!(
+        matches!(outcomes.last(), Some(CommitOutcome::Fenced { .. })),
+        "the zombie was never fenced: {outcomes:?}"
+    );
     assert!(
         outcomes[..outcomes.len().saturating_sub(1)]
             .iter()

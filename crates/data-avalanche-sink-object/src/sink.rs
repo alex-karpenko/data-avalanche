@@ -22,8 +22,8 @@ use data_avalanche_core::{
     TableFacts, TableRef, TableSpec, WriteMode, added_column_field,
 };
 use data_avalanche_storage::{
-    COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore, join,
-    unescape_table_segment,
+    COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore,
+    is_permanent_error, join, unescape_table_segment,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
@@ -146,13 +146,13 @@ impl ObjectSink {
     /// The bytes of a stored file (`key` relative to `sink.prefix`), for tests and tools.
     ///
     /// # Errors
-    /// The store failed (`Transient`), or the file isn't there (`Permanent`: reading again won't
-    /// find it).
+    /// `Permanent` when reading again won't help: the file isn't there, the key is invalid, or
+    /// the store refuses the read (a permission); `Transient` when the store failed otherwise.
     pub async fn read(&self, key: &str) -> Result<Bytes, SinkError> {
         let path = Path::parse(join(&[&self.config.prefix, key]))
             .map_err(|e| permanent(format!("invalid key {key}: {e}")))?;
         let failed = |e: object_store::Error| match e {
-            object_store::Error::NotFound { .. } => permanent(format!("reading {key}: {e}")),
+            e if is_permanent_error(&e) => permanent(format!("reading {key}: {e}")),
             e => SinkError::Transient {
                 reason: format!("reading {key}: {e}"),
             },
