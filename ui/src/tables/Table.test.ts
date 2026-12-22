@@ -59,6 +59,8 @@ function render(
     /** Its detail failed to read, or isn't read yet. */
     noDetail?: boolean;
     sink?: SinkAt['type'];
+    /** Only the pipeline list's sink type, not the table's detail. */
+    listSink?: SinkAt['type'];
   } = {},
 ) {
   history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
@@ -68,6 +70,7 @@ function render(
   model.facts = facts();
   model.facts.pipelines[0].desired_state = over.desired ?? 'running';
   if (over.sink !== undefined) model.facts.pipelines[0].sink.type = over.sink;
+  if (over.listSink !== undefined) model.facts.pipelines[0].sink.type = over.listSink;
   const page = new TablePage(api, 'orders-pg', 'public.refunds');
   page.detail = over.missing || over.noDetail ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
   if (over.sink !== undefined && page.detail !== null) page.detail.sink_type = over.sink;
@@ -177,5 +180,14 @@ describe("a table's page", () => {
     unmount(mounted!);
     ({ t } = render({ sink: 'object_store', noDetail: true }));
     expect(captions(t)).toEqual(['Changes/min, 24 h', 'Commit duration, 24 h']);
+  });
+
+  it("takes the sink type from the table's detail over the pipeline list", () => {
+    const captions = (t: HTMLElement) => [...t.querySelectorAll('figure.chart figcaption')].map((c) => c.textContent?.split(' ·')[0].trim());
+    let { t } = render({ sink: 'object_store', listSink: 'delta' });
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Commit duration, 24 h']);
+    unmount(mounted!);
+    ({ t } = render({ sink: 'delta', listSink: 'object_store' }));
+    expect(captions(t)).toEqual(['Changes/min, 24 h', 'Files rewritten / MERGE, 24 h', 'Commit duration, 24 h']);
   });
 });

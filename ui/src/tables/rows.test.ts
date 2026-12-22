@@ -148,8 +148,15 @@ describe('the table list', () => {
     expect(view(all, { ...q, show: 'all', pipeline: null, text: 'invoic', sort: null }).map((r) => r.table)).toEqual(['invoices']);
   });
 
+  it("ranks another sink's table by its state, never as a costly MERGE", () => {
+    const t = tableFacts().tables.find((x) => x.files_rewritten === 300 && x.files === 400)!;
+    expect(t.state).toBe('streaming');
+    expect(listedAs(t)).toBe('costly');
+    expect(listedAs(t, false)).toBe('streaming');
+  });
+
   it('ranks a table as the server lists it', () => {
     const t = tableFacts().tables;
-    expect(t.map(listedAs)).toEqual(['streaming', 'halted', 'snapshot', 'stale', 'costly']);
+    expect(t.map((x) => listedAs(x))).toEqual(['streaming', 'halted', 'snapshot', 'stale', 'costly']);
   });
 });

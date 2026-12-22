@@ -110,4 +110,24 @@ describe('the Tables page', () => {
     expect(heads(t)).toEqual(['Table', 'Pipeline', 'State', 'Fresh as of', 'Changes/min, 6 h', 'Version', 'Schema']);
     expect([...t.querySelectorAll('tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([7, 7, 7, 7, 7]);
   });
+
+  it('keeps the columns of the whole list when a filter shows no table', () => {
+    const heads = (t: HTMLElement) => [...t.querySelectorAll('thead th')].map((h) => h.textContent?.trim());
+    const empty = (t: HTMLElement) => {
+      const rows = [...t.querySelectorAll('tbody tr')];
+      expect(rows).toHaveLength(1);
+      const tds = rows[0].querySelectorAll('td');
+      expect(tds).toHaveLength(1);
+      return [tds[0].getAttribute('colspan'), tds[0].textContent?.trim()];
+    };
+    let { t } = render({ path: '/ui/tables?q=no-such-table', objectStore: facts().pipelines.map((p) => p.id) });
+    expect(heads(t)).toHaveLength(7);
+    expect(heads(t)).not.toContain('Files rewritten / MERGE');
+    expect(empty(t)).toEqual(['7', 'No table shown: change the filters.']);
+    unmount(mounted!);
+    ({ t } = render({ path: '/ui/tables?q=no-such-table', objectStore: ['billing-mysql'] }));
+    expect(heads(t)).toHaveLength(8);
+    expect(heads(t)).toContain('Files rewritten / MERGE');
+    expect(empty(t)).toEqual(['8', 'No table shown: change the filters.']);
+  });
 });

@@ -167,8 +167,9 @@ between rows and Enter opens one.
 
 A pipeline's page has its source and sink, its node and lease, its lag over 6 hours with the
 events that marked it (actions, halts, failovers, snapshot jobs) drawn on the chart, its tables
-with their changes, Delta version, files rewritten by the last MERGE and last schema change (on
-another sink, the version alone: it rewrites no files), what its source keeps for it
+with their changes, version (`Delta v` for Delta, else `Version`), files rewritten by the last
+MERGE (Delta's only: another sink rewrites no files, so the column is left out) and last schema
+change, what its source keeps for it
 (PostgreSQL's slot, the WAL it holds against `max_slot_wal_keep_size`, the confirmed LSN and the
 publication; MySQL's position, how long the server keeps binlogs, and how far behind the stream
 reads), its snapshot jobs, and what happened to it. Hovering an event on the
@@ -208,9 +209,10 @@ stay ticked and come back, selected, when the filter is cleared.
 **Tables** lists every pipeline's tables, the halted first: the state (`halted` with its code,
 `stale`, `snapshot` with its progress, `running`), the pipeline, how fresh it is for a lake
 reader (the source time of the newest change committed; a halted table's says how far behind),
-its changes a minute over 6 hours, its Delta version, the files the last MERGE rewrote against the
-table's (orange when over half of them; empty for another sink's table, and the heading `Version`
-once one is listed), and its schema (its halt first, else the last day's change, else its
+its changes a minute over 6 hours, its version (headed `Delta version` while every table listed is
+Delta's, else `Version`), the files the last MERGE rewrote against the table's (orange when over
+half of them; empty for another sink's table, and left out when no Delta table is listed), and its
+schema (its halt first, else the last day's change, else its
 soft-dropped columns). The chips show the halted, the stale (older than the lag target while the
 source changes it), those whose schema changed in the last 24 hours, those with a costly MERGE and
 those being copied. The filters (chip, pipeline, name) and the sort are kept in the page's address,

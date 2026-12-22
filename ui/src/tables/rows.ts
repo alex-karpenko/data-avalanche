@@ -16,12 +16,16 @@ export const SCHEMA_SHOWN_S = 86_400;
 const costlyOf = (t: Pick<TableItem, 'files_rewritten' | 'files'>) =>
   t.files_rewritten !== null && t.files !== null && t.files > 0 && t.files_rewritten * 2 > t.files;
 
-export function listedAs(t: TableItem): Listed {
+/**
+ * `merges`: whether the table's sink reports a MERGE's cost (`reportsMergeCost`); `true` is
+ * Delta's.
+ */
+export function listedAs(t: TableItem, merges = true): Listed {
   if (t.halt !== null || t.state === 'halted') return 'halted';
   if (t.stale) return 'stale';
   if (t.state === 'snapshot') return 'snapshot';
   if (t.state === 'copied') return 'copied';
-  return costlyOf(t) ? 'costly' : 'streaming';
+  return merges && costlyOf(t) ? 'costly' : 'streaming';
 }
 
 export type Show = 'all' | 'halted' | 'stale' | 'schema' | 'costly' | 'snapshot';
@@ -167,16 +171,18 @@ export function tableRows(
   }
   const rank = (l: Listed) => LISTED.indexOf(l);
   return tablesOf(f)
-    .map((t) => ({ t, listed: listedAs(t) }))
+    .map((t) => {
+      const merges = reportsMergeCost(sinks.get(t.pipeline));
+      return { t, merges, listed: listedAs(t, merges) };
+    })
     .sort(
       (a, b) =>
         rank(a.listed) - rank(b.listed) ||
         a.t.pipeline.localeCompare(b.t.pipeline) ||
         a.t.table.localeCompare(b.t.table),
     )
-    .map(({ t, listed }, order) => {
+    .map(({ t, merges, listed }, order) => {
       const fresh = at(t.fresh_as_of);
-      const merges = reportsMergeCost(sinks.get(t.pipeline));
       const behind = fresh === null ? null : Math.max(0, (now - fresh) / 1000);
       const change = byPipeline.get(t.pipeline)?.find((e) => names(mysql.has(t.pipeline), e.object, t.table));
       const schemaText =
