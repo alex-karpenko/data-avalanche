@@ -293,8 +293,8 @@ pub async fn a_late_commit_of_our_own(store: &Arc<dyn ObjectStore>, prefix: &str
 /// Two writers on one table: epoch 1, a node that lost its lease while stalled, and epoch 2, the
 /// new owner, append the same source at once. Once the owner writes the marker, every append of
 /// the zombie is fenced or loses, and the zombie must reach its fence; the table holds each event
-/// once (by the reader's rule). The
-/// owner reads 3 transactions past the zombie's, so it writes the marker at least once.
+/// once (by the reader's rule). The owner reads 3 transactions past the zombie's, so it writes
+/// the marker at least once.
 pub async fn two_writers(store: &Arc<dyn ObjectStore>, prefix: &str) {
     const ZOMBIE_TXNS: u64 = 12;
     const TXNS: u64 = 15;

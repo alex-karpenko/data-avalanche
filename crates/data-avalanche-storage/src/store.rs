@@ -204,7 +204,8 @@ fn parse_key(key: &str) -> Result<Path, StoreError> {
 
 /// Whether retrying won't fix `e`: a permission, an authentication, an operation the store
 /// doesn't support, an invalid path, a missing object, or a conditional read's `NotModified`.
-/// Everything else (a network failure, a server error) may succeed on retry.
+/// Everything else is a conflict (a failed precondition, an existing object) or may succeed on
+/// retry (a network failure, a server error).
 pub fn is_permanent_error(e: &object_store::Error) -> bool {
     use object_store::Error as E;
     matches!(
