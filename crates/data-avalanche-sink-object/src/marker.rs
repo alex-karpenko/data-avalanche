@@ -1,6 +1,7 @@
 //! A table's marker document (D-M19e.2): the table's schema and key, and the pipeline's marker
 //! (Data-Flow Phase 4: the position, the pin, the snapshot step, the owner epoch), plus the files
-//! an append is about to write. Every write is a compare-and-swap on the document's version.
+//! an append is about to write and a claim count. Every write is a compare-and-swap on the
+//! document's version.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -25,6 +26,9 @@ pub struct MarkerDoc {
     pub pipeline: String,
     /// The epoch of the last owner that wrote the document: the fence.
     pub owner_epoch: u64,
+    /// The count every claim raises, so a claim changes the bytes: S3's version is the content's
+    /// hash (S-M19e.7).
+    pub claims: u64,
     /// The appends committed; the next append's files carry `sequence + 1`.
     pub sequence: u64,
     /// The tagged committed position; `None` before the first append.
@@ -78,6 +82,7 @@ impl MarkerDoc {
             version: MARKER_VERSION,
             pipeline: pipeline.to_owned(),
             owner_epoch: 0,
+            claims: 0,
             sequence: 0,
             position: None,
             pin: None,
@@ -254,6 +259,7 @@ mod tests {
             }),
         };
         doc.set_marker(&marker);
+        doc.claims = 4;
         doc.pending = Some(Pending {
             epoch: 3,
             sequence: 1,

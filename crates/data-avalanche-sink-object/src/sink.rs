@@ -4,9 +4,10 @@
 //! 3. commits: a compare-and-swap of the marker with the new position and no `pending`.
 //!
 //! The next append deletes a `pending` it finds: a crashed or fenced attempt's files, which no
-//! committed marker counts. It claims the marker first (a compare-and-swap of its epoch), so the
-//! attempt's commit, if still in flight, can't land on the deleted files (S-M19e.6). A file's name carries the append's sequence and the writer's epoch,
-//! so a zombie's late write never replaces a committed file (probe O1).
+//! committed marker counts. It claims the marker first (a compare-and-swap of its epoch and a
+//! raised claim count), so the attempt's commit, if still in flight, can't land on the deleted
+//! files (S-M19e.6, S-M19e.7). A file's name carries the append's sequence and the writer's
+//! epoch, so a zombie's late write never replaces a committed file (probe O1).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -321,13 +322,17 @@ impl ObjectSink {
         }
         // A crashed or fenced attempt's files: no committed marker counts them yet. Its commit
         // compare-and-swap may still be in flight (an older owner's, or our own answered
-        // `Transient`), so first claim the marker: a write of our epoch, the pending kept (a crash
-        // after the claim still leaves it to clean). The version changes, so a late commit
-        // against the intent's loses, and then the files can go (S-M19e.6).
+        // `Transient`), so first claim the marker: a write of our epoch and a raised claim count,
+        // the pending kept (a crash after the claim still leaves it to clean). The claim count
+        // changes the document's bytes even when the epoch is ours, so the version changes on
+        // every store (S3's is the content's hash): a late commit against the intent's version
+        // loses, and then the files can go (S-M19e.6, S-M19e.7). Every later write is built from
+        // the claim, so it carries the count.
         let (doc, version) = match &doc.pending {
             Some(p) => {
                 let claim = MarkerDoc {
                     owner_epoch: marker.owner_epoch,
+                    claims: doc.claims + 1,
                     ..doc.clone()
                 };
                 let version = match self.swap(table, &claim, &version).await? {

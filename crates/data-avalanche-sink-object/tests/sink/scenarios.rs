@@ -261,6 +261,35 @@ pub async fn multipart_and_escaped_names(store: &Arc<dyn ObjectStore>, prefix: &
     assert_eq!(held, [odd, items()]);
 }
 
+/// Our own commit, answered with an error, lands late: just after the writer's retry of the same
+/// log claimed the marker and deleted the pending file. The claim raises the marker's claim count,
+/// so its bytes change, and with them the version, on every store (S3's ETag is the content's
+/// hash): the late commit loses, and the retry writes the events again (S-M19e.7).
+pub async fn a_late_commit_of_our_own(store: &Arc<dyn ObjectStore>, prefix: &str) {
+    let faulty = Arc::new(Faulty::new(Arc::clone(store)));
+    let held: Arc<dyn ObjectStore> = faulty.clone();
+    let s = sink(&held, prefix);
+    s.ensure_table(&spec()).await.unwrap();
+    append(&s, log(&schema(), &[(10, vec![1])], "a"), 1).await;
+    faulty.hold_commits.store(1, Ordering::SeqCst);
+    let l = log(&schema(), &[(20, vec![2])], "a");
+    let e = try_append(&s, l.clone(), 1).await.unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    let outcome = append(&s, l, 1).await;
+    assert_eq!(
+        *faulty.late_landed.lock().unwrap(),
+        Some(false),
+        "the late commit lost to the claim"
+    );
+    assert_eq!(ids(&events(&s, &items()).await), [1, 2], "each event once");
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { version: 2, .. }),
+        "{outcome:?}"
+    );
+    let (doc, _) = s.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!((doc.sequence, doc.pending), (2, None));
+}
+
 /// Two writers on one table: epoch 1, a node that lost its lease while stalled, and epoch 2, the
 /// new owner, append the same source at once. Once the owner writes the marker, every append of
 /// the zombie is fenced or loses; the table holds each event once (by the reader's rule). The

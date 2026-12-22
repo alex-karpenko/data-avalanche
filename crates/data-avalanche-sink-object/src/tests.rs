@@ -1,8 +1,15 @@
 //! The sink against an in-memory store: the append protocol, the guard, the fence, the crash
-//! cleanup, evolve and the table listing.
+//! cleanup, evolve and the table listing. The late-commit cases also run on a store with S3's
+//! versions (an ETag that is the content's hash).
 
+use std::fmt;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Read;
 use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
 
 use data_avalanche_codec::Encoding;
 use data_avalanche_core::position::Lsn;
@@ -13,7 +20,11 @@ use data_avalanche_core::{
 };
 use data_avalanche_pipeline::{Lineage, TableLog};
 use object_store::memory::InMemory;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
+};
 
 use crate::sink::AfterFiles;
 use crate::{Compression, ObjectSink, ObjectSinkConfig};
@@ -59,6 +70,160 @@ async fn created(store: &Arc<dyn ObjectStore>) -> ObjectSink {
 
 fn memory() -> Arc<dyn ObjectStore> {
     Arc::new(InMemory::new())
+}
+
+fn s3_like() -> Arc<dyn ObjectStore> {
+    Arc::new(ContentTagged::default())
+}
+
+/// An in-memory store with S3's versions: an object's ETag is a hash of its content (S3's is the
+/// MD5), so a rewrite of the same bytes keeps it, and a stale `PutMode::Update` against it still
+/// succeeds. (`InMemory` advances its ETag on every write.)
+#[derive(Debug, Default)]
+struct ContentTagged {
+    inner: InMemory,
+}
+
+impl fmt::Display for ContentTagged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContentTagged")
+    }
+}
+
+fn content_tag(bytes: &[u8]) -> String {
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    format!("{:016x}", h.finish())
+}
+
+impl ContentTagged {
+    /// The object's content tag and the inner store's version of it.
+    async fn current(
+        &self,
+        location: &Path,
+    ) -> object_store::Result<Option<(String, UpdateVersion)>> {
+        match self.inner.get(location).await {
+            Ok(r) => {
+                let inner = UpdateVersion {
+                    e_tag: r.meta.e_tag.clone(),
+                    version: r.meta.version.clone(),
+                };
+                Ok(Some((content_tag(&r.bytes().await?), inner)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ContentTagged {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let tag = content_tag(&Bytes::from(payload.clone()));
+        let mode = match opts.mode {
+            // The content tag is compared; the inner store's own version makes the check and the
+            // write one compare-and-swap.
+            PutMode::Update(expected) => match self.current(location).await? {
+                Some((now, inner)) if Some(&now) == expected.e_tag.as_ref() => {
+                    PutMode::Update(inner)
+                }
+                _ => {
+                    return Err(object_store::Error::Precondition {
+                        path: location.to_string(),
+                        source: "the ETag doesn't match".into(),
+                    });
+                }
+            },
+            mode => mode,
+        };
+        let opts = PutOptions { mode, ..opts };
+        let mut r = self.inner.put_opts(location, payload, opts).await?;
+        r.e_tag = Some(tag);
+        r.version = None;
+        Ok(r)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let mut r = self.inner.get_opts(location, options).await?;
+        // The tests' reads and writes are sequential: the tag read here is the content's.
+        if let Some((tag, _)) = self.current(location).await? {
+            r.meta.e_tag = Some(tag);
+            r.meta.version = None;
+        }
+        Ok(r)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn the_s3_like_store_keeps_a_version_across_a_same_bytes_rewrite() {
+    let store = s3_like();
+    let at = Path::from("k");
+    let v1 = store
+        .put(&at, Bytes::from_static(b"a").into())
+        .await
+        .unwrap();
+    let up = |v: &PutResult| PutOptions {
+        mode: PutMode::Update(UpdateVersion {
+            e_tag: v.e_tag.clone(),
+            version: None,
+        }),
+        ..Default::default()
+    };
+    let v2 = store
+        .put_opts(&at, Bytes::from_static(b"a").into(), up(&v1))
+        .await
+        .unwrap();
+    assert_eq!(v1.e_tag, v2.e_tag, "the same bytes, the same version");
+    store
+        .put_opts(&at, Bytes::from_static(b"b").into(), up(&v1))
+        .await
+        .expect("a stale update against the same bytes lands");
+    let e = store
+        .put_opts(&at, Bytes::from_static(b"c").into(), up(&v1))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, object_store::Error::Precondition { .. }), "{e}");
 }
 
 /// A transaction: its commit LSN, its inserts (`id`, `doc`), and its commit hour after `DAY`.
@@ -351,7 +516,15 @@ async fn a_lost_commit_that_landed_keeps_its_files() {
 /// late commit loses: it can never count deleted files.
 #[tokio::test]
 async fn a_late_commit_of_an_older_owner_loses_to_the_claim() {
-    let store = memory();
+    late_commit_of_an_older_owner(memory()).await;
+}
+
+#[tokio::test]
+async fn a_late_commit_of_an_older_owner_loses_to_the_claim_on_s3() {
+    late_commit_of_an_older_owner(s3_like()).await;
+}
+
+async fn late_commit_of_an_older_owner(store: Arc<dyn ObjectStore>) {
     let old = created(&store).await;
     append(&old, log(&[(100, &[(1, "a")], 1)], false), 1).await;
     // Epoch 1 writes its intent and its file, and sends its commit: the answer never comes.
@@ -382,14 +555,26 @@ async fn a_late_commit_of_an_older_owner_loses_to_the_claim() {
         ]
     );
     let (doc, _) = owner.marker_doc(&items()).await.unwrap().unwrap();
-    assert_eq!((doc.owner_epoch, doc.sequence, doc.pending), (2, 2, None));
+    assert_eq!(
+        (doc.owner_epoch, doc.claims, doc.sequence, doc.pending),
+        (2, 1, 2, None)
+    );
 }
 
 /// The same with one epoch: our own earlier commit, answered `Transient`, lands late in the
-/// writer's retry of the same log.
+/// writer's retry of the same log. On S3 too, where a version is the content's hash: the claim
+/// raises the claim count, so its bytes, and the version, change.
 #[tokio::test]
 async fn a_late_commit_of_our_own_loses_to_the_claim() {
-    let store = memory();
+    late_commit_of_our_own(memory()).await;
+}
+
+#[tokio::test]
+async fn a_late_commit_of_our_own_loses_to_the_claim_on_s3() {
+    late_commit_of_our_own(s3_like()).await;
+}
+
+async fn late_commit_of_our_own(store: Arc<dyn ObjectStore>) {
     let s = created(&store).await;
     append(&s, log(&[(100, &[(1, "a")], 1)], false), 1).await;
     *s.after_files.lock().unwrap() = AfterFiles::Hold;
@@ -409,6 +594,12 @@ async fn a_late_commit_of_our_own_loses_to_the_claim() {
     assert!(
         matches!(outcome, CommitOutcome::Committed { version: 2, .. }),
         "{outcome:?}"
+    );
+    let (doc, _) = s.marker_doc(&items()).await.unwrap().unwrap();
+    assert_eq!(
+        (doc.claims, doc.sequence, doc.pending),
+        (1, 2, None),
+        "the claim raised the count; the commit carried it"
     );
 }
 

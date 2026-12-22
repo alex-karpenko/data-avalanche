@@ -19,6 +19,7 @@ async fn run_all(store: &Arc<dyn ObjectStore>, prefix: &str) {
     scenarios::append_replay_fence_evolve(store, &format!("{prefix}/append")).await;
     scenarios::multipart_and_escaped_names(store, &format!("{prefix}/multipart")).await;
     scenarios::two_writers(store, &format!("{prefix}/two-writers")).await;
+    scenarios::a_late_commit_of_our_own(store, &format!("{prefix}/late-commit")).await;
 }
 
 /// Runs the scenarios under a unique prefix, and deletes it whether they pass or fail.

@@ -1,13 +1,15 @@
 //! A store that delegates to another and fails chosen operations: a marker's commit (a
 //! conditional PUT of the marker with no `pending`), or every part of a multipart upload. It
-//! counts multipart uploads and their aborts.
+//! counts multipart uploads and their aborts. It can also hold a commit back, answered with an
+//! error, and send it late: just after the next delete.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
+use futures_util::{FutureExt, StreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -26,6 +28,12 @@ pub struct Faulty {
     pub multipart: AtomicUsize,
     /// Multipart uploads aborted.
     pub aborted: Arc<AtomicUsize>,
+    /// How many of the next marker commits are held back: answered with an error, unwritten,
+    /// and sent just after the next delete (a commit whose answer was lost, landing late).
+    pub hold_commits: AtomicUsize,
+    held: Mutex<Option<(Path, PutPayload, PutOptions)>>,
+    /// Whether the held commit landed when it was sent; `None` before.
+    pub late_landed: Arc<Mutex<Option<bool>>>,
 }
 
 impl Faulty {
@@ -36,6 +44,9 @@ impl Faulty {
             fail_parts: AtomicBool::new(false),
             multipart: AtomicUsize::new(0),
             aborted: Arc::new(AtomicUsize::new(0)),
+            hold_commits: AtomicUsize::new(0),
+            held: Mutex::new(None),
+            late_landed: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -70,13 +81,18 @@ impl ObjectStore for Faulty {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        if is_commit(location, &payload, &opts)
-            && self
-                .fail_commits
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        let take = |n: &AtomicUsize| {
+            n.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
-        {
-            return Err(failure("the marker's commit"));
+        };
+        if is_commit(location, &payload, &opts) {
+            if take(&self.fail_commits) {
+                return Err(failure("the marker's commit"));
+            }
+            if take(&self.hold_commits) {
+                *self.held.lock().unwrap() = Some((location.clone(), payload, opts));
+                return Err(failure("the marker's commit's answer"));
+            }
         }
         self.inner.put_opts(location, payload, opts).await
     }
@@ -103,7 +119,22 @@ impl ObjectStore for Faulty {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
+        let deleted = self.inner.delete_stream(locations);
+        let Some((location, payload, opts)) = self.held.lock().unwrap().take() else {
+            return deleted;
+        };
+        // The deletes first, then the held commit.
+        let inner = Arc::clone(&self.inner);
+        let landed = Arc::clone(&self.late_landed);
+        async move {
+            let results: Vec<_> = deleted.collect().await;
+            let sent = inner.put_opts(&location, payload, opts).await;
+            *landed.lock().unwrap() = Some(sent.is_ok());
+            stream::iter(results)
+        }
+        .into_stream()
+        .flatten()
+        .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
