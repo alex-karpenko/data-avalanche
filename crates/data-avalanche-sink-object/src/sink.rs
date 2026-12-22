@@ -6,8 +6,9 @@
 //! The next append deletes a `pending` it finds: a crashed or fenced attempt's files, which no
 //! committed marker counts. It claims the marker first (a compare-and-swap of its epoch and a
 //! raised claim count; a reposition raises it too), so the attempt's commit, if still in flight,
-//! can't land on the deleted files (S-M19e.6, S-M19e.7). A file's name carries the append's sequence and the writer's
-//! epoch, so a zombie's late write never replaces a committed file (probe O1).
+//! can't land on the deleted files (S-M19e.6, S-M19e.7). A file's name carries the append's
+//! sequence and the writer's epoch, so a zombie's late write never replaces a committed file
+//! (probe O1).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
