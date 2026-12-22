@@ -97,8 +97,9 @@ svelte-check 4.8.0. The docs site (`docs/`). No Rust change, nothing added.
 - **Q-M19g-1 — The other Delta-only wording on these pages.** A non-Delta table also meets "not
   in Delta yet" and "Delta's unknown" (its columns), the halts' fixes ("drop the Delta table"),
   the copy dialog's "stay in Delta", and the Tables page's footnote ("committed to the Delta
-  table"). Each needs its own text per sink, not a label swap. **Recommended:** out of M19g, kept
-  as a new gap for 1.4.0, when the Kafka sink brings the same question. **Not decided yet.**
+  table"). Each needs its own text per sink, not a label swap. **Ruled (Oleksii, 2026-12-22): as
+  recommended.** Out of M19g: a new gap for 1.4.0, when the Kafka sink brings the same question
+  (DA-API-24, recorded in the tracker at M19g's merge).
 
 ## File map
 
@@ -112,7 +113,7 @@ svelte-check 4.8.0. The docs site (`docs/`). No Rust change, nothing added.
 | `docs/src/content/docs/deployment/console.md` | 1 | the three pages' descriptions |
 | `doc/research/Admin_Console.md` | 1 | §4.5: a bullet for another sink's tables |
 | `doc/v1.3/M19g-console-sink-labels.md`, `doc/v1.3/README.md` | plan | this plan; the index row and "For 1.3.0" |
-| `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | merge | DA-API-23 🆕 and ✅, a dated section (its own gap PR) |
+| `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | merge | DA-API-23 🆕 and ✅, DA-API-24 🆕 (for 1.4.0), a dated section (its own gap PR) |
 
 ## Verification (where the code came from)
 
@@ -215,7 +216,9 @@ committed, `npm ci` in `ui/` and `docs/`:
 - **Pause** for the whole-branch review (CLAUDE.md).
 - **After its fixes:** push, open the PR (`1.3.0 M19g: the console shows another sink's tables
   without Delta's MERGE cost`), and don't merge.
-- **At the merge:** the tracker's section records DA-API-23 🆕 and ✅ together. Open (v1) stays 0.
+- **At the merge:** the tracker's section records DA-API-23 🆕 and ✅ together, and DA-API-24 🆕
+  (Q-M19g-1, for 1.4.0). Open (v1) stays 0 unless DA-API-24 is counted as a v1 row: the gap PR
+  says which.
 
 ## Deviations during execution
 
