@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-22
 domain: Sink
 tags: [v1.3, implementation-plan, m19e, object-store, sink, changelog, parquet, hive-layout, config]
 resolves: [DA-SINK-18, DA-CFG-11]
@@ -822,3 +822,9 @@ this plan was presented. The patch is
   delete; the same on the guard-skip and reposition paths. Spec patch S-M19e.6 (the
   realization's item 2, and Phase 4 contract item 2: the object store's commit point is the
   marker's commit CAS) approved and applied (Oleksii, 2026-12-18).
+- **Fix wave 1's re-review** found the claim no fence on S3 for one epoch: a same-epoch claim is
+  the read document byte for byte, and an S3 version (ETag) is the content's hash, so our own
+  late commit CAS (answered `Transient`, landing after the retry deleted the files) still matched.
+  D-M19e.2's marker gains `claims`, a count every claim raises and every later write carries.
+  Spec patch S-M19e.7 (the realization's items 1 and 2) approved and applied (Oleksii,
+  2026-12-22).
