@@ -80,7 +80,9 @@ MySQL. The page brings together:
 - `delta`: the Delta table's `location`, `version`, `files`, `bytes` and `rows` (from the files'
   statistics), read by the node you ask when you ask, and kept 30 s; `delta_error` when it
   can't be read. The page waits 10 s for the read: past that, `delta_error` says
-  `not read within 10 s`, and the read goes on, so a reload shortly after has it;
+  `not read within 10 s`, and the read goes on, so a reload shortly after has it; a read ends
+  within 30 s in all, so a store that doesn't answer holds it no longer, and the next request reads
+  again;
 - `columns`: each column at the source (as the pipeline last cached it) against Delta's. `state`
   is `kept`, `soft_dropped` (gone at the source, kept in Delta and written NULL), `not_in_delta`
   (not added yet, or Delta has no table yet), `lineage`, or `unknown` (Delta couldn't be read:

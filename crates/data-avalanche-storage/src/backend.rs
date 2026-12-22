@@ -54,6 +54,17 @@ impl Timeouts {
         retry_timeout: Duration::from_secs(180),
     };
 
+    /// For reads the API answers from (a table page's facts): a hung or failing store surfaces
+    /// within about `retry_timeout + request` = 25 s per call to the store client, so a read the
+    /// page stopped waiting for (10 s) ends soon after instead of lingering for minutes. The API
+    /// also bounds a page's whole read (`FACTS_READ_BOUND`, 30 s).
+    pub const READ: Self = Self {
+        request: Duration::from_secs(15),
+        connect: Duration::from_secs(2),
+        max_retries: 2,
+        retry_timeout: Duration::from_secs(10),
+    };
+
     fn retry(&self) -> RetryConfig {
         RetryConfig {
             backoff: BackoffConfig {

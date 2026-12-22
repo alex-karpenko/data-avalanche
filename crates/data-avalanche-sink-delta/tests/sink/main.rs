@@ -6,6 +6,7 @@ mod changelog;
 mod common;
 mod conformance;
 mod gate;
+mod hung;
 mod keys;
 mod local;
 mod scenarios;

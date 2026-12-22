@@ -58,6 +58,17 @@ pub trait WorkerFactory: Send + Sync + Debug {
     /// # Errors
     /// The parts can't be built from the config: the pipeline goes to `ERROR`.
     fn build(&self, pipeline: &Pipeline) -> Result<Parts, String>;
+
+    /// The pipeline's sink alone, for a read that isn't a worker's: the admin API's table page
+    /// (D-M13d.7). The binary's reader is the sink alone, built on the read timeouts, so a hung
+    /// store ends the read soon after the page stops waiting (DA-API-22). The default is the
+    /// worker's sink (`build`'s), source and all.
+    ///
+    /// # Errors
+    /// The sink can't be built from the config.
+    fn reader(&self, pipeline: &Pipeline) -> Result<Arc<dyn Sink>, String> {
+        self.build(pipeline).map(|p| p.sink)
+    }
 }
 
 /// A reload's change to one pipeline (config §12.3), for its controller.
