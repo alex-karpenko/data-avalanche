@@ -134,7 +134,7 @@ impl Lake {
             table.clone(),
         );
         let ended = key.clone();
-        // A read that never ends holds its key: the object store client's own timeouts end it.
+        // A read that never ends holds its key: the reader's store timeouts end it (DA-API-22).
         let task = tokio::spawn(async move {
             // Leaves the flight however the read ends, a panic included: the next request reads
             // again.
@@ -187,7 +187,7 @@ async fn read_sink(
     table: &TableRef,
     generation: u64,
 ) -> Result<Read, String> {
-    let sink = factory.build(p)?.sink;
+    let sink = factory.reader(p)?;
     let at = Timestamp::now();
     let (facts, state) = tokio::join!(sink.facts(table), sink.table_state(table));
     Ok(Read {
@@ -1044,6 +1044,41 @@ mod tests {
             (&v["delta_error"], &v["delta"]["version"]),
             (&Value::Null, &json!(0)),
             "read again: {v}"
+        );
+    }
+
+    /// The page reads through the factory's `reader`, a sink alone: a factory with no parts to
+    /// build still serves it (DA-API-22).
+    #[tokio::test]
+    async fn the_page_reads_through_the_reader() {
+        #[derive(Debug)]
+        struct ReaderOnly(MemorySink);
+        impl WorkerFactory for ReaderOnly {
+            fn build(&self, _: &Pipeline) -> Result<Parts, String> {
+                Err("no worker parts".into())
+            }
+            fn reader(&self, _: &Pipeline) -> Result<Arc<dyn Sink>, String> {
+                Ok(Arc::new(self.0.clone()))
+            }
+        }
+        let sink = MemorySink::new();
+        sink.ensure_table(&TableSpec::new(&schema("orders", false), vec![]).unwrap())
+            .await
+            .unwrap();
+        let (addr, lone, _dir) = served_with("http://127.0.0.1:1", open(), |n| {
+            n.factory = Arc::new(ReaderOnly(sink));
+        })
+        .await;
+        let docs = (lone.node.docs)(&config().pipelines["orders"]).unwrap();
+        docs.save_table_schema(&schema("orders", false))
+            .await
+            .unwrap();
+        let (code, v) = page(addr, "public.orders").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(
+            (&v["delta_error"], &v["delta"]["version"]),
+            (&Value::Null, &json!(0)),
+            "{v}"
         );
     }
 

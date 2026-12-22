@@ -21,6 +21,9 @@ use data_avalanche_storage::{Backend, BucketSpec, Timeouts, join, open_bucket};
 
 use crate::startup::backend;
 
+/// The Iceberg sink's refusal, for a worker's parts and a reader alike.
+const ICEBERG_IN_V2: &str = "the Iceberg sink ships in v2 (D-V1.4); other pipelines run";
+
 /// The Delta sink of `p` (`sink.delta`, config §9.4.3): tables at `<bucket>/<prefix>/…`.
 ///
 /// # Errors
@@ -57,6 +60,17 @@ pub fn delta_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, 
             }
         },
     })
+}
+
+/// [`delta_config`] on the read timeouts (`Timeouts::READ`): the table page's sink, whose every
+/// request is bounded (DA-API-22).
+///
+/// # Errors
+/// The pipeline's sink isn't Delta.
+pub fn delta_reader_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, String> {
+    let mut config = delta_config(backend, p)?;
+    config.location = config.location.with_timeouts(&Timeouts::READ);
+    Ok(config)
 }
 
 /// The object-store sink of `p` (`sink.object_store`, config §9.4.4): change files at
@@ -165,12 +179,16 @@ impl Factory {
     /// # Errors
     /// The pipeline's sink isn't the object store, or its bucket can't be opened.
     pub fn object_sink(&self, p: &Pipeline) -> Result<ObjectSink, String> {
+        self.object_sink_with(p, Timeouts::DATA)
+    }
+
+    fn object_sink_with(&self, p: &Pipeline, timeouts: Timeouts) -> Result<ObjectSink, String> {
         let config = object_config(&self.backend, p)?;
         let store = open_bucket(&BucketSpec {
             backend: self.backend.clone(),
             bucket: p.sink.bucket.clone(),
             options: vec![],
-            timeouts: Timeouts::DATA,
+            timeouts,
         })
         .map_err(|e| e.to_string())?;
         ObjectSink::new(store, config).map_err(|e| e.to_string())
@@ -198,7 +216,7 @@ impl WorkerFactory for Factory {
             SinkType::Delta => Arc::new(self.delta_sink(p)?),
             SinkType::ObjectStore => Arc::new(self.object_sink(p)?),
             SinkType::Iceberg => {
-                return Err("the Iceberg sink ships in v2 (D-V1.4); other pipelines run".into());
+                return Err(ICEBERG_IN_V2.into());
             }
         };
         let source: Arc<dyn SourceConnector> = match p.source.kind {
@@ -209,6 +227,14 @@ impl WorkerFactory for Factory {
             source,
             sink,
             hooks: Arc::clone(&self.hooks),
+        })
+    }
+
+    fn reader(&self, p: &Pipeline) -> Result<Arc<dyn Sink>, String> {
+        Ok(match p.sink.kind {
+            SinkType::Delta => Arc::new(DeltaSink::new(delta_reader_config(&self.backend, p)?)),
+            SinkType::ObjectStore => Arc::new(self.object_sink_with(p, Timeouts::READ)?),
+            SinkType::Iceberg => return Err(ICEBERG_IN_V2.into()),
         })
     }
 }
@@ -355,6 +381,43 @@ pipelines:
             data_avalanche_core::SinkKind::ObjectStore
         );
         assert!(delta_config(&Backend::S3, p).is_err());
+        let reader = Factory::new(&c.globals).unwrap().reader(p).expect("reader");
+        assert_eq!(reader.kind(), data_avalanche_core::SinkKind::ObjectStore);
+    }
+
+    #[test]
+    fn the_delta_reader_is_bounded_by_the_read_timeouts() {
+        let c = config();
+        let p = &c.pipelines["orders"];
+        let b = backend(&c.globals);
+        let mut r = delta_reader_config(&b, p).unwrap();
+        let DeltaLocation::Bucket { options, .. } = &r.location else {
+            panic!("not a bucket");
+        };
+        let want = [
+            ("timeout", "15000ms"),
+            ("connect_timeout", "2000ms"),
+            ("max_retries", "2"),
+            ("retry_timeout", "10000ms"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(options.as_slice(), want.as_slice());
+        let DeltaLocation::Bucket { options, .. } = &mut r.location else {
+            unreachable!()
+        };
+        options.clear();
+        assert_eq!(r, delta_config(&b, p).unwrap());
+    }
+
+    #[test]
+    fn the_reader_builds_no_source() {
+        let c = config();
+        let mut p = c.pipelines["orders"].clone();
+        p.source.postgres = None;
+        let factory = Factory::new(&c.globals).unwrap();
+        assert!(factory.build(&p).is_err());
+        let reader = factory.reader(&p).expect("a sink alone");
+        assert_eq!(reader.kind(), data_avalanche_core::SinkKind::Delta);
     }
 
     #[test]
@@ -362,7 +425,12 @@ pipelines:
         let c = config();
         let mut p = c.pipelines["orders"].clone();
         p.sink.kind = SinkType::Iceberg;
-        let e = Factory::new(&c.globals).unwrap().build(&p).unwrap_err();
+        let factory = Factory::new(&c.globals).unwrap();
+        let e = factory.build(&p).unwrap_err();
+        assert!(e.contains("v2"), "{e}");
+        let Err(e) = factory.reader(&p) else {
+            panic!("an Iceberg pipeline got a reader");
+        };
         assert!(e.contains("v2"), "{e}");
     }
 }
