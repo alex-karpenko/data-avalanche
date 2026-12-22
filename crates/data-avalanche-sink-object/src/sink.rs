@@ -5,8 +5,8 @@
 //!
 //! The next append deletes a `pending` it finds: a crashed or fenced attempt's files, which no
 //! committed marker counts. It claims the marker first (a compare-and-swap of its epoch and a
-//! raised claim count), so the attempt's commit, if still in flight, can't land on the deleted
-//! files (S-M19e.6, S-M19e.7). A file's name carries the append's sequence and the writer's
+//! raised claim count; a reposition raises it too), so the attempt's commit, if still in flight,
+//! can't land on the deleted files (S-M19e.6, S-M19e.7). A file's name carries the append's sequence and the writer's
 //! epoch, so a zombie's late write never replaces a committed file (probe O1).
 
 use std::collections::BTreeSet;
@@ -372,8 +372,15 @@ impl ObjectSink {
         let next = doc.sequence + 1;
         let files = self.encode(&log, next, marker.owner_epoch)?;
         // Only an append with files takes a sequence: a reposition's would leave a late zombie
-        // file the only one of a sequence the marker counts.
-        let sequence = if files.is_empty() { doc.sequence } else { next };
+        // file the only one of a sequence the marker counts. A reposition raises the claim count
+        // instead, so a position that returns to an earlier one is still new bytes: on S3 a
+        // version is the content's hash, and a late commit against the earlier bytes must lose
+        // (S-M19e.8).
+        let (sequence, claims) = if files.is_empty() {
+            (doc.sequence, doc.claims + 1)
+        } else {
+            (next, doc.claims)
+        };
         let mut version = version;
         if !files.is_empty() {
             let intent = MarkerDoc {
@@ -402,6 +409,7 @@ impl ObjectSink {
         };
         let mut done = MarkerDoc {
             sequence,
+            claims,
             pending: None,
             ..doc.clone()
         };
@@ -513,6 +521,20 @@ impl ObjectSink {
         // delete them, and let the next read decide (a newer owner fences us).
         self.docs.delete_many(&keys).await.map_err(store_error)?;
         Ok(None)
+    }
+
+    /// Tests: the held commit lands now (`None` when it lost), if one is set.
+    #[cfg(test)]
+    pub(crate) async fn land_held(&self) -> Result<Option<bool>, SinkError> {
+        let held = self.held.lock().unwrap().take();
+        match held {
+            Some(c) => Ok(Some(
+                self.commit_files(&c.table, &c.done, &c.version, c.keys, c.sequence)
+                    .await?
+                    .is_some(),
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Tests: a held commit lands now, if one is set.

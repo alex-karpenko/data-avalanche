@@ -131,8 +131,8 @@ The sequence (20 digits) counts the table's appends that wrote files, so the nam
 order; the epoch (10 digits) is the lease term that wrote the file. All the files of one append
 share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
 JSON document that records the pipeline that writes the table and the table's last append: its
-sequence, the source position it covers, and the table's columns, plus a claim count that the
-cleanup of a failed append raises. It isn't data: read `dt=*/` only.
+sequence, the source position it covers, and the table's columns, plus a claim count that every
+cleanup of a failed append and every reposition raises. It isn't data: read `dt=*/` only.
 
 Parquet files are zstd-compressed inside. Avro files are written uncompressed. `uuid` is written
 as its text in Parquet (Spark refuses a file with Parquet's `UUID` type) and kept as Avro's `uuid`,

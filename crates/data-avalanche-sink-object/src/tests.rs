@@ -772,6 +772,38 @@ async fn a_reposition_stores_its_own_position_and_writes_no_file() {
     assert_eq!(s.files(&items()).await.unwrap().len(), 1);
 }
 
+/// A reposition raises the claim count too (S-M19e.8): within one epoch A(p1) -> R(p2) -> R2(p1)
+/// must not rewrite A's bytes, or on S3 (a version is the content's hash) a reposition's commit
+/// answered `Transient` and still in flight would land on A's version and move the position back.
+#[tokio::test]
+async fn a_stale_reposition_loses_after_the_position_returns_on_s3() {
+    let store = s3_like();
+    let s = created(&store).await;
+    let a = log(&[(100, &[(1, "a")], 1)], false);
+    let p1 = a.position.end.clone();
+    append(&s, a, 1).await;
+    let l = log(&[], false);
+    let reposition = |to: SourcePosition| {
+        TableChangeLog::marker_only(items(), l.schema.clone(), l.identifier.clone(), to, true)
+    };
+    // R(p2): its commit's answer is lost; it is still in flight.
+    *s.after_files.lock().unwrap() = AfterFiles::Hold;
+    let r = reposition(SourcePosition::Pg(Lsn(5)));
+    let m = marker(1, &r);
+    assert!(s.append(r.clone(), m.clone()).await.is_err());
+    *s.after_files.lock().unwrap() = AfterFiles::Continue;
+    // The retry lands, then a reposition back to p1.
+    s.append(r, m).await.unwrap();
+    let back = reposition(p1.clone());
+    let m = marker(1, &back);
+    s.append(back, m).await.unwrap();
+    // The in-flight commit now lands against the version A left.
+    let landed = s.land_held().await.unwrap();
+    assert_eq!(landed, Some(false), "the stale reposition lost");
+    let marker = s.table_state(&items()).await.unwrap().marker.unwrap();
+    assert_eq!(marker.committed_position, p1);
+}
+
 #[tokio::test]
 async fn held_tables_are_the_ones_with_a_marker() {
     let store = memory();
