@@ -45,7 +45,10 @@ A pipeline joins one source database to one sink location:
 - **The buffer** collects the decoded rows per table as Apache Arrow batches, a transaction at a
   time.
 - **The flush** collapses the buffered changes to one per key (the last one wins), and the
-  **sink** commits each changed table in one Delta MERGE: upserts and deletes together.
+  **sink** commits each changed table in one Delta MERGE: upserts and deletes together. In
+  [changelog mode](/data-avalanche/configuration/sink/#changelog-mode) the buffer keeps every
+  change and the sink appends them, to a Delta table or to files in the bucket (the
+  [object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink)).
 - **The checkpoint** then records the source position the commits cover, and the reader confirms
   it to the source, which may then release the WAL or binlog behind it.
 

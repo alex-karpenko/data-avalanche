@@ -6,9 +6,14 @@
 
 A **Rust-based Change Data Capture (CDC) system** that replicates row-level changes from
 PostgreSQL and MySQL into **lakehouse tables on cloud object storage** (S3, GCS, Azure Blob). The
-target table format is **pluggable per pipeline** (`sink.type`, required, no default):
+target is **pluggable per pipeline** (`sink.type`, required, no default):
 
-- **Delta Lake** via `delta-rs` — the v1 mirror sink (MERGE commits deletes + upserts atomically).
+- **Delta Lake** via `delta-rs` — the v1 mirror sink (MERGE commits deletes + upserts atomically);
+  from 1.3.0 also **changelog mode** (`sink.write_mode: changelog`: every change appended, in
+  source order, exactly once).
+- **Change files** (`sink.type: object_store`, from 1.3.0) — the changelog as Parquet, Avro, JSON
+  lines, JSON arrays, CBOR or CSV files in a Hive layout (`data-avalanche-codec` serializes them),
+  committed by a compare-and-swap of a marker per table.
 - **Apache Iceberg** via `iceberg-rust` — designed and partly probed, but **deferred to v2**
   (2026-09-26): mirror mode needs a delete-capable commit iceberg-rust doesn't ship (DA-SINK-1i). In
   v1 an Iceberg pipeline is refused at start; the Iceberg gaps are the ⏭ v2 backlog (tracker §26.2).
@@ -147,19 +152,24 @@ checkbox, release note) is never proof: verify against the compiled crate or a r
 - **`ColumnValue` enum** — source-decoded value (incl. `UInt64`, tz-flagged `Timestamp`, `Time`,
   typed `Array`)
 - **Collapse** (keep-last by per-change `_seq`, ≤1 delete + ≤1 upsert per key) happens in the core;
-  the sink receives a sink-neutral **`TableChangeSet`**
-- **Idempotency is correctness** (PK-upsert); position guard and epoch fence are optimizations /
-  defense-in-depth
+  the sink receives a sink-neutral **`TableChangeSet`**. Changelog mode doesn't collapse: an
+  append-only event buffer hands the sink a **`TableChangeLog`** (`Sink::append`)
+- **Idempotency is correctness** for mirror (PK-upsert); there the position guard and epoch fence
+  are optimizations / defense-in-depth. For changelog the per-transaction guard and the atomic
+  data + marker commit are correctness (Q-SS-1)
 
 ### Sinks (`sink.type`, one per pipeline)
 - **`Sink` trait:** `table_state`, `ensure_table`, `evolve` (Applied / Degraded / Unsupported→halt),
-  `commit` (atomic per table, idempotent, fenced by `owner_epoch`); declared **capabilities** checked
-  at pipeline start
+  `commit` (mirror) and `append` (changelog), each atomic per table, idempotent, fenced by
+  `owner_epoch`; declared **capabilities** (write modes among them) checked at pipeline start
 - **Delta Lake (delta-rs 1.1, DataFusion):** one MERGE per table per flush; fence = `txn`
   app-transaction; position = `commitInfo` + own-commit walk-back; truncate = metadata-only delete;
   S3 commits via conditional PUT (no DynamoDB); column mapping **off** (it blocks ADD COLUMN); no
   drop/rename/widen → soft-drop / halt; cost ∝ files touched (random-key churn ≈ full rewrite —
-  D-MS.15, DV writer post-v1)
+  D-MS.15, DV writer post-v1). Changelog mode: a plain append, the guard's marker in `commitInfo`
+- **Object store (`object_store`, 1.3.0):** changelog only; one file per table per UTC day per append,
+  `dt=<day>/part-<sequence>-e<epoch>.<ext>`; the marker (`_data_avalanche/marker`) is the commit
+  point and the fence (probe O1); a reader keeps the files the marker counts
 - **Apache Iceberg (iceberg-rust):** MOR equality deletes / COW designed; public `Transaction` API is
   **append-only** on every release so far → mirror gated; fence = `cdc.owner_epoch` table property
   (+ snapshot summary), position = own-snapshot walk-back (DA-X-10); commits are **pinned to the

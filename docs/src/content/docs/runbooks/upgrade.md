@@ -58,6 +58,11 @@ The pipelines stop for as long as no node runs. Each one resumes from its commit
   applied before them, before the later ones) instead of at the lowest value. This holds in
   mirror tables too: a row's lineage columns say where in the stream the snapshot read it.
   Rows written before the upgrade keep their old values.
+- Mirror pipelines roll as usual, a 1.2 node and a 1.3 node running them side by side.
+- A pipeline in changelog mode (`sink.write_mode: changelog`) or on the object-store sink
+  (`sink.type: object_store`) goes in a config reloaded once every node runs 1.3 (below): 1.2
+  refuses `changelog` (V-089) and doesn't know `object_store`. To go back to 1.2 later, remove
+  such pipelines from the config first.
 
 ## A new config with the upgrade
 

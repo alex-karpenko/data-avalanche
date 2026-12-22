@@ -1,15 +1,21 @@
 ---
 title: data-avalanche
-description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables on S3, Google Cloud Storage and Azure Blob Storage.
+description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables or change files on S3, Google Cloud Storage and Azure Blob Storage.
 sidebar:
   label: Overview
 ---
 
 data-avalanche replicates row-level changes from **PostgreSQL**, **MySQL** and **MariaDB** into
-**Delta Lake** tables on object storage (Amazon S3, Google Cloud Storage, Azure Blob Storage, or an
-S3-compatible store). Each source table becomes a Delta table that mirrors it: inserts and updates
-are upserts by primary key, deletes remove the row, and every flush commits all of a table's changes
-in one Delta transaction.
+**Delta Lake** tables, or into change files, on object storage (Amazon S3, Google Cloud Storage,
+Azure Blob Storage, or an S3-compatible store). By default each source table becomes a Delta table
+that mirrors it: inserts and updates are upserts by primary key, deletes remove the row, and every
+flush commits all of a table's changes in one Delta transaction.
+
+In [changelog mode](/data-avalanche/configuration/sink/#changelog-mode) the Delta table appends
+every change instead, in the source's order, each one once. The
+[object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink) writes that changelog
+as files (Parquet, Avro, JSON lines, JSON arrays, CBOR or CSV) that any reader opens without a
+table format.
 
 :::caution[Not ready for production]
 data-avalanche has not been run against production databases or workloads. Until it has been,
@@ -56,7 +62,8 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
   start while the others run.
 - **Table maintenance** (OPTIMIZE, VACUUM, file compaction) is left to your engine (Spark,
   Databricks, Trino, delta-rs tooling). data-avalanche writes Delta checkpoints and cleans up the
-  expired transaction log, nothing more.
+  expired transaction log, nothing more. The object-store sink's files are never compacted or
+  expired: that's a bucket lifecycle rule or a job of yours.
 - **Transactions across tables** aren't atomic in the lake: each table commits on its own.
 - **Tables without a primary key** replicate only with a `tables.primary_key` override.
 
