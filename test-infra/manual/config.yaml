@@ -1,7 +1,9 @@
 # The manual-test setup's data-avalanche config (up.sh installs it with the chart: --set-file
 # config=config.yaml). One pipeline per database: PostgreSQL's, MySQL's and MariaDB's shop, billing
 # and inventory, each into its own Delta lake under the RustFS bucket `lake`, at the product's
-# defaults (a 30 s flush). The console is on, signed in with `basic` (user admin, password
+# defaults (a 30 s flush). Three more read each server's shop into change files
+# (`sink.type: object_store`) under `lake/files/`, one encoding each: Parquet, JSON lines (zstd)
+# and Avro. The console is on, signed in with `basic` (user admin, password
 # avalanche); its session key comes from the Secret up.sh makes. Change it and reload
 # (`POST /v1/config/reload`, or the console's Config page) to try a config change; a fresh `up.sh`
 # after `down.sh` starts from this file again.
@@ -144,3 +146,50 @@ pipelines:
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
     sink: { prefix: lake/maria-inventory }
+  pg-shop-files:
+    id: pg-shop-files
+    source:
+      host: postgres
+      port: 5432
+      db: shop
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_shop_files_pub, slot: da_shop_files }
+    tables: { include: ['public.*'] }
+    sink:
+      type: object_store
+      prefix: files/pg-shop
+      object_store: { encoding: parquet }
+  my-shop-files:
+    id: my-shop-files
+    source:
+      type: mysql
+      host: mysql
+      port: 3306
+      db: shop
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink:
+      type: object_store
+      prefix: files/my-shop
+      object_store: { encoding: jsonl, compression: zstd }
+  maria-shop-files:
+    id: maria-shop-files
+    source:
+      type: mysql
+      host: mariadb
+      port: 3306
+      db: shop
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    sink:
+      type: object_store
+      prefix: files/maria-shop
+      object_store: { encoding: avro }

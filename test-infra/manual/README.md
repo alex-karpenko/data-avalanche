@@ -2,8 +2,8 @@
 
 A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
 of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
-pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, and a loader that never
-stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
+pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS and three into change files
+beside them, and a loader that never stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
 containers and the CI smoke deploy.
 
 ```sh
@@ -39,7 +39,7 @@ cluster's state; the next `up.sh` starts from nothing.
 | PostgreSQL | `postgres:5432` | compose.yaml's `postgres-19` image and settings (`wal_level=logical`); user `avalanche` |
 | MySQL | `mysql:3306` | compose.yaml's `mysql-97` (row binlog, GTID); root and the pipelines' user `cdc` |
 | MariaDB | `mariadb:3306` | compose.yaml's `mariadb-123` (row binlog, `gtid_strict_mode`); root and `cdc` |
-| RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`) and the lakes (`lake/<pipeline>/`) |
+| RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`), the lakes (`lake/<pipeline>/`) and the change files (`files/<pipeline>/`) |
 | The loader | Deployment `loader` | `loader/loader.py` |
 | The vacuum | CronJob `vacuum`, every 10 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Full mode, 15 minutes' retention |
 
@@ -61,6 +61,14 @@ integers, decimals, booleans (`TINYINT(1)` on MySQL and MariaDB), text, JSON and
 **The pipelines.** One per database: `pg-shop`, `pg-billing`, `pg-inventory`, `my-…` (MySQL) and
 `maria-…` (MariaDB), each copying its tables first (`snapshots: { mode: initial }`) and then
 streaming, at the product's defaults (a 30 s flush, a 15 s lease).
+
+**The change-file pipelines.** `pg-shop-files`, `my-shop-files` and `maria-shop-files` read each
+server's `shop` a second time, into the object-store sink (`sink.type: object_store`, changelog
+mode): every change appended to files under `files/<server>-shop/<schema>/<table>/dt=<day>/`, with
+a marker beside them. One encoding each: Parquet on PostgreSQL, JSON lines (zstd) on MySQL, Avro
+on MariaDB. PostgreSQL's has its own publication and slot (`da_shop_files_pub`, `da_shop_files`).
+The files only grow: nothing compacts or deletes them, and the vacuum leaves them alone (it vacuums
+Delta tables only).
 
 **The loader** creates the databases, the tables and the `cdc` user, then writes to every table on
 its own connection: about half inserts, a third updates and the rest deletes, until a table holds
@@ -118,5 +126,8 @@ says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
 - **The actions:** pause, resume, restart and flush a pipeline, a node's leave and shutdown, a
   snapshot job's cancel and retry; each lands in Events.
 
-The lakes can be read from the host with DuckDB after a port-forward to RustFS
-(`kubectl -n da-manual port-forward svc/rustfs 9000:9000`).
+The lakes and the change files can be read from the host with DuckDB after a port-forward to
+RustFS (`kubectl -n da-manual port-forward svc/rustfs 9000:9000`); the change files' globs are in
+the docs' [object-store sink](../../docs/src/content/docs/configuration/sink.md#the-object-store-sink)
+section, for example `read_parquet('s3://lake/files/pg-shop/public/orders/dt=*/*.parquet',
+hive_partitioning = true, union_by_name = true)`.
