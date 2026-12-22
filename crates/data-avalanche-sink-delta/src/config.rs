@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use data_avalanche_core::{SinkError, TableRef, WriteMode};
-use data_avalanche_storage::{Backend, join, table_root};
+use data_avalanche_storage::{Backend, Timeouts, join, table_root};
 use url::Url;
 
 use crate::error::permanent;
@@ -94,6 +94,34 @@ impl std::fmt::Debug for DeltaLocation {
 }
 
 impl DeltaLocation {
+    /// This location with `timeouts` applied to every request a read makes. A bucket appends
+    /// the four options after its own, so they win in `storage_options`; a local root is
+    /// returned unchanged.
+    #[must_use]
+    pub fn with_timeouts(self, timeouts: &Timeouts) -> Self {
+        match self {
+            Self::Local { .. } => self,
+            Self::Bucket {
+                backend,
+                bucket,
+                prefix,
+                mut options,
+            } => {
+                let ms = |d: Duration| format!("{}ms", d.as_millis());
+                options.push(("timeout".into(), ms(timeouts.request)));
+                options.push(("connect_timeout".into(), ms(timeouts.connect)));
+                options.push(("max_retries".into(), timeouts.max_retries.to_string()));
+                options.push(("retry_timeout".into(), ms(timeouts.retry_timeout)));
+                Self::Bucket {
+                    backend,
+                    bucket,
+                    prefix,
+                    options,
+                }
+            }
+        }
+    }
+
     /// The table's root as a URL with a trailing `/`. The segments are the storage crate's
     /// (`table_root`: config §10, `~XX` escapes, never a `%`), percent-encoded for the URL; the
     /// object keys are exactly those segments. A location that makes no URL (a relative local
@@ -217,6 +245,34 @@ mod tests {
             prefix: "orders/v1".into(),
             options,
         }
+    }
+
+    #[test]
+    fn the_read_timeouts_win_over_the_locations_own() {
+        let t = Timeouts {
+            request: Duration::from_secs(15),
+            connect: Duration::from_secs(2),
+            max_retries: 2,
+            retry_timeout: Duration::from_secs(10),
+        };
+        let location = bucket(
+            Backend::S3,
+            vec![
+                ("timeout".into(), "1ms".into()),
+                ("endpoint".into(), "http://x".into()),
+            ],
+        )
+        .with_timeouts(&t);
+        let options = location.storage_options(vec![]);
+        assert_eq!(options["timeout"], "15000ms");
+        assert_eq!(options["connect_timeout"], "2000ms");
+        assert_eq!(options["max_retries"], "2");
+        assert_eq!(options["retry_timeout"], "10000ms");
+        assert_eq!(options["endpoint"], "http://x");
+        let local = DeltaLocation::Local {
+            root: PathBuf::from("/tmp/x"),
+        };
+        assert_eq!(local.clone().with_timeouts(&t), local);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! - **Opening a bucket:** [`open_bucket`] takes a [`BucketSpec`] — [`Backend`] (S3, GCS, Azure),
 //!   bucket or container, extra `object_store` options (emulator endpoints) and [`Timeouts`].
 //!   Credentials come from each cloud's standard chain. [`Timeouts::COORDINATION`] suits leases
-//!   and state: a hung store fails within about 8 s.
+//!   and state: a hung store fails within about 8 s; [`Timeouts::READ`] suits reads the API
+//!   answers from: a hung store fails within about 25 s.
 //! - **Where things live:** [`table_root`], [`colocated_state`], [`explicit_state`] and
 //!   [`globals_state`] give a [`Location`] (bucket + key prefix, `""` = bucket root).
 //!   [`escape_segment`] makes a database identifier safe as a key segment, and
