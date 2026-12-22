@@ -21,7 +21,7 @@ on `PATH`; it fetches DuckDB itself.
 | mariadb-123 | mariadb:12.3 (`gtid_strict_mode=1`) | 53323 | root / avalanche | default |
 | mariadb-123-innodb | mariadb:12.3 (InnoDB binlog, 64 KiB files, `gtid_strict_mode=1`); start it: `docker compose -f test-infra/compose.yaml up -d --wait mariadb-123-innodb` | 53324 | root / avalanche | default |
 | mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
-| rustfs (S3) | rustfs/rustfs:1.1.0 | 59000 | avalanche / avalanche-secret | default |
+| rustfs (S3) | rustfs/rustfs:1.0.7 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |
 | jaeger (OTLP/HTTP collector, query API) | jaegertracing/jaeger:2.23.0 | 54318 (OTLP), 56686 (query) | — | default |
 | k3s (the smoke deploy's Kubernetes) | rancher/k3s:v1.37.4-k3s1, privileged | 56443 (API), 58080 (the chart's API NodePort) | kubeconfig in `test-infra/.k3s/` | k3s |

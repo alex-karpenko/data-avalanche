@@ -46,7 +46,7 @@ step() { printf '\n== %s\n' "$*"; }
 image_of() {
   grep -A3 "^  $1:" "$infra/compose.yaml" | grep -o 'image: *"[^"]*"' | head -1 | sed 's/image: *"//; s/"$//'
 }
-# k3s's name for an image: docker.io/library/postgres:19, docker.io/rustfs/rustfs:1.1.0.
+# k3s's name for an image: docker.io/library/postgres:19, docker.io/rustfs/rustfs:1.0.7.
 full_name() {
   case "$1" in
     */*/*) echo "$1" ;;
