@@ -237,20 +237,25 @@ impl ObjectSink {
         }
     }
 
-    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), SinkError> {
+    /// Writes a data file, whole or as a multipart upload. A store error that retrying won't fix
+    /// (a permission, an invalid path) is `Permanent`, so the table halts; others are `Transient`.
+    pub(crate) async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), SinkError> {
         let path = Path::parse(join(&[&self.config.prefix, key]))
             .map_err(|e| permanent(format!("invalid key {key}: {e}")))?;
-        let transient = |e: object_store::Error| SinkError::Transient {
-            reason: format!("writing {key}: {e}"),
+        let failed = |e: object_store::Error| match e {
+            e if is_permanent_error(&e) => permanent(format!("writing {key}: {e}")),
+            e => SinkError::Transient {
+                reason: format!("writing {key}: {e}"),
+            },
         };
         let bytes = Bytes::from(bytes);
         if bytes.len() <= MULTIPART_BYTES {
             self.store
                 .put(&path, PutPayload::from(bytes))
                 .await
-                .map_err(transient)?;
+                .map_err(failed)?;
         } else {
-            let mut upload = self.store.put_multipart(&path).await.map_err(transient)?;
+            let mut upload = self.store.put_multipart(&path).await.map_err(failed)?;
             let written = async {
                 // Each part a slice of the one buffer, not a copy.
                 for at in (0..bytes.len()).step_by(MULTIPART_BYTES) {
@@ -263,7 +268,7 @@ impl ObjectSink {
             if let Err(e) = written {
                 // Don't leave the parts behind; the failure is the one to report.
                 let _ = upload.abort().await;
-                return Err(transient(e));
+                return Err(failed(e));
             }
         }
         Ok(())

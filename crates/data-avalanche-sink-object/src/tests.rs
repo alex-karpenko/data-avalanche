@@ -897,6 +897,24 @@ async fn reading_a_denied_file_is_permanent() {
 }
 
 #[tokio::test]
+async fn writing_a_denied_file_is_permanent() {
+    let store: Arc<dyn ObjectStore> = Arc::new(Denied);
+    let s = sink_of(&store, "p", Compression::None);
+    // A whole PUT, and one past the multipart threshold (16 MiB).
+    for len in [10, 16 * 1024 * 1024 + 1] {
+        let e = s
+            .put("public/items/dt=2023-12-08/denied", vec![b'x'; len])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, SinkError::Permanent { .. }),
+            "{len} bytes: {e}"
+        );
+        assert!(e.to_string().contains("access denied"), "{e}");
+    }
+}
+
+#[tokio::test]
 async fn a_compressed_file_carries_its_suffix() {
     let store = memory();
     let s = sink_of(&store, "p", Compression::Gzip);
