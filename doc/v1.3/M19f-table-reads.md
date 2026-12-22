@@ -118,7 +118,7 @@ binary. deltalake 1.1.2 / deltalake-core 1.1.5 (`object_store` 0.13.2 under it),
 - **D-M19f.3 — The profile lives in the storage crate.** `Timeouts` is there, and the
   object-store sink uses it directly. delta-rs takes it as storage options, so the mapping to keys
   belongs to `sink-delta`, which knows delta-rs's names.
-- **Q-M19f-1 — The read profile's values.** Recommended: request 15 s, connect 2 s, 2 retries
+- **Q-M19f-1 — The read profile's values. Ruled (Oleksii, 2026-12-22): as recommended.** Request 15 s, connect 2 s, 2 retries
   within 10 s. That makes about 25 s for a hung store, against today's minutes, and leaves a
   single request 15 s to read a checkpoint or a listing page (Review Focus 1).
   - `COORDINATION` (3 s a request) would cut a working read of a large checkpoint.
