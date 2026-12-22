@@ -7,6 +7,18 @@ import { schemaEvents, tableFacts } from './fixtures';
 const MIN = 60_000;
 
 describe('the table list', () => {
+  it("leaves Delta's MERGE files out of another sink's tables, and never calls them costly", () => {
+    const f = tableFacts();
+    f.pipelines.find((p) => p.id === 'billing-mysql')!.sink.type = 'object_store';
+    expect(tableRows(f, [], {}, NOW).map((r) => [r.key, r.files, r.costly, r.merges])).toEqual([
+      ['orders-pg/public.refunds', null, false, true],
+      ['billing-mysql/invoices', null, false, false],
+      ['customers/public.customers', null, false, true],
+      ['inventory/public.items', '300 of 400', true, true],
+      ['orders-pg/public.orders', '6 of 820', false, true],
+    ]);
+  });
+
   it('lists every table worst first, as fresh as what lake readers see', () => {
     const rows = tableRows(tableFacts(), [], {}, NOW);
     expect(rows.map((r) => [r.key, r.state.label, r.state.tone, r.fresh])).toEqual([

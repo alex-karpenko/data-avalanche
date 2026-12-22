@@ -119,6 +119,15 @@ export function sinkName(type: SinkAt['type']): string {
   return LONG[type];
 }
 
+/**
+ * Whether a sink reports what its commits rewrite: Delta's MERGE (D-MS.15). Another sink only adds
+ * files, so it has no such cost, and its version isn't Delta's. A node before 1.3.0 names no type:
+ * Delta's.
+ */
+export function reportsMergeCost(type: SinkAt['type'] | undefined): boolean {
+  return (type ?? 'delta') === 'delta';
+}
+
 /** Where a pipeline reads and writes: `PG orders@pg-prod → Δ lake/orders`, the engines' names
  * written out with `long`. */
 export function route(p: { source: SourceAt; sink: SinkAt }, long = false): string {

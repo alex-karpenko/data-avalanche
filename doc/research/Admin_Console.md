@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12
+updated: 2026-12-22
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -226,6 +226,10 @@ Claude's calls (`doc/v1.1/M16c-console-tables.md`), on mockups 07 and 08:
 - **Where the mockups and the server differ.** The server gives a job's rate and ETA, not each
   table's; the list's schema chip covers a day (the schema events read), not a week; a column's
   type refusal has no date.
+- **Another sink's tables (1.3.0, M19g).** An object-store table rewrites no files: the
+  pipeline's page and the table list head its version `Version` (the list once any such table is
+  listed), and leave out the last MERGE's files (the list's cell empty), and its page draws no
+  files-rewritten chart.
 
 ### 4.6 The Events and Config as M16d builds them
 
