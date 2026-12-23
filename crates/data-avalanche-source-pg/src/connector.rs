@@ -224,10 +224,10 @@ impl PgConnector {
     }
 
     /// Channel A (`Schema_Change…` §3): the include/exclude globs against the live catalog, each
-    /// table checked (config §11.2). A table without an identifier (in a mirror pipeline), or a keyless
-    /// one without REPLICA IDENTITY FULL or an index (in a changelog pipeline), is skipped with a
-    /// warning when a glob found it, and halts when its name was listed; every other problem halts
-    /// the table.
+    /// table checked (config §11.2). A table without an identifier (in a mirror pipeline), or a
+    /// keyless one without REPLICA IDENTITY FULL or an index (in a changelog pipeline,
+    /// [`KEYLESS_IDENTITY`](crate::KEYLESS_IDENTITY)), is skipped with a warning when a glob
+    /// found it, and halts when its name was listed; every other problem halts the table.
     pub async fn resolve_tables(&self) -> Result<ResolvedTables, SourceError> {
         let relations = self.relations().await?;
         let live = self.live();
@@ -265,8 +265,9 @@ impl PgConnector {
     }
 
     /// The tables of `selection`, described: each with its schema, or halted, or skipped (a
-    /// table without an identifier that a glob found). Returns the unconstrained numeric columns
-    /// too, for V-079.
+    /// table without an identifier that a glob found, or a keyless one with the
+    /// [`KEYLESS_IDENTITY`](crate::KEYLESS_IDENTITY) refusal). Returns the unconstrained numeric
+    /// columns too, for V-079.
     async fn described(
         &self,
         selection: catalog::Selection,
@@ -319,7 +320,8 @@ impl PgConnector {
                     "no primary key and no tables.primary_key entry".into(),
                 )),
                 // A keyless table a glob found, whose replica identity would fail the source's
-                // writes once published.
+                // writes once published. Only an unlogged table and `KEYLESS_IDENTITY` give this
+                // code here, and a glob-found table skips for either (config §11.2).
                 Err(HaltReason::NotReplicable { reason }) if !explicit => {
                     out.skipped.push((relation.table, reason))
                 }

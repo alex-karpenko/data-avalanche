@@ -35,6 +35,15 @@ pub(crate) struct Facts {
 pub(crate) const KEYLESS_NOT_COPIED: &str = "it has no primary key, so it isn't copied: its \
      changelog holds the changes the stream brought since the pipeline first tracked it";
 
+/// Why a keyless table isn't copied after a gap (the position lost, an orphan adopted, the
+/// source changed) or when it is added to the stream again: its log misses what the gap held.
+pub(crate) const KEYLESS_GAP: &str = "it has no primary key, so it isn't copied: its changelog \
+     lacks the changes made before this start that the stream didn't bring";
+
+/// Why a job's halted keyless table isn't copied: the job clears its halt, and it streams on.
+pub(crate) const KEYLESS_HALT_CLEARED: &str = "it has no primary key, so it isn't copied: its \
+     halt is cleared, and its changelog lacks the changes made while it was halted";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// Stream it, without a snapshot.
@@ -49,32 +58,46 @@ pub(crate) enum Decision {
 /// The decision, and a warning when `never` leaves a gap: the position was lost or the table was
 /// added to the stream at this start, and `never` takes no snapshot (Q-M6a-1). After a gap (the
 /// position lost, an orphan adopted) a snapshot in progress starts over: rows before its cursor
-/// may have changed in the gap (D-M6a.8).
+/// may have changed in the gap (D-M6a.8). A keyless table is never snapshotted: it is warned
+/// [`KEYLESS_NOT_COPIED`], or [`KEYLESS_GAP`] after a gap or when added to the stream again.
 pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
-    match by_mode(mode, plan, f) {
-        // A keyless table streams where it would snapshot, and a dump has nothing to copy.
-        (Decision::Snapshot { dump, .. }, _) if f.keyless => {
-            let decision = if dump {
-                Decision::Stop
-            } else {
-                Decision::Stream
-            };
-            (decision, Some(KEYLESS_NOT_COPIED.to_owned()))
-        }
-        decided => decided,
+    let decided = by_mode(mode, plan, f);
+    if !f.keyless {
+        return decided;
     }
+    // A keyless table streams where it would snapshot, and a dump has nothing to copy. Where a
+    // keyed table is warned to snapshot on demand (`never` after a gap), a keyless one can't be.
+    let decision = match decided {
+        (Decision::Snapshot { dump: true, .. }, _) => Decision::Stop,
+        (Decision::Snapshot { dump: false, .. }, _) => Decision::Stream,
+        (decision, Some(_)) => decision,
+        (_, None) => return decided,
+    };
+    // After a gap, or added to the stream again, its log lacks what the stream didn't bring.
+    let why = if recovers(plan) || (f.added && f.tracked_before) {
+        KEYLESS_GAP
+    } else {
+        KEYLESS_NOT_COPIED
+    };
+    (decision, Some(why.to_owned()))
 }
 
-/// [`decide`] by the snapshot mode alone.
-fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
-    let recovery = matches!(
+/// The start follows a gap in the stream: the position lost, an orphan adopted, the source
+/// changed.
+fn recovers(plan: Plan) -> bool {
+    matches!(
         plan,
         Plan::Fresh(
             SnapshotReason::PositionLost
                 | SnapshotReason::AdoptedOrphan
                 | SnapshotReason::SourceChanged
         )
-    );
+    )
+}
+
+/// [`decide`] by the snapshot mode alone.
+fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
+    let recovery = recovers(plan);
     let snapshot = |dump| Decision::Snapshot {
         resume: f.in_progress && !recovery,
         dump,
@@ -143,7 +166,6 @@ mod tests {
         let warned = Some(KEYLESS_NOT_COPIED.to_owned());
         for (mode, plan, f, want) in [
             (M::Initial, FIRST, new, (Decision::Stream, warned.clone())),
-            (M::Initial, LOST, known, (Decision::Stream, warned.clone())),
             (M::Always, RESUME, known, (Decision::Stream, warned.clone())),
             (M::DumpAlways, FIRST, new, (Decision::Stop, warned.clone())),
             (M::DumpInitial, FIRST, new, (Decision::Stop, warned.clone())),
@@ -151,6 +173,71 @@ mod tests {
             (M::Never, FIRST, new, (Decision::Stream, None)),
         ] {
             assert_eq!(decide(mode, plan, f), want, "{mode:?} {plan:?}");
+        }
+    }
+
+    /// M20a: after a gap, or added to the stream again, a keyless table is warned that its log
+    /// lacks what the gap held, whatever the mode (`never`'s keyed warning would advise a
+    /// snapshot it can't take); a table added but never tracked before isn't.
+    #[test]
+    fn a_keyless_table_is_warned_of_its_gap() {
+        let keyless = |f: Facts| Facts { keyless: true, ..f };
+        let new = keyless(facts(false, false, false, false));
+        let known = keyless(facts(true, false, true, false));
+        let known_added = keyless(facts(true, false, true, true));
+        let new_added = keyless(facts(false, false, false, true));
+        let gap = Some(KEYLESS_GAP.to_owned());
+        let not_copied = Some(KEYLESS_NOT_COPIED.to_owned());
+        for (mode, plan, f, want) in [
+            (M::Initial, LOST, known, (Decision::Stream, gap.clone())),
+            (M::Initial, ADOPTED, known, (Decision::Stream, gap.clone())),
+            (M::Initial, CHANGED, known, (Decision::Stream, gap.clone())),
+            (
+                M::Initial,
+                RESUME,
+                known_added,
+                (Decision::Stream, gap.clone()),
+            ),
+            (M::Always, LOST, known, (Decision::Stream, gap.clone())),
+            (M::Never, LOST, known, (Decision::Stream, gap.clone())),
+            (M::Never, CHANGED, known, (Decision::Stream, gap.clone())),
+            (
+                M::Never,
+                RESUME,
+                known_added,
+                (Decision::Stream, gap.clone()),
+            ),
+            (M::DumpAlways, LOST, known, (Decision::Stop, gap.clone())),
+            (
+                M::DumpInitial,
+                LOST,
+                keyless(facts(true, false, false, false)),
+                (Decision::Stop, gap.clone()),
+            ),
+            // No gap: the log holds everything since the table was first tracked.
+            (
+                M::Initial,
+                RESUME,
+                new_added,
+                (Decision::Stream, not_copied.clone()),
+            ),
+            (
+                M::Never,
+                RESUME,
+                new_added,
+                (Decision::Stream, not_copied.clone()),
+            ),
+            (
+                M::Initial,
+                FIRST,
+                new,
+                (Decision::Stream, not_copied.clone()),
+            ),
+            // Where a keyed table neither snapshots nor is warned, neither is a keyless one.
+            (M::DumpInitial, LOST, known, (Decision::Stop, None)),
+            (M::Initial, RESUME, known, (Decision::Stream, None)),
+        ] {
+            assert_eq!(decide(mode, plan, f), want, "{mode:?} {plan:?} {f:?}");
         }
     }
 
