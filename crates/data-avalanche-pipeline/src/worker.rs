@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use data_avalanche_config::{Pipeline, SnapshotMode};
+use data_avalanche_config::Pipeline;
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
     PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SnapshotStep,
@@ -615,6 +615,8 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         .map(|h| (h.table, h.reason))
         .collect();
     let recorded: BTreeSet<TableRef> = recorded_halts.keys().cloned().collect();
+    // The tables a dump mode dumped or stopped and no start has streamed since (S-M20a.6).
+    let dumps: BTreeSet<TableRef> = core.docs.dumps().await?.tables.into_iter().collect();
     let stored = core.settings.checkpoint.load(&core.docs).await?;
     let jobs = Jobs::load(&core.docs).await?;
     let asked = jobs.asked();
@@ -802,11 +804,15 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let mut requests = vec![];
     let mut abandoned = vec![];
     let mut schemas = vec![];
+    // What this start does to `dumps.json`: a table a dump mode dumps or stops goes in, one that
+    // streams from here goes out. A halted table, and one not resolved now, keeps its entry.
+    let mut dumped_now = BTreeSet::new();
+    let mut streamed_now = BTreeSet::new();
     let mut dump_only = !resolved_tables.is_empty();
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
         let mode = core.settings.mode(table);
-        dump_only &= matches!(mode, SnapshotMode::DumpAlways | SnapshotMode::DumpInitial);
+        dump_only &= core.settings.is_dump(table);
         if halted.contains(table) {
             tracked.insert(table.clone());
             continue;
@@ -825,8 +831,9 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             sink_has_table: state.exists,
             added: added.contains(table),
             keyless: now.is_keyless(),
+            dumped: dumps.contains(table),
         };
-        let dump = matches!(mode, SnapshotMode::DumpAlways | SnapshotMode::DumpInitial);
+        let dump = core.settings.is_dump(table);
         // A job's keyless table isn't copied: the job fails it (below), and one whose halt it
         // clears streams from here, baselined below.
         let (decision, warning) = if now.is_keyless() {
@@ -850,6 +857,14 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         // A request is pushed once the table passed the checks below that can halt it: a table
         // halted in this pass gets no `in_progress` document (final review M5).
         let request = matches!(decision, Decision::Snapshot { resume: false, .. });
+        // A dump mode's copy, a job's included, or its stop: the table isn't streamed after it.
+        let dumped = matches!(
+            decision,
+            Decision::Stop | Decision::Snapshot { dump: true, .. }
+        );
+        if dumped {
+            dumped_now.insert(table.clone());
+        }
         match decision {
             // A keyless dump copied nothing: the pipeline's page doesn't list it `copied`.
             Decision::Stop => {
@@ -1010,6 +1025,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         if request {
             requests.push(table.clone());
         }
+        // It streams from here (`Stream`, or a snapshot that streams on), unless halted above.
+        if !dumped {
+            streamed_now.insert(table.clone());
+        }
         tracked.insert(table.clone());
     }
 
@@ -1153,6 +1172,16 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                 run: None,
             })
             .await?;
+    }
+    // The dumped tables before the checkpoint (Data-Flow Phase 0 step 2 ‡), after the snapshot
+    // requests: a restart in between finds a table this start snapshots in progress, and one it
+    // dumps or stops recorded. Written only when the set changed.
+    let mut next = dumps.clone();
+    next.extend(dumped_now);
+    next.retain(|t| !streamed_now.contains(t));
+    if next != dumps {
+        core.may_write()?;
+        core.docs.save_dumps(&next).await?;
     }
     // A resume on another server than the checkpoint's: the source continued its stream there
     // (PostgreSQL: a promotion its slot followed, DA-SRC-33; MySQL in GTID mode: a GTID set
@@ -1442,6 +1471,7 @@ mod tests {
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
     use super::*;
+    use crate::decide::KEYLESS_GAP;
     use crate::test_support::{
         Countdown, CrashAt, World, Yaml, accumulator, docs, fast, row, schema, t, txn, wait_until,
     };
@@ -2788,6 +2818,137 @@ mod tests {
             BTreeSet::from([t("b"), t("c")]),
             "a never streams"
         );
+    }
+
+    /// S-M20a.6, the run that dumps `a` while `b` streams: `a` is dumped from rows 1-2, then a
+    /// change of `a` streams past it, stopped, and a change of `b` lands. Returns the first run's
+    /// reads of `a`.
+    async fn dump_a_beside_b(w: &World, p: &Pipeline) -> usize {
+        w.source.load(&t("a"), rows(1..=2));
+        let (end, st) = run(w, p, async |status| {
+            wait_until("a is dumped", || status.borrow().copied.contains(&t("a"))).await;
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(7, "while stopped")));
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(1, "b")));
+            streamed(&status, w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(st.copied, BTreeSet::from([t("a")]));
+        assert_eq!(w.ids("a"), [1, 2], "row 7 passed while a was stopped");
+        assert_eq!(
+            w.docs.dumps().await.unwrap().tables,
+            [t("a")],
+            "the dump is recorded"
+        );
+        w.source.reads(&t("a"))
+    }
+
+    const DUMPED_A: &str = "mode: never, overrides: { public.a: dump_initial }";
+
+    /// S-M20a.6 (Data-Flow Phase 0 step 2 ‡): a table a dump mode copied, switched to `initial`,
+    /// has no confirmed offset: it is snapshotted again, and the sink holds every source row,
+    /// the change the stream passed while it was stopped included.
+    #[tokio::test]
+    async fn a_dumped_table_switched_to_initial_is_snapshotted() {
+        let w = World::new(&["a", "b"]);
+        let reads = dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(8, "while down")));
+        let (end, st) = run(&w, &mode("mode: initial"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(w.source.reads(&t("a")) > reads, "snapshotted again");
+        assert_eq!(w.ids("a"), [1, 2, 7, 8]);
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+    }
+
+    /// S-M20a.6: switched to `never`, the dumped table streams, and the start warns that its
+    /// changes before now are missing.
+    #[tokio::test]
+    async fn a_dumped_table_switched_to_never_is_warned() {
+        let w = World::new(&["a", "b"]);
+        let reads = dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        let (end, st) = run(&w, &mode("mode: never"), async |status| {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(9, "streamed")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(w.source.reads(&t("a")), reads, "no snapshot");
+        assert_eq!(w.ids("a"), [1, 2, 9]);
+        assert_eq!(
+            st.warnings,
+            [
+                "table public.a: the table was copied by a dump mode and not streamed since, and \
+              snapshot mode never takes no snapshot: changes before now are missing; snapshot \
+              the table on demand"
+            ]
+        );
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+    }
+
+    /// S-M20a.6: a keyless table a dump mode stopped, streamed under another mode, isn't copied
+    /// and is warned of its gap.
+    #[tokio::test]
+    async fn a_keyless_dump_switched_to_streaming_is_warned_of_the_gap() {
+        let w = World::with(vec![keyless("a"), schema("b")]);
+        w.source.load(&t("a"), rows(1..=2));
+        let (end, _) = run(&w, &changelog(DUMPED_A), async |status| {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(7, "while stopped")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(events(&w, "a").is_empty());
+        assert_eq!(w.docs.dumps().await.unwrap().tables, [t("a")]);
+        for snapshots in ["mode: initial", "mode: never"] {
+            let (end, st) = run(&w, &changelog(snapshots), async |status| {
+                streamed(&status, &w).await;
+            })
+            .await;
+            end.unwrap();
+            if snapshots == "mode: initial" {
+                assert_eq!(
+                    st.warnings,
+                    [format!("table public.a: {KEYLESS_GAP}")],
+                    "{snapshots}"
+                );
+                assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+            } else {
+                assert!(st.warnings.is_empty(), "{snapshots}: {:?}", st.warnings);
+            }
+        }
+        assert_eq!(w.source.reads(&t("a")), 0, "never copied");
+    }
+
+    /// S-M20a.6: the first start that streams a dumped table drops it from `dumps.json`, so a
+    /// later start under `initial` doesn't snapshot it again.
+    #[tokio::test]
+    async fn a_dumped_table_leaves_dumps_once_streamed() {
+        let w = World::new(&["a", "b"]);
+        dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        let p = mode("mode: initial");
+        run(&w, &p, async |status| streamed(&status, &w).await)
+            .await
+            .0
+            .unwrap();
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+        let reads = w.source.reads(&t("a"));
+        let (end, st) = run(&w, &p, async |status| {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(9, "streamed")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(w.source.reads(&t("a")), reads, "not snapshotted again");
+        assert_eq!(w.ids("a"), [1, 2, 7, 9]);
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
     }
 
     /// M20a: a job table already running for a table that is keyless now fails at the next
