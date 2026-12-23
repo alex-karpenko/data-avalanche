@@ -217,3 +217,40 @@ Parquet with `mergeSchema`, CSV with `header` and `escape='"'`). The tables:
 - **Reader options to document:** Spark's CSV needs `escape='"'` (RFC 4180's doubled quotes) and
   `header`; Spark's Parquet needs `mergeSchema`; DuckDB needs `union_by_name` and
   `hive_partitioning`.
+
+## K1, K2 (2026-12-23, macOS arm64, `compose.yaml`: Kafka 4.4.0, Kafka 3.9.2, Redpanda v26.3.2)
+
+Transactions and producer fencing, measured with `rdkafka` 0.40.0 (librdkafka 2.16.0), for the Kafka
+sink's commit protocol (M20c, DA-SINK-17). The compose also holds the registry (8.4.1) and
+Debezium Connect (3.8.0.Final) that later probes use; it has its own project name, so it doesn't
+touch `test-infra/`.
+
+```sh
+docker compose -f compose.yaml up -d --wait     # kafka-44 :59244, kafka-39 :59239, redpanda :59226,
+                                                # schema-registry :58081, connect :58083
+cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1
+```
+
+| Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
+|---|---|---|---|---|
+| K1 | A transaction commits 5 records, a second aborts 3, one partition | ✅ `read_committed` 5, `read_uncommitted` 8 | ✅ 5 / 8 | ✅ 5 / 8 |
+| K2 fence | A (id X) sends 2; B (X) `init_transactions`; A commits | ✅ A: `Fenced`, fatal=true, requires_abort=false; A's records never read; B commits 1, read | ✅ same | ✅ same |
+| K2 crash | A sends 2 and is leaked; B (X) inits and commits 1 | ✅ only B's record read; B's `init_transactions` took 595 ms | ✅ 589 ms | ✅ 572 ms |
+| K2 late send | After B's init, A sends again, then commits | ✅ send: `InvalidProducerEpoch`; commit: `Fenced`, fatal=true; nothing of A's read | ✅ same codes | ✅ same codes |
+
+The three brokers answered the same on every probe. Kafka 3.9 (before KIP-890) gave the same codes
+as 4.4.
+
+### K1, K2: what it means for M20c
+
+- **A fenced producer is a fatal `Fenced` error** on `commit_transaction`
+  (`RDKafkaErrorCode::Fenced`, `is_fatal()` true, no abort possible). The sink maps it to
+  `CommitOutcome::Fenced`: the owner halts, it doesn't retry or recreate the producer.
+- **A late `send`** after the new owner's `init_transactions` fails in the delivery report with
+  `InvalidProducerEpoch` (a `KafkaError::MessageProduction`, not a `Transaction` error). The sink
+  must treat it as fencing as well, not as a transient produce error.
+- **A crashed owner's open transaction is aborted by the next owner's `init_transactions`**
+  (about 0.6 s here, with `transaction.timeout.ms=60000`; it didn't wait for the timeout), so
+  `read_committed` readers never see the dead owner's records.
+- `read_committed` hides aborted and fenced records on all three brokers; only
+  `read_uncommitted` returns them.
