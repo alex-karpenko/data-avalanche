@@ -182,6 +182,10 @@ change; no new `HaltReason` variant (D-M20a.4).
   - Phase 3, `TableChangeLog`'s `identifier`: "empty for a keyless table".
   - On-Demand Snapshot Flow, step 2: "A keyless table isn't copied: the job fails it, and a
     `truncate` job doesn't empty it."
+- **S-M20a.5** (added at the final review, 2026-12-23, approved by Oleksii) — Data-Flow, On-Demand
+  Snapshot Flow, step 2: "…the job fails it, clearing its halt if it had one: the table streams from
+  the job's start, and its log lacks the changes made while it was halted. A `truncate` job doesn't
+  empty it." Without it a halted keyless table had no way back (no job cleared its halt).
 
 ## File map
 

@@ -932,7 +932,9 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
    it again and a restart after it resumes the copy without emptying it. In changelog mode the
    emptying is a `T` event recorded with the job's id: a restart that repeats it finds the table
    holds it and appends nothing (of two truncating jobs asking for a table, the lower id's). A
-   keyless table isn't copied: the job fails it, and a `truncate` job doesn't empty it.
+   keyless table isn't copied: the job fails it, clearing its halt if it had one: the table streams
+   from the job's start, and its log lacks the changes made while it was halted. A `truncate` job
+   doesn't empty it.
 3. Tables not in the pipeline config: snapshot is written to the sink but the table is not added to
    the pipeline's streaming set. Such a table is described by its exact name and copied: read
    chunk by chunk, never streamed, so not reconciled.
