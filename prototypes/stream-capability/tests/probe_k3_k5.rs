@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use rdkafka::Message;
-use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::KafkaError;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
@@ -263,13 +262,12 @@ async fn k4_an_open_transaction_stalls_read_committed() -> Result<()> {
     Ok(())
 }
 
-fn plain_producer(brokers: &str, overrides: &[(&str, &str)]) -> Result<FutureProducer> {
-    let mut c = ClientConfig::new();
-    c.set("bootstrap.servers", brokers).set("acks", "all");
-    for (k, v) in overrides {
-        c.set(*k, *v);
-    }
-    Ok(c.create()?)
+/// The sink's producer: idempotent, `acks=all`, `murmur2_random`, transactional id `k5-<run>`,
+/// with the probe's size or codec settings, already `init_transactions`'d.
+fn k5_producer(brokers: &str, run: &str, overrides: &[(&str, &str)]) -> Result<FutureProducer> {
+    let p = producer_with(brokers, &format!("k5-{run}"), overrides)?;
+    p.init_transactions(T)?;
+    Ok(p)
 }
 
 fn code(e: &KafkaError) -> String {
@@ -279,16 +277,28 @@ fn code(e: &KafkaError) -> String {
     }
 }
 
-/// Produces one value; `Ok("delivered")`, or the place and code of the failure.
+/// Produces one value in its own transaction: committed when delivered, aborted otherwise.
+/// `"delivered"`, or the place and code of the failure.
 async fn try_send(p: &FutureProducer, topic: &str, value: &[u8]) -> String {
-    match p.send_result(FutureRecord::to(topic).partition(0).key("k").payload(value)) {
+    if let Err(e) = p.begin_transaction() {
+        return format!("begin: {e}");
+    }
+    let r = match p.send_result(FutureRecord::to(topic).partition(0).key("k").payload(value)) {
         Err((e, _)) => format!("refused at produce: {}", code(&e)),
         Ok(f) => match f.await {
             Ok(Ok(_)) => "delivered".to_string(),
             Ok(Err((e, _))) => format!("failed at delivery: {}", code(&e)),
             Err(e) => format!("delivery future: {e}"),
         },
+    };
+    if r == "delivered" {
+        if let Err(e) = p.commit_transaction(T) {
+            return format!("commit: {}", describe(&e));
+        }
+    } else {
+        let _ = p.abort_transaction(T);
     }
+    r
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,10 +315,10 @@ async fn k5_an_oversized_message_is_refused() -> Result<()> {
         let value = vec![b'x'; 2 * 1024 * 1024];
 
         // Defaults everywhere.
-        let p = plain_producer(brokers, &[])?;
+        let p = k5_producer(brokers, &run, &[])?;
         let default_result = try_send(&p, &dflt, &value).await;
         // Producer raised, topic at its default: the broker's limit.
-        let p4 = plain_producer(brokers, &[("message.max.bytes", "4194304")])?;
+        let p4 = k5_producer(brokers, &run, &[("message.max.bytes", "4194304")])?;
         let topic_limit = try_send(&p4, &dflt, &value).await;
         // Topic raised, producer at its default: the client's limit.
         let client_limit = try_send(&p, &big, &value).await;
@@ -415,21 +425,23 @@ async fn k5_compression_shrinks_debezium_json() -> Result<()> {
         let _topics = Topics::create_with(brokers, &spec).await?;
         let mut sizes = Vec::new();
         for (codec, topic) in codecs.iter().zip(&topics) {
-            let p = plain_producer(
+            let p = k5_producer(
                 brokers,
+                &run,
                 &[
                     ("compression.type", codec),
                     ("linger.ms", "200"),
                     ("batch.num.messages", "10000"),
                 ],
             )?;
+            p.begin_transaction()?;
             let fs = values
                 .iter()
                 .enumerate()
                 .map(|(i, v)| enqueue(&p, topic, &format!("{i}"), v))
                 .collect::<Result<Vec<_>>>()?;
             delivered(fs).await?;
-            p.flush(T)?;
+            p.commit_transaction(T)?;
             // The size is read from the broker's tooling; wait for it to report the data.
             let mut size = 0;
             for _ in 0..10 {

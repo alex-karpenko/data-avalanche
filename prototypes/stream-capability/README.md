@@ -264,6 +264,11 @@ sink (M20c, DA-SINK-17).
 cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # about 3 minutes
 ```
 
+Every K5 producer is the sink's: idempotent, `acks=all`, `murmur2_random`, transactional id
+`k5-<run>`, each send inside a transaction committed (or, for a refused send, aborted) before the
+read or the size measurement. A transaction's control batch adds a few dozen bytes per commit,
+which doesn't change the ratios.
+
 The bytes on the wire (K5) are the partition's log size from the broker's own tooling, run with
 `docker exec`: `kafka-log-dirs.sh --describe` on both Kafkas, `rpk cluster logdirs describe` on
 Redpanda. `rdkafka` 0.40 has no `describe_log_dirs`.
@@ -273,8 +278,8 @@ Redpanda. `rdkafka` 0.40 has no `describe_log_dirs`.
 | K3 | One transaction: 100 records to each of 10 data topics and 1,000 40-byte markers (`p/t0000`…) to a compacted topic, committed; a second writes the same keys and aborts | ✅ `read_committed` 1,000 records, 1,000 keys, all with transaction 1's value; each data topic 100; `read_uncommitted` 2,000; read-back 232 ms | ✅ same; 229 ms | ✅ same; 233 ms |
 | K4 timeout | `transaction.timeout.ms=10000`; begin, send 3, wait, commit | ⚠️ after 15 s the commit **succeeded** (3 records read); after 30 s `Fenced` fatal=true requires_abort=false, 0 read | after 15 s `Fenced` (fatal), 0 read; after 30 s the same | after 15 s `Fenced` (fatal), 0 read; after 30 s the same |
 | K4 stall | A (open) sends 1; B commits 5, same partition; `read_committed` reader | ✅ 0 records in 5 s; 1 ms after A's commit all 6, offsets 0–5, `a0 b0…b4` | ✅ same | ✅ 0 in 5 s; all 6 within 1 ms of A's commit, `a0 b0…b4`, offsets 1,3,4,5,6,7 (Redpanda's own control batches take offsets) |
-| K5 size | 2 MiB value | ✅ default producer and topic: refused in the client at produce, `MessageSizeTooLarge`; producer at 4 MiB, topic default: fails at delivery, `MessageSizeTooLarge`; topic at 4 MiB, producer default: refused in the client; both at 4 MiB: delivered | ✅ same | ✅ same |
-| K5 compression | 1,000 Debezium PostgreSQL `c` events as `JsonConverter` writes them with schemas on, 3,196 bytes each (3.2 MB), one partition, one producer per codec | ✅ log bytes none 3,209,018; zstd 52,682 (1.6%); lz4 157,120 (4.9%); gzip 85,399 (2.7%) | ✅ 3,209,018; 52,821 (1.6%); 157,130 (4.9%); 85,400 (2.7%) | ✅ 3,209,218; 53,172 (1.7%); 157,361 (4.9%); 85,616 (2.7%) |
+| K5 size | 2 MiB value | ✅ (each send in its own transaction) default producer and topic: refused in the client at produce, `MessageSizeTooLarge`; producer at 4 MiB, topic default: fails at delivery, `MessageSizeTooLarge`; topic at 4 MiB, producer default: refused in the client; both at 4 MiB: delivered | ✅ same | ✅ same |
+| K5 compression | 1,000 Debezium PostgreSQL `c` events as `JsonConverter` writes them with schemas on, 3,196 bytes each (3.2 MB), one partition, one transactional producer per codec, the 1,000 events in one committed transaction | ✅ log bytes none 3,209,096; zstd 53,374 (1.7%); lz4 157,221 (4.9%); gzip 85,467 (2.7%) | ✅ 3,209,096; 52,844 (1.6%); 157,207 (4.9%); 85,467 (2.7%) | ✅ 3,209,394; 53,056 (1.7%); 157,513 (4.9%); 85,772 (2.7%) |
 
 The three brokers answered the same, except the K4 timeout at 15 s (below). The K4 timeout probe
 waits 15 s as planned and records the result, then asserts at 30 s. The 15 s result is not stable:
