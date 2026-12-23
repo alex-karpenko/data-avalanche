@@ -365,3 +365,76 @@ All six answers were the brief's expectations. The registry names the failing fi
   not reused: 2 and 3 for the compatibility run, 4 for this one).
 - The console consumer prints Avro `string` with JSON escapes (`😀` for 😀), so a
   comparison is of parsed JSON, not text.
+
+## K7, the capture (2026-12-23, `compose.yaml`'s Debezium Connect 3.8.0.Final; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+Real Debezium output and our own source's change log, recorded on the same database changes and
+checked in as the codec's golden files: `crates/data-avalanche-codec/tests/golden/debezium/`
+(`pg`, `pg-keyed`, `mysql`; each directory's README says what its files hold and which values
+vary per run). The `debezium` envelope (M20b Tasks 5 and 6) is tested against them by
+`crates/data-avalanche-codec/tests/debezium_golden.rs`, which runs in the workspace's
+`cargo test`.
+
+```sh
+docker compose -f compose.yaml up -d --wait                       # and test-infra's postgres-19, mysql-97
+PATH=/opt/local/bin:$PATH cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1
+cargo test -p data-avalanche-codec --test debezium_golden         # from the workspace root
+```
+
+Per server, before the workload:
+- **Debezium:** two connectors on the fixture tables, `snapshot.mode=no_data`,
+  `tombstones.on.delete=true`, the defaults otherwise. `k7-<srv>-json` uses `JsonConverter` with
+  schemas on (topic prefix `k7pgj` / `k7myj`); `k7-<srv>-avro` uses Confluent's `AvroConverter`
+  (`k7pga` / `k7mya`, subjects `<topic>-key` and `-value`). PostgreSQL: `plugin.name=pgoutput`, slot
+  and publication `k7_pg_json` / `k7_pg_avro`, `publication.autocreate.mode=filtered`. MySQL:
+  `database.server.id` 184071 / 184072, schema history topics `k7myj-history` / `k7mya-history`.
+  Each connector is created stopped, its offsets cleared, then resumed, so an earlier run's
+  offsets can't move its start. The workload waits until Debezium reads: PostgreSQL both slots
+  active, MySQL two new binlog dumps in `performance_schema.processlist`.
+- **Ours:** `PgConnector` (slot and publication `k7_pg_ours`) or `MySqlConnector` (GTID, server id
+  184070) on a `sink.write_mode: changelog` pipeline: resolve, prepare, `open_stream` at the plan's
+  position, as `source-pg/tests/pg/common.rs` does. Each table's events go into a `TableLog`,
+  committed per transaction (the `Begin`'s identity, the `Commit`'s position) and flushed once
+  every workload transaction has committed.
+
+The workload is one transaction per statement: insert row 1 with Review Focus 2's edge values,
+insert row 2 with every nullable column NULL, update row 1, delete row 2; on PostgreSQL also an
+insert, an update of `v` (the 10 kB `t` unchanged) and a delete on `k7_pg.keyed` (default identity).
+Debezium's topics are read once they hold the expected count and have stayed put for 3 s.
+
+| Server | Table | Our events | Debezium JSON / Avro messages | Tombstones |
+|---|---|---|---|---|
+| PostgreSQL 19 | `k7_pg.types` (`REPLICA IDENTITY FULL`) | 4 | 5 / 5 | 1 |
+| PostgreSQL 19 | `k7_pg.keyed` (default identity, TOAST) | 3 | 4 / 4 | 1 |
+| MySQL 9.7 | `k7_my.types` | 4 | 5 / 5 | 1 |
+
+PostgreSQL 7 events and 2 tombstones, MySQL 4 and 1, as planned. Debezium's operations, the
+tombstones aside, are our log's in the same order (`golden_loads`).
+
+- **Avro decodes with `arrow-avro`** (Step 3): every golden key and value, Confluent-framed, decodes
+  with the registry's writer schema (`SchemaStore` by id, `ReaderBuilder::build_decoder`). The
+  `connect.*` properties, the `["null", Value]` unions and the named-type reference from `after`
+  to `before`'s `Value` record are all accepted; NaN and ±infinity come back as floats, the
+  decimals as `Decimal128(12, 3)`, `VariableScaleDecimal` as a struct. Task 6 can compare Arrow
+  values, so the fallback wasn't needed (`avro_golden_decodes`).
+- **Our types where Debezium's defaults differ** (for Task 5; D-M20b.3 asserts these rather than
+  normalizing them): MySQL `bigint unsigned` (Debezium `int64`, `u64::MAX` as `-1`; ours
+  `decimal(20,0)`), `tinyint(1)` (`int8` `1`; ours `Boolean`), `tinyint` (`int8`; ours `Int16`),
+  `set` (`EnumSet` text `"a,b"`; ours a list); PostgreSQL's unconstrained `numeric`
+  (`VariableScaleDecimal`; ours `Utf8`, `numeric_overflow_action: string`, not a decimal as
+  D-M20b.3 assumed). Every time column is precision 6, so `adaptive` mode's millisecond types
+  don't appear.
+- **Unchanged TOAST and a default-identity delete** (`pg-keyed`): Debezium writes `before: null` on
+  the update and `"__debezium_unavailable_value"` for `t`; the delete's `before` is the key alone,
+  other columns null.
+- **PostgreSQL signals at every Relation message of a `REPLICA IDENTITY FULL` table**
+  (`SchemaSignal` with the same columns); the probe checks the names and types are the resolved
+  ones and goes on, as the worker's re-describe does.
+- **The Avro capture's `source.name` and record namespaces are `k7pga` / `k7mya`**, the JSON
+  capture's `k7pgj` / `k7myj`: each connector has its own topic prefix. `log.json`'s `source.name`
+  is the JSON one; Task 6 uses the Avro prefix for the Avro comparison.
+- **Cleanup runs on failure too**: the capture runs in its own task (a panic is caught), then the
+  connectors are stopped, their offsets cleared and deleted, walsenders on `k7%` slots ended, the
+  slots, publications, fixtures, `k7pg*` / `k7my*` topics and subjects dropped. The test then
+  asserts that no `k7%` slot or publication, `k7-<srv>-` connector, topic or subject is left: none
+  was, after the failed runs while writing the probe as well.

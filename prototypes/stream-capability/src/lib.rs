@@ -186,3 +186,285 @@ pub mod kafka {
         }
     }
 }
+
+/// Helpers for probe K7: Debezium Connect's REST API, raw topic reads, the registry's subjects,
+/// and cleanup by name prefix (every K7 name starts with `k7`).
+#[cfg(feature = "k7")]
+pub mod k7 {
+    use std::time::Duration;
+
+    use anyhow::{Result, anyhow, bail};
+    use rdkafka::admin::{AdminClient, AdminOptions};
+    use rdkafka::client::DefaultClientContext;
+    use rdkafka::config::ClientConfig;
+    use serde_json::{Value, json};
+
+    pub const CONNECT: &str = "http://localhost:58083";
+    pub const REGISTRY: &str = "http://localhost:58081";
+    /// Kafka 4.4 from the host; Connect and the registry reach it as `kafka-44:19092`.
+    pub const BROKER: &str = "localhost:59244";
+
+    /// A Kafka message: key and value, `None` for a null (a tombstone's value).
+    pub type Message = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// Kafka Connect's REST API.
+    pub struct Connect {
+        http: reqwest::Client,
+    }
+
+    impl Default for Connect {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Connect {
+        pub fn new() -> Self {
+            Self {
+                http: reqwest::Client::new(),
+            }
+        }
+
+        /// Creates connector `name` stopped, clears the offsets a connector of that name left in
+        /// Connect's offset topic (a resumed MySQL connector would read the binlog from there),
+        /// then resumes it.
+        pub async fn start(&self, name: &str, config: Value) -> Result<()> {
+            self.remove(name).await;
+            let r = self
+                .http
+                .post(format!("{CONNECT}/connectors"))
+                .json(&json!({ "name": name, "config": config, "initial_state": "STOPPED" }))
+                .send()
+                .await?;
+            if !r.status().is_success() {
+                bail!("create {name}: {} {}", r.status(), r.text().await?);
+            }
+            self.reset_offsets(name).await?;
+            let r = self
+                .http
+                .put(format!("{CONNECT}/connectors/{name}/resume"))
+                .send()
+                .await?;
+            if !r.status().is_success() {
+                bail!("resume {name}: {} {}", r.status(), r.text().await?);
+            }
+            Ok(())
+        }
+
+        /// `DELETE …/offsets`, retried while the connector is still stopping.
+        async fn reset_offsets(&self, name: &str) -> Result<()> {
+            let mut last = String::new();
+            for _ in 0..30 {
+                let r = self
+                    .http
+                    .delete(format!("{CONNECT}/connectors/{name}/offsets"))
+                    .send()
+                    .await?;
+                if r.status().is_success() {
+                    return Ok(());
+                }
+                last = format!("{} {}", r.status(), r.text().await?);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            bail!("reset the offsets of {name}: {last}")
+        }
+
+        /// Waits until the connector and its task run; a failed task is an error with its trace.
+        pub async fn wait_running(&self, name: &str, timeout: Duration) -> Result<()> {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let s: Value = self
+                    .http
+                    .get(format!("{CONNECT}/connectors/{name}/status"))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                let tasks = s["tasks"].as_array().cloned().unwrap_or_default();
+                if let Some(t) = tasks.iter().find(|t| t["state"] == "FAILED") {
+                    bail!("{name}'s task failed: {}", t["trace"]);
+                }
+                if s["connector"]["state"] == "RUNNING"
+                    && !tasks.is_empty()
+                    && tasks.iter().all(|t| t["state"] == "RUNNING")
+                {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() > deadline {
+                    bail!("{name} not running after {timeout:?}: {s}");
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        /// Stops the connector, clears its offsets and deletes it. Errors are printed, not
+        /// raised, so cleanup always finishes; a connector that doesn't exist is left alone.
+        pub async fn remove(&self, name: &str) {
+            let url = format!("{CONNECT}/connectors/{name}");
+            match self.http.get(&url).send().await {
+                Ok(r) if r.status().is_success() => {}
+                Ok(_) => return,
+                Err(e) => return println!("cleanup: connector {name}: {e}"),
+            }
+            let _ = self.http.put(format!("{url}/stop")).send().await;
+            if let Err(e) = self.reset_offsets(name).await {
+                println!("cleanup: {e}");
+            }
+            match self.http.delete(&url).send().await {
+                Ok(r) => println!("cleanup DELETE connector {name}: {}", r.status()),
+                Err(e) => println!("cleanup DELETE connector {name} failed: {e}"),
+            }
+        }
+
+        /// The connectors whose name starts with `prefix`.
+        pub async fn named(&self, prefix: &str) -> Result<Vec<String>> {
+            let all: Vec<String> = self
+                .http
+                .get(format!("{CONNECT}/connectors"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            Ok(all.into_iter().filter(|n| n.starts_with(prefix)).collect())
+        }
+    }
+
+    /// Every message of `topic`'s partition 0, read once its high watermark reaches `at_least`
+    /// and has stayed put for 3 s more (Debezium has nothing more to send), within `timeout`.
+    /// Fewer than `at_least` by then is an error that says how many arrived.
+    pub async fn read_topic(topic: &str, at_least: i64, timeout: Duration) -> Result<Vec<Message>> {
+        let topic = topic.to_string();
+        tokio::task::spawn_blocking(move || read_blocking(&topic, at_least, timeout)).await?
+    }
+
+    fn read_blocking(topic: &str, at_least: i64, timeout: Duration) -> Result<Vec<Message>> {
+        use rdkafka::consumer::{BaseConsumer, Consumer};
+        use rdkafka::{Message as _, Offset, TopicPartitionList};
+        let c: BaseConsumer = crate::kafka::consumer(BROKER, "read_committed")?;
+        let start = std::time::Instant::now();
+        let t = Duration::from_secs(10);
+        let mut high = -1;
+        loop {
+            match c.fetch_watermarks(topic, 0, t) {
+                Ok((_, h)) if h >= at_least => {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let (_, again) = c.fetch_watermarks(topic, 0, t)?;
+                    if again == h {
+                        high = h;
+                        break;
+                    }
+                }
+                Ok((_, h)) => high = h,
+                Err(_) => {} // not created yet
+            }
+            if start.elapsed() > timeout {
+                bail!("{topic}: {high} messages after {timeout:?}, expected {at_least}");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset(topic, 0, Offset::Beginning)?;
+        c.assign(&tpl)?;
+        let mut out = Vec::new();
+        let mut next = 0i64;
+        while next < high {
+            if start.elapsed() > timeout + Duration::from_secs(30) {
+                bail!("{topic}: read stopped at {next} before the watermark {high}");
+            }
+            if let Some(m) = c.poll(Duration::from_millis(200)) {
+                let m = m?;
+                out.push((m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec)));
+                next = next.max(m.offset() + 1);
+            }
+        }
+        Ok(out)
+    }
+
+    fn admin() -> Result<AdminClient<DefaultClientContext>> {
+        Ok(ClientConfig::new()
+            .set("bootstrap.servers", BROKER)
+            .create()?)
+    }
+
+    /// The topics whose name starts with `prefix`.
+    pub fn topics(prefix: &str) -> Result<Vec<String>> {
+        let md = admin()?
+            .inner()
+            .fetch_metadata(None, Duration::from_secs(10))?;
+        Ok(md
+            .topics()
+            .iter()
+            .map(|t| t.name().to_string())
+            .filter(|n| n.starts_with(prefix))
+            .collect())
+    }
+
+    /// Deletes every topic whose name starts with `prefix`; errors are printed.
+    pub async fn delete_topics(prefix: &str) {
+        let result = async {
+            let names = topics(prefix)?;
+            if names.is_empty() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
+            for r in admin()?.delete_topics(&refs, &opts).await? {
+                match r {
+                    Ok(t) => println!("cleanup: deleted topic {t}"),
+                    Err((t, e)) => println!("cleanup: delete topic {t}: {e}"),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            println!("cleanup: topics {prefix}*: {e}");
+        }
+    }
+
+    /// The registry's latest schema of `subject`, with its id; `None` when there is none.
+    pub async fn subject_schema(subject: &str) -> Result<Option<(u32, String)>> {
+        let r = reqwest::get(format!("{REGISTRY}/subjects/{subject}/versions/latest")).await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body: Value = r.json().await?;
+        let id = body["id"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("{subject}: {body}"))?;
+        let schema = body["schema"]
+            .as_str()
+            .ok_or_else(|| anyhow!("{subject}: {body}"))?;
+        Ok(Some((id as u32, schema.to_string())))
+    }
+
+    /// The subjects whose name starts with `prefix`, soft-deleted ones included.
+    pub async fn subjects(prefix: &str) -> Result<Vec<String>> {
+        let all: Vec<String> = reqwest::get(format!("{REGISTRY}/subjects?deleted=true"))
+            .await?
+            .json()
+            .await?;
+        Ok(all.into_iter().filter(|s| s.starts_with(prefix)).collect())
+    }
+
+    /// Deletes every subject whose name starts with `prefix`, soft then permanently.
+    pub async fn delete_subjects(prefix: &str) {
+        let http = reqwest::Client::new();
+        let names = match subjects(prefix).await {
+            Ok(n) => n,
+            Err(e) => return println!("cleanup: subjects {prefix}*: {e}"),
+        };
+        for s in names {
+            for suffix in ["", "?permanent=true"] {
+                match http
+                    .delete(format!("{REGISTRY}/subjects/{s}{suffix}"))
+                    .send()
+                    .await
+                {
+                    Ok(r) => println!("cleanup DELETE {s}{suffix}: {}", r.status()),
+                    Err(e) => println!("cleanup DELETE {s}{suffix} failed: {e}"),
+                }
+            }
+        }
+    }
+}

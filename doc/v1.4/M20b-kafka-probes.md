@@ -634,4 +634,23 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
 
 ## Deviations during execution
 
-(None yet.)
+- **Task 4:** the brief's two golden directories `{pg,mysql}` became three, `pg` (`k7_pg.types`:
+  4 events, 1 tombstone), `pg-keyed` (`k7_pg.keyed`: 3, 1) and `mysql` (4, 1), from one capture
+  run: one `Golden` holds one table's log and one topic's schemas, and the PostgreSQL fixture has
+  two tables (ruling A, 2026-12-23).
+- **Task 4:** PostgreSQL's update of row 1 also sets `c_real` to `-Infinity`, so the golden holds
+  all three of NaN, Infinity and -Infinity (MySQL's floats can't hold them; row 1's insert has
+  only two float columns).
+- **Task 4:** the probe's `k7` feature also takes `tokio-postgres`, `mysql_async`, `base64` and
+  `rustls` (the fixtures, the Avro golden, the crypto provider), and serde_json's `preserve_order`
+  (`log.json` and `avro-schemas.json` in written order).
+- **Task 4:** `log.json` also carries `required` (the upsert schema's not-null source columns) and
+  the log's `position`, so the loader rebuilds the `TableChangeLog` exactly; `avro-schemas.json`
+  carries the registry's id beside each schema.
+- **Task 4:** `GoldenSource.name` is the JSON connector's (`k7pgj`, `k7myj`). The Avro capture's
+  `source.name` and record namespaces are `k7pga`, `k7mya` (each connector has its own topic
+  prefix), which Task 6 uses for the Avro comparison.
+- **Task 4:** `debezium_golden.rs`'s two tests, `golden_loads` and `avro_golden_decodes`, aren't
+  `#[ignore]`: they read only checked-in files. Tasks 5 and 6 add the envelope's tests.
+- **Task 4, a finding for Task 5:** our type for an unconstrained PostgreSQL `numeric` is `Utf8`
+  (`numeric_overflow_action: string`), not a decimal as D-M20b.3 assumes.
