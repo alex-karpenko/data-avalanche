@@ -12,6 +12,9 @@ pub mod kafka {
     use rdkafka::consumer::BaseConsumer;
     use rdkafka::producer::FutureProducer;
 
+    /// A topic to create: `(name, partitions, topic configs)`.
+    pub type TopicSpec<'a> = (&'a str, i32, &'a [(&'a str, &'a str)]);
+
     /// `(name, bootstrap address)` of the three brokers in `compose.yaml`.
     pub const BROKERS: [(&str, &str); 3] = [
         ("kafka-44", "localhost:59244"),
@@ -29,6 +32,25 @@ pub mod kafka {
             .set("transactional.id", txn_id)
             .set("transaction.timeout.ms", "60000")
             .create()?)
+    }
+
+    /// Like [`producer`], with config overrides applied last (e.g. `transaction.timeout.ms`).
+    pub fn producer_with(
+        brokers: &str,
+        txn_id: &str,
+        overrides: &[(&str, &str)],
+    ) -> Result<FutureProducer> {
+        let mut c = ClientConfig::new();
+        c.set("bootstrap.servers", brokers)
+            .set("enable.idempotence", "true")
+            .set("acks", "all")
+            .set("partitioner", "murmur2_random")
+            .set("transactional.id", txn_id)
+            .set("transaction.timeout.ms", "60000");
+        for (k, v) in overrides {
+            c.set(*k, *v);
+        }
+        Ok(c.create()?)
     }
 
     /// A consumer with a unique group, no auto-commit; `isolation` is `read_committed` or
@@ -52,6 +74,50 @@ pub mod kafka {
         format!("{n:x}")
     }
 
+    /// Every `(key, value)` of partition 0, read from the beginning up to the partition's high
+    /// watermark (the last stable offset for `read_committed`), fetched first. The end is judged by
+    /// the consumer's position, so aborted and control records, which the consumer doesn't
+    /// return, still count. A 30 s deadline that passes first is an error. Also returns the time
+    /// from assign to the end.
+    pub fn read_records(
+        brokers: &str,
+        isolation: &str,
+        topic: &str,
+    ) -> Result<(Vec<(String, String)>, Duration)> {
+        use rdkafka::consumer::Consumer;
+        use rdkafka::{Message, Offset, TopicPartitionList};
+        let t = Duration::from_secs(30);
+        let c = consumer(brokers, isolation)?;
+        let (_, high) = c.fetch_watermarks(topic, 0, t)?;
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset(topic, 0, Offset::Beginning)?;
+        let start = std::time::Instant::now();
+        c.assign(&tpl)?;
+        let mut out = Vec::new();
+        let mut next = 0i64;
+        while next < high {
+            if start.elapsed() > t {
+                return Err(anyhow!(
+                    "{isolation} read of {topic} stopped at {next} before the watermark {high}"
+                ));
+            }
+            if let Some(m) = c.poll(Duration::from_millis(200)) {
+                let m = m?;
+                out.push((
+                    String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned(),
+                    String::from_utf8_lossy(m.payload().unwrap_or_default()).into_owned(),
+                ));
+                next = next.max(m.offset() + 1);
+            }
+            if let Ok(pos) = c.position()
+                && let Some(Offset::Offset(o)) = pos.elements().first().map(|e| e.offset())
+            {
+                next = next.max(o);
+            }
+        }
+        Ok((out, start.elapsed()))
+    }
+
     /// Topics a probe created; deleted on `Drop`, so a failed probe leaves none behind.
     pub struct Topics {
         brokers: String,
@@ -61,16 +127,28 @@ pub mod kafka {
     impl Topics {
         /// Creates each `(name, partitions)` topic (replication factor 1).
         pub async fn create(brokers: &str, topics: &[(&str, i32)]) -> Result<Self> {
+            let with: Vec<TopicSpec> = topics.iter().map(|(n, p)| (*n, *p, &[][..])).collect();
+            Self::create_with(brokers, &with).await
+        }
+
+        /// Creates each `(name, partitions, topic configs)` topic (replication factor 1).
+        pub async fn create_with(brokers: &str, topics: &[TopicSpec<'_>]) -> Result<Self> {
             let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
                 .set("bootstrap.servers", brokers)
                 .create()?;
             let new: Vec<NewTopic> = topics
                 .iter()
-                .map(|(n, p)| NewTopic::new(n, *p, TopicReplication::Fixed(1)))
+                .map(|(n, p, cfg)| {
+                    let mut t = NewTopic::new(n, *p, TopicReplication::Fixed(1));
+                    for (k, v) in cfg.iter() {
+                        t = t.set(k, v);
+                    }
+                    t
+                })
                 .collect();
             let guard = Self {
                 brokers: brokers.to_string(),
-                names: topics.iter().map(|(n, _)| n.to_string()).collect(),
+                names: topics.iter().map(|(n, _, _)| n.to_string()).collect(),
             };
             let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
             for r in admin.create_topics(new.iter(), &opts).await? {

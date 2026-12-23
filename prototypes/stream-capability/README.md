@@ -254,3 +254,57 @@ as 4.4.
   `read_committed` readers never see the dead owner's records.
 - `read_committed` hides aborted and fenced records on all three brokers; only
   `read_uncommitted` returns them.
+
+## K3, K4, K5 (2026-12-23, same brokers as K1, K2)
+
+Marker records in the data transaction, the transaction timeout, and message size, for the Kafka
+sink (M20c, DA-SINK-17).
+
+```sh
+cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # about 3 minutes
+```
+
+The bytes on the wire (K5) are the partition's log size from the broker's own tooling, run with
+`docker exec`: `kafka-log-dirs.sh --describe` on both Kafkas, `rpk cluster logdirs describe` on
+Redpanda. `rdkafka` 0.40 has no `describe_log_dirs`.
+
+| Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
+|---|---|---|---|---|
+| K3 | One transaction: 100 records to each of 10 data topics and 1,000 40-byte markers (`p/t0000`…) to a compacted topic, committed; a second writes the same keys and aborts | ✅ `read_committed` 1,000 records, 1,000 keys, all with transaction 1's value; each data topic 100; `read_uncommitted` 2,000; read-back 232 ms | ✅ same; 229 ms | ✅ same; 233 ms |
+| K4 timeout | `transaction.timeout.ms=10000`; begin, send 3, wait, commit | ⚠️ after 15 s the commit **succeeded** (3 records read); after 30 s `Fenced` fatal=true requires_abort=false, 0 read | after 15 s `Fenced` (fatal), 0 read; after 30 s the same | after 15 s `Fenced` (fatal), 0 read; after 30 s the same |
+| K4 stall | A (open) sends 1; B commits 5, same partition; `read_committed` reader | ✅ 0 records in 5 s; 1 ms after A's commit all 6, offsets 0–5, `a0 b0…b4` | ✅ same | ✅ 0 in 5 s; all 6 within 1 ms of A's commit, `a0 b0…b4`, offsets 1,3,4,5,6,7 (Redpanda's own control batches take offsets) |
+| K5 size | 2 MiB value | ✅ default producer and topic: refused in the client at produce, `MessageSizeTooLarge`; producer at 4 MiB, topic default: fails at delivery, `MessageSizeTooLarge`; topic at 4 MiB, producer default: refused in the client; both at 4 MiB: delivered | ✅ same | ✅ same |
+| K5 compression | 1,000 Debezium PostgreSQL `c` events as `JsonConverter` writes them with schemas on, 3,196 bytes each (3.2 MB), one partition, one producer per codec | ✅ log bytes none 3,209,018; zstd 52,682 (1.6%); lz4 157,120 (4.9%); gzip 85,399 (2.7%) | ✅ 3,209,018; 52,821 (1.6%); 157,130 (4.9%); 85,400 (2.7%) | ✅ 3,209,218; 53,172 (1.7%); 157,361 (4.9%); 85,616 (2.7%) |
+
+The three brokers answered the same, except the K4 timeout at 15 s (below). The K4 timeout probe
+waits 15 s as planned and records the result, then asserts at 30 s. The 15 s result is not stable:
+across three runs, Kafka 4.4 committed twice and was `Fenced` once.
+
+### K3, K4, K5: what it means for M20c
+
+- **A marker written in the data transaction is atomic with the data.** The aborted transaction's
+  markers were never visible to `read_committed`; a reader that keeps the last value per key sees
+  exactly the committed set. The marker topic is read to its end in about 0.2 s for 1,000 keys
+  (a cold consumer, local broker): fine for the start-up read.
+- **Never rely on `transaction.timeout.ms` as the moment a hung transaction ends.** The broker
+  checks for expired transactions every
+  `transaction.abort.timed.out.transaction.cleanup.interval.ms` (10 s by default), so a transaction
+  can outlive its timeout by up to that interval; at 15 s past a 10 s timeout the commit still
+  succeeded in two of three runs on Kafka 4.4. When the commit does fail the code is `Fenced` (fatal), the same as
+  a fencing: the sink halts, its records were never visible. With the default 60 s timeout the
+  bound is about 70 s.
+- **An open transaction stalls every `read_committed` reader of its partition,** even for records
+  other producers committed after it (0 of 5 records in 5 s), and releases them at once when it
+  ends. A hung or slow owner is a stall for readers until the timeout above (or fencing) ends it;
+  the docs should say so, with the transaction timeout as the knob.
+- **Offsets are not dense on Redpanda** (control batches take offsets, here 1,3,4…): the sink and
+  the docs must not assume consecutive offsets, only increasing ones.
+- **Message size has two limits and both must be raised:** the producer's `message.max.bytes`
+  (the client refuses at produce) and the topic's `max.message.bytes` (the broker refuses at
+  delivery). Both fail with `MessageSizeTooLarge`; the sink maps it to a halt that names the
+  event's size and both settings, not a retry. Same on all three brokers.
+- **Compression works on all three, and the Debezium envelope with its schema compresses very
+  well** (zstd 1.6%, gzip 2.7%, lz4 4.9% of the uncompressed log): the schema repeated in every
+  event is most of the bytes. The numbers are for this payload; a schemaless event, or one with
+  random content, will compress less. The values here are 3.2 kB each, twice the plan's
+  estimate, because before and after both carry the column schema.
