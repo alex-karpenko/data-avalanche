@@ -293,8 +293,11 @@ pub fn grants_replication(grants: &[String]) -> bool {
 /// `SHOW BINARY LOGS` lists without its index and extension (MariaDB's InnoDB binlog leaves
 /// the setting NULL and names its files `binlog-000001.ibb`).
 pub fn binlog_base(log_bin_basename: Option<&str>, first_file: Option<&str>) -> Option<String> {
-    if let Some(path) = log_bin_basename.filter(|p| !p.is_empty()) {
-        return path.rsplit('/').next().map(str::to_owned);
+    if let Some(name) = log_bin_basename
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|n| !n.is_empty())
+    {
+        return Some(name.to_owned());
     }
     let file = first_file?;
     let stem = match file.rsplit_once('.') {
@@ -347,6 +350,23 @@ mod tests {
             binlog_base(Some(""), Some("binlog.000003")).as_deref(),
             Some("binlog")
         );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/mysql-bin"), None).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/mariadb-bin"), Some("other.000001")).as_deref(),
+            Some("mariadb-bin")
+        );
+        assert_eq!(
+            binlog_base(Some(""), Some("mysql-bin.000003")).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/"), Some("mysql-bin.000003")).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(binlog_base(Some("/var/lib/mysql/"), None), None);
         assert_eq!(binlog_base(None, None), None);
     }
 

@@ -355,19 +355,22 @@ impl MySqlConnector {
                     let row: Option<(u64, Option<String>)> = c
                         .query_first("SELECT @@server_id, @@log_bin_basename")
                         .await?;
-                    let (id, basename) = row.unwrap_or_default();
-                    let first = match basename {
-                        Some(_) => None,
-                        None => c
-                            .query_first::<mysql_async::Row, _>("SHOW BINARY LOGS")
-                            .await?
-                            .and_then(|r| r.get::<String, _>(0)),
+                    let Some((id, basename)) = row else {
+                        return Ok(None);
                     };
-                    Ok((id, basename, first))
+                    let first = if crate::server::binlog_base(basename.as_deref(), None).is_some() {
+                        None
+                    } else {
+                        c.query_first::<mysql_async::Row, _>("SHOW BINARY LOGS")
+                            .await?
+                            .and_then(|r| r.get::<String, _>(0))
+                    };
+                    Ok(Some((id, basename, first)))
                 })
             })
             .await?;
-        let (server_id, basename, first) = origin;
+        let (server_id, basename, first) = origin
+            .ok_or_else(|| SourceError::Permanent("the server returned no @@server_id".into()))?;
         Ok(Preflight {
             server_version: settings.version,
             warnings,
