@@ -197,6 +197,12 @@ change; no new `HaltReason` variant (D-M20a.4).
   Snapshot Flow, step 2: "…the job fails it, clearing its halt if it had one: the table streams from
   the job's start, and its log lacks the changes made while it was halted. A `truncate` job doesn't
   empty it." Without it a halted keyless table had no way back (no job cleared its halt).
+- **S-M20a.6** (final review, wave 3, 2026-12-23, approved by Oleksii) — Data-Flow Phase 0 step 2,
+  a ‡ note: a table a `dump_*` mode dumped or stopped has no confirmed offset; a start that streams
+  it under another mode treats it as added (`initial` snapshots it, `never` warns); kept in
+  `dumps.json`, recorded by the start that dumps or stops it, dropped by the first start that
+  streams it. And `dumps.json` in the pipeline state layout. Without it a switch from a dump mode
+  streamed the table with no snapshot and no warning, missing the changes made while it was stopped.
 
 ## File map
 

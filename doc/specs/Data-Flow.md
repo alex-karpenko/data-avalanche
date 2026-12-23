@@ -66,6 +66,11 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
    └────────────────────────────────────────────────────────────────────────────┘
    † "sink has table" = catalog entry (Iceberg) / table metadata `_delta_log` (Delta, no catalog
      in v1) — reported by the sink's `table_state()`.
+   ‡ A table a `dump_*` mode dumped or stopped at an earlier start has no confirmed offset: its
+     changes weren't streamed since. A start that streams it under another mode treats it as added
+     to the stream: `initial` snapshots it, and `never` warns that its changes before now are missing
+     (a keyless table is warned of the gap and isn't copied). The tables are kept in `dumps.json`:
+     recorded by the start that dumps or stops a table, dropped by the first start that streams it.
 
 3. Apply table include/exclude glob filters → resolved table set
    └── per resolved table: a source column named like a lineage column → halt that table
@@ -879,6 +884,9 @@ membership, the lease registry) lives separately under `globals.state` per
 │                                                  began (`since`, written only when there is one);
 │                                                  written before the next checkpoint; a halted table
 │                                                  stays halted at start
+├── dumps.json                                   — the tables a `dump_*` mode dumped or stopped and no
+│                                                  start has streamed since (Phase 0 step 2 ‡);
+│                                                  written before the next checkpoint
 └── snapshots/
     ├── <schema>.<table>.json                    — per-table snapshot state (a `.`, `/`, `%` or control character
     │                                              inside a name is escaped as `%XX` in the file name)
