@@ -1021,10 +1021,12 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         .collect();
     let mut failed: BTreeMap<TableRef, String> = BTreeMap::new();
     // A job's keyless table fails, its halt cleared if it had one (a halt at this start fails it
-    // with the halt's reason instead, below).
+    // with the halt's reason instead, below). One whose halt a start noted on the job and cleared
+    // before a crash has none now, but the note keeps the text (D-M13c.2).
+    let noted_from_halt = jobs.noted_from_halt();
     for (table, now) in &resolved_tables {
         if now.is_keyless() && (asked.contains(table) || running.contains(table)) {
-            let why = match cleared.contains(table) {
+            let why = match cleared.contains(table) || noted_from_halt.contains(table) {
                 true => KEYLESS_HALT_CLEARED,
                 false => KEYLESS_NOT_COPIED,
             };
@@ -2675,6 +2677,40 @@ mod tests {
         let cached = w.docs.table_schema(&t("a")).await.unwrap().unwrap().doc;
         assert_eq!(cached, w.source.schema(&t("a")));
         assert_ne!(cached.source_id(), old.source_id());
+        let j = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
+        let a = &j.tables[0];
+        assert_eq!(a.status, JobTableStatus::Failed);
+        assert_eq!(a.error.as_deref(), Some(KEYLESS_HALT_CLEARED));
+        assert_eq!(a.from_halt.as_deref(), Some("TABLE_NOT_REPLICABLE"));
+    }
+
+    /// M20a (D-M13c.2's crash window): a start noted the keyless table's halt on its job and
+    /// cleared it, then crashed before recording the job. The restart no longer sees the halt,
+    /// but the job's note keeps the halt's text: the table fails with `KEYLESS_HALT_CLEARED`.
+    #[tokio::test]
+    async fn a_restart_after_a_keyless_halt_is_cleared_keeps_the_halt_text() {
+        let w = World::with(vec![keyless("a")]);
+        w.started(&["a"]).await;
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("a")],
+            "ops".into(),
+            Timestamp::now(),
+        );
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        // The crashed start: the halt noted on the job, then cleared; the job not recorded.
+        w.docs
+            .update_snapshot_job("p~job1", |j| {
+                j.tables[0].from_halt = Some("TABLE_NOT_REPLICABLE".into());
+            })
+            .await
+            .unwrap();
+        assert!(w.docs.halts().await.unwrap().tables.is_empty());
+        let (end, _) = run(&w, &changelog("mode: initial"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
         let j = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
         let a = &j.tables[0];
         assert_eq!(a.status, JobTableStatus::Failed);

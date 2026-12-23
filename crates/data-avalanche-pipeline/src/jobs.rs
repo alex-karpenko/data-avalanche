@@ -76,6 +76,16 @@ impl Jobs {
         self.tables(JobTableStatus::Running)
     }
 
+    /// The live jobs' tables noted as brought back from a halt (see [`Jobs::note_cleared`]): a
+    /// restart after a crash between the clear and [`Jobs::record`] no longer sees the halt.
+    pub fn noted_from_halt(&self) -> BTreeSet<TableRef> {
+        self.live()
+            .flat_map(|j| &j.tables)
+            .filter(|t| t.from_halt.is_some() && !t.status.is_ended())
+            .map(|t| t.table.clone())
+            .collect()
+    }
+
     /// The asked tables of the jobs that empty their sink tables first (DA-SNAP-15), each with
     /// the job whose truncate it is: of two such jobs, the one with the lower id (ids grow with
     /// time, so a job asked later never takes it over, DA-SINK-23).
