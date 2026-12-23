@@ -652,12 +652,13 @@ refuse), `xtask/src/config.rs`, the two generated pages, the three `ui/` files.
       `[k3, k2]`; `[k1]` and `[K1]` (each `:9092`) → Error at `pipelines.q.sink.kafka.markers_topic`,
       naming the shared broker. Silent: `[k1]` and `[k2]` (none in common: one cluster can't be
       seen); `k1:9092` and `k1:9093`; `q` with its own prefix.
-  - `tests/load.rs`: the MINIMAL `events` pipeline resolves to `bucket: None`, `kafka.brokers ==
-    [k:9092]`, `write_mode: Changelog`, and the defaults of Global Constraints;
-    `a_kafka_sink_with_brokers_and_credentials_takes_every_default` (MINIMAL's sink replaced by
-    `kafka: {brokers: ["k:9092"], sasl: {user: cdc, password: "${PW}"}}`, `state: {bucket:
-    pipeline-state}`: no warning, `SaslSsl`, `ScramSha512`, `topic == KAFKA_TOPIC_DEFAULT ==
-    "{prefix}.{schema}.{table}"`, `markers_topic == None`).
+  - `tests/load.rs`: `a_kafka_sink_with_brokers_and_credentials_takes_every_default` (the test
+    support's MINIMAL with its sink replaced by `kafka: {brokers: ["k:9092"], sasl: {user: cdc,
+    password: "${PW}"}}` and `state: {bucket: pipeline-state}`: no warning, `sink.bucket ==
+    None`, `write_mode == Changelog`, `client.brokers == [k:9092]`, `SaslSsl`, `ScramSha512`,
+    `topic == KAFKA_TOPIC_DEFAULT == "{prefix}.{schema}.{table}"`, `markers_topic == None`). The
+    field docs' own MINIMAL gains an `events` pipeline, whose defaults `field_docs`' tests check
+    against every documented default.
   - `mask.rs`: `sink.kafka.sasl.password` and `sink.kafka.tls.key` are masked in the written
     config.
   - `ui/src/model/facts.test.ts`: `route` of `{type: 'kafka', bucket: null, prefix: 'shop'}` is
@@ -695,8 +696,8 @@ refuse), `xtask/src/config.rs`, the two generated pages, the three `ui/` files.
   "ssl-vendored"] }` with a comment naming Q-SS-2 and DA-DEP-7), `Cargo.lock`
 - Create: `crates/data-avalanche-sink-kafka/Cargo.toml` (description "The Kafka sink: a table's
   change events as Debezium messages in its topic, each table's append one Kafka transaction with
-  its marker."), `src/lib.rs`, `src/config.rs`, `src/error.rs`, `src/record.rs`, `src/sink.rs` (an
-  empty `KafkaSink` is Task 4's), `src/client.rs`
+  its marker."), `src/lib.rs` (re-exporting this task's items only), `src/client.rs`,
+  `src/config.rs`, `src/error.rs`, `src/record.rs` (`src/sink.rs` is Task 4's)
 - Create: `test-infra/kafka-tls.sh`; modify `test-infra/compose.yaml` (the `kafka` service, before
   `rustfs`), `test-infra/README.md` (its row; the `.tls/kafka` paragraph),
   `.github/workflows/ci.yml` (the reserved ports gain `59092-59095`)
@@ -767,8 +768,8 @@ refuse), `xtask/src/config.rs`, the two generated pages, the three `ui/` files.
 ### Task 4: The Kafka sink
 
 **Files:**
-- Modify: `crates/data-avalanche-sink-kafka/src/sink.rs`, `src/lib.rs`
-- Create: `crates/data-avalanche-sink-kafka/src/tests.rs`, `tests/sink/main.rs`,
+- Modify: `crates/data-avalanche-sink-kafka/src/lib.rs` (`KafkaSink` re-exported)
+- Create: `crates/data-avalanche-sink-kafka/src/sink.rs`, `src/tests.rs`, `tests/sink/main.rs`,
   `tests/sink/changelog.rs`
 - Modify: `crates/data-avalanche-codec/src/debezium.rs` (`TABLE_KEY_FIELD`,
   `Envelope::key_schema(table_in_key)`), `src/debezium_json.rs` (`DebeziumJson.table_in_key`, the
