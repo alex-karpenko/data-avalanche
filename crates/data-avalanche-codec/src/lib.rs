@@ -1,18 +1,23 @@
 //! Change events as bytes (DA-SINK-19, `Type_Mapping.md` Hop 3c): a table's change log in the
 //! **row envelope** (one record per event: the source columns, the lineage columns, the
 //! before-image struct and the names of the unchanged columns, as a Delta changelog table holds
-//! them), in one of the file [`Encoding`]s a sink writes.
+//! them), in one of the file [`Encoding`]s a sink writes; and in the **`debezium` envelope**
+//! (D-M20b.3), Debezium 3.8's change events as Kafka messages ([`debezium_json`]).
 
 mod avro;
 mod cbor;
 mod cell;
 mod csv_file;
+mod debezium;
+mod debezium_json;
 mod encoding;
 mod error;
 mod json;
 mod parquet_file;
 mod row;
 
+pub use debezium::{Connector, DebeziumSource, KafkaMessage};
+pub use debezium_json::{DebeziumJson, debezium_json};
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;
 pub use row::{row_batches, row_schema};

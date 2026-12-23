@@ -672,3 +672,26 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
 - **D-M20b.3 amended (approved 2026-12-23)** after K7's findings: the unconstrained `numeric` is
   written as text; `jsonb` is compared parsed; MySQL `tinyint(1)` → `boolean` and `tinyint` →
   `int16` are divergences; `set` matches Debezium's `EnumSet` text when the log marks the column.
+- **Task 5:** `json_matches_debezium_on_postgresql` covers both `pg` and `pg-keyed`; there is no
+  separate keyed test.
+- **Task 5:** our log doesn't mark a MySQL `set` (a `List<Utf8>` without a logical tag), so the
+  envelope writes the list (`array` of `string`) where Debezium writes `EnumSet` text: D-M20b.3's
+  seventh divergence, asserted by name (`c_set`).
+- **Task 5, a divergence the log forces:** MySQL `enum`, `bit(n)` and `year` reach the log
+  untagged (`Utf8`, `Binary`, `Int32`), so the envelope writes a plain `string`, `bytes` and
+  `int32` where Debezium writes `io.debezium.data.Enum` (with `allowed`), `io.debezium.data.Bits`
+  (with `length`) and `io.debezium.time.Year`. The values are equal. Asserted by name (`c_enum`,
+  `c_bit`, `c_year`).
+- **Task 5:** D-M20b.3's second divergence (micro time types at precision 0–3) has no column in
+  the golden: every fixture time column is precision 6. The golden test asserts that no golden
+  message has a millisecond time type. The same goes for `ZonedTimestamp`, which we always write
+  with 6 fraction digits; Debezium pads to the column's precision, so the two agree at 6.
+- **Task 5:** the golden comparison writes every float in one canonical text on both sides. The
+  workspace's `serde_json` has `arbitrary_precision`, so a parsed number keeps its text, and Java
+  writes `1.5E300` where Rust writes `1.5e300` (the same double). No field is normalized by this.
+- **Task 5:** `CodecError` gains `Source(String)`: a MySQL or MariaDB `DebeziumSource` without
+  `server_id` or `binlog_base`, or a log whose `_seq` is another dialect's than the connector's.
+- **Task 5:** a keyless table's delete gets no tombstone, even with `tombstones`: a tombstone is a
+  key's.
+- **Task 5:** the MariaDB `source` schema (`io.debezium.connector.mariadb.Source`) is assumed to
+  have MySQL's fields. No golden checks it.

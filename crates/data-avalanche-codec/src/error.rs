@@ -12,6 +12,10 @@ pub enum CodecError {
     /// The encoding refuses the table's shape (an Avro name), or its writer failed.
     #[error("{encoding}: {detail}")]
     Writer { encoding: Encoding, detail: String },
+    /// The `debezium` envelope's source facts don't fit the log: MySQL's or MariaDB's
+    /// `server_id` or `binlog_base` is missing, or the log's positions are another dialect's.
+    #[error("the debezium source: {0}")]
+    Source(String),
     /// An event batch doesn't start with the log's schema.
     #[error("the log's events don't fit its schema: {0}")]
     Shape(String),

@@ -1,0 +1,680 @@
+//! The `debezium` envelope's shared parts (DA-SINK-19, D-M20b.3–9): what a log's events become
+//! in Debezium 3.8's change events, whatever the encoding. Each event is a key (the identifier's
+//! columns) and a value, the envelope `{before, after, source, transaction, op, ts_ms, ts_us,
+//! ts_ns}`; both are described by Kafka Connect schemas with Debezium's names. The JSON writer
+//! (`debezium_json`) serializes them.
+
+use std::fmt;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field, TimeUnit};
+use data_avalanche_core::{
+    BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, LOGICAL_TAG, LogTxn, SourcePosition, SourceSeq,
+    TRUNCATE_OP, TableChangeLog, UNCHANGED_MASK_PREFIX,
+};
+
+use crate::CodecError;
+use crate::cell::{Cell, cell};
+
+/// The Debezium connector whose events the envelope emulates; its name is `source.connector`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Connector {
+    Postgresql,
+    Mysql,
+    Mariadb,
+}
+
+impl Connector {
+    /// `postgresql`, `mysql` or `mariadb`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgresql => "postgresql",
+            Self::Mysql => "mysql",
+            Self::Mariadb => "mariadb",
+        }
+    }
+
+    fn source_schema_name(self) -> &'static str {
+        match self {
+            Self::Postgresql => "io.debezium.connector.postgresql.Source",
+            Self::Mysql => "io.debezium.connector.mysql.Source",
+            Self::Mariadb => "io.debezium.connector.mariadb.Source",
+        }
+    }
+}
+
+impl fmt::Display for Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `source` block's facts the log doesn't carry (Q-M20b-1, decided B): per source, not per
+/// event. `name` is Debezium's topic prefix (`topic.prefix`), so the topic is
+/// `<name>.<schema>.<table>`; `version` is the Debezium version the events claim. MySQL and
+/// MariaDB need `server_id` (`@@server_id`) and `binlog_base` (the binlog files' base name,
+/// `mysql-bin`); PostgreSQL needs neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebeziumSource {
+    pub connector: Connector,
+    pub name: String,
+    pub version: String,
+    pub server_id: Option<u64>,
+    pub binlog_base: Option<String>,
+}
+
+/// One Kafka message: its key and value bytes. `key: None` is a null key (a keyless table, a
+/// truncate); `value: None` is a tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KafkaMessage {
+    pub key: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
+}
+
+/// What an unchanged (TOAST) column is written as, Debezium's default
+/// `unavailable.value.placeholder` (D-M20b.4): this text in a string or `json` column, its UTF-8
+/// bytes in a binary one, null in any other.
+pub(crate) const UNAVAILABLE: &str = "__debezium_unavailable_value";
+
+/// A Kafka Connect schema, as `JsonConverter` writes it (and Debezium names it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectSchema {
+    /// `boolean`, `int8`…`int64`, `float`, `double`, `string`, `bytes`, `array` or `struct`.
+    pub kind: &'static str,
+    pub optional: bool,
+    pub name: Option<String>,
+    pub version: Option<u32>,
+    pub parameters: Vec<(&'static str, String)>,
+    pub default: Option<&'static str>,
+    /// An `array`'s element.
+    pub items: Option<Box<ConnectSchema>>,
+    /// A `struct`'s fields, in order.
+    pub fields: Vec<(String, ConnectSchema)>,
+}
+
+impl ConnectSchema {
+    fn of(kind: &'static str, optional: bool) -> Self {
+        Self {
+            kind,
+            optional,
+            name: None,
+            version: None,
+            parameters: Vec::new(),
+            default: None,
+            items: None,
+            fields: Vec::new(),
+        }
+    }
+
+    /// A Debezium or Connect semantic type: `name`, version 1.
+    fn named(kind: &'static str, optional: bool, name: &str) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            version: Some(1),
+            ..Self::of(kind, optional)
+        }
+    }
+
+    fn structure(
+        fields: Vec<(String, ConnectSchema)>,
+        optional: bool,
+        name: String,
+        version: Option<u32>,
+    ) -> Self {
+        Self {
+            name: Some(name),
+            version,
+            fields,
+            ..Self::of("struct", optional)
+        }
+    }
+}
+
+/// The Connect schema of a source column (D-M20b.3), by its Arrow type and logical tag
+/// (D-M19d.9): Debezium's defaults (`decimal.handling.mode=precise`,
+/// `binary.handling.mode=bytes`, the micro time types) where the log's type says what the
+/// column is. `column` names the top-level column in errors.
+pub(crate) fn connect_schema(field: &Field, column: &str) -> Result<ConnectSchema, CodecError> {
+    let optional = field.is_nullable();
+    let tag = field.metadata().get(LOGICAL_TAG).map(String::as_str);
+    let named = |kind, name| ConnectSchema::named(kind, optional, name);
+    Ok(match field.data_type() {
+        DataType::Boolean => ConnectSchema::of("boolean", optional),
+        DataType::Int16 => ConnectSchema::of("int16", optional),
+        DataType::Int32 => ConnectSchema::of("int32", optional),
+        DataType::Int64 => ConnectSchema::of("int64", optional),
+        DataType::Float32 => ConnectSchema::of("float", optional),
+        DataType::Float64 => ConnectSchema::of("double", optional),
+        // `uint64` too: its decimal(20,0) keeps u64::MAX (D-M20b.3's first divergence).
+        DataType::Decimal128(precision, scale) => ConnectSchema {
+            parameters: vec![
+                ("scale", scale.to_string()),
+                ("connect.decimal.precision", precision.to_string()),
+            ],
+            ..named("bytes", "org.apache.kafka.connect.data.Decimal")
+        },
+        DataType::Utf8 if tag == Some("json") => named("string", "io.debezium.data.Json"),
+        DataType::Utf8 => ConnectSchema::of("string", optional),
+        DataType::Binary => ConnectSchema::of("bytes", optional),
+        DataType::FixedSizeBinary(16) => named("string", "io.debezium.data.Uuid"),
+        DataType::Date32 => named("int32", "io.debezium.time.Date"),
+        // Micro at every precision: the log doesn't carry it (D-M20b.3's second divergence).
+        DataType::Time64(TimeUnit::Microsecond) => named("int64", "io.debezium.time.MicroTime"),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+            named("int64", "io.debezium.time.MicroTimestamp")
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => {
+            named("string", "io.debezium.time.ZonedTimestamp")
+        }
+        DataType::List(element) => ConnectSchema {
+            items: Some(Box::new(connect_schema(element, column)?)),
+            ..ConnectSchema::of("array", optional)
+        },
+        other => {
+            return Err(CodecError::Value {
+                column: column.to_string(),
+                detail: format!("Arrow type {other} has no Debezium type"),
+            });
+        }
+    })
+}
+
+/// Debezium's `op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Create,
+    Update,
+    Delete,
+    Read,
+    Truncate,
+}
+
+impl Op {
+    /// `c`, `u`, `d`, `r` or `t`, from our `_op` `I`, `U`, `D`, `r` or `T`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Create => "c",
+            Self::Update => "u",
+            Self::Delete => "d",
+            Self::Read => "r",
+            Self::Truncate => "t",
+        }
+    }
+
+    fn from_lineage(op: &str) -> Option<Self> {
+        Some(match op {
+            "I" => Self::Create,
+            "U" => Self::Update,
+            "D" => Self::Delete,
+            "r" => Self::Read,
+            _ if op == TRUNCATE_OP => Self::Truncate,
+            _ => return None,
+        })
+    }
+}
+
+/// A scalar of the `source` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Scalar {
+    Null,
+    Text(String),
+    Int(i64),
+}
+
+/// Where in the source's log an event is: PostgreSQL's change LSN, or MySQL's binlog place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum At {
+    Pg {
+        lsn: u64,
+    },
+    Binlog {
+        server_id: u64,
+        /// The transaction's GTID (`LogTxn::txn` in GTID mode); `None` in file/position mode.
+        gtid: Option<String>,
+        file: String,
+        /// The event's `end_log_pos`, not Debezium's `pos` (normalized, D-M20b.9).
+        pos: u64,
+        row: u32,
+    },
+}
+
+/// One event's `source` facts (Q-M20b-1, decided B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceFacts {
+    /// The commit time (`_ts`), microseconds since the Unix epoch.
+    ts_micros: i64,
+    /// A snapshot row (`r`): `"incremental"` (D-M20b.5); otherwise `"false"`.
+    snapshot: bool,
+    db: String,
+    at: At,
+}
+
+/// One event in Debezium's terms: its key's and images' values in the order of
+/// [`Envelope::key_columns`] and [`Envelope::value_columns`].
+#[derive(Debug, Clone)]
+pub(crate) struct Event<'a> {
+    pub op: Op,
+    /// `None` for a keyless table and a truncate.
+    pub key: Option<Vec<Cell<'a>>>,
+    pub before: Option<Vec<Cell<'a>>>,
+    pub after: Option<Vec<Cell<'a>>>,
+    pub source: SourceFacts,
+}
+
+/// A log in Debezium's terms: its names, its columns and its events.
+#[derive(Debug)]
+pub(crate) struct Envelope<'a> {
+    pub connector: Connector,
+    /// `<name>.<schema>.<table>` (MySQL: `<name>.<database>.<table>`).
+    pub topic: String,
+    /// The identifier's fields of the upsert schema; empty for a keyless table.
+    pub key_columns: Vec<&'a Field>,
+    /// The source columns of the upsert schema.
+    pub value_columns: Vec<&'a Field>,
+    pub events: Vec<Event<'a>>,
+    source: &'a DebeziumSource,
+    table: &'a str,
+    schema: &'a str,
+}
+
+const OP_COLUMN: &str = LINEAGE_COLUMNS[0];
+const TS_COLUMN: &str = LINEAGE_COLUMNS[1];
+const SEQ_COLUMN: &str = LINEAGE_COLUMNS[3];
+const SOURCE_DB_COLUMN: &str = LINEAGE_COLUMNS[4];
+
+/// The log's events as Debezium's: one per row, in source order.
+pub(crate) fn envelope<'a>(
+    log: &'a TableChangeLog,
+    source: &'a DebeziumSource,
+) -> Result<Envelope<'a>, CodecError> {
+    let value_columns: Vec<&Field> = log
+        .schema
+        .fields()
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|f| !LINEAGE_COLUMNS.contains(&f.name().as_str()))
+        .collect();
+    let key_at = log
+        .identifier
+        .iter()
+        .map(|id| {
+            value_columns
+                .iter()
+                .position(|f| f.name() == id)
+                .ok_or_else(|| {
+                    CodecError::Shape(format!("the identifier column {id:?} isn't in the schema"))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let txns = event_txns(&log.txns);
+    let mut events = Vec::new();
+    for b in &log.events {
+        batch_events(log, source, b, &value_columns, &key_at, &txns, &mut events)?;
+    }
+    Ok(Envelope {
+        connector: source.connector,
+        topic: format!("{}.{}.{}", source.name, log.table.schema, log.table.name),
+        key_columns: key_at.iter().map(|&i| value_columns[i]).collect(),
+        value_columns,
+        events,
+        source,
+        table: &log.table.name,
+        schema: &log.table.schema,
+    })
+}
+
+/// Each event's transaction, by its index in the log: the transactions' events add up to the
+/// rows in order; an event past them (a snapshot log has none) has none.
+fn event_txns(txns: &[LogTxn]) -> Vec<&LogTxn> {
+    txns.iter()
+        .flat_map(|t| std::iter::repeat_n(t, usize::try_from(t.events).unwrap_or(usize::MAX)))
+        .collect()
+}
+
+fn column<'b>(b: &'b RecordBatch, name: &str) -> Result<&'b ArrayRef, CodecError> {
+    b.column_by_name(name)
+        .ok_or_else(|| CodecError::Shape(format!("an event batch without {name}")))
+}
+
+fn text_column<'b>(
+    b: &'b RecordBatch,
+    name: &str,
+) -> Result<&'b arrow_array::StringArray, CodecError> {
+    column(b, name)?
+        .as_string_opt::<i32>()
+        .ok_or_else(|| CodecError::Shape(format!("{name} isn't text")))
+}
+
+fn batch_events<'a>(
+    log: &'a TableChangeLog,
+    source: &DebeziumSource,
+    b: &'a RecordBatch,
+    value_columns: &[&Field],
+    key_at: &[usize],
+    txns: &[&LogTxn],
+    events: &mut Vec<Event<'a>>,
+) -> Result<(), CodecError> {
+    let ops = text_column(b, OP_COLUMN)?;
+    let seqs = text_column(b, SEQ_COLUMN)?;
+    let dbs = text_column(b, SOURCE_DB_COLUMN)?;
+    let ts = column(b, TS_COLUMN)?
+        .as_primitive_opt::<TimestampMicrosecondType>()
+        .ok_or_else(|| CodecError::Shape(format!("no {TS_COLUMN} column of microseconds")))?;
+    let before = column(b, BEFORE_IMAGE_COLUMN)?;
+    let before_field = b
+        .schema_ref()
+        .field_with_name(BEFORE_IMAGE_COLUMN)
+        .map_err(|e| CodecError::Shape(e.to_string()))?;
+    let values: Vec<(&ArrayRef, &Field, Option<&arrow_array::BooleanArray>)> = value_columns
+        .iter()
+        .map(|f| {
+            let mask = b
+                .column_by_name(&format!("{UNCHANGED_MASK_PREFIX}{}", f.name()))
+                .and_then(|m| m.as_boolean_opt());
+            Ok((column(b, f.name())?, *f, mask))
+        })
+        .collect::<Result<_, CodecError>>()?;
+    for row in 0..b.num_rows() {
+        if ops.is_null(row) || ts.is_null(row) || seqs.is_null(row) {
+            return Err(CodecError::Shape("an event without its lineage".into()));
+        }
+        let op = Op::from_lineage(ops.value(row)).ok_or_else(|| CodecError::Value {
+            column: OP_COLUMN.to_string(),
+            detail: format!("an _op {:?} has no Debezium op", ops.value(row)),
+        })?;
+        let row_values = values
+            .iter()
+            .map(|(a, f, mask)| {
+                if mask.is_some_and(|m| m.is_valid(row) && m.value(row)) {
+                    Ok(unavailable(f))
+                } else {
+                    cell(a, f, row, f.name())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let before_image = match op {
+            Op::Update | Op::Delete => {
+                match cell(before, before_field, row, BEFORE_IMAGE_COLUMN)? {
+                    Cell::Struct(fields) => Some(fields.into_iter().map(|(_, c)| c).collect()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let key = match op {
+            Op::Truncate => None,
+            _ if key_at.is_empty() => None,
+            _ => Some(key_at.iter().map(|&i| row_values[i].clone()).collect()),
+        };
+        let after = matches!(op, Op::Create | Op::Update | Op::Read).then_some(row_values);
+        // The event's index in the log is the count of the events before it.
+        let txn = txns.get(events.len()).copied();
+        let facts = SourceFacts {
+            ts_micros: ts.value(row),
+            snapshot: op == Op::Read,
+            db: match source.connector {
+                Connector::Postgresql => {
+                    let db = dbs.value(row);
+                    db.split_once('/').map_or(db, |(_, name)| name).to_string()
+                }
+                Connector::Mysql | Connector::Mariadb => log.table.schema.clone(),
+            },
+            at: at(source, seqs.value(row), txn)?,
+        };
+        events.push(Event {
+            op,
+            key,
+            before: before_image,
+            after,
+            source: facts,
+        });
+    }
+    Ok(())
+}
+
+/// An unchanged column's value (D-M20b.4).
+fn unavailable(field: &Field) -> Cell<'static> {
+    match field.data_type() {
+        DataType::Utf8 => Cell::Text(UNAVAILABLE),
+        DataType::Binary => Cell::Bytes(UNAVAILABLE.as_bytes()),
+        _ => Cell::Null,
+    }
+}
+
+/// The event's place, from its `_seq` and its transaction.
+fn at(source: &DebeziumSource, seq: &str, txn: Option<&LogTxn>) -> Result<At, CodecError> {
+    let seq = SourceSeq::parse_lineage(seq).map_err(|e| CodecError::Value {
+        column: SEQ_COLUMN.to_string(),
+        detail: e.to_string(),
+    })?;
+    match (source.connector, seq) {
+        (Connector::Postgresql, SourceSeq::Pg(lsn)) => Ok(At::Pg { lsn: lsn.0 }),
+        (
+            Connector::Mysql | Connector::Mariadb,
+            SourceSeq::Binlog {
+                file_index,
+                end_log_pos,
+                index,
+            },
+        ) => {
+            let missing = |what: &str| {
+                CodecError::Source(format!("a {} source needs its {what}", source.connector))
+            };
+            let server_id = source.server_id.ok_or_else(|| missing("server_id"))?;
+            let base = source
+                .binlog_base
+                .as_deref()
+                .ok_or_else(|| missing("binlog_base"))?;
+            let gtid = txn.and_then(|t| match &t.txn {
+                SourcePosition::MySqlGtid(set) => Some(set.to_string()),
+                SourcePosition::MariaDbGtid(state) => Some(state.to_string()),
+                SourcePosition::Pg(_) | SourcePosition::BinlogFile(_) => None,
+            });
+            Ok(At::Binlog {
+                server_id,
+                gtid,
+                file: format!("{base}.{file_index:06}"),
+                pos: end_log_pos,
+                row: index,
+            })
+        }
+        (connector, seq) => Err(CodecError::Source(format!(
+            "a {connector} source with a _seq of another dialect ({seq})"
+        ))),
+    }
+}
+
+impl Envelope<'_> {
+    /// The key's schema, `<topic>.Key`; `None` for a keyless table.
+    pub fn key_schema(&self) -> Result<Option<ConnectSchema>, CodecError> {
+        if self.key_columns.is_empty() {
+            return Ok(None);
+        }
+        let fields = struct_fields(&self.key_columns)?;
+        Ok(Some(ConnectSchema::structure(
+            fields,
+            false,
+            format!("{}.Key", self.topic),
+            None,
+        )))
+    }
+
+    /// The value's schema, `<topic>.Envelope` version 2, its fields in Debezium 3.8's order.
+    pub fn value_schema(&self) -> Result<ConnectSchema, CodecError> {
+        let image = ConnectSchema::structure(
+            struct_fields(&self.value_columns)?,
+            true,
+            format!("{}.Value", self.topic),
+            None,
+        );
+        let source = ConnectSchema::structure(
+            source_fields(self.connector)
+                .into_iter()
+                .map(|(name, s)| (name.to_string(), s))
+                .collect(),
+            false,
+            self.connector.source_schema_name().to_string(),
+            Some(1),
+        );
+        let transaction = ConnectSchema::structure(
+            vec![
+                ("id".into(), ConnectSchema::of("string", false)),
+                ("total_order".into(), ConnectSchema::of("int64", false)),
+                (
+                    "data_collection_order".into(),
+                    ConnectSchema::of("int64", false),
+                ),
+            ],
+            true,
+            "event.block".into(),
+            Some(1),
+        );
+        let fields = vec![
+            ("before".into(), image.clone()),
+            ("after".into(), image),
+            ("source".into(), source),
+            ("transaction".into(), transaction),
+            ("op".into(), ConnectSchema::of("string", false)),
+            ("ts_ms".into(), ConnectSchema::of("int64", true)),
+            ("ts_us".into(), ConnectSchema::of("int64", true)),
+            ("ts_ns".into(), ConnectSchema::of("int64", true)),
+        ];
+        Ok(ConnectSchema::structure(
+            fields,
+            false,
+            format!("{}.Envelope", self.topic),
+            Some(2),
+        ))
+    }
+
+    /// An event's `source` block, in the order of its schema's fields (D-M20b.8: `ts_ms` and
+    /// `ts_us` are the commit time, `ts_ns` the same × 1000).
+    pub fn source_values(&self, facts: &SourceFacts) -> Vec<(&'static str, Scalar)> {
+        let text = |s: &str| Scalar::Text(s.to_string());
+        let ts = facts.ts_micros;
+        source_fields(self.connector)
+            .into_iter()
+            .map(|(name, _)| {
+                let v = match (name, &facts.at) {
+                    ("version", _) => text(&self.source.version),
+                    ("connector", _) => text(self.connector.as_str()),
+                    ("name", _) => text(&self.source.name),
+                    ("ts_ms", _) => Scalar::Int(ts.div_euclid(1000)),
+                    ("snapshot", _) => text(if facts.snapshot {
+                        "incremental"
+                    } else {
+                        "false"
+                    }),
+                    ("db", _) => text(&facts.db),
+                    ("ts_us", _) => Scalar::Int(ts),
+                    ("ts_ns", _) => Scalar::Int(ts.saturating_mul(1000)),
+                    ("schema", _) => text(self.schema),
+                    ("table", _) => text(self.table),
+                    ("lsn", At::Pg { lsn }) => Scalar::Int(*lsn as i64),
+                    ("server_id", At::Binlog { server_id, .. }) => Scalar::Int(*server_id as i64),
+                    ("gtid", At::Binlog { gtid: Some(g), .. }) => text(g),
+                    ("file", At::Binlog { file, .. }) => text(file),
+                    ("pos", At::Binlog { pos, .. }) => Scalar::Int(*pos as i64),
+                    ("row", At::Binlog { row, .. }) => Scalar::Int(i64::from(*row)),
+                    // `sequence`, `txId`, `xmin`, `origin`, `origin_lsn`, `thread`, `query`:
+                    // optional, and not in the log (Q-M20b-1).
+                    _ => Scalar::Null,
+                };
+                (name, v)
+            })
+            .collect()
+    }
+}
+
+fn struct_fields(columns: &[&Field]) -> Result<Vec<(String, ConnectSchema)>, CodecError> {
+    columns
+        .iter()
+        .map(|f| Ok((f.name().clone(), connect_schema(f, f.name())?)))
+        .collect()
+}
+
+/// The `source` block's fields as Debezium 3.8 declares them (the golden's schemas).
+fn source_fields(connector: Connector) -> Vec<(&'static str, ConnectSchema)> {
+    let f = |name, kind, optional| (name, ConnectSchema::of(kind, optional));
+    let snapshot = ConnectSchema {
+        parameters: vec![(
+            "allowed",
+            "true,first,first_in_data_collection,last_in_data_collection,last,false,incremental"
+                .into(),
+        )],
+        default: Some("false"),
+        ..ConnectSchema::named("string", true, "io.debezium.data.Enum")
+    };
+    let mut fields = vec![
+        f("version", "string", false),
+        f("connector", "string", false),
+        f("name", "string", false),
+        f("ts_ms", "int64", false),
+        ("snapshot", snapshot),
+        f("db", "string", false),
+        f("sequence", "string", true),
+        f("ts_us", "int64", true),
+        f("ts_ns", "int64", true),
+    ];
+    match connector {
+        Connector::Postgresql => fields.extend([
+            f("schema", "string", false),
+            f("table", "string", false),
+            f("txId", "int64", true),
+            f("lsn", "int64", true),
+            f("xmin", "int64", true),
+            f("origin", "string", true),
+            f("origin_lsn", "int64", true),
+        ]),
+        Connector::Mysql | Connector::Mariadb => fields.extend([
+            f("table", "string", true),
+            f("server_id", "int64", false),
+            f("gtid", "string", true),
+            f("file", "string", false),
+            f("pos", "int64", false),
+            f("row", "int32", false),
+            f("thread", "int64", true),
+            f("query", "string", true),
+        ]),
+    }
+    fields
+}
+
+/// `v` as the big-endian two's complement bytes Java's `BigInteger.toByteArray` gives: the
+/// fewest that keep the sign (Connect's `Decimal`).
+pub(crate) fn twos_complement(v: i128) -> Vec<u8> {
+    let bytes = v.to_be_bytes();
+    let mut start = 0;
+    while start < bytes.len() - 1 {
+        let (b, next) = (bytes[start], bytes[start + 1]);
+        if (b == 0x00 && next & 0x80 == 0) || (b == 0xFF && next & 0x80 != 0) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    bytes[start..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twos_complement_is_minimal() {
+        assert_eq!(twos_complement(0), [0x00]);
+        assert_eq!(twos_complement(127), [0x7F]);
+        assert_eq!(twos_complement(128), [0x00, 0x80]);
+        assert_eq!(twos_complement(-1), [0xFF]);
+        assert_eq!(twos_complement(-128), [0x80]);
+        assert_eq!(twos_complement(-129), [0xFF, 0x7F]);
+        assert_eq!(
+            twos_complement(i128::from(u64::MAX)),
+            [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        // -98765.432 at scale 3, Debezium's "+hz1iA==".
+        assert_eq!(twos_complement(-98_765_432), [0xFA, 0x1C, 0xF5, 0x88]);
+    }
+}
