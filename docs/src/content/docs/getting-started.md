@@ -28,7 +28,7 @@ see [Source privileges](/data-avalanche/runbooks/source-privileges/).
 
 In mirror mode every table needs a primary key (or a `tables.primary_key` override), and its
 `REPLICA IDENTITY` must not be `NOTHING`. A changelog pipeline can also log a table without a key:
-see [Changelog mode](/data-avalanche/configuration/sink/#changelog-mode).
+see [Tables without a primary key](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
 
 ## 2. Prepare the storage
 

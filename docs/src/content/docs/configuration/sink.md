@@ -128,11 +128,12 @@ On PostgreSQL such a table needs `REPLICA IDENTITY FULL` (or `USING INDEX`). Wit
 skipped when a pattern matched it, and halts (`TABLE_NOT_REPLICABLE`) when `tables.include` names it
 exactly; either way it is never added to the publication. If you set the identity of a tracked table
 back to the default while the pipeline runs, that table's own UPDATEs and DELETEs fail at the
-source until you restart the pipeline, which leaves it out (a table named exactly halts then).
-After fixing the identity, ask a snapshot job for a halted table to clear its halt. MySQL and
-MariaDB need nothing extra. A table that gains a primary key later halts (`UNSAFE_DDL`); a snapshot
-job then copies it. Mirror mode doesn't track such a table: a pattern skips it, and a named one
-halts (`NO_IDENTIFIER`).
+source until you restart the pipeline. The restart leaves the table out: it is skipped with a
+warning if a pattern matched it, and halts with `TABLE_NOT_REPLICABLE` if `tables.include` names it
+exactly. After fixing the identity, ask a snapshot job for a halted table to clear its halt.
+MySQL and MariaDB need nothing extra. A table that gains a primary key later halts (`UNSAFE_DDL`);
+a snapshot job then copies it. Mirror mode doesn't track such a table: a pattern skips it, and a
+named one halts (`NO_IDENTIFIER`).
 
 ## The object-store sink
 

@@ -490,3 +490,14 @@ committed; Tasks 1 and 2 applied together:
   identifier, and `Ok(false)` (with its warning) is a mirror's only. No spec change: the spec
   already repositions every table the lake holds (DA-SRC-20/32). Pinned by
   `a_source_change_repositions_a_keyless_log`.
+- **Fix wave 2: the remaining minors (Oleksii, 2026-12-23: fix all).** A restart after a crash
+  between a keyless halt's clear and the job's record fails the table with `KEYLESS_HALT_CLEARED`
+  (the job's noted `from_halt` keeps the text), not `KEYLESS_NOT_COPIED`. `KEYLESS_IDENTITY` now
+  names `USING INDEX` beside `FULL` (the Global Constraint's text is amended; the check already
+  accepted both). Tests pin what was already so: a keyless log's reposition on both sinks, a USING
+  INDEX keyless table on PostgreSQL, the skipped tables' reasons, and MySQL's mirror halt order.
+  The docs' keyless links point at `#tables-without-a-primary-key`, the halt table names
+  `USING INDEX`, and the identity-reset sentence says what the restart does. Investigated, not
+  fixed (a ruling is needed): a `dump_*` table switched to `initial` or `never` streams on with no
+  snapshot and no warning, though the changes made while it was stopped never reached the sink
+  (keyed tables too, both sources; outside M20a).
