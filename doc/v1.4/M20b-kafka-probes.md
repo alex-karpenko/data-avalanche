@@ -654,3 +654,7 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   `#[ignore]`: they read only checked-in files. Tasks 5 and 6 add the envelope's tests.
 - **Task 4, a finding for Task 5:** our type for an unconstrained PostgreSQL `numeric` is `Utf8`
   (`numeric_overflow_action: string`), not a decimal as D-M20b.3 assumes.
+- **Task 4, a finding for Task 5:** Debezium's PostgreSQL `jsonb` value is PostgreSQL's own
+  spaced text (`{"a": [1, 2.5, null], "b": "x"}`); ours, in `log.arrow`, is compact
+  (`{"a":[1,2.5,null],"b":"x"}`). Task 5 decides whether to compare it as parsed JSON or to
+  assert it as a divergence.

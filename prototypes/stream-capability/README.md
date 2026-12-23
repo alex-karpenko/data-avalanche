@@ -370,14 +370,14 @@ All six answers were the brief's expectations. The registry names the failing fi
 
 Real Debezium output and our own source's change log, recorded on the same database changes and
 checked in as the codec's golden files: `crates/data-avalanche-codec/tests/golden/debezium/`
-(`pg`, `pg-keyed`, `mysql`; each directory's README says what its files hold and which values
-vary per run). The `debezium` envelope (M20b Tasks 5 and 6) is tested against them by
+(`pg`, `pg-keyed`, `mysql`). The README there says what the files hold and how to recapture
+them; each directory's README lists that table's divergences and the values that vary per run. The `debezium` envelope (M20b Tasks 5 and 6) is tested against them by
 `crates/data-avalanche-codec/tests/debezium_golden.rs`, which runs in the workspace's
 `cargo test`.
 
 ```sh
 docker compose -f compose.yaml up -d --wait                       # and test-infra's postgres-19, mysql-97
-PATH=/opt/local/bin:$PATH cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1
+cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
 cargo test -p data-avalanche-codec --test debezium_golden         # from the workspace root
 ```
 
@@ -414,15 +414,18 @@ tombstones aside, are our log's in the same order (`golden_loads`).
 - **Avro decodes with `arrow-avro`** (Step 3): every golden key and value, Confluent-framed, decodes
   with the registry's writer schema (`SchemaStore` by id, `ReaderBuilder::build_decoder`). The
   `connect.*` properties, the `["null", Value]` unions and the named-type reference from `after`
-  to `before`'s `Value` record are all accepted; NaN and ±infinity come back as floats, the
-  decimals as `Decimal128(12, 3)`, `VariableScaleDecimal` as a struct. Task 6 can compare Arrow
-  values, so the fallback wasn't needed (`avro_golden_decodes`).
+  to `before`'s `Value` record are all accepted. `avro_golden_decodes` asserts the edge values
+  as they come back: PostgreSQL's NaN, Infinity and -Infinity as `Float32` / `Float64`;
+  `numeric(12,3)` and MySQL's `decimal(12,3)` as `Decimal128(12, 3)` (123456789.125, then
+  -98765.432); `VariableScaleDecimal` as a struct of its `scale` (9) and its unscaled `Binary`;
+  MySQL's `bigint unsigned` `u64::MAX` as `Int64` -1 and `time` as `Int64` -445506789012. Task 6
+  can compare Arrow values, so the fallback wasn't needed.
 - **Our types where Debezium's defaults differ** (for Task 5; D-M20b.3 asserts these rather than
   normalizing them): MySQL `bigint unsigned` (Debezium `int64`, `u64::MAX` as `-1`; ours
   `decimal(20,0)`), `tinyint(1)` (`int8` `1`; ours `Boolean`), `tinyint` (`int8`; ours `Int16`),
   `set` (`EnumSet` text `"a,b"`; ours a list); PostgreSQL's unconstrained `numeric`
   (`VariableScaleDecimal`; ours `Utf8`, `numeric_overflow_action: string`, not a decimal as
-  D-M20b.3 assumed). Every time column is precision 6, so `adaptive` mode's millisecond types
+  D-M20b.3 assumed), and `jsonb`'s text (Debezium PostgreSQL's spaced form, ours compact). Every time column is precision 6, so `adaptive` mode's millisecond types
   don't appear.
 - **Unchanged TOAST and a default-identity delete** (`pg-keyed`): Debezium writes `before: null` on
   the update and `"__debezium_unavailable_value"` for `t`; the delete's `before` is the key alone,
@@ -435,6 +438,9 @@ tombstones aside, are our log's in the same order (`golden_loads`).
   is the JSON one; Task 6 uses the Avro prefix for the Avro comparison.
 - **Cleanup runs on failure too**: the capture runs in its own task (a panic is caught), then the
   connectors are stopped, their offsets cleared and deleted, walsenders on `k7%` slots ended, the
-  slots, publications, fixtures, `k7pg*` / `k7my*` topics and subjects dropped. The test then
-  asserts that no `k7%` slot or publication, `k7-<srv>-` connector, topic or subject is left: none
-  was, after the failed runs while writing the probe as well.
+  slots, publications, fixtures, `k7pg*` / `k7my*` topics and subjects dropped. Each step is
+  tried whatever the one before did. The test then checks that no `k7%` slot or publication,
+  `k7-<srv>-` connector, topic or subject is left, and fails with every error of the capture, the
+  cleanup and the check. Nothing was left, after the failed runs while writing the probe as well.
+- **Partition 0 only**: `read_topic` checks from the metadata that the topic has one partition (the
+  compose brokers' default `num.partitions` is 1).

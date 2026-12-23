@@ -229,7 +229,8 @@ pub mod k7 {
         /// Connect's offset topic (a resumed MySQL connector would read the binlog from there),
         /// then resumes it.
         pub async fn start(&self, name: &str, config: Value) -> Result<()> {
-            self.remove(name).await;
+            // What an earlier run left; a failure shows in the create below.
+            let _ = self.remove(name).await;
             let r = self
                 .http
                 .post(format!("{CONNECT}/connectors"))
@@ -297,23 +298,25 @@ pub mod k7 {
             }
         }
 
-        /// Stops the connector, clears its offsets and deletes it. Errors are printed, not
-        /// raised, so cleanup always finishes; a connector that doesn't exist is left alone.
-        pub async fn remove(&self, name: &str) {
+        /// Stops the connector, clears its offsets and deletes it; a connector that doesn't
+        /// exist is left alone. Every step is tried, its outcome printed; a failed one fails the
+        /// removal at the end.
+        pub async fn remove(&self, name: &str) -> Result<()> {
             let url = format!("{CONNECT}/connectors/{name}");
-            match self.http.get(&url).send().await {
-                Ok(r) if r.status().is_success() => {}
-                Ok(_) => return,
-                Err(e) => return println!("cleanup: connector {name}: {e}"),
+            if !self.http.get(&url).send().await?.status().is_success() {
+                return Ok(());
             }
             let _ = self.http.put(format!("{url}/stop")).send().await;
-            if let Err(e) = self.reset_offsets(name).await {
+            let reset = self.reset_offsets(name).await;
+            if let Err(e) = &reset {
                 println!("cleanup: {e}");
             }
-            match self.http.delete(&url).send().await {
-                Ok(r) => println!("cleanup DELETE connector {name}: {}", r.status()),
-                Err(e) => println!("cleanup DELETE connector {name} failed: {e}"),
+            let r = self.http.delete(&url).send().await?;
+            println!("cleanup DELETE connector {name}: {}", r.status());
+            if !r.status().is_success() {
+                bail!("delete connector {name}: {}", r.status());
             }
+            reset
         }
 
         /// The connectors whose name starts with `prefix`.
@@ -337,28 +340,73 @@ pub mod k7 {
         tokio::task::spawn_blocking(move || read_blocking(&topic, at_least, timeout)).await?
     }
 
+    /// A topic's state while `read_topic` waits for it.
+    enum Mark {
+        /// Not created yet (Debezium creates it with its first message).
+        Missing,
+        High(i64),
+        /// A metadata or watermark error, retried until the timeout.
+        Failed(String),
+    }
+
+    /// `topic`'s high watermark. A topic of more than one partition is an error: the reads are
+    /// of partition 0.
+    fn watermark(c: &rdkafka::consumer::BaseConsumer, topic: &str, t: Duration) -> Result<Mark> {
+        use rdkafka::consumer::Consumer;
+        use rdkafka::types::RDKafkaRespErr;
+        let md = match c.fetch_metadata(Some(topic), t) {
+            Ok(md) => md,
+            Err(e) => return Ok(Mark::Failed(format!("metadata: {e}"))),
+        };
+        let Some(m) = md.topics().iter().find(|m| m.name() == topic) else {
+            return Ok(Mark::Missing);
+        };
+        match m.error() {
+            Some(RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART) => {
+                return Ok(Mark::Missing);
+            }
+            Some(e) => return Ok(Mark::Failed(format!("metadata: {e:?}"))),
+            None => {}
+        }
+        match m.partitions().len() {
+            0 => Ok(Mark::Missing),
+            1 => Ok(match c.fetch_watermarks(topic, 0, t) {
+                Ok((_, high)) => Mark::High(high),
+                Err(e) => Mark::Failed(format!("watermarks: {e}")),
+            }),
+            n => bail!("{topic} has {n} partitions; the probe reads partition 0 only"),
+        }
+    }
+
     fn read_blocking(topic: &str, at_least: i64, timeout: Duration) -> Result<Vec<Message>> {
         use rdkafka::consumer::{BaseConsumer, Consumer};
         use rdkafka::{Message as _, Offset, TopicPartitionList};
         let c: BaseConsumer = crate::kafka::consumer(BROKER, "read_committed")?;
         let start = std::time::Instant::now();
         let t = Duration::from_secs(10);
-        let mut high = -1;
+        let (mut high, mut last_error) = (-1, None);
         loop {
-            match c.fetch_watermarks(topic, 0, t) {
-                Ok((_, h)) if h >= at_least => {
+            match watermark(&c, topic, t)? {
+                Mark::High(h) if h >= at_least => {
                     std::thread::sleep(Duration::from_secs(3));
-                    let (_, again) = c.fetch_watermarks(topic, 0, t)?;
-                    if again == h {
-                        high = h;
-                        break;
+                    match watermark(&c, topic, t)? {
+                        Mark::High(again) if again == h => {
+                            high = h;
+                            break;
+                        }
+                        Mark::Failed(e) => last_error = Some(e),
+                        _ => {}
                     }
                 }
-                Ok((_, h)) => high = h,
-                Err(_) => {} // not created yet
+                Mark::High(h) => high = h,
+                Mark::Missing => {}
+                Mark::Failed(e) => last_error = Some(e),
             }
             if start.elapsed() > timeout {
-                bail!("{topic}: {high} messages after {timeout:?}, expected {at_least}");
+                let last = last_error
+                    .map(|e| format!("; last error: {e}"))
+                    .unwrap_or_default();
+                bail!("{topic}: {high} messages after {timeout:?}, expected {at_least}{last}");
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -399,26 +447,28 @@ pub mod k7 {
             .collect())
     }
 
-    /// Deletes every topic whose name starts with `prefix`; errors are printed.
-    pub async fn delete_topics(prefix: &str) {
-        let result = async {
-            let names = topics(prefix)?;
-            if names.is_empty() {
-                return Ok::<_, anyhow::Error>(());
-            }
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
-            for r in admin()?.delete_topics(&refs, &opts).await? {
-                match r {
-                    Ok(t) => println!("cleanup: deleted topic {t}"),
-                    Err((t, e)) => println!("cleanup: delete topic {t}: {e}"),
+    /// Deletes every topic whose name starts with `prefix`, each printed; fails at the end if a
+    /// deletion did.
+    pub async fn delete_topics(prefix: &str) -> Result<()> {
+        let names = topics(prefix)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
+        let mut failed = Vec::new();
+        for r in admin()?.delete_topics(&refs, &opts).await? {
+            match r {
+                Ok(t) => println!("cleanup: deleted topic {t}"),
+                Err((t, e)) => {
+                    println!("cleanup: delete topic {t}: {e}");
+                    failed.push(t);
                 }
             }
-            Ok(())
         }
-        .await;
-        if let Err(e) = result {
-            println!("cleanup: topics {prefix}*: {e}");
+        match failed.is_empty() {
+            true => Ok(()),
+            false => bail!("topics not deleted: {failed:?}"),
         }
     }
 
@@ -447,24 +497,31 @@ pub mod k7 {
         Ok(all.into_iter().filter(|s| s.starts_with(prefix)).collect())
     }
 
-    /// Deletes every subject whose name starts with `prefix`, soft then permanently.
-    pub async fn delete_subjects(prefix: &str) {
+    /// Deletes every subject whose name starts with `prefix`, soft then permanently, each
+    /// printed; fails at the end if a permanent deletion did.
+    pub async fn delete_subjects(prefix: &str) -> Result<()> {
         let http = reqwest::Client::new();
-        let names = match subjects(prefix).await {
-            Ok(n) => n,
-            Err(e) => return println!("cleanup: subjects {prefix}*: {e}"),
-        };
-        for s in names {
+        let mut failed = Vec::new();
+        for s in subjects(prefix).await? {
             for suffix in ["", "?permanent=true"] {
-                match http
+                let r = http
                     .delete(format!("{REGISTRY}/subjects/{s}{suffix}"))
                     .send()
-                    .await
-                {
+                    .await;
+                match &r {
                     Ok(r) => println!("cleanup DELETE {s}{suffix}: {}", r.status()),
                     Err(e) => println!("cleanup DELETE {s}{suffix} failed: {e}"),
                 }
+                // The soft delete of a subject already soft-deleted is a 404: only the permanent
+                // one counts.
+                if !suffix.is_empty() && !r.is_ok_and(|r| r.status().is_success()) {
+                    failed.push(s.clone());
+                }
             }
+        }
+        match failed.is_empty() {
+            true => Ok(()),
+            false => bail!("subjects not deleted: {failed:?}"),
         }
     }
 }

@@ -24,43 +24,20 @@ What the capture shows that the envelope must meet or diverge from (D-M20b.3):
 - `c_numeric_any`: Debezium's `io.debezium.data.VariableScaleDecimal` (`{scale, value}`). Ours is
   `Utf8` (our type for an unconstrained `numeric`, `numeric_overflow_action` `string`), so the
   envelope writes a string there;
+- `c_jsonb`: `io.debezium.data.Json`, PostgreSQL's own text of the `jsonb`, with spaces:
+  `{"a": [1, 2.5, null], "b": "x"}`. Ours, in `log.arrow`, is compact:
+  `{"a":[1,2.5,null],"b":"x"}`. The envelope writes ours, so a comparison of the text differs;
 - `c_int_array`: `[1,null,3]`; `c_time` `MicroTime`; `c_timestamp` `MicroTimestamp`;
-  `c_timestamptz` `ZonedTimestamp` in UTC (`…Z`); `c_uuid` `io.debezium.data.Uuid`; `c_jsonb`
-  `io.debezium.data.Json` (PostgreSQL's text of the `jsonb`).
-
-## The files
-
-| File | What it is |
-|---|---|
-| `log.arrow` | Our source's change log of the table: the `TableChangeLog`'s event batches, as an Arrow IPC file with the log's schema (the source columns, the lineage columns, `__data_avalanche_before`, then any unchanged masks) |
-| `log.json` | The rest of the `TableChangeLog`: `table`, `identifier`, `required` (the source columns that are not null in the upsert schema, so the loader rebuilds it from the events' schema), `position` (`start`, `end`, `last_change`) and `txns`, positions as tagged text (`SourcePosition::to_tagged`); and `source`, Debezium's facts the log doesn't carry (`connector`, `name`, `server_id`, `binlog_base`), taken from the JSON capture's first message |
-| `json.jsonl` | Debezium's messages from the `JsonConverter` connector (schemas on), in topic order, one `{"key":…,"value":…}` line each. The key and value are Kafka's bytes spliced in unchanged, so field order and number forms are Debezium's. A tombstone's value is `null` |
-| `avro-schemas.json` | The registry's `-key` and `-value` subjects of the Avro topic, as the registry holds them: `{"key": {"id", "schema"}, "value": {"id", "schema"}}`, the schema as text |
-| `avro.jsonl` | Debezium's messages from the `AvroConverter` connector, in topic order: the framed bytes (`0x00`, the 4-byte big-endian schema id, the datum), base64, one `{"key":…,"value":…}` line each; `null` for a tombstone's value |
-
-`tests/debezium_golden.rs` loads a directory with `golden("<dir>")`.
+  `c_timestamptz` `ZonedTimestamp` in UTC (`…Z`); `c_uuid` `io.debezium.data.Uuid`.
 
 ## Values that vary per run
 
-Recapturing changes these, and only these; the comparisons normalize them (D-M20b.9) or take
+Recapturing changes these, and only these. The comparisons normalize them (D-M20b.9) or take
 them from the golden's own side:
-
 - the envelope's `ts_ms`, `ts_us`, `ts_ns` (Debezium's processing time);
 - `source`: `ts_ms`, `ts_us`, `ts_ns` (the commit time), `lsn`, `sequence`, `txId`;
 - in the Avro files, the schema ids (`avro-schemas.json`'s `id` and bytes 1–4 of every message)
   and the datum bytes of the fields above;
 - in our log: `_ts`, `_lsn`, `_seq` and every position in `log.json`.
 
-## Recapture
-
-The capture is probe K7's (`prototypes/stream-capability/tests/probe_k7.rs`, README "K7, the
-capture"). With the probe compose up and test-infra's `postgres-19` and `mysql-97` running:
-
-```sh
-cd prototypes/stream-capability
-docker compose -f compose.yaml up -d --wait
-PATH=/opt/local/bin:$PATH cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1
-```
-
-It rewrites all three directories (`pg`, `pg-keyed`, `mysql`) in one run. Then
-`cargo test -p data-avalanche-codec --test debezium_golden` checks them.
+The files and how to recapture them: `../README.md`.

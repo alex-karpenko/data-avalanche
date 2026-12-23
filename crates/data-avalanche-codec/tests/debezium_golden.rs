@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
+use arrow_array::types::{Decimal128Type, Float32Type, Float64Type, Int32Type, Int64Type};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_avro::reader::ReaderBuilder;
 use arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaStore};
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use data_avalanche_core::{
@@ -205,6 +206,17 @@ fn our_ops(log: &TableChangeLog) -> Vec<String> {
     ops
 }
 
+/// Our events' `id`s, in order (a delete's is its before-image's key).
+fn our_ids(log: &TableChangeLog) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for b in &log.events {
+        let col = b.column_by_name("id").expect("an id column");
+        let col = col.as_primitive::<Int32Type>();
+        ids.extend((0..col.len()).map(|i| i64::from(col.value(i))));
+    }
+    ids
+}
+
 /// The golden files load, and their counts are the workload's: PostgreSQL 7 events and 2
 /// tombstones (`types` 4 and 1, `keyed` 3 and 1), MySQL 4 and 1. Debezium's messages, in both
 /// encodings, are one per event plus a tombstone after each delete, in our log's order.
@@ -213,13 +225,24 @@ fn golden_loads() {
     let mut pg = (0, 0);
     for (server, events, tombstones) in [("pg", 4, 1), ("pg-keyed", 3, 1), ("mysql", 4, 1)] {
         let g = golden(server);
+        g.log
+            .validate()
+            .unwrap_or_else(|e| panic!("{server}: the log is whole: {e}"));
         let rows: usize = g.log.events.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, events, "{server}: our events");
-        let in_txns: u64 = g.log.txns.iter().map(|t| t.events).sum();
         assert_eq!(
-            in_txns, events as u64,
+            g.log.txns.len(),
+            events,
             "{server}: one transaction per event"
         );
+        for (i, t) in g.log.txns.iter().enumerate() {
+            assert_eq!(
+                (t.first_event, t.events),
+                (0, 1),
+                "{server} txn #{i}: one event"
+            );
+            assert!(t.commit.is_some(), "{server} txn #{i}: committed");
+        }
         assert_eq!(g.log.identifier, ["id"], "{server}");
         assert_eq!(g.json.len(), events + tombstones, "{server}: JSON messages");
         assert_eq!(g.avro.len(), events + tombstones, "{server}: Avro messages");
@@ -248,6 +271,17 @@ fn golden_loads() {
             .map(|v| text(&v["payload"]["op"]).expect("an op"))
             .collect();
         assert_eq!(theirs, our_ops(&g.log), "{server}: the same operations");
+        // Message n (the tombstones left out) is our event n: the same key.
+        let keys: Vec<i64> = g
+            .json
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .map(|(k, _)| {
+                let k = k.as_ref().expect("a key");
+                k["payload"]["id"].as_i64().expect("an id key")
+            })
+            .collect();
+        assert_eq!(keys, our_ids(&g.log), "{server}: the same keys");
         for (i, (_, v)) in g.json.iter().enumerate() {
             if v.is_none() {
                 let before = g.json[i - 1]
@@ -323,5 +357,67 @@ fn avro_golden_decodes() {
             .map(|i| ops.as_string::<i32>().value(i).to_string())
             .collect();
         assert_eq!(ops, our_ops(&g.log), "{server}: the Avro values' ops");
+        edge_values(server, &v);
+    }
+}
+
+/// `field` of the `after` struct of `values`.
+fn after(values: &RecordBatch, field: &str) -> ArrayRef {
+    let a = values.column_by_name("after").expect("an after field");
+    a.as_struct()
+        .column_by_name(field)
+        .unwrap_or_else(|| panic!("after.{field}"))
+        .clone()
+}
+
+/// The edge values come back from Debezium's Avro as Arrow values Task 6 can compare: value
+/// rows 0 (row 1's insert) and 2 (its update).
+fn edge_values(server: &str, v: &RecordBatch) {
+    let decimal = |field: &str| {
+        let c = after(v, field);
+        assert_eq!(
+            c.data_type(),
+            &DataType::Decimal128(12, 3),
+            "{server}: {field}"
+        );
+        let c = c.as_primitive::<Decimal128Type>();
+        (c.value(0), c.value(2))
+    };
+    match server {
+        "pg" => {
+            let real = after(v, "c_real");
+            let real = real.as_primitive::<Float32Type>();
+            assert!(real.value(0).is_nan(), "pg: c_real NaN");
+            assert_eq!(real.value(2), f32::NEG_INFINITY, "pg: c_real -Infinity");
+            let double = after(v, "c_double");
+            let double = double.as_primitive::<Float64Type>();
+            assert_eq!(double.value(0), f64::INFINITY, "pg: c_double Infinity");
+            // 123456789.125, then -98765.432 (two's complement in the datum).
+            assert_eq!(decimal("c_numeric"), (123_456_789_125, -98_765_432));
+            // VariableScaleDecimal: a struct of the scale and the unscaled bytes.
+            let any = after(v, "c_numeric_any");
+            let any = any.as_struct();
+            let scale = any.column_by_name("scale").expect("scale");
+            assert_eq!(scale.as_primitive::<Int32Type>().value(0), 9, "pg: scale");
+            let value = any.column_by_name("value").expect("value");
+            assert_eq!(value.data_type(), &DataType::Binary, "pg: unscaled bytes");
+        }
+        "mysql" => {
+            assert_eq!(decimal("c_decimal"), (123_456_789_125, -98_765_432));
+            // Debezium's default: `bigint unsigned` as `long`, u64::MAX as -1.
+            let u = after(v, "c_ubigint");
+            assert_eq!(
+                u.as_primitive::<Int64Type>().value(0),
+                -1,
+                "mysql: c_ubigint"
+            );
+            let t = after(v, "c_time");
+            assert_eq!(
+                t.as_primitive::<Int64Type>().value(0),
+                -445_506_789_012,
+                "mysql: c_time"
+            );
+        }
+        _ => {}
     }
 }

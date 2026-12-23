@@ -541,11 +541,24 @@ async fn capture_pg() -> Result<()> {
     Ok(())
 }
 
+/// Every step is tried, its error printed; an error of any fails the cleanup at the end.
 async fn cleanup_pg() -> Result<()> {
+    let mut failed = Failures::default();
     let connect = Connect::new();
     for enc in ["json", "avro"] {
-        connect.remove(&format!("k7-pg-{enc}")).await;
+        let name = format!("k7-pg-{enc}");
+        failed.note(&name, connect.remove(&name).await);
     }
+    failed.note(
+        "the slots, publications and schema",
+        drop_pg_objects().await,
+    );
+    failed.note("the topics", delete_topics("k7pg").await);
+    failed.note("the subjects", delete_subjects("k7pg").await);
+    failed.result()
+}
+
+async fn drop_pg_objects() -> Result<()> {
     let admin = pg().await?;
     // A walsender still holding a slot (ours dropped without close, or Debezium's stopping) is
     // ended; then the inactive slots are dropped.
@@ -586,8 +599,6 @@ async fn cleanup_pg() -> Result<()> {
     admin
         .batch_execute("DROP SCHEMA IF EXISTS k7_pg CASCADE")
         .await?;
-    delete_topics("k7pg").await;
-    delete_subjects("k7pg").await;
     Ok(())
 }
 
@@ -736,16 +747,43 @@ async fn capture_mysql() -> Result<()> {
     Ok(())
 }
 
+/// Every step is tried, its error printed; an error of any fails the cleanup at the end.
 async fn cleanup_mysql() -> Result<()> {
+    let mut failed = Failures::default();
     let connect = Connect::new();
     for enc in ["json", "avro"] {
-        connect.remove(&format!("k7-my-{enc}")).await;
+        let name = format!("k7-my-{enc}");
+        failed.note(&name, connect.remove(&name).await);
     }
-    let mut admin = mysql_async::Conn::from_url(MYSQL_URL).await?;
-    admin.query_drop("DROP DATABASE IF EXISTS k7_my").await?;
-    delete_topics("k7my").await;
-    delete_subjects("k7my").await;
-    Ok(())
+    let db = async {
+        let mut admin = mysql_async::Conn::from_url(MYSQL_URL).await?;
+        admin.query_drop("DROP DATABASE IF EXISTS k7_my").await?;
+        Ok(())
+    };
+    failed.note("the database", db.await);
+    failed.note("the topics", delete_topics("k7my").await);
+    failed.note("the subjects", delete_subjects("k7my").await);
+    failed.result()
+}
+
+/// The errors of steps that all run: each printed when it happens, all of them in the result.
+#[derive(Default)]
+struct Failures(Vec<String>);
+
+impl Failures {
+    fn note(&mut self, what: &str, r: Result<()>) {
+        if let Err(e) = r {
+            println!("{what}: {e:#}");
+            self.0.push(format!("{what}: {e:#}"));
+        }
+    }
+
+    fn result(self) -> Result<()> {
+        match self.0.is_empty() {
+            true => Ok(()),
+            false => bail!("{}", self.0.join("; ")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -782,21 +820,25 @@ async fn leftovers(srv: &str) -> Result<Vec<String>> {
 }
 
 /// Runs `capture` in its own task (a panic there is an error here), then `cleanup` whatever the
-/// outcome, then checks that nothing is left.
+/// outcome, then checks that nothing is left; fails with every one of their errors.
 async fn run<C, K>(srv: &str, capture: C, cleanup: K) -> Result<()>
 where
     C: Future<Output = Result<()>> + Send + 'static,
     K: Future<Output = Result<()>>,
 {
+    let mut failed = Failures::default();
     let result = match tokio::spawn(capture).await {
         Ok(r) => r,
         Err(e) => Err(anyhow!("the capture panicked: {e}")),
     };
-    let cleaned = cleanup.await;
-    let left = leftovers(srv).await?;
-    result?;
-    cleaned?;
-    assert!(left.is_empty(), "K7 left behind: {left:?}");
+    failed.note("the capture", result);
+    failed.note("the cleanup", cleanup.await);
+    let left = leftovers(srv).await.and_then(|left| match left.is_empty() {
+        true => Ok(()),
+        false => Err(anyhow!("K7 left behind: {left:?}")),
+    });
+    failed.note("the leftover check", left);
+    failed.result()?;
     println!("cleanup: no k7% slot, publication, connector, topic or subject left");
     Ok(())
 }
