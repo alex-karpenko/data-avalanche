@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-23
+updated: 2026-12-24
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -837,12 +837,12 @@ schema); **MySQL** matches against the bare table name (`payment_*` = every tabl
 ### 9.4 `sink`
 
 The pipeline's target table format and storage location. Common fields plus at most one sink block
-(`iceberg`, `delta` or `object_store`), selected by `type`. One sink per pipeline. See
+(`iceberg`, `delta`, `object_store` or `kafka`), selected by `type`. One sink per pipeline. See
 `research/Multi_Sink_Architecture_and_Delta_Lake.md` (decisions D-MS.1–D-MS.15, R-1).
 
 ```yaml
 sink:
-  type: delta                 # REQUIRED — iceberg | delta | object_store; no default (V-091)
+  type: delta                 # REQUIRED — iceberg | delta | object_store | kafka; no default (V-091)
   write_mode: mirror          # mirror | changelog (if the sink declares it, V-089)
   bucket: lake-bucket
   prefix: orders
@@ -850,20 +850,21 @@ sink:
   iceberg: { ... }            # iff type = iceberg (§9.4.2)
   delta:   { ... }            # iff type = delta   (§9.4.3)
   object_store: { ... }       # iff type = object_store (§9.4.4)
+  kafka: { ... }              # iff type = kafka (§9.4.5)
 ```
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `type` | enum `iceberg`\|`delta`\|`object_store` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** `delta` and (from 1.3.0) `object_store` are implemented. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
-| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. A mirror's tables need an identifier. In `changelog` a table without one is tracked keyless: its changes are logged from where the stream first tracked it, and it is never snapshotted (`Data-Flow.md` Phase 1). `object_store` appends only: `mirror` is an error (V-089). |
-| `bucket` | string | yes (resolvable) | — | PR | Object-storage bucket (Azure: container). |
-| `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. |
+| `type` | enum `iceberg`\|`delta`\|`object_store`\|`kafka` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** `delta`, (from 1.3.0) `object_store` and (from 1.4.0) `kafka` are implemented. The `kafka` sink is compiled in by the binary's `kafka` feature (on by default); a binary built without it refuses a Kafka pipeline at start, other pipelines run. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
+| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` and `kafka` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. A mirror's tables need an identifier. In `changelog` a table without one is tracked keyless: its changes are logged from where the stream first tracked it, and it is never snapshotted (`Data-Flow.md` Phase 1). `object_store` appends only: `mirror` is an error (V-089). `kafka`: `mirror` (upsert topics) isn't implemented yet: the sink's capabilities refuse it at start (§11.2). |
+| `bucket` | string | yes (resolvable); **not allowed** for `kafka` (V-146), which writes topics | — | PR | Object-storage bucket (Azure: container). |
+| `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. For `kafka`, Debezium's `topic.prefix`: `{prefix}` in `kafka.topic` (by default each table's topic is `<prefix>.<schema>.<table>`), the events' `source.name` and their schemas' names, and the default markers topic's start: 1–200 of `A-Z a-z 0-9 . _ -` (V-147). |
 | `flush` | object | no | (below) | R | Flush triggers (§9.4.1). |
 | `max_transaction_batch_rows` | integer \| null | no | `null` | R | Split-commit threshold for oversized source transactions (G-29). `null` = never split (strict atomic visibility). When set, a larger transaction is committed in slices; the resume checkpoint stays pinned at the transaction start, so a crash replays it idempotently. ≥ 1; small values warn (V-109). `research/Large_Transaction_Handling.md`. |
 | `max_transaction_buffer_bytes` | ByteSize | no | `1GiB` | R | Absolute per-transaction memory ceiling. Splitting disabled ⇒ reaching it **halts the pipeline** (never OOMs the worker); splitting enabled ⇒ an early flush trigger. ≥ 16 MiB (V-110). |
 | `buffer_capacity_rows` | integer | no | `200000` | R | Capacity of the bounded inter-task channels (G-27). All channels are bounded; on persistent sink failure the pipeline is **DEGRADED** — retries with backoff and stops consuming once buffers fill. ≥ 1 (V-111). |
 | `metrics.per_table` | bool | no | `false` | R | Add the `table` label to the per-table metrics: snapshot progress and state, the rows written and the MERGE cost (files rewritten, rows copied) (G-33). Default labels are `{pipeline, source_host, source_db}`; enabling this multiplies series count on large fleets. |
-| `iceberg` / `delta` / `object_store` | object | the one matching `type`; `delta` and `object_store` may be omitted | — | PR | Sink block (§9.4.2 / §9.4.3 / §9.4.4). Every `delta` and `object_store` field has a default, so an absent `delta` or `object_store` block means all defaults; `iceberg` needs its `catalog`, so its block must be present. The foreign block is forbidden (V-084). |
+| `iceberg` / `delta` / `object_store` / `kafka` | object | the one matching `type`; `delta` and `object_store` may be omitted | — | PR | Sink block (§9.4.2 / §9.4.3 / §9.4.4 / §9.4.5). Every `delta` and `object_store` field has a default, so an absent `delta` or `object_store` block means all defaults; `iceberg` needs its `catalog` and `kafka` its `brokers`, so their blocks must be present. The foreign block is forbidden (V-084). |
 
 > **CHANGE (2026-09-26, multi-sink):** `sink.strategy` moved to `sink.iceberg.strategy`; the
 > pipeline-level `catalog` moved to `sink.iceberg.catalog` (§9.5); `catalog.schema_evolution` moved to
@@ -926,6 +927,34 @@ realization).
 |---|---|---|---|---|---|
 | `encoding` | enum `parquet`\|`jsonl`\|`jsona`\|`cbor`\|`avro`\|`csv` | no | `parquet` | PR | The files' format, the row envelope (Hop 3c). A change applies to the next file; a table's earlier files keep theirs. V-142. |
 | `compression` | enum `none`\|`gzip`\|`zstd` | no | `none` | PR | For `jsonl`, `jsona`, `cbor` and `csv` (`.gz` / `.zst`). Parquet compresses inside (zstd); Avro is written uncompressed. V-143. |
+
+#### 9.4.5 `sink.kafka` (iff `type = kafka`)
+
+Every change as a Debezium message (JSON, the `debezium` envelope, `Type_Mapping.md` Hop 3c) in the
+table's topic, changelog mode only (`Data-Flow.md` Phase 4, Kafka realization). Consumers must read
+with `isolation.level=read_committed`. A topic name has `_data_avalanche_` only if it is a markers
+topic: a table whose topic would have it halts. `sink.prefix` (§9.4, V-147, default the pipeline id)
+is Debezium's topic prefix: `{prefix}` in `topic`, the events' `source.name` and their schemas'
+names, and the start of the default `markers_topic`.
+
+| Field | Type | Required | Default | Mutability | Notes |
+|---|---|---|---|---|---|
+| `brokers` | list of `host:port` | **yes** | — | PR | The bootstrap brokers. ≥ 1 (V-144). |
+| `topic` | string | no | `{prefix}.{schema}.{table}` | PR | Each table's topic, a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_` (V-153). Without both `{schema}` and `{table}` tables share a topic, and each key also carries `__dbz__physicalTableIdentifier` (the table's `<prefix>.<schema>.<table>`), as Debezium's topic router writes it; the schemas keep the table's names. A table's topic doesn't change: a template that now names another topic halts the table. |
+| `markers_topic` | string | no | `<prefix>._data_avalanche_markers` | PR | The compacted, one-partition topic of the pipeline's markers, one record per table (key `["<pipeline>","<schema>","<table>"]`). Its name has `_data_avalanche_` (V-154). Two pipelines on one Kafka cluster never share one (V-155: refused when their `brokers` have a broker in common; lists with none in common may still reach one cluster, which the config can't see). |
+| `security_protocol` | enum `plaintext`\|`ssl`\|`sasl_plaintext`\|`sasl_ssl` | no | `sasl_ssl` | PR | V-148. A broker without authentication needs `plaintext` set. |
+| `sasl.mechanism` | enum `plain`\|`scram-sha-256`\|`scram-sha-512` | no | `scram-sha-512` | PR | `sasl` is required with `sasl_*` and refused otherwise (V-149). `plain` over `sasl_plaintext` sends the password unencrypted: a warning (V-152). |
+| `sasl.user` / `sasl.password` / `sasl.credentials_file` | credentials (§4.3) | with `sasl` | — | PR | User and password, or a credentials file, not both (V-149). The password is a secret. |
+| `tls.ca` / `tls.cert` / `tls.key` | PEM (§4.4) | no | the system's roots / none | PR | Only with `ssl` or `sasl_ssl`; `cert` and `key` together (V-149). |
+| `tombstones` | bool | no | `true` | PR | After each delete of a keyed table, a tombstone (the key, a null value), as Debezium writes them. |
+| `schemas` | bool | no | `true` | PR | Each key and value wrapped with its Connect schema (`JsonConverter`'s `schemas.enable`). |
+| `compression` | enum `none`\|`gzip`\|`snappy`\|`lz4`\|`zstd` | no | `zstd` | PR | The producer's (V-148). |
+| `max_message_bytes` | ByteSize | no | `1MiB` | PR | The largest message produced; a larger one halts its table `SINK_REJECTED`. The topic's `max.message.bytes` must allow it too. 1 KiB – 1 GiB (V-151). |
+| `transaction_timeout` | Duration | no | `60s` | PR | How long one table's append may hold its transaction open; at most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. 1 s – 15 m (V-151). |
+| `create_topics` | bool | no | `true` | PR | Create a missing table topic and the markers topic; with `false` a missing table topic halts the table, a missing markers topic every table. |
+| `partitions` / `replication_factor` | integer \| null | no | the broker's | PR | For the topics the sink creates (the markers topic always has one partition). ≥ 1 (V-151). |
+| `topic_config` | map<string,string> | no | `{}` | PR | Settings of the table topics the sink creates (not the markers topic's). |
+| `properties` | map<string,string> | no | `{}` | PR | librdkafka client settings. The ones the sink sets, and every `sasl.*` and `ssl.*` key, are refused (V-150). |
 
 ### 9.5 `sink.iceberg.catalog` (Iceberg sink only)
 
@@ -1028,7 +1057,7 @@ state:
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `bucket` | string | conditional | `sink.bucket` | PR | If omitted, state co-locates with `sink` (under `.pipeline-state`, §10). Mandatory only if you split state from sink and it is not set in `defaults`. |
+| `bucket` | string | conditional; **yes** with a `kafka` sink (V-145) | `sink.bucket` | PR | If omitted, state co-locates with `sink` (under `.pipeline-state`, §10). Mandatory only if you split state from sink and it is not set in `defaults`. A `kafka` sink has no bucket, so its pipeline's state needs `state.bucket`, on the pipeline or in `defaults`. |
 | `prefix` | string | no | pipeline `id` | PR | For an explicit location (`state.bucket` set on the pipeline or in `defaults`), prefixed by `defaults.state.prefix` when that is defined (§10). `defaults.state.prefix` is a **parent** prefix: a pipeline does not inherit it as its own `prefix`, and it has no effect (and no warning) when state co-locates with the sink. |
 
 Relocating state on a running pipeline (PR) is dangerous (the new location has no history);
@@ -1081,6 +1110,10 @@ regardless of leading/trailing slashes in any segment. For **Azure**, `bucket` m
 ```
 A table root that already holds the **other** format's metadata is refused at pipeline start
 (no silent format mixing).
+**`sink.type = kafka`:** no path. Each table is in the topic `sink.kafka.topic` names
+(`<sink.prefix>.<schema>.<table>` by default); the tables' markers are the compacted topic
+`sink.kafka.markers_topic` (`<sink.prefix>._data_avalanche_markers` by default). The pipeline's
+state is at `state.bucket` (V-145).
 `sink.prefix` defaults to the pipeline `id`. The `<schema>` segment is the PostgreSQL schema;
 for **MySQL** — which has no schema layer and uses bare table names in config (§9.3) — this
 segment is filled internally with the database (`source.db`), so the layout stays uniform across
@@ -1344,13 +1377,15 @@ errors.
 |---|---|---|---|---|
 | V-001 | `source` | After merge, the engine block matching `type` is present when that engine has required fields: `postgres` must be present; an absent `mysql` block means all defaults. (The foreign block: V-003.) | error | pipeline |
 | V-002 | `sink.iceberg.catalog` | Exactly one sub-block (`glue`/`hive`/`rest`); if `type` is set it must equal the present block. | error | pipeline |
-| V-084 | `sink.{iceberg,delta,object_store}` | After merge, the block matching `sink.type` is present when that sink has required fields: `iceberg` must be present; an absent `delta` or `object_store` block means all defaults. A foreign block is forbidden. | error | pipeline |
+| V-084 | `sink.{iceberg,delta,object_store,kafka}` | After merge, the block matching `sink.type` is present when that sink has required fields: `iceberg` and `kafka` must be present; an absent `delta` or `object_store` block means all defaults. A foreign block is forbidden. | error | pipeline |
 | V-003 | `source.{postgres,mysql}` | Engine block present must match `type`; the foreign engine block is forbidden. | error | pipeline |
 | V-004 | top | `pipelines` key present (may be `{}`). | error | config |
 | V-005 | top | `globals` present. | error | config |
 | V-065 | `globals.api`, `source`, `sink.iceberg.catalog.hive` | `credentials_file` is mutually exclusive with `user`/`password` in the same block — providing both (any of `user`/`password` alongside `credentials_file`) is an error. | error | config / pipeline |
 | V-066 | `sink.iceberg.catalog.rest.oauth2` | `oauth2.credentials_file` is mutually exclusive with `oauth2.client_id`/`client_secret` — providing both is an error. | error | pipeline |
 | V-070 | `sink.iceberg.catalog.rest` | `token_file` is mutually exclusive with `token` — providing both is an error. | error | pipeline |
+| V-146 | `sink.bucket`, when `sink.type = kafka` | Not allowed: the sink writes topics. | error | pipeline |
+| V-149 | `sink.kafka.sasl`, `sink.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. | error | pipeline |
 
 ### 13.2 Requiredness / presence
 
@@ -1362,10 +1397,12 @@ errors.
 | V-009 | `source.db` | Resolvable. | error | pipeline |
 | V-010 | `source` credentials | Resolvable: either `user`+`password`, or `credentials_file` (exactly one — V-065). | error | pipeline |
 | V-011 | `source.postgres.{publication,slot}` | Present when `type=postgres`. | error | pipeline |
-| V-012 | `sink.bucket` | Resolvable. | error | pipeline |
+| V-012 | `sink.bucket` | Resolvable; not for `sink.type` kafka (V-146). | error | pipeline |
 | V-013 | `sink.iceberg.catalog` | When `sink.type = iceberg`: a catalog block resolvable (pipeline or defaults). | error | pipeline |
 | V-091 | `sink.type` | Present after merge (pipeline or `defaults`). **No implicit default.** | error | pipeline |
 | V-014 | `config_version` | Present and supported by this binary. | error | config |
+| V-144 | `sink.kafka.brokers` | At least one host:port. | error | pipeline |
+| V-145 | `state.bucket`, when `sink.type = kafka` | Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under. | error | pipeline |
 
 ### 13.3 Value domain
 
@@ -1380,7 +1417,7 @@ errors.
 | V-021 | `source.mysql.replication_type` | ∈ {binlog, gtid}. | error | pipeline |
 | V-022 | `tables.snapshots.mode` (and overrides values) | ∈ {never, initial, always, dump_always, dump_initial}. | error | pipeline |
 | V-023 | `sink.iceberg.strategy` | ∈ {mor, cow}. | error | pipeline |
-| V-083 | `sink.type` | ∈ {iceberg, delta, object_store} **and** compiled into this binary (Cargo feature `sink-iceberg` / `sink-delta`). **v1:** `iceberg` is a known value this version does not implement; it passes V-083 and the pipeline is refused at start instead (§11.2, D-V1.4), so one Iceberg pipeline never rejects the whole config (§11). | error | pipeline |
+| V-083 | `sink.type` | ∈ {iceberg, delta, object_store, kafka} **and** compiled into this binary (Cargo feature `sink-iceberg` / `sink-delta`). **v1:** `iceberg` is a known value this version does not implement; it passes V-083 and the pipeline is refused at start instead (§11.2, D-V1.4), so one Iceberg pipeline never rejects the whole config (§11). | error | pipeline |
 | V-089 | `sink.write_mode` | ∈ {mirror, changelog}; `mirror` with `sink.type: object_store` is an error. A sink that doesn't declare the mode refuses the pipeline at start (§11.2). | error | pipeline |
 | V-092 | `sink.delta.column_mapping` | ∈ {none, name}; `name` → `error` in v1 (delta-rs refuses ADD COLUMN under column mapping; R-1). | error | pipeline |
 | V-088 | `sink.delta.catalog.type` | ∈ {none, glue, unity, hive}; anything but `none` is reserved → `error` in v1 (D-MS.12). | error | pipeline |
@@ -1417,6 +1454,11 @@ errors.
 | V-141 | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (`0` would admit no MERGE; `off` is no limit). | error | config |
 | V-142 | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. | error | pipeline |
 | V-143 | `sink.object_store.compression` | ∈ {none, gzip, zstd}; `gzip` or `zstd` only with encoding `jsonl`, `jsona`, `cbor` or `csv`. | error | pipeline |
+| V-147 | `sink.prefix`, when `sink.type = kafka` | 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default <prefix>.<schema>.<table>) and starts the default markers topic's. | error | pipeline |
+| V-148 | `sink.kafka.security_protocol`, `sasl.mechanism`, `compression` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}. | error | pipeline |
+| V-151 | `sink.kafka.max_message_bytes`, `transaction_timeout`, `partitions`, `replication_factor` | max_message_bytes 1KiB – 1GiB; transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set. | error | pipeline |
+| V-153 | `sink.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics). | error | pipeline |
+| V-154 | `sink.kafka.markers_topic` | 1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_". | error | pipeline |
 
 ### 13.4 Cross-field / conditional
 
@@ -1447,6 +1489,9 @@ errors.
 | V-106 | `tables.primary_key` / `tables.partitioning` keys | Same key form as `snapshots.overrides` (full `schema.table` / MySQL bare name, no globs — V-033/V-064); column lists non-empty. A key not in the resolved table set → `warning` (as V-034). | error / warning | pipeline |
 | V-113 | `sink.iceberg.catalog.glue.strip_schema = true` | Two resolved tables share a bare name across schemas. Evaluated when the table set is resolved (start / table-set change); refuses the pipeline naming the collision. | error | pipeline |
 | V-077 | `source.toast_strategy = re_query` with `tables.snapshots.mode = always` | `re_query` on high-volume snapshots may saturate the control connection pool. | warning | pipeline |
+| V-150 | `sink.kafka.properties` | No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id) and no sasl.* or ssl.* key. | error | pipeline |
+| V-152 | `sink.kafka.sasl.mechanism = plain` with `security_protocol = sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. | warning | pipeline |
+| V-155 | `sink.kafka.markers_topic` across pipelines | Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. | error | pipeline |
 
 ### 13.5 Catalog authentication (the 9 rules from `Catalog_Auth_Research.md`)
 

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-24
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -304,6 +304,16 @@ Each file carries its own schema; the table's marker document records the table'
 
 Readers that union by name read the result (DuckDB `union_by_name`, Spark `mergeSchema` on
 Parquet).
+
+#### 7.1.4 Kafka (Debezium events)
+
+Each message carries its own schema (with `sink.kafka.schemas: true`); the table's marker record
+keeps the table's (M20c, `Data-Flow.md` Phase 4). Hence:
+
+- **Add column** → Applied: later messages carry it.
+- **Drop column** → **Degraded**: later messages lack it.
+- **Rename** → **Degraded**: later messages carry the new name.
+- **Type change** → **Unsupported → halt**.
 
 ### 7.2 DDL classification table (the G-19 contract)
 

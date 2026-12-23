@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-23
+updated: 2026-12-24
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -80,6 +80,9 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
    ├── capability assertion — the sink confirms it supports everything this pipeline's config
    │   needs (write mode, partition transforms); otherwise the pipeline is refused with the
    │   named capability (e.g. "Iceberg mirror mode requires a delete-capable commit action")
+   ├── the source's server facts (`Preflight.origin`: engine, MySQL's `@@server_id` and binlog base
+   │   name) go to the sink (`bind_source`) before any table call that writes: the Kafka sink's
+   │   Debezium `source` block names them
    ├── per resolved table (a table-scoped problem halts that table only; other tables run):
    │   a column whose logical type the sink can't represent → `SINK_REJECTED` (the sink's
    │   reason names the column and type); a partition column the table doesn't have →
@@ -576,7 +579,8 @@ For every `TableChangeSet` the sink must:
    guard is an optimization. Changelog (`append`): an append isn't idempotent, so the
    per-transaction guard below is the correctness basis, and the events and the marker land in one
    atomic commit (object store: the marker's commit CAS is the commit point; the files land before
-   it).
+   it. Kafka: the transaction holding the events and the marker record; its commit is the commit
+   point).
 3. **Fence zombies** — each commit carries a `CommitMarker { owner_epoch, committed_position,
    pipeline_id, pin, snapshot }` (`pin: Option<{ txn, events }>` and `snapshot: Option<SnapshotStep>`, changelog only); the commit is rejected (`Fenced`) if the table's latest **own** marker epoch is
    greater than `owner_epoch` (clustering sink-side fence, `Clustering_Architecture_Research.md` §5.5).
@@ -807,6 +811,52 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
    files lack or rename the column); any other change halts.
 5. **Cost:** an append writes its own events; no file is read or rewritten. Compaction and expiry
    are external.
+
+### Kafka realization (`sink.type: kafka`)
+
+Debezium change events in Kafka topics, changelog mode only (probes K1–K5; M20c). One Kafka
+transaction per table per flush:
+
+```
+For each TableChangeLog (after the fence and the changelog guard):
+│
+├─► begin_transaction
+├─► the events → the table's topic (sink.kafka.topic filled in), in order
+├─► the marker record → the markers topic, partition 0
+├─► every delivery awaited
+└─► commit_transaction                                                ← commit point
+    (a log with no event left: nothing; a reposition: the record alone)
+```
+
+1. **Marker record:** in the pipeline's markers topic (`sink.kafka.markers_topic`, by default
+   `<prefix>._data_avalanche_markers`), compacted, one partition, the pipeline's own. Its key is
+   `["<pipeline>","<schema>","<table>"]`; its value a JSON record of the pipeline, the owner epoch,
+   the append sequence, the position, pin and snapshot step, and the table's topic, key and schema.
+   A table exists for the sink when its record does; another pipeline's records are skipped. A
+   table's topic doesn't change: a template that now names another topic halts the table
+   (`SINK_REJECTED`).
+2. **Fencing:** one transactional producer per pipeline, `transactional.id =
+   data-avalanche-<pipeline id>`. Its `init_transactions` at the writer's start fences every older
+   producer of the pipeline and aborts its open transaction; a fenced producer's writes end
+   `Fenced`. The record's owner epoch fences a restarted zombie.
+3. **The start's read:** after `init_transactions`, the markers topic is read to its end with
+   `read_committed` and kept while the producer lives (the pipeline writes one table at a time).
+   Any failure in a transaction that isn't a fence or a refusal drops the producer: the next
+   start's read says whether its commit landed, so a lost answer is `SkippedCovered`, not a
+   duplicate. A reader (the API's table facts) never builds a producer, which would fence the
+   writer: it reads the markers afresh.
+4. **Messages:** `debezium_json` (Hop 3c), the `source` block from the source's facts (Phase 0,
+   step 4). Per-key order within a partition (the Java client's murmur2 partitioner); a tombstone
+   after each delete of a keyed table (`tombstones`); a keyless table's and a truncate's messages
+   have a null key, which a compacted topic refuses: a keyless table on one halts, and a truncate
+   isn't produced there. When tables share a topic (a template without `{schema}` or `{table}`),
+   each key also carries `__dbz__physicalTableIdentifier`, the table's `<prefix>.<schema>.<table>`,
+   as Debezium's topic router writes it. A message over `max_message_bytes` halts its table before
+   the transaction.
+5. **Schema evolution and cost:** each message carries its own schema (`schemas`;
+   `Schema_Change_Detection_and_Evolution.md` §7.1.4). An append writes its own events; nothing is
+   read or rewritten. Consumers read with `isolation.level=read_committed`, and an open
+   transaction stalls them on its partitions for up to `transaction_timeout` (K4).
 
 ---
 
