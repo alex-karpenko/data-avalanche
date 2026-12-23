@@ -1,0 +1,82 @@
+---
+updated: 2026-12-23
+domain: Architecture
+tags: [v1.4, implementation-plan, index, changelog, kafka, debezium]
+resolves: []
+---
+
+# v1.4 planning artifacts
+
+This folder holds the plans for building 1.4.0. 1.4.0 is a minor release: the Kafka sink, the
+Debezium envelope beside it, and the changelog's tables without a primary key. The research
+behind it is `doc/research/Sources_and_Sinks_Expansion.md` (§5 the Kafka sink, §11 the probes,
+§12 the rollout); its decisions are Q-SS-1…11 (Oleksii, 2026-12-13). The backlog is the gap
+tracker's §99. When a plan and a spec disagree, the spec wins: stop and raise it.
+
+The plans follow `doc/v1.0/README.md`. How they are written and run, the test gates, the release
+checklist (its docs-consistency step included) and the commit conventions all apply unchanged.
+1.4.0 is one release built as several milestones, each on its own branch with its own PR, and
+nothing is tagged until the last one merges.
+
+## Index
+
+| File | What it is | Status |
+|---|---|---|
+| [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 built its first part (`doc/v1.3/`) |
+| `M20a-keyless-tables.md` | Tables without a primary key in changelog mode (DA-SINK-15) | Next: the plan |
+| `M20b-kafka-probes.md` | Probes K1–K7 and the `debezium` envelope (DA-SINK-17, DA-SINK-19) | Planned |
+| `M20c-kafka-sink.md` | The producer, transactions, markers and topics (DA-SINK-17, DA-DEP-7, DA-CFG-11) | Planned |
+| `M20d-kafka-registry.md` | The schema registry, Avro and Protobuf | Planned |
+| `M20e-kafka-upsert.md` | Mirror upsert topics | Planned |
+| `M20f-kafka-delivery.md` | The compose, E2E, docs and image; the console's text per sink (DA-API-24) | Planned |
+| `v1.4.0-release.md` | The `1.4.0` release by `doc/v1.0/README.md`'s checklist | Planned |
+
+The file names are working names; each plan settles its own.
+
+## For 1.4.0
+
+Built as six plans, each on its own branch with its own PR, then the release record:
+
+1. **M20a, tables without a primary key in changelog mode** (DA-SINK-15, deferred from M19a by
+   Q-M19a-1, Oleksii, 2026-12-14). Every append sink gains them, so they come first. More than
+   lifting one check (`doc/v1.3/M19a-changelog-core.md`, Q-M19a-1):
+   - `TableSchema::new` refuses an empty identifier (`HaltReason::NoIdentifier`), and the buffers
+     and the guard assume a key;
+   - the incremental snapshot chunks by keyset, so a keyless table needs another chunking or a
+     whole-table read;
+   - on PostgreSQL an UPDATE or DELETE of a published table without a replica identity fails at
+     the source: `REPLICA IDENTITY FULL`, a preflight check and a doc.
+   Mirror mode is out of scope: a mirror merges by key.
+2. **M20b, the Kafka probes and the Debezium envelope** (DA-SINK-17, DA-SINK-19).
+   - Probes K1–K7 (research §11) in `prototypes/stream-capability/`: transactional produce and
+     `read_committed`, zombie fencing (Kafka 3.9 and 4.x, KRaft only, Q-SS-11), markers in a
+     compacted topic, the transaction timeout and LSO stalls, message size, the schema registry,
+     Debezium parity. Kafka, a registry and Debezium join the probes' compose.
+   - The `debezium` envelope in `data-avalanche-codec`, with K7's golden tests against real
+     Debezium 3.x for PostgreSQL and MySQL, JSON and Avro (Q-SS-3; moved from M19d, Oleksii,
+     2026-12-18). Its `source` block needs fields the log doesn't carry yet.
+3. **M20c, the Kafka sink** (DA-SINK-17, DA-DEP-7, the rest of DA-CFG-11).
+   - `sink.type: kafka`, `rdkafka` behind a Cargo feature (Q-SS-2).
+   - One transactional producer per pipeline; each flush one transaction, its markers in the
+     same transaction; `init_transactions` fences a zombie.
+   - Topics created or checked; `state.bucket` for a sink without a bucket (a new V-rule).
+   - librdkafka built statically into the image and CI; OpenSSL beside rustls in `cargo audit`.
+4. **M20d, the schema registry, Avro and Protobuf.** Confluent framing, subject strategies,
+   compatibility failures halting the table. Parquet is refused on Kafka; JSON lines and JSON
+   arrays as batch messages are an opt-in (Q-SS-5).
+5. **M20e, mirror upsert topics.** `write_mode: mirror` on Kafka: the key is the primary key, the
+   value the row, a delete a tombstone.
+6. **M20f, delivery** (DA-API-24).
+   - Kafka in `test-infra/compose.yaml`, E2E for the sink on PostgreSQL and MySQL, the CI legs.
+   - The docs: the sink's page, "consumers read `read_committed`", the Debezium compatibility table.
+   - The console's text per sink (DA-API-24, Q-M19g-1): "not in Delta yet", "Delta's unknown",
+     the halts' fixes, the copy dialog, the Tables footnote and the "Costly MERGE" chip, for the
+     object-store sink and Kafka.
+7. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
+   - the dependency refresh, the holds re-checked (RustFS 1.0.7 among them, §99);
+   - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
+   - the verification, the bump and the tag.
+
+Not in 1.4.0: DA-SINK-22 (a changelog append halts when the Delta log no longer holds its
+marker) waits for delta-rs to write the `domainMetadata` feature. The Kafka source is 1.5.0's
+(research §12: M21a–d).

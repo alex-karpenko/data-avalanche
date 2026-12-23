@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-23
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -469,12 +469,13 @@ The config stays backward compatible, so these are minor releases:
   - **M19c:** snapshot events in the changelog.
   - **M19d:** `data-avalanche-codec`, the `row` envelope in jsonl, jsona, cbor, avro, parquet and csv.
   - **M19e:** the object-store sink.
-- **1.4.0, the Kafka sink:**
-  - **M20a:** probes K1–K7, K9, and the research update; the `debezium` envelope with K7's golden tests (moved from 1.3.0's codec milestone, Oleksii, 2026-12-18).
-  - **M20b:** producer, transactions, markers, topics.
-  - **M20c:** registry, Avro and Protobuf.
-  - **M20d:** mirror upsert topics.
-  - **M20e:** compose, E2E, docs and image.
+- **1.4.0, the Kafka sink** (`doc/v1.4/README.md`; regrouped by Oleksii, 2026-12-23):
+  - **M20a:** tables without a primary key in changelog mode (deferred from M19a, Q-M19a-1); every append sink gains them.
+  - **M20b:** probes K1–K7 and the research update; the `debezium` envelope with K7's golden tests (moved from 1.3.0's codec milestone, Oleksii, 2026-12-18). K9 ran in 1.3.0.
+  - **M20c:** producer, transactions, markers, topics.
+  - **M20d:** registry, Avro and Protobuf.
+  - **M20e:** mirror upsert topics.
+  - **M20f:** compose, E2E, docs and image; the console's text per sink (DA-API-24).
 - **1.5.0, the Kafka source:**
   - **M21a:** `SourceCapabilities` refactor.
   - **M21b:** consumer, offsets, positions.

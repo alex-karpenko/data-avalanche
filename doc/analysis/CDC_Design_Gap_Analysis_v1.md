@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-22
+updated: 2026-12-23
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1744,6 +1744,38 @@ DA-API-23 ✅. DA-API-24 🆕 (§98.1, Q-M19g-1): the other Delta-only wording o
 | DA-API-23 | The console shows another sink's tables with Delta's MERGE cost | 🟢 | 🆕 ✅ | Found 2026-12-22 setting up M19e's manual test. An object-store table showed `0` files rewritten and a flat files chart, its version headed "Delta v". ✅ M19g (#95): hidden for a sink that reports no MERGE cost (`reportsMergeCost`), the version headed `Version` |
 | DA-API-24 | The console's other Delta-only wording on another sink's tables | 🟢 | 🆕 🟥 | Q-M19g-1 (Oleksii, 2026-12-22: for 1.4.0). A non-Delta table still meets "not in Delta yet" and "Delta's unknown" (its columns), the halts' fixes ("drop the Delta table"), the copy dialog's "stay in Delta", the Tables page's footnote ("committed to the Delta table"), and the "Costly MERGE" chip and footnote when no Delta table is listed. Each needs its own text per sink, not a label swap; the Kafka sink brings the same question. Not counted (a 1.4.0 row) |
 
+## 99. 1.3.0 released; the 1.4.0 backlog (2026-12-23)
+
+`v1.3.0` is tagged on `e41b31b` (#97's squash commit), where `deps --check` passed;
+`release.yml` run 51234133317 published the images (`1.3.0`, `1.3` and `latest`), the chart and
+the GitHub release (#98 recorded it, `doc/v1.3/v1.3.0-release.md`). The release found one cost
+and no gap: a MySQL or MariaDB table written by multi-row statements compresses less since M19c's
+`_seq` index (the bench's churn, 11.1 → 14.5 MB a MERGE), recorded in the release file and the
+upgrade runbook.
+
+1.4.0 is the Kafka sink (`doc/research/Sources_and_Sinks_Expansion.md` §12). Its index is
+`doc/v1.4/README.md`, with six milestones (Oleksii, 2026-12-23):
+- **M20a**, tables without a primary key in changelog mode: DA-SINK-15's rest (Q-M19a-1). Every
+  append sink gains them, so they come first;
+- **M20b**, probes K1–K7 and the `debezium` envelope with K7's golden tests: DA-SINK-17,
+  DA-SINK-19's rest;
+- **M20c**, the Kafka sink (producer, transactions, markers, topics): DA-SINK-17, DA-DEP-7, and
+  DA-CFG-11's bucketless sinks (`state.bucket`);
+- **M20d**, the schema registry, Avro and Protobuf;
+- **M20e**, mirror upsert topics;
+- **M20f**, the compose, E2E, docs and image, and the console's text per sink: DA-API-24.
+
+Carried, not planned:
+- **DA-SINK-22** (a changelog append halts when the Delta log no longer holds its marker) still
+  waits for delta-rs to write `domainMetadata`; the runbook's remedy stands.
+- **The holds** in `dependency-exceptions.yaml`, re-checked at 1.4.0's refresh. Among them RustFS
+  1.0.7: 1.1.0 refuses `object_store`'s list requests whose prefix holds escaped characters (a
+  403 to `object_store` 0.14.3, measured 2026-12-22). It is the S3 emulator only; real S3 runs in
+  `cloud.yml`.
+
+No new gap. Open (v1): 0; the 1.4.0 rows (DA-SINK-15, 17, 19, DA-DEP-7, DA-CFG-11, DA-API-24) are
+expansion rows, not counted.
+
 ---
 
 ### Counts (by status)
@@ -2005,7 +2037,7 @@ writer's correctness literally depends on.
 | DA-SINK-12 | 🆕 A case-only `ADD COLUMN` loops the evolver | 🟢 | ✅ | §54.1. delta-rs rejects an `ADD COLUMN` matching a Delta column by case alone as a duplicate; transient, so the evolver retries without end. Predates M12a. Candidate: `missing_columns`' case rule in the evolver, halting `SCHEMA_MISMATCH`, after measuring delta-rs's case folding (ASCII or Unicode). **✅ 2026-11-10 (§60):** wider than recorded: a table created with two such columns looped too. `core::differ_by_case_alone` (Unicode `to_lowercase`, as `buoyant_kernel` 0.28.1 folds; `delta_rs_refuses_a_column_beside_one_that_differs_by_unicode_case`): `create` refuses a case clash `Permanent` (`SINK_REJECTED`, `a_table_whose_columns_differ_by_case_alone_is_refused`), `evolve` returns `Unsupported` naming both spellings (`EVOLUTION_UNSUPPORTED`, `a_column_that_differs_from_one_by_case_alone_is_unsupported`), `missing_columns` halts `SCHEMA_MISMATCH` (`a_sink_column_matching_by_case_alone_halts`); Schema_Change §7.2 (P-4) | — |
 | DA-SINK-13 | 🆕 `merge_memory_limit` doesn't bound a MERGE's memory | 🟢 | ✅ | §80.1. DataFusion's memory pool, which `sink.delta.merge_memory_limit` sizes, tracks a MERGE's joins and sorts, not the Parquet files it reads and writes, which take most of its memory. Measured (M17d's probe, delta-rs 1.1.5, a loader-shaped table of a million rows, 1,200 random-key upserts a MERGE): a 64 MiB limit peaked at 361 MiB and succeeded. Config §9.4.3, the site and the sink's doc comment said it bounded the MERGE. Planned in M17d: the spec note (S-M17d.1), the site and the comment say what it bounds; a node's MERGEs are bounded by `globals.sink.merge_concurrency` (DA-SINK-14). §81: ✅, M17d merged (#49): config §9.4.3, the site and the sink's comment say what it bounds; a node's MERGEs are bounded by `merge_concurrency`. | — |
 | DA-SINK-14 | 🆕 A node's memory under concurrent MERGEs: the C library's arenas, and no limit on MERGEs at once | 🟢 | ✅ | §80.1. 1.1.0's soak (`doc/v1.1/v1.1.0-release.md` §2): pods at a 1Gi limit with 200,000-row tables were OOMKilled within about 15 minutes, each kill moving its pipelines onto pods that then ran out. A pipeline MERGEs its tables one at a time, a node's pipelines side by side; a MERGE takes about 2–2.6 times its table's Parquet bytes (20 k to 1 M rows), and a smaller `delta.targetFileSize` doesn't lower it (random churn rewrites every file). M17d's allocator probe (Linux, three pipelines of four 200,000-row tables, 80 cycles): glibc rose to about 3.1 GiB and stayed; `MALLOC_ARENA_MAX=2` 365–471 MiB; jemalloc 790–930 MiB; jemalloc tuned (`dirty_decay_ms:1000,muzzy_decay_ms:0`, a background thread) 443–589 MiB, 265 MiB 10 s after; mimalloc about 2 GiB. Planned in M17d: the binary on jemalloc, tuned; `globals.sink.merge_concurrency` (`off`, a number, `auto`: half the node's memory, each MERGE at three times its table; S-M17d.1, V-141); the wait counted (`data_avalanche_sink_merge_wait_seconds_total`, S-M17d.2); a day-long run on k3s under a 1Gi limit. §81: ✅, M17d merged (#49): jemalloc, tuned, in the binary and the image; `globals.sink.merge_concurrency` and its wait; the day run at 1Gi with `auto`, 150–390 MiB resident a pod, no restarts. | — |
-| DA-SINK-15 | 🆕 The buffer collapses changes on arrival, so no event sink gets every change or its before-image | 🟡 | 🔄 | §86.1. **🔄 2026-12-15 (§88):** M19a built the changelog path (`TableLog`, `TableChangeLog`, `Sink::append`, chosen by `sink.write_mode`); tables without a key still halt (Q-M19a-1, deferred). | — |
+| DA-SINK-15 | 🆕 The buffer collapses changes on arrival, so no event sink gets every change or its before-image | 🟡 | 🔄 | §86.1. **🔄 2026-12-15 (§88):** M19a built the changelog path (`TableLog`, `TableChangeLog`, `Sink::append`, chosen by `sink.write_mode`); tables without a key still halt (Q-M19a-1, deferred). **2026-12-23 (§99):** planned for 1.4.0, M20a. | — |
 | DA-SINK-16 | 🆕 Append sinks aren't idempotent under replay | 🟡 | ✅ | §86.1. **✅ 2026-12-15 (§88):** the per-transaction guard by transaction identity (`TableChangeLog::after`, `SourcePosition::landed`), the slice pin (`CommitMarker.pin`), data and marker as one atomic step in the `Sink::append` contract; spec S-M19a.1–3 (Data-Flow Phases 3 and 4); probe K9 for the replay order. | — |
 | DA-SINK-18 | 🆕 Object-store sink: the commit protocol, and files visible before their marker | 🟢 | ✅ | §86.1. **🔄 2026-12-18 (§95):** probe O1 measured the protocol on RustFS and Azurite; the file name carries the owner epoch (`<first txn>-e<epoch>`), since a name by the first transaction alone loses data to a zombie. The sink is M19e's. **✅ 2026-12-22 (§96):** `data-avalanche-sink-object` (M19e, #90): intent, files, then the marker's commit CAS; the claim before an earlier attempt's files are deleted and the claim count (S-M19e.6–8); the reader's rule (sequence at most the marker's, of one sequence the highest epoch) in the sink's docs. | — |
 | DA-SINK-19 | 🆕 Serialization: Debezium compatibility and the Hop 3c type mapping | 🟢 | 🔄 | §86.1. **🔄 2026-12-18 (§94):** `data-avalanche-codec` writes the row envelope in JSON lines, JSON arrays, CBOR, Avro, Parquet and CSV, and Hop 3c is in `Type_Mapping.md` (M19d, #87); the Debezium envelope and its golden tests against real Debezium move to 1.4.0 with probe K7. **2026-12-18 (§95):** probe O3 leaves M19e three reader choices: Spark 4.3 refuses a Parquet `UUID` column, every reader refuses a `time` beyond a day, and Spark reads CSV and Avro across an added column wrongly. | — |
@@ -2128,7 +2160,7 @@ unauthenticated. The auth *mechanism* (jwt/oauth2 verification params) was alrea
 | DA-API-21 | 🆕 The Overview can't say a pipeline removal is pending | 🟢 | ✅ | §70.1. No `/v1` route reads `removals/`; M16 adds one with the Cluster page, then the yellow rule (`Admin_Console.md` §4.1). §71: M16b's plan (`doc/v1.1/M16b-console-cluster.md`, Tasks 1–3) adds `GET /v1/cluster/removals`, the rule (pending over 2 min, yellow) and the Cluster page's list. §72: ✅, M16b merged (#36): the route, the rule and the Cluster page's list (`doc/v1.1/M16b-console-cluster.md` Tasks 1–3) | — |
 | DA-API-22 | 🆕 The table page builds a pipeline's parts for every sink read | 🟢 | ✅ | §96.1. An uncached facts read calls `WorkerFactory::build`; a hung store holds the read in flight until the client's own timeouts end it (the object-store sink's data timeouts, Delta's `object_store` defaults). Predates M19e. Candidate: a read-only sink per pipeline generation, on the coordination timeouts. **✅ 2026-12-22 (§97):** M19f (#92, `doc/v1.3/M19f-table-reads.md`): the page reads through the sink alone (`WorkerFactory::reader`), every request on `Timeouts::READ` (15 s a request, 2 s to connect, 2 retries within 10 s), Delta's included, and the whole read ends within 30 s (`FACTS_READ_BOUND`). No sink is kept across requests (D-M19f.1, keeping D-M13d.7) | — |
 | DA-API-23 | 🆕 The console shows another sink's tables with Delta's MERGE cost | 🟢 | ✅ | §98.1. An object-store table showed `0` files rewritten, a flat files chart and its version headed "Delta v". **✅ 2026-12-22 (§98):** M19g (#95, `doc/v1.3/M19g-console-sink-labels.md`): `reportsMergeCost(sink.type)` hides the files column, cell and chart for a sink that reports no MERGE cost, and heads its version `Version`; the API is unchanged | — |
-| DA-API-24 | 🆕 The console's other Delta-only wording on another sink's tables | 🟢 | 🟥 | §98.1 (Q-M19g-1, for 1.4.0). "Not in Delta yet", "Delta's unknown", the halts' fixes, the copy dialog's "stay in Delta", the Tables footnote, and the "Costly MERGE" chip and footnote on a list with no Delta table. Each needs its own text per sink. Not counted (a 1.4.0 row) | — |
+| DA-API-24 | 🆕 The console's other Delta-only wording on another sink's tables | 🟢 | 🟥 | §98.1 (Q-M19g-1, for 1.4.0). "Not in Delta yet", "Delta's unknown", the halts' fixes, the copy dialog's "stay in Delta", the Tables footnote, and the "Costly MERGE" chip and footnote on a list with no Delta table. Each needs its own text per sink. Not counted (a 1.4.0 row). **2026-12-23 (§99):** planned in M20f. | — |
 
 ---
 
