@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-23
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19]
@@ -659,11 +659,137 @@ A **truncate** has `_op` `T` and NULL source columns.
 - A `float32` is written as the double of the same value in CBOR, and its JSON number is the
   shortest form of the `f32`.
 
-**The Debezium envelope** (`before` / `after` / `source` / `op` / `ts_ms`, for Flink, the JDBC sink,
-ClickHouse and Materialize) is **1.4.0's** (D-M19d.1), beside probe K7: its golden tests need Kafka
-Connect and Debezium running next to the test sources, and its `source` block needs data the log
-doesn't carry (PostgreSQL's xid, MySQL's server id and binlog file name). DA-SINK-19 stays partial
-until then.
+### The Debezium envelope (M20b, 1.4.0; DA-SINK-17, DA-SINK-19)
+
+The `debezium` envelope (`before` / `after` / `source` / `op` / `ts_ms`, for Flink, the JDBC sink,
+ClickHouse and Materialize) is the same codec's second envelope, in JSON (`debezium_json`) and in
+Avro (`debezium_avro`, Confluent framing). Its types follow Debezium 3.8's defaults
+(`decimal.handling.mode=precise`, `binary.handling.mode=bytes`, the micro time types), where our
+log's Arrow type and logical tag say what the column is. Every statement below was measured
+2026-12-23 (probe K7, `prototypes/stream-capability/README.md`) against Debezium 3.8.0.Final's real
+output, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium/`) and
+asserted by `crates/data-avalanche-codec/tests/debezium_golden.rs`; the golden's per-directory
+READMEs list the captured values.
+
+**The Debezium column.** A semantic type has Connect version 1 (JSON `"version": 1`, Avro
+`connect.version`) and its name (`name`, Avro `connect.name`). An optional column is a JSON schema
+`"optional": true` and an Avro union `["null", T]` with default `null`.
+
+| Logical type (Arrow) | Connect type and semantic name | JSON value | Avro |
+|---|---|---|---|
+| `bool` | `boolean` | `true` / `false` | `boolean` |
+| `int16` | `int16` | number | `int`, with `connect.type: int16` |
+| `int32` | `int32` | number | `int` |
+| `int64` | `int64` | number | `long` |
+| `float32` / `float64` | `float32` / `float64` | shortest round-trip number; NaN, `Infinity`, `-Infinity` are the strings `"NaN"`, `"Infinity"`, `"-Infinity"` | `float` / `double` (the three non-finite values native) |
+| `decimal(p,s)`, and `uint64` (`decimal(20,0)`) | `bytes`, `org.apache.kafka.connect.data.Decimal`, parameters `scale` and `connect.decimal.precision` | base64 of the unscaled value's two's complement | `bytes` with `logicalType: decimal`, `scale`, `precision`, and the `connect.*` properties |
+| `string` | `string` | string | `string` |
+| `json` | `string`, `io.debezium.data.Json` | the JSON's text, as our log has it (compact) | `string`, `connect.name` |
+| `binary` | `bytes` | standard base64 | `bytes` |
+| `uuid` | `string`, `io.debezium.data.Uuid` | hyphenated lowercase text | `string`, `connect.name` |
+| `date` | `int32`, `io.debezium.time.Date` | days since 1970-01-01 | `int`, `connect.name` |
+| `time` | `int64`, `io.debezium.time.MicroTime` | microseconds, the raw `i64` (MySQL's `-123:45:06.789012` is -445506789012) | `long`, `connect.name` |
+| `timestamp_ntz` | `int64`, `io.debezium.time.MicroTimestamp` | microseconds since the epoch | `long`, `connect.name` |
+| `timestamp_tz` | `string`, `io.debezium.time.ZonedTimestamp` | ISO text in UTC with `Z` and six fraction digits | `string`, `connect.name` |
+| `list<T>` | `array` of `T` | array | `array`, items `["null", T]` when the element is nullable |
+
+The key is `<topic>.Key` (the identifier's columns, required); the value is `<topic>.Envelope`
+version 2 (`before`, `after`, `source`, `transaction`, `op`, `ts_ms`, `ts_us`, `ts_ns`, in
+Debezium 3.8's order), where `<topic>` is `<name>.<schema>.<table>` (MySQL: `<name>.<database>.<table>`).
+The envelope's `ts_ms`, `ts_us` and `ts_ns` are the encode time (D-M20b.8).
+
+**Divergences** (D-M20b.3 as amended 2026-12-23). The golden tests assert each by field name; none
+is normalized away, and every other field is equal. The reason is each one's: forced by what our
+log carries, or chosen.
+1. **`bigint unsigned` is `decimal(20,0)`** (chosen). Debezium's default writes `int64`, so
+   `u64::MAX` is `-1`; we keep the exact value, as `bigint.unsigned.handling.mode=precise` would
+   (measured: `c_ubigint`).
+2. **Microsecond time types at every precision** (forced). Debezium's `adaptive` mode writes
+   `io.debezium.time.Time` and `Timestamp` (milliseconds) for a column of precision 0 to 3; our log
+   doesn't carry the precision. Every fixture time column is precision 6, so the golden has no
+   column for this: the test asserts that no golden message has a millisecond time type. The same
+   holds for `ZonedTimestamp`, which we write with six fraction digits where Debezium pads to the
+   column's precision: they agree at 6.
+3. **An unconstrained PostgreSQL `numeric` is a string** (forced). Debezium writes
+   `io.debezium.data.VariableScaleDecimal` (`{scale, value}`); our log's type for it is `Utf8`
+   (`numeric_overflow_action: string`), so the envelope writes the decimal's text, as
+   `decimal.handling.mode=string` would (measured: `c_numeric_any`).
+4. **PostgreSQL `jsonb` is compact** (forced). Debezium writes PostgreSQL's own spaced text
+   (`{"a": [1, 2.5, null], "b": "x"}`); Hop 1 parses a `jsonb` and our log holds the compact text
+   (`{"a":[1,2.5,null],"b":"x"}`). Same JSON, same type: the golden test compares it parsed.
+5. **MySQL `tinyint(1)` is `boolean`** (forced: our source's boolean detection). Debezium writes
+   `int8` `1`.
+6. **MySQL `tinyint` is `int16`** (forced: our log's `Int16`, a lossless widening). Debezium
+   writes `int8`.
+7. **MySQL `set` is a list** (forced). Debezium writes `io.debezium.data.EnumSet`, the text
+   `"a,b"`. Our log doesn't mark a MySQL `set` (a `List<Utf8>` without a logical tag), so the
+   envelope writes an `array` of `string`. The values are equal. (D-M20b.3 expected to join a
+   marked set into Debezium's text; the envelope has no such branch, and no log marks one.)
+
+Three more MySQL columns differ the same way, forced by an untagged log type, with equal values
+(Task 5, asserted by name): `enum` (`Utf8`) is a plain `string` where Debezium writes
+`io.debezium.data.Enum` with its `allowed` values (`c_enum`); `bit(n)` (`Binary`) is plain `bytes`
+where Debezium writes `io.debezium.data.Bits` with its `length` (`c_bit`); `year` (`Int32`) is a
+plain `int32` where Debezium writes `io.debezium.time.Year` (`c_year`).
+
+**Unchanged TOAST (D-M20b.4, refined by K7).** A column PostgreSQL left out of the stream is
+written as Debezium's default placeholder `__debezium_unavailable_value` (28 bytes) in the column
+type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or without):
+- text in `text` and `json`/`jsonb`;
+- its UTF-8 bytes in `bytea`;
+- a one-element list of the text in `text[]`;
+- the 28 bytes as numbers in `int[]` and `bigint[]`.
+
+Any other type is null: K7 measured no other. (Debezium's own remedy is `REPLICA IDENTITY FULL`.)
+A key column that was unchanged TOAST takes the before-image's value, since the placeholder isn't
+the key.
+
+**A truncate (D-M20b.6)** is a message with op `t`, a null key, and null `before` and `after`.
+Debezium skips truncates by default (`skipped.operations=t`); ours are kept, as the changelog
+keeps every change.
+
+**A key change (measured on both connectors).** An update that changes the key is split as
+Debezium splits it, into three messages: a `d` under the old key (its `before` the old row; with
+PostgreSQL's default identity, the key alone), the old key's tombstone (with `tombstones`), and a
+`c` under the new key (its `after` the new row). A keyless table's update is never split, and a
+keyless table's delete gets no tombstone, since a tombstone is a key's. Tombstones (D-M20b.7) are
+optional, one after each delete: a key and a null value. A snapshot row has op `r` and
+`source.snapshot` `"incremental"` (D-M20b.5; stream events `"false"`).
+
+**The `source` block (Q-M20b-1, decided B).** The block is `io.debezium.connector.<connector>.Source`
+version 1 (`postgresql`, `mysql`, `mariadb`: the MariaDB schema is assumed to have MySQL's
+fields, and no golden checks it). From the log it takes `ts_ms`, `ts_us` and `ts_ns` (the commit
+time `_ts`, D-M20b.8), PostgreSQL's `lsn` and MySQL's `file` (the base name plus the six-digit
+file index), `pos` and `row`. From the per-source `DebeziumSource` it takes `name`, `version`, and
+for MySQL and MariaDB `server_id` and `binlog_base`; the transaction's GTID comes from
+`LogTxn::txn` in GTID mode and is null in file/position mode. PostgreSQL's `txId` and `xmin` stay
+null (Debezium declares them optional). The golden comparison normalizes these only (D-M20b.9):
+the envelope's `ts_*`, `source.version`, `sequence`, `txId`, `xmin`, and MySQL's `thread`, `query`
+and `pos` (our `end_log_pos` isn't Debezium's `pos`, measured).
+
+**Two notes for consumers.**
+- **A key-only before-image has nulls where Debezium has fallbacks.** For a default-identity
+  delete, or the old row of a key change, Debezium writes the nullable columns as null and a
+  `NOT NULL` column as its type's fallback (`int` `0`, `int[]` `[]`), and its schema marks that
+  column required (`"optional": false`; measured on `k7_pg.keyed`'s `n` and `a`). Our log keeps
+  `NOT NULL` only on the identifier, so the envelope's schema marks every non-key column optional
+  and writes null there. This is asserted by name (`n`, `a`). It also means JsonConverter's
+  "Invalid null value for required field" can't arise from our messages: only key columns are
+  required.
+- **No Debezium headers.** Debezium also sets `__debezium.newkey` on a key change's `d` and its
+  tombstone, `__debezium.oldkey` on the `c`, and four `__debezium.context.*` headers
+  (`connectorLogicalName`, `connectorName`, `runId`, `taskId`) on every message. `KafkaMessage`
+  has no headers, so the envelope writes none; the golden test asserts Debezium's.
+
+**What a consumer showed (K7).** Debezium's own JDBC sink (3.8.0.Final) rebuilt each server's
+table from a topic the envelope wrote, in JSON and in Avro through Confluent's `AvroConverter`.
+Differences (each asserted by name): PostgreSQL's infinities land as 0 from JSON
+(`JsonConverter` reads the string form of a non-finite float as 0; Debezium's JSON has the same
+form); `json`/`jsonb` land as our compact text; MySQL's `set` lands as a `text[]` (divergence 7);
+MySQL's negative `time` can't go to PostgreSQL's `time` (the sink's limit, not the envelope's).
+With tombstones, PostgreSQL rebuilt in both encodings and MySQL failed (the sink creates a missing
+table from the first record of its batch, a tombstone there; the ordering cause is inferred, not
+measured): see `Sources_and_Sinks_Expansion.md` §11.2 and D-M20b.7.
 
 ---
 
