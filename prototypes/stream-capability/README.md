@@ -398,18 +398,45 @@ Per server, before the workload:
   every workload transaction has committed.
 
 The workload is one transaction per statement: insert row 1 with Review Focus 2's edge values,
-insert row 2 with every nullable column NULL, update row 1, delete row 2; on PostgreSQL also an
-insert, an update of `v` (the 10 kB `t` unchanged) and a delete on `k7_pg.keyed` (default identity).
-Debezium's topics are read once they hold the expected count and have stayed put for 3 s.
+insert row 2 with every nullable column NULL, update row 1, delete row 2; on MySQL also a change
+of row 1's key. On PostgreSQL also, on `k7_pg.keyed` (default identity, two `NOT NULL` non-key
+columns, six wide columns TOASTed out of line, checked with `pg_column_toast_chunk_id`): an insert,
+an update of `v` (the wide values unchanged), a change of the key, and a delete. Debezium's topics
+are read once they hold the expected count and have stayed put for 3 s, the JSON topic's with
+each message's headers.
 
 | Server | Table | Our events | Debezium JSON / Avro messages | Tombstones |
 |---|---|---|---|---|
 | PostgreSQL 19 | `k7_pg.types` (`REPLICA IDENTITY FULL`) | 4 | 5 / 5 | 1 |
-| PostgreSQL 19 | `k7_pg.keyed` (default identity, TOAST) | 3 | 4 / 4 | 1 |
-| MySQL 9.7 | `k7_my.types` | 4 | 5 / 5 | 1 |
+| PostgreSQL 19 | `k7_pg.keyed` (default identity, TOAST, `NOT NULL`, a key change) | 4 | 7 / 7 | 2 |
+| MySQL 9.7 | `k7_my.types` (a key change) | 5 | 8 / 8 | 2 |
 
-PostgreSQL 7 events and 2 tombstones, MySQL 4 and 1, as planned. Debezium's operations, the
-tombstones aside, are our log's in the same order (`golden_loads`).
+PostgreSQL has 8 events and 3 tombstones, and MySQL 5 and 2: the fixture was extended and
+recaptured in Task 5's review. Debezium's messages are our log's events in the same order
+(`golden_loads`), with two exceptions:
+- a tombstone follows each delete;
+- an update that changes the key is three messages (below).
+
+- **An update that changes the key** (measured 2026-12-23, both connectors) is:
+  - a `d` under the old key, its `before` the old row (PostgreSQL's default identity gives the key
+    alone);
+  - the old key's tombstone. The `d` and the tombstone both carry the header
+    `__debezium.newkey`, the new key's JSON;
+  - a `c` under the new key, with `__debezium.oldkey`.
+
+  Every Debezium 3.8 message also carries four `__debezium.context.*` headers
+  (`connectorLogicalName`, `connectorName`, `runId`, `taskId`).
+- **A key-only before-image** (a default-identity delete, a key change's old row): Debezium
+  writes the nullable columns as null. A `NOT NULL` column gets its type's fallback, `0` for the
+  `int` and `[]` for the `int[]`, and Debezium's schema marks it `"optional": false`.
+- **Unchanged TOAST, per type:** Debezium writes its placeholder `__debezium_unavailable_value`
+  in the column type's own form:
+  - as text in `text` and `jsonb`;
+  - as its UTF-8 bytes in `bytea`;
+  - as a one-element list in `text[]`;
+  - as its 28 bytes as numbers in `int[]` and `bigint[]`.
+
+  This is the same with `NOT NULL` (`a`) or without (`b`).
 
 - **Avro decodes with `arrow-avro`** (Step 3): every golden key and value, Confluent-framed, decodes
   with the registry's writer schema (`SchemaStore` by id, `ReaderBuilder::build_decoder`). The
@@ -428,8 +455,8 @@ tombstones aside, are our log's in the same order (`golden_loads`).
   D-M20b.3 assumed), and `jsonb`'s text (Debezium PostgreSQL's spaced form, ours compact). Every time column is precision 6, so `adaptive` mode's millisecond types
   don't appear.
 - **Unchanged TOAST and a default-identity delete** (`pg-keyed`): Debezium writes `before: null` on
-  the update and `"__debezium_unavailable_value"` for `t`; the delete's `before` is the key alone,
-  other columns null.
+  the update and the placeholder for each unchanged column (above). The delete's `before` is the
+  key alone, the nullable columns null and the `NOT NULL` ones their fallback.
 - **PostgreSQL signals at every Relation message of a `REPLICA IDENTITY FULL` table**
   (`SchemaSignal` with the same columns); the probe checks the names and types are the resolved
   ones and goes on, as the worker's re-describe does.
@@ -441,6 +468,8 @@ tombstones aside, are our log's in the same order (`golden_loads`).
   slots, publications, fixtures, `k7pg*` / `k7my*` topics and subjects dropped. Each step is
   tried whatever the one before did. The test then checks that no `k7%` slot or publication,
   `k7-<srv>-` connector, topic or subject is left, and fails with every error of the capture, the
-  cleanup and the check. Nothing was left, after the failed runs while writing the probe as well.
+  cleanup and the check. Nothing was left, after the failed runs while writing the probe as well,
+  and after the two recaptures of Task 5's review (2026-12-23), each ending "no k7% slot,
+  publication, connector, topic or subject left".
 - **Partition 0 only**: `read_topic` checks from the metadata that the topic has one partition (the
   compose brokers' default `num.partitions` is 1).

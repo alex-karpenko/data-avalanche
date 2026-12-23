@@ -5,6 +5,7 @@
 //! (the counts, the operations in the same order, Avro values `arrow-avro` decodes), then the
 //! JSON envelope against Debezium's messages, field by field.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -47,6 +48,8 @@ pub struct Golden {
     pub source: GoldenSource,
     /// Debezium's JSON messages, key and value each; `None` is a null (a tombstone's value).
     pub json: Vec<(Option<Value>, Option<Value>)>,
+    /// Each JSON message's headers, by name: their values' text.
+    pub json_headers: Vec<BTreeMap<String, Option<String>>>,
     /// The registry's key and value schemas of the Avro topic (`None`: no key subject).
     pub avro_schemas: (Option<String>, String),
     /// Debezium's Avro messages, as framed bytes (`0x00`, the schema id, the datum).
@@ -163,9 +166,18 @@ pub fn golden(server: &str) -> Golden {
         binlog_base: text(&s["binlog_base"]),
     };
     let some = |v: &Value| (!v.is_null()).then(|| v.clone());
-    let json = lines(server, "json.jsonl")
+    let json_lines = lines(server, "json.jsonl");
+    let json = json_lines
         .iter()
         .map(|m| (some(&m["key"]), some(&m["value"])))
+        .collect();
+    let json_headers = json_lines
+        .iter()
+        .map(|m| match m.get("headers") {
+            Some(Value::Object(h)) => h.iter().map(|(k, v)| (k.clone(), text(v))).collect(),
+            None => BTreeMap::new(),
+            Some(other) => panic!("{server}: headers {other}"),
+        })
         .collect();
     let bytes = |v: &Value| text(v).map(|b| B64.decode(b).expect("base64"));
     let avro = lines(server, "avro.jsonl")
@@ -182,6 +194,7 @@ pub fn golden(server: &str) -> Golden {
         log,
         source,
         json,
+        json_headers,
         avro_schemas,
         avro,
     }
@@ -189,45 +202,109 @@ pub fn golden(server: &str) -> Golden {
 
 const SERVERS: [&str; 3] = ["pg", "pg-keyed", "mysql"];
 
-/// Our `_op`s, as Debezium's `op`s.
-fn our_ops(log: &TableChangeLog) -> Vec<String> {
-    let mut ops = Vec::new();
+/// One Debezium message, as the workload tells them apart: its `op` (`None` for a tombstone), its
+/// key's `id`, and the key header a key change adds (`__debezium.newkey` or `oldkey`, and the
+/// other key's `id`).
+type Shape = (Option<&'static str>, i64, Option<(&'static str, i64)>);
+
+const NEW_KEY: &str = "__debezium.newkey";
+const OLD_KEY: &str = "__debezium.oldkey";
+
+/// Debezium's messages for our log, as K7 measured them. An insert is a `c`; an update a `u`,
+/// but one that changes the key is a `d` under the old key and its tombstone, both with the new
+/// key in `__debezium.newkey`, then a `c` under the new key with the old in `__debezium.oldkey`;
+/// a delete is a `d`, then its tombstone.
+fn expected_messages(log: &TableChangeLog) -> Vec<Shape> {
+    let mut out = Vec::new();
     for b in &log.events {
-        let col = b.column_by_name("_op").expect("an _op column");
-        let col = col.as_string::<i32>();
-        for i in 0..col.len() {
-            ops.push(
-                match col.value(i) {
-                    "I" => "c",
-                    "U" => "u",
-                    "D" => "d",
-                    other => panic!("an _op {other} the workload doesn't make"),
-                }
-                .to_string(),
-            );
+        let ops = b.column_by_name("_op").expect("an _op column");
+        let ops = ops.as_string::<i32>();
+        let ids = b.column_by_name("id").expect("an id column");
+        let ids = ids.as_primitive::<Int32Type>();
+        let before = b
+            .column_by_name(BEFORE_IMAGE_COLUMN)
+            .expect("a before-image");
+        let before = before.as_struct();
+        let old = before.column_by_name("id").expect("a before id");
+        let old = old.as_primitive::<Int32Type>();
+        for i in 0..b.num_rows() {
+            let id = i64::from(ids.value(i));
+            let old = (before.is_valid(i) && old.is_valid(i)).then(|| i64::from(old.value(i)));
+            match ops.value(i) {
+                "I" => out.push((Some("c"), id, None)),
+                "U" => match old {
+                    Some(old) if old != id => out.extend([
+                        (Some("d"), old, Some((NEW_KEY, id))),
+                        (None, old, Some((NEW_KEY, id))),
+                        (Some("c"), id, Some((OLD_KEY, old))),
+                    ]),
+                    _ => out.push((Some("u"), id, None)),
+                },
+                "D" => out.extend([(Some("d"), id, None), (None, id, None)]),
+                other => panic!("an _op {other} the workload doesn't make"),
+            }
         }
     }
-    ops
+    out
 }
 
-/// Our events' `id`s, in order (a delete's is its before-image's key).
-fn our_ids(log: &TableChangeLog) -> Vec<i64> {
-    let mut ids = Vec::new();
-    for b in &log.events {
-        let col = b.column_by_name("id").expect("an id column");
-        let col = col.as_primitive::<Int32Type>();
-        ids.extend((0..col.len()).map(|i| i64::from(col.value(i))));
-    }
-    ids
+/// Debezium's messages, as [`Shape`]s. Every one also carries Debezium's four
+/// `__debezium.context.*` headers, its connector named.
+fn golden_messages(g: &Golden) -> Vec<Shape> {
+    g.json
+        .iter()
+        .zip(&g.json_headers)
+        .map(|((k, v), headers)| {
+            let op = v.as_ref().map(|v| match v["payload"]["op"].as_str() {
+                Some("c") => "c",
+                Some("u") => "u",
+                Some("d") => "d",
+                other => panic!("an op {other:?} the workload doesn't make"),
+            });
+            let id = k.as_ref().expect("a key")["payload"]["id"]
+                .as_i64()
+                .expect("an id key");
+            let context: Vec<&str> = headers
+                .keys()
+                .filter_map(|h| h.strip_prefix("__debezium.context."))
+                .collect();
+            assert_eq!(
+                context,
+                ["connectorLogicalName", "connectorName", "runId", "taskId"],
+                "Debezium's context headers"
+            );
+            assert_eq!(
+                headers["__debezium.context.connectorLogicalName"].as_deref(),
+                Some(g.source.name.as_str())
+            );
+            let mut key_headers = [NEW_KEY, OLD_KEY].into_iter().filter_map(|name| {
+                let text = headers.get(name)?.as_deref().expect("a key header's text");
+                let key: Value = serde_json::from_str(text).expect("a key header is JSON");
+                Some((name, key["id"].as_i64().expect("an id")))
+            });
+            let key_header = key_headers.next();
+            assert!(key_headers.next().is_none(), "one key header at most");
+            assert_eq!(
+                headers.len(),
+                4 + usize::from(key_header.is_some()),
+                "no other header: {headers:?}"
+            );
+            (op, id, key_header)
+        })
+        .collect()
 }
 
-/// The golden files load, and their counts are the workload's: PostgreSQL 7 events and 2
-/// tombstones (`types` 4 and 1, `keyed` 3 and 1), MySQL 4 and 1. Debezium's messages, in both
-/// encodings, are one per event plus a tombstone after each delete, in our log's order.
+/// The golden files load, and their counts are the workload's: PostgreSQL 8 events and 3
+/// tombstones (`types` 4 and 1, `keyed` 4 and 2), MySQL 5 and 2. Debezium's messages, in both
+/// encodings, are our log's events in order, with a tombstone after each delete and an update
+/// that changes the key split in two, its headers naming the other key ([`expected_messages`]).
+/// `KafkaMessage` has no headers, so the envelope writes none of them (Task 5's review).
 #[test]
 fn golden_loads() {
     let mut pg = (0, 0);
-    for (server, events, tombstones) in [("pg", 4, 1), ("pg-keyed", 3, 1), ("mysql", 4, 1)] {
+    for (server, events, messages, tombstones) in
+        [("pg", 4, 5, 1), ("pg-keyed", 4, 7, 2), ("mysql", 5, 8, 2)]
+    {
         let g = golden(server);
         g.log
             .validate()
@@ -248,8 +325,9 @@ fn golden_loads() {
             assert!(t.commit.is_some(), "{server} txn #{i}: committed");
         }
         assert_eq!(g.log.identifier, ["id"], "{server}");
-        assert_eq!(g.json.len(), events + tombstones, "{server}: JSON messages");
-        assert_eq!(g.avro.len(), events + tombstones, "{server}: Avro messages");
+        assert_eq!(g.json.len(), messages, "{server}: JSON messages");
+        assert_eq!(g.avro.len(), messages, "{server}: Avro messages");
+        assert_eq!(g.json_headers.len(), messages, "{server}: JSON headers");
         assert_eq!(
             g.json.iter().filter(|(_, v)| v.is_none()).count(),
             tombstones,
@@ -266,35 +344,11 @@ fn golden_loads() {
                 "{server} #{i}: the same tombstones"
             );
         }
-        // Debezium's ops, the tombstones left out, are ours in order; each tombstone follows a
-        // delete.
-        let theirs: Vec<String> = g
-            .json
-            .iter()
-            .filter_map(|(_, v)| v.as_ref())
-            .map(|v| text(&v["payload"]["op"]).expect("an op"))
-            .collect();
-        assert_eq!(theirs, our_ops(&g.log), "{server}: the same operations");
-        // Message n (the tombstones left out) is our event n: the same key.
-        let keys: Vec<i64> = g
-            .json
-            .iter()
-            .filter(|(_, v)| v.is_some())
-            .map(|(k, _)| {
-                let k = k.as_ref().expect("a key");
-                k["payload"]["id"].as_i64().expect("an id key")
-            })
-            .collect();
-        assert_eq!(keys, our_ids(&g.log), "{server}: the same keys");
-        for (i, (_, v)) in g.json.iter().enumerate() {
-            if v.is_none() {
-                let before = g.json[i - 1]
-                    .1
-                    .as_ref()
-                    .expect("a delete before a tombstone");
-                assert_eq!(before["payload"]["op"], "d", "{server} #{i}");
-            }
-        }
+        assert_eq!(
+            golden_messages(&g),
+            expected_messages(&g.log),
+            "{server}: Debezium's messages are our events'"
+        );
         let (connector, name) = match server {
             "mysql" => ("mysql", "k7myj"),
             _ => ("postgresql", "k7pgj"),
@@ -311,7 +365,7 @@ fn golden_loads() {
             pg = (pg.0 + events, pg.1 + tombstones);
         }
     }
-    assert_eq!(pg, (7, 2), "PostgreSQL in all");
+    assert_eq!(pg, (8, 3), "PostgreSQL in all");
 }
 
 /// The schema id a Confluent-framed message carries.
@@ -357,10 +411,14 @@ fn avro_golden_decodes() {
         let v = decode(&g.avro_schemas.1, &values);
         assert_eq!(v.num_rows(), values.len(), "{server}: values");
         let ops = v.column_by_name("op").expect("an op field");
-        let ops: Vec<String> = (0..ops.len())
-            .map(|i| ops.as_string::<i32>().value(i).to_string())
+        let ops: Vec<&str> = (0..ops.len())
+            .map(|i| ops.as_string::<i32>().value(i))
             .collect();
-        assert_eq!(ops, our_ops(&g.log), "{server}: the Avro values' ops");
+        let expected: Vec<&str> = expected_messages(&g.log)
+            .into_iter()
+            .filter_map(|(op, _, _)| op)
+            .collect();
+        assert_eq!(ops, expected, "{server}: the Avro values' ops");
         edge_values(server, &v);
     }
 }
@@ -492,6 +550,9 @@ fn canonical_floats(v: &mut Value) {
 /// of the field and ours, each as measured, and how the two values carry the same datum.
 struct Divergence {
     field: &'static str,
+    /// What Debezium writes where ours is null: the fallback of a required column, in a
+    /// key-only before-image (K7).
+    null_as: Option<Value>,
     theirs: Value,
     ours: Value,
     same: fn(&Value, &Value) -> bool,
@@ -530,6 +591,7 @@ fn pg_divergences() -> Vec<Divergence> {
         // An unconstrained `numeric`: Debezium's VariableScaleDecimal, our log's Utf8 text.
         Divergence {
             field: "c_numeric_any",
+            null_as: None,
             theirs: json!({"type": "struct", "fields": [
                     {"type": "int32", "optional": false, "field": "scale"},
                     {"type": "bytes", "optional": false, "field": "value"}],
@@ -549,6 +611,7 @@ fn pg_divergences() -> Vec<Divergence> {
         // `jsonb`: the same Json type, PostgreSQL's spaced text against our compact text.
         Divergence {
             field: "c_jsonb",
+            null_as: None,
             theirs: named("c_jsonb", "string", "io.debezium.data.Json"),
             ours: named("c_jsonb", "string", "io.debezium.data.Json"),
             same: |theirs, ours| {
@@ -556,6 +619,47 @@ fn pg_divergences() -> Vec<Divergence> {
                     serde_json::from_str(v.as_str().expect("json text")).expect("json")
                 };
                 theirs != ours && parse(theirs) == parse(ours)
+            },
+        },
+    ]
+}
+
+/// `k7_pg.keyed`'s divergences: its `NOT NULL` non-key columns. Our log keeps a source column's
+/// `NOT NULL` only for the identifier, so ours are optional, and a key-only before-image (a
+/// default-identity delete, the old row of a key change) has them null where Debezium writes
+/// their type's fallback (Task 5's review). Their values are otherwise the same, the unchanged
+/// `a`'s placeholder (the placeholder's bytes as numbers) included.
+fn keyed_divergences() -> Vec<Divergence> {
+    let a = |optional: bool| {
+        json!({"type": "array", "items": {"type": "int32", "optional": true},
+            "optional": optional, "field": "a"})
+    };
+    vec![
+        Divergence {
+            field: "n",
+            null_as: Some(json!(0)),
+            theirs: json!({"type": "int32", "optional": false, "field": "n"}),
+            ours: plain("n", "int32"),
+            same: |theirs, ours| theirs == ours,
+        },
+        Divergence {
+            field: "a",
+            null_as: Some(json!([])),
+            theirs: a(false),
+            ours: a(true),
+            same: |theirs, ours| theirs == ours,
+        },
+        // `jsonb` (D-M20b.3 4): compared parsed, its unchanged placeholder as text.
+        Divergence {
+            field: "j",
+            null_as: None,
+            theirs: named("j", "string", "io.debezium.data.Json"),
+            ours: named("j", "string", "io.debezium.data.Json"),
+            same: |theirs, ours| {
+                let parse = |v: &Value| -> Option<Value> {
+                    serde_json::from_str(v.as_str().expect("json text")).ok()
+                };
+                theirs == ours || parse(theirs).is_some_and(|t| Some(t) == parse(ours))
             },
         },
     ]
@@ -569,6 +673,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `bigint unsigned`: Debezium's int64 (u64::MAX is -1), our decimal(20,0).
         Divergence {
             field: "c_ubigint",
+            null_as: None,
             theirs: plain("c_ubigint", "int64"),
             ours: decimal_schema("c_ubigint", 20, 0),
             same: |theirs, ours| {
@@ -579,6 +684,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `tinyint(1)`: Debezium's int8, our boolean.
         Divergence {
             field: "c_bool",
+            null_as: None,
             theirs: plain("c_bool", "int8"),
             ours: plain("c_bool", "boolean"),
             same: |theirs, ours| theirs.as_i64() == ours.as_bool().map(i64::from),
@@ -586,6 +692,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `tinyint`: Debezium's int8, our int16.
         Divergence {
             field: "c_tinyint",
+            null_as: None,
             theirs: plain("c_tinyint", "int8"),
             ours: plain("c_tinyint", "int16"),
             same: |theirs, ours| theirs == ours && theirs.as_i64() == Some(-128),
@@ -593,6 +700,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `set`: Debezium's EnumSet text, our list (the log doesn't mark a set).
         Divergence {
             field: "c_set",
+            null_as: None,
             theirs: json!({"type": "string", "optional": true, "name": "io.debezium.data.EnumSet",
                 "version": 1, "parameters": {"allowed": "a,b"}, "field": "c_set"}),
             ours: json!({"type": "array", "items": {"type": "string", "optional": true},
@@ -610,6 +718,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `enum`: Debezium's Enum with its allowed values, our plain string.
         Divergence {
             field: "c_enum",
+            null_as: None,
             theirs: json!({"type": "string", "optional": true, "name": "io.debezium.data.Enum",
                 "version": 1, "parameters": {"allowed": "x,y"}, "field": "c_enum"}),
             ours: plain("c_enum", "string"),
@@ -618,6 +727,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `bit(5)`: Debezium's Bits with its length, our plain bytes.
         Divergence {
             field: "c_bit",
+            null_as: None,
             theirs: json!({"type": "bytes", "optional": true, "name": "io.debezium.data.Bits",
                 "version": 1, "parameters": {"length": "5"}, "field": "c_bit"}),
             ours: plain("c_bit", "bytes"),
@@ -626,6 +736,7 @@ fn mysql_divergences() -> Vec<Divergence> {
         // `year`: Debezium's Year, our plain int32.
         Divergence {
             field: "c_year",
+            null_as: None,
             theirs: named("c_year", "int32", "io.debezium.time.Year"),
             ours: plain("c_year", "int32"),
             same: |theirs, ours| theirs == ours,
@@ -761,7 +872,14 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
                 assert_eq!(s, &d.ours, "{server} #{i}: our type of {}", d.field);
             }
             for (t, o) in their_data.iter().zip(&our_data) {
-                if t.is_null() || o.is_null() {
+                if o.is_null() && !t.is_null() && d.null_as.is_some() {
+                    assert_eq!(
+                        Some(t),
+                        d.null_as.as_ref(),
+                        "{server} #{i}: Debezium's fallback of {} where ours is null",
+                        d.field
+                    );
+                } else if t.is_null() || o.is_null() {
                     assert_eq!(t, o, "{server} #{i}: {} null on both sides", d.field);
                 } else {
                     assert!(
@@ -795,7 +913,7 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
 #[test]
 fn json_matches_debezium_on_postgresql() {
     json_matches("pg", &pg_divergences());
-    json_matches("pg-keyed", &[]);
+    json_matches("pg-keyed", &keyed_divergences());
 }
 
 #[test]

@@ -36,6 +36,8 @@ Recapturing changes these, and only these. The comparisons normalize them (D-M20
 them from the golden's own side:
 - the envelope's `ts_ms`, `ts_us`, `ts_ns` (Debezium's processing time);
 - `source`: `ts_ms`, `ts_us`, `ts_ns` (the commit time), `lsn`, `sequence`, `txId`;
+- the header `__debezium.context.runId` (every message carries Debezium's four
+  `__debezium.context.*` headers);
 - in the Avro files, the schema ids (`avro-schemas.json`'s `id` and bytes 1–4 of every message)
   and the datum bytes of the fields above;
 - in our log: `_ts`, `_lsn`, `_seq` and every position in `log.json`.

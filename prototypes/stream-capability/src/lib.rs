@@ -207,6 +207,9 @@ pub mod k7 {
     /// A Kafka message: key and value, `None` for a null (a tombstone's value).
     pub type Message = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+    /// A message's headers, in order: each name and its value (`None` for a null).
+    pub type Headers = Vec<(String, Option<Vec<u8>>)>;
+
     /// Kafka Connect's REST API.
     pub struct Connect {
         http: reqwest::Client,
@@ -336,6 +339,16 @@ pub mod k7 {
     /// and has stayed put for 3 s more (Debezium has nothing more to send), within `timeout`.
     /// Fewer than `at_least` by then is an error that says how many arrived.
     pub async fn read_topic(topic: &str, at_least: i64, timeout: Duration) -> Result<Vec<Message>> {
+        let read = read_topic_headers(topic, at_least, timeout).await?;
+        Ok(read.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// [`read_topic`], each message with its headers.
+    pub async fn read_topic_headers(
+        topic: &str,
+        at_least: i64,
+        timeout: Duration,
+    ) -> Result<Vec<(Message, Headers)>> {
         let topic = topic.to_string();
         tokio::task::spawn_blocking(move || read_blocking(&topic, at_least, timeout)).await?
     }
@@ -378,8 +391,13 @@ pub mod k7 {
         }
     }
 
-    fn read_blocking(topic: &str, at_least: i64, timeout: Duration) -> Result<Vec<Message>> {
+    fn read_blocking(
+        topic: &str,
+        at_least: i64,
+        timeout: Duration,
+    ) -> Result<Vec<(Message, Headers)>> {
         use rdkafka::consumer::{BaseConsumer, Consumer};
+        use rdkafka::message::Headers as _;
         use rdkafka::{Message as _, Offset, TopicPartitionList};
         let c: BaseConsumer = crate::kafka::consumer(BROKER, "read_committed")?;
         let start = std::time::Instant::now();
@@ -421,7 +439,18 @@ pub mod k7 {
             }
             if let Some(m) = c.poll(Duration::from_millis(200)) {
                 let m = m?;
-                out.push((m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec)));
+                let headers = m
+                    .headers()
+                    .map(|h| {
+                        h.iter()
+                            .map(|h| (h.key.to_string(), h.value.map(<[u8]>::to_vec)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push((
+                    (m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec)),
+                    headers,
+                ));
                 next = next.max(m.offset() + 1);
             }
         }

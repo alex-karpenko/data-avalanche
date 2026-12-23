@@ -12,7 +12,7 @@ use data_avalanche_core::{TableChangeLog, timestamp_text};
 use crate::CodecError;
 use crate::cell::Cell;
 use crate::debezium::{
-    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Op, Scalar, envelope,
+    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Op, Scalar, envelope,
     twos_complement,
 };
 use crate::json::non_finite;
@@ -32,7 +32,10 @@ pub struct DebeziumJson {
 
 /// The log's events as Debezium's JSON messages, in source order: one per event, and a
 /// tombstone after each delete when `opts.tombstones` (a keyless table's deletes have none: a
-/// tombstone is a key's). A keyless table's messages and a truncate's have no key.
+/// tombstone is a key's). An update that changes the key is a delete under the old key (and its
+/// tombstone), then a create under the new, as Debezium writes it; Debezium's headers
+/// (`__debezium.oldkey`, `newkey`, `context.*`) aren't written. A keyless table's messages and a
+/// truncate's have no key.
 pub fn debezium_json(
     log: &TableChangeLog,
     source: &DebeziumSource,
@@ -125,20 +128,21 @@ fn schema_text(schema: &ConnectSchema) -> String {
 
 fn schema_json(out: &mut Vec<u8>, s: &ConnectSchema, field: Option<&str>) {
     let mut o = Obj::new(out);
-    string(o.key("type"), s.kind);
-    if s.kind == "struct" {
-        let fields = o.key("fields");
-        fields.push(b'[');
-        for (i, (name, f)) in s.fields.iter().enumerate() {
-            if i > 0 {
-                fields.push(b',');
+    string(o.key("type"), s.kind.type_name());
+    match &s.kind {
+        Kind::Struct(fields) => {
+            let out = o.key("fields");
+            out.push(b'[');
+            for (i, (name, f)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                schema_json(out, f, Some(name));
             }
-            schema_json(fields, f, Some(name));
+            out.push(b']');
         }
-        fields.push(b']');
-    }
-    if let Some(items) = &s.items {
-        schema_json(o.key("items"), items, None);
+        Kind::Array(items) => schema_json(o.key("items"), items, None),
+        _ => {}
     }
     o.key("optional")
         .extend_from_slice(if s.optional { b"true" } else { b"false" });
@@ -208,6 +212,13 @@ fn image(
     columns: &[&arrow_schema::Field],
     cells: &[Cell<'_>],
 ) -> Result<(), CodecError> {
+    if columns.len() != cells.len() {
+        return Err(CodecError::Shape(format!(
+            "an image of {} values for {} columns",
+            cells.len(),
+            columns.len()
+        )));
+    }
     let mut o = Obj::new(out);
     for (f, c) in columns.iter().zip(cells) {
         value(o.key(f.name()), c, f.name())?;
@@ -277,6 +288,8 @@ mod tests {
         CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, Op as O, PositionRange,
         Row, SourcePosition, SourceSeq, TableRef, TableSchema,
     };
+    use std::sync::Arc;
+
     use data_avalanche_pipeline::{Lineage, TableLog};
     use serde_json::{Value, json};
 
@@ -543,6 +556,191 @@ mod tests {
             after["b"],
             B64.encode("__debezium_unavailable_value"),
             "a binary column gets the placeholder's bytes"
+        );
+    }
+
+    /// A table with a `NOT NULL` non-key column and lists: `id`, `n int NOT NULL`, `ai int[]
+    /// NOT NULL`, `at text[]`, `bi bigint[]`, `d date`, `j jsonb`.
+    fn wide() -> TableSchema {
+        let list = |e: V| V::Array(Box::new(e));
+        TableSchema::new(
+            TableRef::new("public", "t"),
+            vec![
+                ColumnSchema::new("id", V::Int32, "integer").not_null(),
+                ColumnSchema::new("n", V::Int32, "integer").not_null(),
+                ColumnSchema::new("ai", list(V::Int32), "integer[]").not_null(),
+                ColumnSchema::new("at", list(V::Text), "text[]"),
+                ColumnSchema::new("bi", list(V::Int64), "bigint[]"),
+                ColumnSchema::new("d", V::Date, "date"),
+                ColumnSchema::new("j", V::Json, "jsonb"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap()
+    }
+
+    fn wide_row(id: i32, rest: [C; 6]) -> Row {
+        let names = ["n", "ai", "at", "bi", "d", "j"];
+        let mut row = vec![("id".to_string(), C::Int32(id))];
+        row.extend(names.iter().map(|n| n.to_string()).zip(rest));
+        Row(row)
+    }
+
+    fn wide_full(id: i32) -> Row {
+        let list = |element_type: V, values: Vec<C>| C::Array {
+            element_type,
+            values,
+        };
+        wide_row(
+            id,
+            [
+                C::Int32(7),
+                list(V::Int32, vec![C::Int32(1)]),
+                list(V::Text, vec![C::Text("x".into())]),
+                list(V::Int64, vec![C::Int64(2)]),
+                C::Date(1),
+                C::Json(json!({"k": 1})),
+            ],
+        )
+    }
+
+    fn key_only(id: i32) -> Row {
+        Row(vec![("id".into(), C::Int32(id))])
+    }
+
+    /// The `before` image's field schemas of a message's value, by name.
+    fn image_schema(value: &Value) -> Value {
+        let fields = value["schema"]["fields"][0]["fields"].as_array().unwrap();
+        fields
+            .iter()
+            .map(|f| (f["field"].as_str().unwrap().to_string(), f.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    #[test]
+    fn a_not_null_column_under_a_key_only_delete_is_optional_and_null() {
+        let mut l = log(
+            wide(),
+            vec![
+                event(O::Insert, None, Some(wide_full(1))),
+                event(O::Delete, Some(key_only(1)), None),
+            ],
+            false,
+        );
+        // Even an upsert schema that keeps a non-key `NOT NULL` gives an optional field: a
+        // key-only before-image holds a null there.
+        let fields: Vec<_> = l
+            .schema
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "n" => Arc::new(f.as_ref().clone().with_nullable(false)),
+                _ => f.clone(),
+            })
+            .collect();
+        l.schema = Arc::new(arrow_schema::Schema::new(fields));
+        let m = debezium_json(&l, &pg(), &opts(true, false)).unwrap();
+        let delete = parse(&m[1].value).unwrap();
+        assert_eq!(delete["payload"]["op"], "d");
+        assert_eq!(
+            delete["payload"]["before"],
+            json!({"id": 1, "n": null, "ai": null, "at": null, "bi": null, "d": null, "j": null})
+        );
+        let schema = image_schema(&delete);
+        assert_eq!(schema["id"]["optional"], false, "the key is required");
+        for c in ["n", "ai", "at", "bi", "d", "j"] {
+            assert_eq!(schema[c]["optional"], true, "{c} is optional");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_list_is_the_placeholder_as_debezium_writes_it() {
+        let unchanged = || std::array::from_fn(|i| if i == 0 { C::Int32(8) } else { C::Unchanged });
+        let l = log(
+            wide(),
+            vec![event(O::Update, None, Some(wide_row(1, unchanged())))],
+            false,
+        );
+        let m = debezium_json(&l, &pg(), &opts(true, true)).unwrap();
+        let after = payloads(&m)[0].clone().unwrap()["after"].clone();
+        let bytes: Vec<Value> = UNAVAILABLE_BYTES.iter().map(|b| json!(b)).collect();
+        assert_eq!(after["n"], 8);
+        assert_eq!(
+            after["ai"],
+            Value::Array(bytes.clone()),
+            "the bytes as numbers"
+        );
+        assert_eq!(after["bi"], Value::Array(bytes));
+        assert_eq!(after["at"], json!(["__debezium_unavailable_value"]));
+        assert_eq!(after["j"], "__debezium_unavailable_value");
+        assert_eq!(after["d"], Value::Null, "no placeholder K7 measured");
+    }
+
+    const UNAVAILABLE_BYTES: &[u8] = b"__debezium_unavailable_value";
+
+    #[test]
+    fn a_key_change_is_a_delete_then_a_create() {
+        let events = || {
+            vec![event(
+                O::Update,
+                Some(key_only(1)),
+                Some(wide_row(
+                    2,
+                    std::array::from_fn(|i| if i == 0 { C::Int32(7) } else { C::Unchanged }),
+                )),
+            )]
+        };
+        let l = log(wide(), events(), false);
+        let on = debezium_json(&l, &pg(), &opts(false, true)).unwrap();
+        assert_eq!(on.len(), 3, "a delete, its tombstone, a create");
+        let keys: Vec<Option<Value>> = on.iter().map(|m| parse(&m.key)).collect();
+        assert_eq!(
+            keys,
+            [
+                Some(json!({"id": 1})),
+                Some(json!({"id": 1})),
+                Some(json!({"id": 2}))
+            ]
+        );
+        let (d, c) = (parse(&on[0].value).unwrap(), parse(&on[2].value).unwrap());
+        assert_eq!(on[1].value, None, "the old key's tombstone");
+        assert_eq!(d["op"], "d");
+        assert_eq!(d["before"]["id"], 1);
+        assert_eq!(d["before"]["n"], Value::Null);
+        assert_eq!(d["after"], Value::Null);
+        assert_eq!(c["op"], "c");
+        assert_eq!(c["before"], Value::Null);
+        assert_eq!(c["after"]["id"], 2);
+        assert_eq!(c["after"]["j"], "__debezium_unavailable_value");
+        assert_eq!(d["source"], c["source"], "one change's source");
+        let off = debezium_json(&l, &pg(), &opts(false, false)).unwrap();
+        assert_eq!(off.len(), 2);
+        assert_eq!(off[0], on[0]);
+        assert_eq!(off[1], on[2]);
+        // An update that keeps its key stays one `u`.
+        let same = event(O::Update, Some(key_only(1)), Some(wide_full(1)));
+        let m = debezium_json(&log(wide(), vec![same], false), &pg(), &opts(false, true));
+        let m = m.unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(parse(&m[0].value).unwrap()["op"], "u");
+    }
+
+    #[test]
+    fn a_keyless_update_is_never_split() {
+        let l = log(
+            table(&[]),
+            vec![event(O::Update, Some(full(1)), Some(full(2)))],
+            false,
+        );
+        let m = debezium_json(&l, &pg(), &opts(true, true)).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].key, None);
+        let p = payloads(&m)[0].clone().unwrap();
+        assert_eq!(p["op"], "u");
+        assert_eq!(
+            (&p["before"]["id"], &p["after"]["id"]),
+            (&json!(1), &json!(2))
         );
     }
 

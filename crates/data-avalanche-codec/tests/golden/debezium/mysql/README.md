@@ -11,10 +11,15 @@ The workload, one transaction per statement:
    with a zero byte, `bit(5)` 10101;
 2. insert row 2 with every nullable column NULL;
 3. update row 1: `c_varchar` and `c_decimal` negative (-98765.432);
-4. delete row 2.
+4. change row 1's key (`SET id = 3`);
+5. delete row 2.
 
-4 events and 1 tombstone. The binlog's full row image gives the update and the delete their whole
-before-image.
+5 events. Debezium writes 8 messages, 2 of them tombstones: the key change becomes a `d` under
+the old key, then its tombstone (both with the header `__debezium.newkey: {"id":3}`), then a `c`
+under the new key (with `__debezium.oldkey: {"id":1}`). It does the same as on PostgreSQL, with
+the whole old row in the `d`'s `before`. Every message also carries Debezium's four
+`__debezium.context.*` headers. The binlog's full row image gives the updates and the delete
+their whole before-image.
 
 What the capture shows that the envelope must meet or diverge from (D-M20b.3):
 - `c_ubigint`: Debezium's default writes `int64`, so `u64::MAX` is `-1`. Ours is `decimal(20,0)`
@@ -37,6 +42,7 @@ them from the golden's own side:
 - the envelope's `ts_ms`, `ts_us`, `ts_ns` (Debezium's processing time);
 - `source`: `ts_ms`, `ts_us`, `ts_ns` (the commit time), `gtid`, `file`, `pos`, `thread`
   (`server_id` is the server's own, 1 on test-infra's `mysql-97`);
+- the header `__debezium.context.runId`;
 - in the Avro files, the schema ids (`avro-schemas.json`'s `id` and bytes 1–4 of every message)
   and the datum bytes of the fields above;
 - in our log: `_ts`, `_lsn`, `_seq` and every position in `log.json`; `source.binlog_base` only if

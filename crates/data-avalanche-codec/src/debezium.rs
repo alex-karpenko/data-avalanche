@@ -73,29 +73,57 @@ pub struct KafkaMessage {
     pub value: Option<Vec<u8>>,
 }
 
-/// What an unchanged (TOAST) column is written as, Debezium's default
-/// `unavailable.value.placeholder` (D-M20b.4): this text in a string or `json` column, its UTF-8
-/// bytes in a binary one, null in any other.
+/// Debezium's default `unavailable.value.placeholder`, what an unchanged (TOAST) column is
+/// written as (D-M20b.4, measured by K7): see [`unavailable`].
 pub(crate) const UNAVAILABLE: &str = "__debezium_unavailable_value";
+
+/// A Kafka Connect schema type; an `array`'s element and a `struct`'s fields with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Boolean,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    String,
+    Bytes,
+    Array(Box<ConnectSchema>),
+    /// The fields, in order.
+    Struct(Vec<(String, ConnectSchema)>),
+}
+
+impl Kind {
+    /// The type's name in Connect's JSON schema: `boolean`, `int16`, …, `float`, `double`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Boolean => "boolean",
+            Self::Int16 => "int16",
+            Self::Int32 => "int32",
+            Self::Int64 => "int64",
+            Self::Float32 => "float",
+            Self::Float64 => "double",
+            Self::String => "string",
+            Self::Bytes => "bytes",
+            Self::Array(_) => "array",
+            Self::Struct(_) => "struct",
+        }
+    }
+}
 
 /// A Kafka Connect schema, as `JsonConverter` writes it (and Debezium names it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConnectSchema {
-    /// `boolean`, `int8`…`int64`, `float`, `double`, `string`, `bytes`, `array` or `struct`.
-    pub kind: &'static str,
+    pub kind: Kind,
     pub optional: bool,
     pub name: Option<String>,
     pub version: Option<u32>,
     pub parameters: Vec<(&'static str, String)>,
     pub default: Option<&'static str>,
-    /// An `array`'s element.
-    pub items: Option<Box<ConnectSchema>>,
-    /// A `struct`'s fields, in order.
-    pub fields: Vec<(String, ConnectSchema)>,
 }
 
 impl ConnectSchema {
-    fn of(kind: &'static str, optional: bool) -> Self {
+    fn of(kind: Kind, optional: bool) -> Self {
         Self {
             kind,
             optional,
@@ -103,13 +131,11 @@ impl ConnectSchema {
             version: None,
             parameters: Vec::new(),
             default: None,
-            items: None,
-            fields: Vec::new(),
         }
     }
 
     /// A Debezium or Connect semantic type: `name`, version 1.
-    fn named(kind: &'static str, optional: bool, name: &str) -> Self {
+    fn named(kind: Kind, optional: bool, name: &str) -> Self {
         Self {
             name: Some(name.to_string()),
             version: Some(1),
@@ -126,8 +152,7 @@ impl ConnectSchema {
         Self {
             name: Some(name),
             version,
-            fields,
-            ..Self::of("struct", optional)
+            ..Self::of(Kind::Struct(fields), optional)
         }
     }
 }
@@ -136,42 +161,47 @@ impl ConnectSchema {
 /// (D-M19d.9): Debezium's defaults (`decimal.handling.mode=precise`,
 /// `binary.handling.mode=bytes`, the micro time types) where the log's type says what the
 /// column is. `column` names the top-level column in errors.
-pub(crate) fn connect_schema(field: &Field, column: &str) -> Result<ConnectSchema, CodecError> {
-    let optional = field.is_nullable();
+pub(crate) fn connect_schema(
+    field: &Field,
+    optional: bool,
+    column: &str,
+) -> Result<ConnectSchema, CodecError> {
     let tag = field.metadata().get(LOGICAL_TAG).map(String::as_str);
+    let of = |kind| ConnectSchema::of(kind, optional);
     let named = |kind, name| ConnectSchema::named(kind, optional, name);
     Ok(match field.data_type() {
-        DataType::Boolean => ConnectSchema::of("boolean", optional),
-        DataType::Int16 => ConnectSchema::of("int16", optional),
-        DataType::Int32 => ConnectSchema::of("int32", optional),
-        DataType::Int64 => ConnectSchema::of("int64", optional),
-        DataType::Float32 => ConnectSchema::of("float", optional),
-        DataType::Float64 => ConnectSchema::of("double", optional),
+        DataType::Boolean => of(Kind::Boolean),
+        DataType::Int16 => of(Kind::Int16),
+        DataType::Int32 => of(Kind::Int32),
+        DataType::Int64 => of(Kind::Int64),
+        DataType::Float32 => of(Kind::Float32),
+        DataType::Float64 => of(Kind::Float64),
         // `uint64` too: its decimal(20,0) keeps u64::MAX (D-M20b.3's first divergence).
         DataType::Decimal128(precision, scale) => ConnectSchema {
             parameters: vec![
                 ("scale", scale.to_string()),
                 ("connect.decimal.precision", precision.to_string()),
             ],
-            ..named("bytes", "org.apache.kafka.connect.data.Decimal")
+            ..named(Kind::Bytes, "org.apache.kafka.connect.data.Decimal")
         },
-        DataType::Utf8 if tag == Some("json") => named("string", "io.debezium.data.Json"),
-        DataType::Utf8 => ConnectSchema::of("string", optional),
-        DataType::Binary => ConnectSchema::of("bytes", optional),
-        DataType::FixedSizeBinary(16) => named("string", "io.debezium.data.Uuid"),
-        DataType::Date32 => named("int32", "io.debezium.time.Date"),
+        DataType::Utf8 if tag == Some("json") => named(Kind::String, "io.debezium.data.Json"),
+        DataType::Utf8 => of(Kind::String),
+        DataType::Binary => of(Kind::Bytes),
+        DataType::FixedSizeBinary(16) => named(Kind::String, "io.debezium.data.Uuid"),
+        DataType::Date32 => named(Kind::Int32, "io.debezium.time.Date"),
         // Micro at every precision: the log doesn't carry it (D-M20b.3's second divergence).
-        DataType::Time64(TimeUnit::Microsecond) => named("int64", "io.debezium.time.MicroTime"),
+        DataType::Time64(TimeUnit::Microsecond) => named(Kind::Int64, "io.debezium.time.MicroTime"),
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            named("int64", "io.debezium.time.MicroTimestamp")
+            named(Kind::Int64, "io.debezium.time.MicroTimestamp")
         }
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => {
-            named("string", "io.debezium.time.ZonedTimestamp")
+            named(Kind::String, "io.debezium.time.ZonedTimestamp")
         }
-        DataType::List(element) => ConnectSchema {
-            items: Some(Box::new(connect_schema(element, column)?)),
-            ..ConnectSchema::of("array", optional)
-        },
+        DataType::List(element) => of(Kind::Array(Box::new(connect_schema(
+            element,
+            element.is_nullable(),
+            column,
+        )?))),
         other => {
             return Err(CodecError::Value {
                 column: column.to_string(),
@@ -251,8 +281,8 @@ pub(crate) struct SourceFacts {
     at: At,
 }
 
-/// One event in Debezium's terms: its key's and images' values in the order of
-/// [`Envelope::key_columns`] and [`Envelope::value_columns`].
+/// One Debezium change event (one message, before its tombstone): its key's and images' values
+/// in the order of [`Envelope::key_columns`] and [`Envelope::value_columns`].
 #[derive(Debug, Clone)]
 pub(crate) struct Event<'a> {
     pub op: Op,
@@ -273,6 +303,8 @@ pub(crate) struct Envelope<'a> {
     pub key_columns: Vec<&'a Field>,
     /// The source columns of the upsert schema.
     pub value_columns: Vec<&'a Field>,
+    /// Debezium's events of the log's, in source order: one each, but two for an update that
+    /// changes the key (a delete under the old key, then a create under the new).
     pub events: Vec<Event<'a>>,
     source: &'a DebeziumSource,
     table: &'a str,
@@ -284,7 +316,7 @@ const TS_COLUMN: &str = LINEAGE_COLUMNS[1];
 const SEQ_COLUMN: &str = LINEAGE_COLUMNS[3];
 const SOURCE_DB_COLUMN: &str = LINEAGE_COLUMNS[4];
 
-/// The log's events as Debezium's: one per row, in source order.
+/// The log's events as Debezium's, in source order.
 pub(crate) fn envelope<'a>(
     log: &'a TableChangeLog,
     source: &'a DebeziumSource,
@@ -308,10 +340,18 @@ pub(crate) fn envelope<'a>(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let txns = event_txns(&log.txns);
+    let mut txns = Txns {
+        txns: log.txns.iter(),
+        current: None,
+        left: 0,
+    };
     let mut events = Vec::new();
     for b in &log.events {
-        batch_events(log, source, b, &value_columns, &key_at, &txns, &mut events)?;
+        let columns = Columns {
+            values: &value_columns,
+            key_at: &key_at,
+        };
+        batch_events(log, source, b, columns, &mut txns, &mut events)?;
     }
     Ok(Envelope {
         connector: source.connector,
@@ -325,12 +365,32 @@ pub(crate) fn envelope<'a>(
     })
 }
 
-/// Each event's transaction, by its index in the log: the transactions' events add up to the
-/// rows in order; an event past them (a snapshot log has none) has none.
-fn event_txns(txns: &[LogTxn]) -> Vec<&LogTxn> {
-    txns.iter()
-        .flat_map(|t| std::iter::repeat_n(t, usize::try_from(t.events).unwrap_or(usize::MAX)))
-        .collect()
+/// Each event's transaction, in order: the transactions' events add up to the rows; an event
+/// past them (a snapshot log has none) has none.
+struct Txns<'a> {
+    txns: std::slice::Iter<'a, LogTxn>,
+    current: Option<&'a LogTxn>,
+    /// The current transaction's events still to come.
+    left: u64,
+}
+
+impl<'a> Txns<'a> {
+    fn next_event(&mut self) -> Option<&'a LogTxn> {
+        while self.left == 0 {
+            let t = self.txns.next()?;
+            self.current = Some(t);
+            self.left = t.events;
+        }
+        self.left -= 1;
+        self.current
+    }
+}
+
+/// The source columns, and the identifier's places among them.
+#[derive(Clone, Copy)]
+struct Columns<'c, 'a> {
+    values: &'c [&'a Field],
+    key_at: &'c [usize],
 }
 
 fn column<'b>(b: &'b RecordBatch, name: &str) -> Result<&'b ArrayRef, CodecError> {
@@ -351,9 +411,8 @@ fn batch_events<'a>(
     log: &'a TableChangeLog,
     source: &DebeziumSource,
     b: &'a RecordBatch,
-    value_columns: &[&Field],
-    key_at: &[usize],
-    txns: &[&LogTxn],
+    columns: Columns<'_, '_>,
+    txns: &mut Txns<'_>,
     events: &mut Vec<Event<'a>>,
 ) -> Result<(), CodecError> {
     let ops = text_column(b, OP_COLUMN)?;
@@ -367,7 +426,8 @@ fn batch_events<'a>(
         .schema_ref()
         .field_with_name(BEFORE_IMAGE_COLUMN)
         .map_err(|e| CodecError::Shape(e.to_string()))?;
-    let values: Vec<(&ArrayRef, &Field, Option<&arrow_array::BooleanArray>)> = value_columns
+    let values: Vec<(&ArrayRef, &Field, Option<&arrow_array::BooleanArray>)> = columns
+        .values
         .iter()
         .map(|f| {
             let mask = b
@@ -376,6 +436,17 @@ fn batch_events<'a>(
             Ok((column(b, f.name())?, *f, mask))
         })
         .collect::<Result<_, CodecError>>()?;
+    // The identifier's values of an image; `None` for a keyless table.
+    let key_of = |cells: &[Cell<'a>]| -> Option<Vec<Cell<'a>>> {
+        if columns.key_at.is_empty() {
+            return None;
+        }
+        columns
+            .key_at
+            .iter()
+            .map(|&i| cells.get(i).cloned())
+            .collect()
+    };
     for row in 0..b.num_rows() {
         if ops.is_null(row) || ts.is_null(row) || seqs.is_null(row) {
             return Err(CodecError::Shape("an event without its lineage".into()));
@@ -405,12 +476,10 @@ fn batch_events<'a>(
         };
         let key = match op {
             Op::Truncate => None,
-            _ if key_at.is_empty() => None,
-            _ => Some(key_at.iter().map(|&i| row_values[i].clone()).collect()),
+            _ => key_of(&row_values),
         };
         let after = matches!(op, Op::Create | Op::Update | Op::Read).then_some(row_values);
-        // The event's index in the log is the count of the events before it.
-        let txn = txns.get(events.len()).copied();
+        let txn = txns.next_event();
         let facts = SourceFacts {
             ts_micros: ts.value(row),
             snapshot: op == Op::Read,
@@ -423,22 +492,60 @@ fn batch_events<'a>(
             },
             at: at(source, seqs.value(row), txn)?,
         };
-        events.push(Event {
-            op,
-            key,
-            before: before_image,
-            after,
-            source: facts,
-        });
+        // An update that changes the key is, as Debezium writes it (measured, K7), a delete
+        // under the old key (its tombstone after it), then a create under the new.
+        let old_key = before_image
+            .as_deref()
+            .filter(|_| op == Op::Update)
+            .and_then(key_of)
+            .filter(|old| old.iter().all(|c| *c != Cell::Null) && Some(old) != key.as_ref());
+        match old_key {
+            Some(old) => {
+                events.push(Event {
+                    op: Op::Delete,
+                    key: Some(old),
+                    before: before_image,
+                    after: None,
+                    source: facts.clone(),
+                });
+                events.push(Event {
+                    op: Op::Create,
+                    key,
+                    before: None,
+                    after,
+                    source: facts,
+                });
+            }
+            None => events.push(Event {
+                op,
+                key,
+                before: before_image,
+                after,
+                source: facts,
+            }),
+        }
     }
     Ok(())
 }
 
-/// An unchanged column's value (D-M20b.4).
+/// An unchanged (TOAST) column's value, as Debezium 3.8 writes its placeholder (measured, K7):
+/// the text in a string or `json` column, its UTF-8 bytes in a binary one, the list of the text
+/// in a list of strings, and the bytes as numbers in a list of 32- or 64-bit integers. Every
+/// other type (none that K7 measured) is null; the column is optional in the value's schema.
 fn unavailable(field: &Field) -> Cell<'static> {
     match field.data_type() {
         DataType::Utf8 => Cell::Text(UNAVAILABLE),
         DataType::Binary => Cell::Bytes(UNAVAILABLE.as_bytes()),
+        DataType::List(element) => match element.data_type() {
+            DataType::Utf8 => Cell::List(vec![Cell::Text(UNAVAILABLE)]),
+            DataType::Int32 | DataType::Int64 => Cell::List(
+                UNAVAILABLE
+                    .bytes()
+                    .map(|b| Cell::Int(i64::from(b)))
+                    .collect(),
+            ),
+            _ => Cell::Null,
+        },
         _ => Cell::Null,
     }
 }
@@ -492,7 +599,11 @@ impl Envelope<'_> {
         if self.key_columns.is_empty() {
             return Ok(None);
         }
-        let fields = struct_fields(&self.key_columns)?;
+        let fields = self
+            .key_columns
+            .iter()
+            .map(|f| Ok((f.name().clone(), connect_schema(f, false, f.name())?)))
+            .collect::<Result<_, CodecError>>()?;
         Ok(Some(ConnectSchema::structure(
             fields,
             false,
@@ -501,30 +612,25 @@ impl Envelope<'_> {
         )))
     }
 
-    /// The value's schema, `<topic>.Envelope` version 2, its fields in Debezium 3.8's order.
+    /// The value's schema, `<topic>.Envelope` version 2, its fields in Debezium 3.8's order. In
+    /// the images only the identifier's columns are required: our log doesn't keep a source
+    /// column's `NOT NULL` (an image may hold a null where Debezium writes a fallback, K7).
     pub fn value_schema(&self) -> Result<ConnectSchema, CodecError> {
-        let image = ConnectSchema::structure(
-            struct_fields(&self.value_columns)?,
-            true,
-            format!("{}.Value", self.topic),
-            None,
-        );
-        let source = ConnectSchema::structure(
-            source_fields(self.connector)
-                .into_iter()
-                .map(|(name, s)| (name.to_string(), s))
-                .collect(),
-            false,
-            self.connector.source_schema_name().to_string(),
-            Some(1),
-        );
+        let is_key = |f: &Field| self.key_columns.iter().any(|k| k.name() == f.name());
+        let image_fields = self
+            .value_columns
+            .iter()
+            .map(|f| Ok((f.name().clone(), connect_schema(f, !is_key(f), f.name())?)))
+            .collect::<Result<_, CodecError>>()?;
+        let image =
+            ConnectSchema::structure(image_fields, true, format!("{}.Value", self.topic), None);
         let transaction = ConnectSchema::structure(
             vec![
-                ("id".into(), ConnectSchema::of("string", false)),
-                ("total_order".into(), ConnectSchema::of("int64", false)),
+                ("id".into(), ConnectSchema::of(Kind::String, false)),
+                ("total_order".into(), ConnectSchema::of(Kind::Int64, false)),
                 (
                     "data_collection_order".into(),
-                    ConnectSchema::of("int64", false),
+                    ConnectSchema::of(Kind::Int64, false),
                 ),
             ],
             true,
@@ -534,12 +640,12 @@ impl Envelope<'_> {
         let fields = vec![
             ("before".into(), image.clone()),
             ("after".into(), image),
-            ("source".into(), source),
+            ("source".into(), source_schema(self.connector)),
             ("transaction".into(), transaction),
-            ("op".into(), ConnectSchema::of("string", false)),
-            ("ts_ms".into(), ConnectSchema::of("int64", true)),
-            ("ts_us".into(), ConnectSchema::of("int64", true)),
-            ("ts_ns".into(), ConnectSchema::of("int64", true)),
+            ("op".into(), ConnectSchema::of(Kind::String, false)),
+            ("ts_ms".into(), ConnectSchema::of(Kind::Int64, true)),
+            ("ts_us".into(), ConnectSchema::of(Kind::Int64, true)),
+            ("ts_ns".into(), ConnectSchema::of(Kind::Int64, true)),
         ];
         Ok(ConnectSchema::structure(
             fields,
@@ -549,97 +655,154 @@ impl Envelope<'_> {
         ))
     }
 
-    /// An event's `source` block, in the order of its schema's fields (D-M20b.8: `ts_ms` and
-    /// `ts_us` are the commit time, `ts_ns` the same × 1000).
+    /// An event's `source` block, in its schema's order (D-M20b.8: `ts_ms` and `ts_us` are the
+    /// commit time, `ts_ns` the same × 1000).
     pub fn source_values(&self, facts: &SourceFacts) -> Vec<(&'static str, Scalar)> {
         let text = |s: &str| Scalar::Text(s.to_string());
         let ts = facts.ts_micros;
-        source_fields(self.connector)
-            .into_iter()
-            .map(|(name, _)| {
-                let v = match (name, &facts.at) {
-                    ("version", _) => text(&self.source.version),
-                    ("connector", _) => text(self.connector.as_str()),
-                    ("name", _) => text(&self.source.name),
-                    ("ts_ms", _) => Scalar::Int(ts.div_euclid(1000)),
-                    ("snapshot", _) => text(if facts.snapshot {
+        source_table(self.connector)
+            .map(|f| {
+                let v = match (f.fact, &facts.at) {
+                    (Fact::Version, _) => text(&self.source.version),
+                    (Fact::Connector, _) => text(self.connector.as_str()),
+                    (Fact::Name, _) => text(&self.source.name),
+                    (Fact::TsMs, _) => Scalar::Int(ts.div_euclid(1000)),
+                    (Fact::Snapshot, _) => text(if facts.snapshot {
                         "incremental"
                     } else {
                         "false"
                     }),
-                    ("db", _) => text(&facts.db),
-                    ("ts_us", _) => Scalar::Int(ts),
-                    ("ts_ns", _) => Scalar::Int(ts.saturating_mul(1000)),
-                    ("schema", _) => text(self.schema),
-                    ("table", _) => text(self.table),
-                    ("lsn", At::Pg { lsn }) => Scalar::Int(*lsn as i64),
-                    ("server_id", At::Binlog { server_id, .. }) => Scalar::Int(*server_id as i64),
-                    ("gtid", At::Binlog { gtid: Some(g), .. }) => text(g),
-                    ("file", At::Binlog { file, .. }) => text(file),
-                    ("pos", At::Binlog { pos, .. }) => Scalar::Int(*pos as i64),
-                    ("row", At::Binlog { row, .. }) => Scalar::Int(i64::from(*row)),
-                    // `sequence`, `txId`, `xmin`, `origin`, `origin_lsn`, `thread`, `query`:
-                    // optional, and not in the log (Q-M20b-1).
+                    (Fact::Db, _) => text(&facts.db),
+                    (Fact::TsUs, _) => Scalar::Int(ts),
+                    (Fact::TsNs, _) => Scalar::Int(ts.saturating_mul(1000)),
+                    (Fact::Schema, _) => text(self.schema),
+                    (Fact::Table, _) => text(self.table),
+                    (Fact::Lsn, At::Pg { lsn }) => Scalar::Int(*lsn as i64),
+                    (Fact::ServerId, At::Binlog { server_id, .. }) => {
+                        Scalar::Int(*server_id as i64)
+                    }
+                    (Fact::Gtid, At::Binlog { gtid: Some(g), .. }) => text(g),
+                    (Fact::File, At::Binlog { file, .. }) => text(file),
+                    (Fact::Pos, At::Binlog { pos, .. }) => Scalar::Int(*pos as i64),
+                    (Fact::Row, At::Binlog { row, .. }) => Scalar::Int(i64::from(*row)),
                     _ => Scalar::Null,
                 };
-                (name, v)
+                (f.name, v)
             })
             .collect()
     }
 }
 
-fn struct_fields(columns: &[&Field]) -> Result<Vec<(String, ConnectSchema)>, CodecError> {
-    columns
-        .iter()
-        .map(|f| Ok((f.name().clone(), connect_schema(f, f.name())?)))
-        .collect()
+/// What a `source` field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    Version,
+    Connector,
+    Name,
+    TsMs,
+    Snapshot,
+    Db,
+    TsUs,
+    TsNs,
+    Schema,
+    Table,
+    Lsn,
+    ServerId,
+    Gtid,
+    File,
+    Pos,
+    Row,
+    /// Optional, and not in the log (Q-M20b-1): `sequence`, `txId`, `xmin`, `origin`,
+    /// `origin_lsn`, `thread`, `query`.
+    Absent,
 }
 
-/// The `source` block's fields as Debezium 3.8 declares them (the golden's schemas).
-fn source_fields(connector: Connector) -> Vec<(&'static str, ConnectSchema)> {
-    let f = |name, kind, optional| (name, ConnectSchema::of(kind, optional));
-    let snapshot = ConnectSchema {
-        parameters: vec![(
-            "allowed",
-            "true,first,first_in_data_collection,last_in_data_collection,last,false,incremental"
-                .into(),
-        )],
-        default: Some("false"),
-        ..ConnectSchema::named("string", true, "io.debezium.data.Enum")
-    };
-    let mut fields = vec![
-        f("version", "string", false),
-        f("connector", "string", false),
-        f("name", "string", false),
-        f("ts_ms", "int64", false),
-        ("snapshot", snapshot),
-        f("db", "string", false),
-        f("sequence", "string", true),
-        f("ts_us", "int64", true),
-        f("ts_ns", "int64", true),
-    ];
-    match connector {
-        Connector::Postgresql => fields.extend([
-            f("schema", "string", false),
-            f("table", "string", false),
-            f("txId", "int64", true),
-            f("lsn", "int64", true),
-            f("xmin", "int64", true),
-            f("origin", "string", true),
-            f("origin_lsn", "int64", true),
-        ]),
-        Connector::Mysql | Connector::Mariadb => fields.extend([
-            f("table", "string", true),
-            f("server_id", "int64", false),
-            f("gtid", "string", true),
-            f("file", "string", false),
-            f("pos", "int64", false),
-            f("row", "int32", false),
-            f("thread", "int64", true),
-            f("query", "string", true),
-        ]),
+/// One field of the `source` block: its schema and its value come from the same row.
+struct SourceField {
+    name: &'static str,
+    kind: Kind,
+    optional: bool,
+    fact: Fact,
+}
+
+const fn field(name: &'static str, kind: Kind, optional: bool, fact: Fact) -> SourceField {
+    SourceField {
+        name,
+        kind,
+        optional,
+        fact,
     }
-    fields
+}
+
+/// The fields every connector's `source` block starts with, as Debezium 3.8 declares them (the
+/// golden's schemas).
+static SOURCE_HEAD: [SourceField; 9] = [
+    field("version", Kind::String, false, Fact::Version),
+    field("connector", Kind::String, false, Fact::Connector),
+    field("name", Kind::String, false, Fact::Name),
+    field("ts_ms", Kind::Int64, false, Fact::TsMs),
+    field("snapshot", Kind::String, true, Fact::Snapshot),
+    field("db", Kind::String, false, Fact::Db),
+    field("sequence", Kind::String, true, Fact::Absent),
+    field("ts_us", Kind::Int64, true, Fact::TsUs),
+    field("ts_ns", Kind::Int64, true, Fact::TsNs),
+];
+
+static PG_SOURCE_TAIL: [SourceField; 7] = [
+    field("schema", Kind::String, false, Fact::Schema),
+    field("table", Kind::String, false, Fact::Table),
+    field("txId", Kind::Int64, true, Fact::Absent),
+    field("lsn", Kind::Int64, true, Fact::Lsn),
+    field("xmin", Kind::Int64, true, Fact::Absent),
+    field("origin", Kind::String, true, Fact::Absent),
+    field("origin_lsn", Kind::Int64, true, Fact::Absent),
+];
+
+static BINLOG_SOURCE_TAIL: [SourceField; 8] = [
+    field("table", Kind::String, true, Fact::Table),
+    field("server_id", Kind::Int64, false, Fact::ServerId),
+    field("gtid", Kind::String, true, Fact::Gtid),
+    field("file", Kind::String, false, Fact::File),
+    field("pos", Kind::Int64, false, Fact::Pos),
+    field("row", Kind::Int32, false, Fact::Row),
+    field("thread", Kind::Int64, true, Fact::Absent),
+    field("query", Kind::String, true, Fact::Absent),
+];
+
+fn source_table(connector: Connector) -> impl Iterator<Item = &'static SourceField> {
+    let tail: &'static [SourceField] = match connector {
+        Connector::Postgresql => &PG_SOURCE_TAIL,
+        Connector::Mysql | Connector::Mariadb => &BINLOG_SOURCE_TAIL,
+    };
+    SOURCE_HEAD.iter().chain(tail)
+}
+
+/// The `source` block's schema, `io.debezium.connector.<connector>.Source` version 1.
+fn source_schema(connector: Connector) -> ConnectSchema {
+    let fields = source_table(connector)
+        .map(|f| {
+            let schema = match f.fact {
+                Fact::Snapshot => ConnectSchema {
+                    parameters: vec![(
+                        "allowed",
+                        "true,first,first_in_data_collection,last_in_data_collection,last,false,\
+                         incremental"
+                            .into(),
+                    )],
+                    default: Some("false"),
+                    ..ConnectSchema::named(f.kind.clone(), f.optional, "io.debezium.data.Enum")
+                },
+                _ => ConnectSchema::of(f.kind.clone(), f.optional),
+            };
+            (f.name.to_string(), schema)
+        })
+        .collect();
+    ConnectSchema::structure(
+        fields,
+        false,
+        connector.source_schema_name().to_string(),
+        Some(1),
+    )
 }
 
 /// `v` as the big-endian two's complement bytes Java's `BigInteger.toByteArray` gives: the

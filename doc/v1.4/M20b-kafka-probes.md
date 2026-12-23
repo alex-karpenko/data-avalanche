@@ -695,3 +695,40 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   key's.
 - **Task 5:** the MariaDB `source` schema (`io.debezium.connector.mariadb.Source`) is assumed to
   have MySQL's fields. No golden checks it.
+- **Task 5, review fix: K7's fixture was extended and recaptured.** `k7_pg.keyed` gained
+  `n int NOT NULL` and `a int[] NOT NULL`, plus `ta text[]`, `b bigint[]`, `y bytea` and
+  `j jsonb`.
+  - The wide columns are TOASTed out of line; the probe checks it with
+    `pg_column_toast_chunk_id`.
+  - Both workloads gained a key change. That makes `pg-keyed` 4 events, 7 messages and 2
+    tombstones, and `mysql` 5, 8 and 2. These replace Task 4's counts (PostgreSQL 8 events and 3
+    tombstones, MySQL 5 and 2).
+  - The probe now records the JSON topic's headers in `json.jsonl`.
+  - It was recaptured twice. The first run showed `int[]`'s placeholder form, so the second
+    added the other wide columns, to measure each type's placeholder rather than assume it.
+  - Cleanup and the leftover check passed on both runs.
+- **D-M20b.4, refined by measurement.** Debezium writes the unchanged-TOAST placeholder in the
+  column type's form:
+  - text in `text` and `json`;
+  - UTF-8 bytes in `bytea`;
+  - `[placeholder]` in `text[]`;
+  - its bytes as numbers in `int[]` and `bigint[]`.
+
+  The envelope does the same. Any other type is null, since none was measured.
+- **Review Focus 3, refined by measurement.** Debezium fills a key-only before-image's `NOT NULL`
+  columns with their type's fallback (`int` 0, `int[]` `[]`), and its schema marks them required.
+  - Our log keeps `NOT NULL` only on the identifier (S-O), so the envelope marks every non-key
+    column optional and writes null there. This divergence is forced by our log, and is asserted
+    by name (`n`, `a`).
+  - JsonConverter's "Invalid null value for required field" can't arise, since only key columns
+    are required in our schemas.
+- **A key change is split as Debezium does it (measured on both connectors):**
+  - a `d` under the old key, with the before-image;
+  - the old key's tombstone, with `tombstones`;
+  - a `c` under the new key, with the after-image.
+
+  A keyless table's update is never split.
+- **A divergence our types force: headers.** Debezium also sets `__debezium.newkey` on the `d`
+  and its tombstone, `__debezium.oldkey` on the `c`, and four `__debezium.context.*` headers on
+  every message. `KafkaMessage` has no headers, so the envelope writes none. The golden test
+  asserts Debezium's headers.
