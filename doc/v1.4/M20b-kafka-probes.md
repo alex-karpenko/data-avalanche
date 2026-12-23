@@ -733,3 +733,40 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   and its tombstone, `__debezium.oldkey` on the `c`, and four `__debezium.context.*` headers on
   every message. `KafkaMessage` has no headers, so the envelope writes none. The golden test
   asserts Debezium's headers.
+- **Task 6, the writer:** `arrow-avro`'s `Encoder` (`AvroSoeFormat`, `FingerprintStrategy::Id`)
+  takes the envelope's nested unions with our schema's text as its writer schema (`avro.schema`):
+  `["null", record]`, the named reference from `after` to `Value`, and `snapshot`'s
+  `[string, "null"]` with its default. So the datums aren't hand-encoded. The codec gains the
+  workspace's `arrow-buffer` dependency, for the list and struct arrays.
+- **Task 6, shared helpers:** JSON's ordered-object writer (`Obj`, `string`) moved from
+  `debezium_json.rs` into `json.rs`, and the uuid and zoned-timestamp texts into `debezium.rs`;
+  both writers use them. `debezium_json`'s test fixtures are `pub(crate)`, for the Avro unit
+  tests.
+- **Task 6, Avro tests:** our schemas carry `connect.version`, as the converter's do; the
+  comparison strips it on both sides. Each divergence's Avro field is asserted by name on both
+  sides (`Divergence::avro`); `jsonb`'s field is the same. Three unit tests beyond the brief's:
+  key framing and tombstones, a snapshot row and a truncate, a column that isn't an Avro name.
+- **Task 6, K7's consumers:** one run of our source per server feeds four sink runs at once
+  (JSON and Avro, tombstones off and on). Each run has its own `source.name` and topic
+  (`k7ours{j,a}[t].<schema>.types`), its own subjects, and its own target
+  `k7_target.k7_<srv>_<enc>[_t]`. PostgreSQL's source reads `types` only, on slot `k7_pg_sink`.
+  The sink's consumer sets `isolation.level=read_committed` (`consumer.override.`).
+- **Task 6, MySQL's negative `time`:** the JDBC sink can't write `-123:45:06.789012`
+  (`MicroTime` -445506789012, as Debezium writes it too) to PostgreSQL's `time`. Its task fails
+  with "Invalid value for NanoOfDay" (measured 2026-12-23, both encodings). The sink's MySQL
+  workload sets row 1's `time` to `12:45:06.789012`; the capture's is unchanged.
+- **Task 6, the rows compared:** each column as text (binary as hex), the sessions at UTC. The
+  measured differences are asserted by name (`PG_KNOWN`, `MYSQL_KNOWN`). In JSON, PostgreSQL's
+  infinities land as 0: `JsonConverter` reads the string form of a non-finite float as 0, and
+  Debezium's JSON has the same form. `jsonb`/`json` land as our compact text. The MySQL rows also
+  differ in each engine's text of the same values, and in `set` as a `text[]` (the seventh
+  divergence).
+- **Task 6, tombstones (ruling 7):** on PostgreSQL the sink rebuilt `types` from our topic
+  with tombstones, in both encodings, where D-M20b.7 expected the failure. On MySQL it failed, in
+  both encodings, with D-M20b.7's "Cannot invoke Struct.schema() because data is null". Recorded
+  in the probe's README.
+- **Task 6, cleanup:** K7's leftover check covers every K7 name: `k7-` connectors, `k7` topics and
+  subjects, `connect-k7-` consumer groups, PostgreSQL's `k7%` slots, publications and schemas, and
+  MySQL's `k7%` databases. `run` returns the probe's value. The probe's `k7` feature takes the
+  codec. The probe's lib gains `register_schema`, `groups`, `delete_groups` and
+  `Connect::task_failure`.

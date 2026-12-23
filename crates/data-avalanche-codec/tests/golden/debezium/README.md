@@ -16,7 +16,12 @@ a create.
 
 Each directory's README holds that table's workload, what the capture shows that the envelope
 must meet or diverge from, and the values that vary per run. `tests/debezium_golden.rs` loads a
-directory with `golden("<dir>")` and checks that the files are whole.
+directory with `golden("<dir>")` and checks that the files are whole. Then it compares the
+envelope against them, per directory:
+- `debezium_json`'s messages against `json.jsonl`;
+- `debezium_avro_schemas` against `avro-schemas.json`;
+- `debezium_avro`'s datums, decoded with our schemas, against `avro.jsonl`'s, decoded with the
+  registry's.
 
 ## The files
 

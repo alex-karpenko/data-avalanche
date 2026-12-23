@@ -322,6 +322,21 @@ pub mod k7 {
             reset
         }
 
+        /// The trace of the connector's first failed task; `None` while none has failed.
+        pub async fn task_failure(&self, name: &str) -> Result<Option<String>> {
+            let s: Value = self
+                .http
+                .get(format!("{CONNECT}/connectors/{name}/status"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            Ok(s["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|t| t["state"] == "FAILED"))
+                .map(|t| t["trace"].as_str().unwrap_or_default().to_string()))
+        }
+
         /// The connectors whose name starts with `prefix`.
         pub async fn named(&self, prefix: &str) -> Result<Vec<String>> {
             let all: Vec<String> = self
@@ -515,6 +530,61 @@ pub mod k7 {
             .as_str()
             .ok_or_else(|| anyhow!("{subject}: {body}"))?;
         Ok(Some((id as u32, schema.to_string())))
+    }
+
+    /// Registers `schema` (Avro, as JSON text) under `subject`; returns the registry's id.
+    pub async fn register_schema(subject: &str, schema: &str) -> Result<u32> {
+        let r = reqwest::Client::new()
+            .post(format!("{REGISTRY}/subjects/{subject}/versions"))
+            .header("content-type", "application/vnd.schemaregistry.v1+json")
+            .json(&json!({ "schema": schema }))
+            .send()
+            .await?;
+        let status = r.status();
+        let body: Value = r.json().await?;
+        let id = body["id"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("register {subject}: {status} {body}"))?;
+        Ok(u32::try_from(id)?)
+    }
+
+    /// The consumer groups whose name starts with `prefix` (a sink connector's is
+    /// `connect-<name>`).
+    pub fn groups(prefix: &str) -> Result<Vec<String>> {
+        let c: rdkafka::consumer::BaseConsumer = crate::kafka::consumer(BROKER, "read_committed")?;
+        use rdkafka::consumer::Consumer;
+        let list = c.fetch_group_list(None, Duration::from_secs(10))?;
+        Ok(list
+            .groups()
+            .iter()
+            .map(|g| g.name().to_string())
+            .filter(|n| n.starts_with(prefix))
+            .collect())
+    }
+
+    /// Deletes every consumer group whose name starts with `prefix`, each printed; fails at the
+    /// end if a deletion did.
+    pub async fn delete_groups(prefix: &str) -> Result<()> {
+        let names = groups(prefix)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
+        let mut failed = Vec::new();
+        for r in admin()?.delete_groups(&refs, &opts).await? {
+            match r {
+                Ok(g) => println!("cleanup: deleted consumer group {g}"),
+                Err((g, e)) => {
+                    println!("cleanup: delete consumer group {g}: {e}");
+                    failed.push(g);
+                }
+            }
+        }
+        match failed.is_empty() {
+            true => Ok(()),
+            false => bail!("consumer groups not deleted: {failed:?}"),
+        }
     }
 
     /// The subjects whose name starts with `prefix`, soft-deleted ones included.

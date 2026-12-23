@@ -7,15 +7,15 @@ use std::io::Write;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use data_avalanche_core::{TableChangeLog, timestamp_text};
+use data_avalanche_core::TableChangeLog;
 
 use crate::CodecError;
 use crate::cell::Cell;
 use crate::debezium::{
     ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Op, Scalar, envelope,
-    twos_complement,
+    twos_complement, uuid_text, zoned_text,
 };
-use crate::json::non_finite;
+use crate::json::{Obj, non_finite, string};
 
 /// How [`debezium_json`] writes the messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,38 +84,6 @@ fn wrap(
         out.push(b'}');
     }
     Ok(out)
-}
-
-fn string(out: &mut Vec<u8>, s: &str) {
-    serde_json::to_writer(&mut *out, s).expect("a string serializes");
-}
-
-/// A JSON object written key by key, in the order they come.
-struct Obj<'o> {
-    out: &'o mut Vec<u8>,
-    first: bool,
-}
-
-impl<'o> Obj<'o> {
-    fn new(out: &'o mut Vec<u8>) -> Self {
-        out.push(b'{');
-        Self { out, first: true }
-    }
-
-    /// Writes `key` and its `:`; the value goes into the returned buffer.
-    fn key(&mut self, key: &str) -> &mut Vec<u8> {
-        if !self.first {
-            self.out.push(b',');
-        }
-        self.first = false;
-        string(self.out, key);
-        self.out.push(b':');
-        self.out
-    }
-
-    fn end(self) {
-        self.out.push(b'}');
-    }
 }
 
 /// A Connect schema as `JsonConverter` writes it: `type`, `fields` or `items`, `optional`,
@@ -252,15 +220,8 @@ fn value(out: &mut Vec<u8>, c: &Cell<'_>, column: &str) -> Result<(), CodecError
         // `io.debezium.data.Json` is the JSON's text.
         Cell::Text(s) | Cell::Json(s) => string(out, s),
         Cell::Bytes(b) => b64(out, b),
-        // A `Cell::Uuid` comes from a FixedSizeBinary(16) column: always 16 bytes.
-        Cell::Uuid(b) => string(
-            out,
-            &uuid::Uuid::from_slice(b)
-                .expect("16 bytes")
-                .hyphenated()
-                .to_string(),
-        ),
-        Cell::TimestampTz(t) => string(out, &format!("{}Z", timestamp_text(*t, 'T'))),
+        Cell::Uuid(b) => string(out, &uuid_text(b)),
+        Cell::TimestampTz(t) => string(out, &zoned_text(*t)),
         Cell::List(items) => {
             out.push(b'[');
             for (i, item) in items.iter().enumerate() {
@@ -282,7 +243,7 @@ fn value(out: &mut Vec<u8>, c: &Cell<'_>, column: &str) -> Result<(), CodecError
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
         CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, Op as O, PositionRange,
@@ -298,7 +259,7 @@ mod tests {
 
     const COMMIT_TS: i64 = 1_798_026_608_138_662;
 
-    fn table(identifier: &[&str]) -> TableSchema {
+    pub(crate) fn table(identifier: &[&str]) -> TableSchema {
         let id = ColumnSchema::new("id", V::Int32, "integer");
         let id = if identifier.is_empty() {
             id
@@ -327,11 +288,11 @@ mod tests {
         ])
     }
 
-    fn full(id: i32) -> Row {
+    pub(crate) fn full(id: i32) -> Row {
         row(id, C::Int64(7), C::Text("x".into()), C::Bytes(vec![1, 2]))
     }
 
-    fn event(op: O, before: Option<Row>, after: Option<Row>) -> CdcEvent {
+    pub(crate) fn event(op: O, before: Option<Row>, after: Option<Row>) -> CdcEvent {
         CdcEvent {
             op,
             table: TableRef::new("public", "t"),
@@ -345,7 +306,11 @@ mod tests {
     }
 
     /// The log of `events` (and a truncate after them, with `truncate`), in one transaction.
-    fn log(schema: TableSchema, events: Vec<CdcEvent>, truncate: bool) -> TableChangeLog {
+    pub(crate) fn log(
+        schema: TableSchema,
+        events: Vec<CdcEvent>,
+        truncate: bool,
+    ) -> TableChangeLog {
         let mut log = TableLog::new(schema);
         for e in &events {
             log.apply(e).unwrap();
@@ -367,7 +332,7 @@ mod tests {
         log.flush(&lineage, range, None)
     }
 
-    fn pg() -> DebeziumSource {
+    pub(crate) fn pg() -> DebeziumSource {
         DebeziumSource {
             connector: Connector::Postgresql,
             name: "srv".into(),

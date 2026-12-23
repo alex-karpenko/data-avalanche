@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-buffer.workspace = true
 arrow-avro = { workspace = true, features = ["canonical_extension_types"] }
 arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
 base64.workspace = true

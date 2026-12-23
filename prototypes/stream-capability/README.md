@@ -473,3 +473,122 @@ recaptured in Task 5's review. Debezium's messages are our log's events in the s
   publication, connector, topic or subject left".
 - **Partition 0 only**: `read_topic` checks from the metadata that the topic has one partition (the
   compose brokers' default `num.partitions` is 1).
+
+## K7, the consumers (2026-12-23, `compose.yaml`'s Debezium Connect 3.8.0.Final and its JDBC sink; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+Debezium's own JDBC sink (`io.debezium.connector.jdbc.JdbcSinkConnector` 3.8.0.Final, in the
+Connect image) rebuilds each server's `types` table from a topic the `debezium` envelope wrote, in
+JSON and in Avro. Then, with our tombstones, the probe records what the sink does with them
+(D-M20b.7).
+
+```sh
+cargo test --features k7 --test probe_k7 k7_jdbc_sink -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
+```
+
+Per server, `k7_jdbc_sink_rebuilds_from_our_topic`:
+- **Our source** on the workload, as the capture runs it. PostgreSQL: `types` only (slot and
+  publication `k7_pg_sink`), its four statements. MySQL: its five statements, the key change
+  included, but row 1's `time` within a day (below). Then the source table holds the workload's
+  end state, which is what each target must hold.
+- **Four sink runs at once**, from that one log: JSON and Avro, tombstones off and on. Each run
+  has its own `source.name` and topic, `k7ours{j,a}[t].<schema>.types`. Its messages go in one
+  transaction of a transactional producer.
+  - JSON: `debezium_json` with schemas, the sink's `JsonConverter` with `schemas.enable`.
+  - Avro: `debezium_avro_schemas`' key and value schemas registered under the topic's `-key` and
+    `-value` subjects, and the returned ids framed by `debezium_avro`. The sink uses Confluent's
+    `AvroConverter`.
+- **The sink:** `insert.mode=upsert`, `delete.enabled=true`, `primary.key.mode=record_key`,
+  `schema.evolution=basic`, `consumer.override.isolation.level=read_committed`, and
+  `collection.name.format=k7_target.k7_<srv>_<enc>[_t]` (a schema on test-infra's PostgreSQL that
+  the probe creates).
+- **The check:** every second, each target's rows against the source table's, each column as
+  text (binary as upper-case hex; PostgreSQL's sessions at UTC, MySQL's too). A run ends when the
+  rows are equal, when its task fails, or after 200 s. The time is measured from the
+  connector's start: "landed" is when the target first holds the source's ids. Each connector is
+  removed when its run ends.
+
+| Server | Encoding | Tombstones | Outcome | Rows landed / task failed after |
+|---|---|---|---|---|
+| PostgreSQL 19 | JSON | off | rebuilt, rows equal | 59.9 s |
+| PostgreSQL 19 | Avro | off | rebuilt, rows equal | 60.0 s |
+| PostgreSQL 19 | JSON | on (1) | rebuilt, rows equal | 60.4 s |
+| PostgreSQL 19 | Avro | on (1) | rebuilt, rows equal | 60.6 s |
+| MySQL 9.7 | JSON | off | rebuilt, rows equal | 59.8 s |
+| MySQL 9.7 | Avro | off | rebuilt, rows equal | 60.0 s |
+| MySQL 9.7 | JSON | on (2) | task failed: `NullPointerException: Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null` | 120.4 s |
+| MySQL 9.7 | Avro | on (2) | task failed: the same | 121.4 s |
+
+The table is the full probe run's. "Rows equal" allows only the differences below, each asserted
+by name (`PG_KNOWN`, `MYSQL_KNOWN`). Three earlier runs, while writing the probe, found those
+differences and the negative `time` below. All four runs gave the same tombstone outcomes:
+PostgreSQL's runs never failed, and MySQL's failed at about 120 s.
+
+- **The sink writes at Connect's offset commit**, about 60 s after its start
+  (`offset.flush.interval.ms`, Connect's default). A failure shows at the second commit, about
+  120 s.
+- **The key change:** MySQL's `UPDATE … SET id = 3` is our `d` under key 1, then `c` under key 3
+  (the d + tombstone + c split, Task 5). The sink deleted row 1 and wrote row 3: the target holds
+  row 3 alone, as the source does.
+- **The columns the sink created** (`schema.evolution=basic`) are the same in both encodings:
+  - PostgreSQL: `id integer`, `c_smallint smallint`, `c_bigint bigint`, `c_numeric numeric`,
+    `c_numeric_any text` (our `Utf8`), `c_real real`, `c_double double precision`,
+    `c_boolean boolean`, `c_text text`, `c_date date`, `c_time time`, `c_timestamp timestamp`,
+    `c_timestamptz timestamptz`, `c_uuid uuid`, `c_jsonb json`, `c_bytea bytea`,
+    `c_int_array int4[]`.
+  - MySQL: `id integer`, `c_tinyint smallint` (our `int16`), `c_bool boolean` (our boolean),
+    `c_ubigint numeric` (our `decimal(20,0)`: `u64::MAX` exact), `c_decimal numeric`,
+    `c_float real`, `c_double double precision`, `c_varchar text`, `c_date date`, `c_time time`,
+    `c_datetime timestamp`, `c_timestamp timestamptz`, `c_json json`, `c_blob bytea`,
+    `c_enum text`, `c_set text[]` (our list), `c_bit bytea`, `c_year integer`.
+- **The measured differences** (as text, source then target):
+  - PostgreSQL, JSON only: `c_real` `-Infinity` → `0`, `c_double` `Infinity` → `0`.
+    `JsonConverter` reads the string form of a non-finite float as 0. Debezium's JSON has the
+    same form (golden-pinned), so Debezium's own JSON events land the same. Avro carries them.
+  - Both servers: `jsonb`/`json` land as our compact text (`{"a":[1,2.5,null],"b":"x"}`), the
+    same JSON, in the `json` column the sink creates, which keeps the text as written. That's
+    D-M20b.3's fourth divergence. MySQL prints its own `json` spaced.
+  - MySQL, both encodings: `c_bool` `1` → `true`, `c_double` `1.5e300` → `1.5e+300`,
+    `c_timestamp` `2026-12-23 10:11:12.123456` → `… .123456+00` (each engine's text of the same
+    value), and `c_set` `a,b` → `{a,b}`. Our log doesn't mark a set, so it's a list and the sink
+    makes a `text[]` (D-M20b.3's seventh divergence).
+- **MySQL's negative `time` can't go to PostgreSQL** (measured 2026-12-23, both encodings): the
+  fixture's `-123:45:06.789012` is `MicroTime` -445506789012, as Debezium writes it too. The
+  sink's task fails at its first commit with `java.time.DateTimeException: Invalid value for
+  NanoOfDay (valid values 0 - 86399999999999): -445506789012000`. So the sink's MySQL workload
+  sets row 1's `time` to `12:45:06.789012`. That's a limit of the sink's PostgreSQL `time`, not
+  of the envelope.
+- **Tombstones (D-M20b.7), measured, not as expected on PostgreSQL:**
+  - On PostgreSQL the sink rebuilt `types` from our topic with tombstones, in both encodings.
+    That's 5 messages, the tombstone last, after the delete of row 2. D-M20b.7's planning
+    measurement, on Debezium's own tombstones, failed.
+  - On MySQL it failed, in both encodings, with D-M20b.7's error. That's 8 messages: the key
+    change's `d` and tombstone of key 1 come before the `c` of key 3, then the delete of row 2 and
+    its tombstone. Without tombstones, the same messages rebuilt the table.
+  - What makes the difference isn't measured. The sink's default `buffer.mode=deduplication`
+    keeps one record per key in a batch. A tombstone that isn't the topic's last record is a
+    candidate, not a finding.
+  - Either way, a consumer that rebuilds with Debezium's JDBC sink needs `tombstones: false`, as
+    with Debezium's own events. That's M20c's default to decide (D-M20b.7).
+- **Our Avro through Confluent's converter:** the sink's `AvroConverter` read our framed datums by
+  the ids the registry gave our schemas. It recovered the Connect types from our `connect.*`
+  properties: the `Decimal`, the `io.debezium.time.*` types, `Uuid`, `Json` and `int16`. Every
+  column landed the same as from JSON, the infinities aside.
+- **Cleanup runs on failure too**, as the capture's: the sink connectors, the slot and
+  publication, the `k7_pg` fixture and the `k7_target` schema, the `k7_my` database, the `k7ours*`
+  topics and subjects, and the sinks' `connect-k7-*` consumer groups. Then the leftover check, now
+  over every K7 name: `k7-` connectors, `k7` topics and subjects, `connect-k7-` groups,
+  PostgreSQL's `k7%` slots, publications and schemas, and MySQL's `k7%` databases. Every run ended
+  "no k7% slot, publication, schema, database, connector, topic, subject or consumer group left",
+  the failed runs while writing the probe included.
+
+### The Avro envelope's writer
+
+`debezium_avro` writes its datums with `arrow-avro`'s `Encoder` (`AvroSoeFormat`,
+`FingerprintStrategy::Id`: Confluent's `0x00` and big-endian id). Its writer schema is our schema's
+text, set as the Arrow schema's `avro.schema`. The encoder takes the envelope's nested unions:
+`["null", record]`, the named reference from `after` to `Value`, and `source.snapshot`'s
+`[string, "null"]` with its default. So the binary encoding isn't hand-written. The datums are
+built as Arrow arrays of the Avro types: `int` from `Int32` (a Connect `int16` too), `Decimal` from
+`Decimal128`, and the zoned timestamp and the uuid as text. The codec's golden tests decode each
+datum with our schema and Debezium's with the registry's, and compare them
+(`avro_matches_debezium`).

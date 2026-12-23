@@ -3,7 +3,8 @@
 //! our own source's change log, recorded on the same database changes. The `debezium` envelope is
 //! compared against them (M20b Tasks 5 and 6): the loader and the checks that the files are whole
 //! (the counts, the operations in the same order, Avro values `arrow-avro` decodes), then the
-//! JSON envelope against Debezium's messages, field by field.
+//! JSON envelope against Debezium's messages, field by field, and the Avro envelope against
+//! Debezium's Avro: the schemas as the registry holds them, and each datum decoded.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +20,10 @@ use arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaSt
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use data_avalanche_codec::{Connector, DebeziumJson, DebeziumSource, debezium_json};
+use data_avalanche_codec::{
+    Connector, DebeziumAvro, DebeziumJson, DebeziumSource, debezium_avro, debezium_avro_schemas,
+    debezium_json,
+};
 use data_avalanche_core::{
     BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, LogTxn, PositionRange, SourcePosition, TableChangeLog,
     TableRef, log_schema,
@@ -555,6 +559,9 @@ struct Divergence {
     null_as: Option<Value>,
     theirs: Value,
     ours: Value,
+    /// Debezium's Avro field (`name`, `type`, `default`) and ours, `connect.version` removed;
+    /// `None` where the two are the same field (`jsonb`: only the text differs).
+    avro: Option<(Value, Value)>,
     same: fn(&Value, &Value) -> bool,
 }
 
@@ -585,6 +592,16 @@ fn plain(field: &str, ty: &str) -> Value {
     json!({"type": ty, "optional": true, "field": field})
 }
 
+/// An optional Avro field, as Confluent's converter writes it: `["null", ty]`, default null.
+fn optional_avro(name: &str, ty: Value) -> Value {
+    json!({"name": name, "type": ["null", ty], "default": null})
+}
+
+/// An `int[]` in Avro: an array of optional ints.
+fn int_array() -> Value {
+    json!({"type": "array", "items": ["null", "int"]})
+}
+
 /// PostgreSQL's divergences (D-M20b.3 3 and 4).
 fn pg_divergences() -> Vec<Divergence> {
     vec![
@@ -598,6 +615,17 @@ fn pg_divergences() -> Vec<Divergence> {
                 "optional": true, "name": "io.debezium.data.VariableScaleDecimal", "version": 1,
                 "doc": "Variable scaled decimal", "field": "c_numeric_any"}),
             ours: plain("c_numeric_any", "string"),
+            avro: Some((
+                optional_avro(
+                    "c_numeric_any",
+                    json!({"type": "record", "name": "VariableScaleDecimal",
+                        "namespace": "io.debezium.data", "fields": [
+                            {"name": "scale", "type": "int"}, {"name": "value", "type": "bytes"}],
+                        "connect.doc": "Variable scaled decimal",
+                        "connect.name": "io.debezium.data.VariableScaleDecimal"}),
+                ),
+                optional_avro("c_numeric_any", json!("string")),
+            )),
             same: |theirs, ours| {
                 let scale = theirs["scale"].as_i64().expect("a scale");
                 let text = Decimal128Type::format_decimal(
@@ -614,6 +642,7 @@ fn pg_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: named("c_jsonb", "string", "io.debezium.data.Json"),
             ours: named("c_jsonb", "string", "io.debezium.data.Json"),
+            avro: None,
             same: |theirs, ours| {
                 let parse = |v: &Value| -> Value {
                     serde_json::from_str(v.as_str().expect("json text")).expect("json")
@@ -640,6 +669,10 @@ fn keyed_divergences() -> Vec<Divergence> {
             null_as: Some(json!(0)),
             theirs: json!({"type": "int32", "optional": false, "field": "n"}),
             ours: plain("n", "int32"),
+            avro: Some((
+                json!({"name": "n", "type": "int"}),
+                optional_avro("n", json!("int")),
+            )),
             same: |theirs, ours| theirs == ours,
         },
         Divergence {
@@ -647,6 +680,10 @@ fn keyed_divergences() -> Vec<Divergence> {
             null_as: Some(json!([])),
             theirs: a(false),
             ours: a(true),
+            avro: Some((
+                json!({"name": "a", "type": int_array()}),
+                optional_avro("a", int_array()),
+            )),
             same: |theirs, ours| theirs == ours,
         },
         // `jsonb` (D-M20b.3 4): compared parsed, its unchanged placeholder as text.
@@ -655,6 +692,7 @@ fn keyed_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: named("j", "string", "io.debezium.data.Json"),
             ours: named("j", "string", "io.debezium.data.Json"),
+            avro: None,
             same: |theirs, ours| {
                 let parse = |v: &Value| -> Option<Value> {
                     serde_json::from_str(v.as_str().expect("json text")).ok()
@@ -676,6 +714,16 @@ fn mysql_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: plain("c_ubigint", "int64"),
             ours: decimal_schema("c_ubigint", 20, 0),
+            avro: Some((
+                optional_avro("c_ubigint", json!("long")),
+                optional_avro(
+                    "c_ubigint",
+                    json!({"type": "bytes", "scale": 0, "precision": 20,
+                        "connect.parameters": {"scale": "0", "connect.decimal.precision": "20"},
+                        "connect.name": "org.apache.kafka.connect.data.Decimal",
+                        "logicalType": "decimal"}),
+                ),
+            )),
             same: |theirs, ours| {
                 let theirs = theirs.as_i64().expect("an int64") as u64;
                 unscaled(ours) == i128::from(theirs) && theirs == u64::MAX
@@ -687,6 +735,10 @@ fn mysql_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: plain("c_bool", "int8"),
             ours: plain("c_bool", "boolean"),
+            avro: Some((
+                optional_avro("c_bool", json!({"type": "int", "connect.type": "int8"})),
+                optional_avro("c_bool", json!("boolean")),
+            )),
             same: |theirs, ours| theirs.as_i64() == ours.as_bool().map(i64::from),
         },
         // `tinyint`: Debezium's int8, our int16.
@@ -695,6 +747,10 @@ fn mysql_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: plain("c_tinyint", "int8"),
             ours: plain("c_tinyint", "int16"),
+            avro: Some((
+                optional_avro("c_tinyint", json!({"type": "int", "connect.type": "int8"})),
+                optional_avro("c_tinyint", json!({"type": "int", "connect.type": "int16"})),
+            )),
             same: |theirs, ours| theirs == ours && theirs.as_i64() == Some(-128),
         },
         // `set`: Debezium's EnumSet text, our list (the log doesn't mark a set).
@@ -705,6 +761,17 @@ fn mysql_divergences() -> Vec<Divergence> {
                 "version": 1, "parameters": {"allowed": "a,b"}, "field": "c_set"}),
             ours: json!({"type": "array", "items": {"type": "string", "optional": true},
                 "optional": true, "field": "c_set"}),
+            avro: Some((
+                optional_avro(
+                    "c_set",
+                    json!({"type": "string", "connect.parameters": {"allowed": "a,b"},
+                        "connect.name": "io.debezium.data.EnumSet"}),
+                ),
+                optional_avro(
+                    "c_set",
+                    json!({"type": "array", "items": ["null", "string"]}),
+                ),
+            )),
             same: |theirs, ours| {
                 let items: Vec<&str> = ours
                     .as_array()
@@ -722,6 +789,14 @@ fn mysql_divergences() -> Vec<Divergence> {
             theirs: json!({"type": "string", "optional": true, "name": "io.debezium.data.Enum",
                 "version": 1, "parameters": {"allowed": "x,y"}, "field": "c_enum"}),
             ours: plain("c_enum", "string"),
+            avro: Some((
+                optional_avro(
+                    "c_enum",
+                    json!({"type": "string", "connect.parameters": {"allowed": "x,y"},
+                        "connect.name": "io.debezium.data.Enum"}),
+                ),
+                optional_avro("c_enum", json!("string")),
+            )),
             same: |theirs, ours| theirs == ours,
         },
         // `bit(5)`: Debezium's Bits with its length, our plain bytes.
@@ -731,6 +806,14 @@ fn mysql_divergences() -> Vec<Divergence> {
             theirs: json!({"type": "bytes", "optional": true, "name": "io.debezium.data.Bits",
                 "version": 1, "parameters": {"length": "5"}, "field": "c_bit"}),
             ours: plain("c_bit", "bytes"),
+            avro: Some((
+                optional_avro(
+                    "c_bit",
+                    json!({"type": "bytes", "connect.parameters": {"length": "5"},
+                        "connect.name": "io.debezium.data.Bits"}),
+                ),
+                optional_avro("c_bit", json!("bytes")),
+            )),
             same: |theirs, ours| theirs == ours,
         },
         // `year`: Debezium's Year, our plain int32.
@@ -739,6 +822,13 @@ fn mysql_divergences() -> Vec<Divergence> {
             null_as: None,
             theirs: named("c_year", "int32", "io.debezium.time.Year"),
             ours: plain("c_year", "int32"),
+            avro: Some((
+                optional_avro(
+                    "c_year",
+                    json!({"type": "int", "connect.name": "io.debezium.time.Year"}),
+                ),
+                optional_avro("c_year", json!("int")),
+            )),
             same: |theirs, ours| theirs == ours,
         },
     ]
@@ -759,7 +849,6 @@ fn image_schema<'v>(value: &'v mut Value, image: &str) -> &'v mut Vec<Value> {
 /// Takes `field` out of `value`'s schema and payload, both images.
 fn take(value: &mut Value, field: &str) -> (Vec<Value>, Vec<Value>) {
     let mut schemas = Vec::new();
-    let mut data = Vec::new();
     for image in ["before", "after"] {
         let fields = image_schema(value, image);
         let at = fields
@@ -767,13 +856,67 @@ fn take(value: &mut Value, field: &str) -> (Vec<Value>, Vec<Value>) {
             .position(|f| f["field"] == field)
             .unwrap_or_else(|| panic!("{image}.{field} in the schema"));
         schemas.push(fields.remove(at));
-        if let Some(row) = value["payload"][image].as_object_mut() {
-            data.push(row.remove(field).expect("the field in the image"));
+    }
+    (schemas, take_data(&mut value["payload"], field))
+}
+
+/// Takes `field` out of both images of an envelope's payload: its value in `before` and in
+/// `after`, null for an image that is null.
+fn take_data(payload: &mut Value, field: &str) -> Vec<Value> {
+    ["before", "after"]
+        .into_iter()
+        .map(|image| match payload[image].as_object_mut() {
+            Some(row) => row.remove(field).expect("the field in the image"),
+            None => Value::Null,
+        })
+        .collect()
+}
+
+/// Whether our payload's `before` holds the key alone (a default-identity delete, a key change's
+/// old row): the only image where Debezium's fallback may stand against our null.
+fn key_only(log: &TableChangeLog, payload: &Value) -> bool {
+    payload["before"].as_object().is_some_and(|b| {
+        b.iter()
+            .all(|(k, v)| log.identifier.contains(k) || v.is_null())
+    })
+}
+
+/// One divergence's values in message `i`, `before` then `after`: equal by `d.same`, null on
+/// both sides, or our null against Debezium's fallback in a key-only before-image. A field whose
+/// values met `d.same` goes into `seen`.
+fn diverged(
+    server: &str,
+    i: usize,
+    d: &Divergence,
+    (theirs, ours): (&[Value], &[Value]),
+    key_only: bool,
+    seen: &mut std::collections::BTreeSet<&'static str>,
+) {
+    for (image, (t, o)) in ["before", "after"].into_iter().zip(theirs.iter().zip(ours)) {
+        if o.is_null() && !t.is_null() && d.null_as.is_some() {
+            assert!(
+                image == "before" && key_only,
+                "{server} #{i}: our {image}.{} is null, Debezium's {t}, outside a key-only \
+                 before-image",
+                d.field
+            );
+            assert_eq!(
+                Some(t),
+                d.null_as.as_ref(),
+                "{server} #{i}: Debezium's fallback of {} where ours is null",
+                d.field
+            );
+        } else if t.is_null() || o.is_null() {
+            assert_eq!(t, o, "{server} #{i}: {} null on both sides", d.field);
         } else {
-            data.push(Value::Null);
+            assert!(
+                (d.same)(t, o),
+                "{server} #{i}: {}: Debezium's {t} and our {o} differ",
+                d.field
+            );
+            seen.insert(d.field);
         }
     }
-    (schemas, data)
 }
 
 /// The keys of the object at `path` in a JSON text, in the text's order.
@@ -858,12 +1001,7 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
         );
         normalize(&mut theirs);
         normalize(&mut mine);
-        // Our `before` holds the key alone (a default-identity delete, a key change's old row):
-        // the only image where Debezium's fallback may stand against our null.
-        let key_only = mine["payload"]["before"].as_object().is_some_and(|b| {
-            b.iter()
-                .all(|(k, v)| g.log.identifier.contains(k) || v.is_null())
-        });
+        let key_only = key_only(&g.log, &mine["payload"]);
         for d in divergences {
             let (their_schemas, their_data) = take(&mut theirs, d.field);
             let (our_schemas, our_data) = take(&mut mine, d.field);
@@ -877,34 +1015,8 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
             for s in &our_schemas {
                 assert_eq!(s, &d.ours, "{server} #{i}: our type of {}", d.field);
             }
-            for (image, (t, o)) in ["before", "after"]
-                .into_iter()
-                .zip(their_data.iter().zip(&our_data))
-            {
-                if o.is_null() && !t.is_null() && d.null_as.is_some() {
-                    assert!(
-                        image == "before" && key_only,
-                        "{server} #{i}: our {image}.{} is null, Debezium's {t}, outside a \
-                         key-only before-image",
-                        d.field
-                    );
-                    assert_eq!(
-                        Some(t),
-                        d.null_as.as_ref(),
-                        "{server} #{i}: Debezium's fallback of {} where ours is null",
-                        d.field
-                    );
-                } else if t.is_null() || o.is_null() {
-                    assert_eq!(t, o, "{server} #{i}: {} null on both sides", d.field);
-                } else {
-                    assert!(
-                        (d.same)(t, o),
-                        "{server} #{i}: {}: Debezium's {t} and our {o} differ",
-                        d.field
-                    );
-                    seen.insert(d.field);
-                }
-            }
+            let data = (their_data.as_slice(), our_data.as_slice());
+            diverged(server, i, d, data, key_only, &mut seen);
         }
         assert_eq!(mine, theirs, "{server} #{i}: the value");
     }
@@ -934,4 +1046,257 @@ fn json_matches_debezium_on_postgresql() {
 #[test]
 fn json_matches_debezium_on_mysql() {
     json_matches("mysql", &mysql_divergences());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Avro (Task 6)
+
+/// The golden's source for the Avro comparison: [`debezium_source`] under the Avro capture's
+/// name (`k7pga`, `k7mya`: each connector has its own topic prefix).
+fn avro_source(g: &Golden) -> DebeziumSource {
+    let mut source = debezium_source(g);
+    let base = source
+        .name
+        .strip_suffix('j')
+        .expect("a JSON prefix ends in j");
+    source.name = format!("{base}a");
+    source
+}
+
+/// An Avro schema's text, parsed, without what the comparison leaves out: every
+/// `connect.version`, and Debezium's column parameters (`__debezium.source.column.*`).
+fn avro_schema_json(text: &str) -> Value {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("connect.version");
+                if let Some(Value::Object(p)) = o.get_mut("connect.parameters") {
+                    p.retain(|k, _| !k.starts_with("__debezium.source.column."));
+                    if p.is_empty() {
+                        o.remove("connect.parameters");
+                    }
+                }
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v: Value = serde_json::from_str(text).expect("an Avro schema is JSON");
+    strip(&mut v);
+    v
+}
+
+/// The fields of the image record (`Value`), defined in the envelope's `before` field; `after`
+/// refers to it by name.
+fn avro_image_fields(envelope: &mut Value) -> &mut Vec<Value> {
+    let before = envelope["fields"]
+        .as_array_mut()
+        .expect("the envelope's fields")
+        .iter_mut()
+        .find(|f| f["name"] == "before")
+        .expect("a before field");
+    before["type"][1]["fields"]
+        .as_array_mut()
+        .expect("the image record's fields")
+}
+
+/// Takes the Avro field `name` out of the image record.
+fn take_avro_field(envelope: &mut Value, name: &str) -> Value {
+    let fields = avro_image_fields(envelope);
+    let at = fields
+        .iter()
+        .position(|f| f["name"] == name)
+        .unwrap_or_else(|| panic!("an image field {name}"));
+    fields.remove(at)
+}
+
+/// Our Avro schemas of `server`'s log against the registry's (Debezium's through Confluent's
+/// converter): equal as JSON after [`avro_schema_json`], with each divergence's field asserted
+/// on both sides by name, then taken out.
+fn avro_schemas_match(server: &str, divergences: &[Divergence]) {
+    let g = golden(server);
+    let ours =
+        debezium_avro_schemas(&g.log, &avro_source(&g)).unwrap_or_else(|e| panic!("{server}: {e}"));
+    let our_key = ours.key.as_deref().map(avro_schema_json);
+    let their_key = g.avro_schemas.0.as_deref().map(avro_schema_json);
+    assert_eq!(our_key, their_key, "{server}: the key schema");
+    let mut mine = avro_schema_json(&ours.value);
+    let mut theirs = avro_schema_json(&g.avro_schemas.1);
+    for d in divergences {
+        let (t, o) = (
+            take_avro_field(&mut theirs, d.field),
+            take_avro_field(&mut mine, d.field),
+        );
+        match &d.avro {
+            Some((their_field, our_field)) => {
+                assert_eq!(&t, their_field, "{server}: Debezium's Avro {}", d.field);
+                assert_eq!(&o, our_field, "{server}: our Avro {}", d.field);
+            }
+            None => assert_eq!(o, t, "{server}: the same Avro {}", d.field),
+        }
+    }
+    assert_eq!(mine, theirs, "{server}: the value schema");
+}
+
+#[test]
+fn avro_schemas_match_debezium() {
+    avro_schemas_match("pg", &pg_divergences());
+    avro_schemas_match("pg-keyed", &keyed_divergences());
+    avro_schemas_match("mysql", &mysql_divergences());
+}
+
+/// A two's complement big-endian integer in the fewest bytes that keep its sign, base64: a
+/// decoded `Decimal128` in Connect's JSON form of `Decimal`.
+fn decimal_b64(v: i128) -> Value {
+    let bytes = v.to_be_bytes();
+    let mut start = 0;
+    while start < 15
+        && ((bytes[start] == 0 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xFF && bytes[start + 1] & 0x80 != 0))
+    {
+        start += 1;
+    }
+    Value::String(B64.encode(&bytes[start..]))
+}
+
+fn float_json(f: f64) -> Value {
+    match serde_json::Number::from_f64(f) {
+        Some(n) => Value::Number(n),
+        None if f.is_nan() => json!("NaN"),
+        None if f > 0.0 => json!("Infinity"),
+        None => json!("-Infinity"),
+    }
+}
+
+/// A decoded Avro value in Connect's JSON form (`JsonConverter`'s), so Task 5's divergences
+/// apply: bytes and decimals as base64, NaN and the infinities as strings, records as objects.
+fn arrow_json(a: &ArrayRef, row: usize) -> Value {
+    if a.is_null(row) {
+        return Value::Null;
+    }
+    match a.data_type() {
+        DataType::Boolean => json!(a.as_boolean().value(row)),
+        DataType::Int32 => json!(a.as_primitive::<Int32Type>().value(row)),
+        DataType::Int64 => json!(a.as_primitive::<Int64Type>().value(row)),
+        DataType::Float32 => float_json(f64::from(a.as_primitive::<Float32Type>().value(row))),
+        DataType::Float64 => float_json(a.as_primitive::<Float64Type>().value(row)),
+        DataType::Utf8 => json!(a.as_string::<i32>().value(row)),
+        DataType::Binary => json!(B64.encode(a.as_binary::<i32>().value(row))),
+        DataType::Decimal128(_, _) => decimal_b64(a.as_primitive::<Decimal128Type>().value(row)),
+        DataType::List(_) => {
+            let items = a.as_list::<i32>().value(row);
+            Value::Array((0..items.len()).map(|i| arrow_json(&items, i)).collect())
+        }
+        DataType::Struct(fields) => {
+            let s = a.as_struct();
+            let mut o = serde_json::Map::new();
+            for (f, c) in fields.iter().zip(s.columns()) {
+                o.insert(f.name().clone(), arrow_json(c, row));
+            }
+            Value::Object(o)
+        }
+        other => panic!("a decoded Avro type {other} the envelope doesn't make"),
+    }
+}
+
+/// Row `row` of a decoded batch, its fields by name.
+fn row_json(b: &RecordBatch, row: usize) -> Value {
+    let mut o = serde_json::Map::new();
+    for (f, c) in b.schema().fields().iter().zip(b.columns()) {
+        o.insert(f.name().clone(), arrow_json(c, row));
+    }
+    Value::Object(o)
+}
+
+/// Our Avro messages of `server`'s log against Debezium's: the same count and tombstones, each
+/// key and value framed with the given schema id (the golden's), and each datum, decoded with
+/// our schema by `arrow-avro`, equal to Debezium's decoded with the registry's, after
+/// [`normalize`], with `divergences` asserted field by field as in the JSON comparison.
+fn avro_matches(server: &str, divergences: &[Divergence]) {
+    let g = golden(server);
+    let source = avro_source(&g);
+    let first = |pick: fn(&RawMessage) -> Option<&Vec<u8>>| {
+        g.avro.iter().find_map(pick).map(|b| schema_id(b))
+    };
+    let key_id = first(|(k, _)| k.as_ref()).expect("a keyed golden");
+    let value_id = first(|(_, v)| v.as_ref()).expect("a value");
+    let ours = debezium_avro(
+        &g.log,
+        &source,
+        &DebeziumAvro {
+            tombstones: true,
+            now_micros: 0,
+            key_schema_id: key_id,
+            value_schema_id: value_id,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{server}: {e}"));
+    let schemas = debezium_avro_schemas(&g.log, &source).expect("our schemas");
+    assert_eq!(ours.len(), g.avro.len(), "{server}: the messages");
+    for (i, (m, (_, v))) in ours.iter().zip(&g.avro).enumerate() {
+        let key = m.key.as_deref().expect("a key");
+        assert_eq!(key[0], 0, "{server} #{i}: the key's magic byte");
+        assert_eq!(schema_id(key), key_id, "{server} #{i}: the key's schema id");
+        assert_eq!(m.value.is_none(), v.is_none(), "{server} #{i}: a tombstone");
+        if let Some(value) = &m.value {
+            assert_eq!(schema_id(value), value_id, "{server} #{i}: the value's id");
+        }
+    }
+    // The keys, one per message.
+    let keys = |ms: Vec<&Vec<u8>>, schema: &str| {
+        let b = decode(schema, &ms);
+        (0..b.num_rows())
+            .map(|i| row_json(&b, i))
+            .collect::<Vec<_>>()
+    };
+    let our_keys = keys(
+        ours.iter().filter_map(|m| m.key.as_ref()).collect(),
+        schemas.key.as_deref().expect("our key schema"),
+    );
+    let their_keys = keys(
+        g.avro.iter().filter_map(|(k, _)| k.as_ref()).collect(),
+        g.avro_schemas.0.as_deref().expect("a key schema"),
+    );
+    assert_eq!(our_keys, their_keys, "{server}: the keys");
+    // The values, tombstones left out on both sides.
+    let our_values = decode(
+        &schemas.value,
+        &ours
+            .iter()
+            .filter_map(|m| m.value.as_ref())
+            .collect::<Vec<_>>(),
+    );
+    let their_values = decode(
+        &g.avro_schemas.1,
+        &g.avro
+            .iter()
+            .filter_map(|(_, v)| v.as_ref())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(our_values.num_rows(), their_values.num_rows(), "{server}");
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..our_values.num_rows() {
+        let mut mine = json!({ "payload": row_json(&our_values, i) });
+        let mut theirs = json!({ "payload": row_json(&their_values, i) });
+        normalize(&mut mine);
+        normalize(&mut theirs);
+        let key_only = key_only(&g.log, &mine["payload"]);
+        for d in divergences {
+            let their_data = take_data(&mut theirs["payload"], d.field);
+            let our_data = take_data(&mut mine["payload"], d.field);
+            let data = (their_data.as_slice(), our_data.as_slice());
+            diverged(server, i, d, data, key_only, &mut seen);
+        }
+        assert_eq!(mine, theirs, "{server} value #{i}");
+    }
+    let all: std::collections::BTreeSet<_> = divergences.iter().map(|d| d.field).collect();
+    assert_eq!(seen, all, "{server}: every divergence met a value");
+}
+
+#[test]
+fn avro_matches_debezium() {
+    avro_matches("pg", &pg_divergences());
+    avro_matches("pg-keyed", &keyed_divergences());
+    avro_matches("mysql", &mysql_divergences());
 }

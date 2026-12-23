@@ -2,7 +2,7 @@
 //! in Debezium 3.8's change events, whatever the encoding. Each event is a key (the identifier's
 //! columns) and a value, the envelope `{before, after, source, transaction, op, ts_ms, ts_us,
 //! ts_ns}`; both are described by Kafka Connect schemas with Debezium's names. The JSON writer
-//! (`debezium_json`) serializes them.
+//! (`debezium_json`) and the Avro writer (`debezium_avro`) serialize them.
 
 use std::fmt;
 
@@ -12,7 +12,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, TimeUnit};
 use data_avalanche_core::{
     BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, LOGICAL_TAG, LogTxn, SourcePosition, SourceSeq,
-    TRUNCATE_OP, TableChangeLog, UNCHANGED_MASK_PREFIX,
+    TRUNCATE_OP, TableChangeLog, UNCHANGED_MASK_PREFIX, timestamp_text,
 };
 
 use crate::CodecError;
@@ -820,6 +820,20 @@ fn source_schema(connector: Connector) -> ConnectSchema {
         connector.source_schema_name().to_string(),
         Some(1),
     )
+}
+
+/// A uuid's text, hyphenated (`io.debezium.data.Uuid`). A `Cell::Uuid` comes from a
+/// FixedSizeBinary(16) column: always 16 bytes.
+pub(crate) fn uuid_text(b: &[u8]) -> String {
+    uuid::Uuid::from_slice(b)
+        .expect("16 bytes")
+        .hyphenated()
+        .to_string()
+}
+
+/// A UTC instant's ISO text with `Z` (`io.debezium.time.ZonedTimestamp`).
+pub(crate) fn zoned_text(micros: i64) -> String {
+    format!("{}Z", timestamp_text(micros, 'T'))
 }
 
 /// `v` as the big-endian two's complement bytes Java's `BigInteger.toByteArray` gives: the
