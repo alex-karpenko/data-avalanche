@@ -513,7 +513,9 @@ Per server, `k7_jdbc_sink_rebuilds_from_our_topic`:
   A run is **rebuilt** when the rows are equal and the topic's end is committed with the task
   running, and the task still runs 70 s later: one more commit interval, past the second commit,
   where MySQL's failures show. It **fails** when its task does, and the target's state then is
-  recorded. It **times out** after 200 s without its end. "Landed" is when the target first
+  recorded. It is **lost** when, past its end, the task leaves `RUNNING` without failing, or the
+  target stops matching; the state and the target's rows are recorded. No run was. It **times
+  out** after 200 s without its end, or after 270 s in all. "Landed" is when the target first
   holds the source's ids. Each connector is removed when its run ends.
 
 | Server | Encoding | Tombstones | Outcome | Rows landed | Topic's end committed | Task still running at / failed at |
@@ -537,8 +539,10 @@ differences and the negative `time` below. Every run gave the same tombstone out
 
 - **The sink writes at Connect's offset commit**, about 60 s after its start
   (`offset.flush.interval.ms`, Connect's default), and commits the topic's end in the same
-  round. A failure shows at the second commit, about 120 s: the first flush's failure is retried
-  (`flush.max.retries`) and the task gives up at the next commit.
+  round. A failure shows as the task's `FAILED` state at about 120 s, the second commit. At the
+  first commit, Connect's log has the sink's `Failed to flush buffered records, skipping offset
+  commit` (measured). Why the task fails one commit later isn't measured. Our inference: the
+  flush's retries (`flush.max.retries`), then the next commit's attempt.
 - **The key change:** MySQL's `UPDATE … SET id = 3` is our `d` under key 1, then `c` under key 3
   (the d + tombstone + c split, Task 5). The sink deleted row 1 and wrote row 3: the target holds
   row 3 alone, as the source does.

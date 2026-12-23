@@ -95,7 +95,15 @@ pub(super) enum Outcome {
         error: String,
         rows: String,
     },
-    /// Neither by [`SINK_DEADLINE`]: the columns created (if any), the last comparison's
+    /// After the run met its end (at `at_end`), its task left `RUNNING` without failing (its
+    /// `state`), or the target stopped matching: the state and what the target held then.
+    Lost {
+        at_end: Duration,
+        elapsed: Duration,
+        state: String,
+        rows: String,
+    },
+    /// Neither by its deadline: the columns created (if any), the last comparison's
     /// differences and the consumer group's offsets.
     TimedOut {
         landed: Option<Duration>,
@@ -505,22 +513,38 @@ async fn sink_runs(
                 None if rows_equal.is_ok() && at_end && state == "RUNNING" => {
                     st.at_end = Some(start.elapsed());
                 }
+                // Past its end, a task that stops running (without failing) or a target that
+                // stops matching ends the run, as what it is.
+                Some(t) if state != "RUNNING" || rows_equal.is_err() => {
+                    outcomes[i] = Some(Outcome::Lost {
+                        at_end: t,
+                        elapsed: start.elapsed(),
+                        state,
+                        rows: target.held,
+                    });
+                    connect.remove(&run.connector()).await?;
+                    continue;
+                }
                 Some(t) if start.elapsed() >= t + WATCH => {
                     // Watched a commit interval on: still running, the rows still equal.
-                    if state == "RUNNING" && rows_equal.is_ok() {
-                        outcomes[i] = Some(Outcome::Rebuilt {
-                            landed: st.landed.unwrap_or(t),
-                            at_end: t,
-                            watched: start.elapsed(),
-                            columns: target.columns,
-                        });
-                        connect.remove(&run.connector()).await?;
-                        continue;
-                    }
+                    outcomes[i] = Some(Outcome::Rebuilt {
+                        landed: st.landed.unwrap_or(t),
+                        at_end: t,
+                        watched: start.elapsed(),
+                        columns: target.columns,
+                    });
+                    connect.remove(&run.connector()).await?;
+                    continue;
                 }
                 _ => {}
             }
-            if st.at_end.is_none() && start.elapsed() > SINK_DEADLINE {
+            // The deadline holds in every phase: without the end by `SINK_DEADLINE`, and in all
+            // by `SINK_DEADLINE + WATCH`.
+            let deadline = match st.at_end {
+                None => SINK_DEADLINE,
+                Some(_) => SINK_DEADLINE + WATCH,
+            };
+            if start.elapsed() > deadline {
                 outcomes[i] = Some(Outcome::TimedOut {
                     landed: st.landed,
                     columns: target.columns,
@@ -573,6 +597,22 @@ pub(super) fn report(outcomes: &[(SinkRun, Outcome)]) -> Result<()> {
                 );
                 if !run.tombstones {
                     failed.push(format!("{run}: {error}"));
+                }
+            }
+            Outcome::Lost {
+                at_end,
+                elapsed,
+                state,
+                rows,
+            } => {
+                println!(
+                    "{run}: met its end at {}, then at {} the task was {state} and the target \
+                     held: {rows}",
+                    secs(at_end),
+                    secs(elapsed)
+                );
+                if !run.tombstones {
+                    failed.push(format!("{run}: {state}, {rows}"));
                 }
             }
             Outcome::TimedOut {
