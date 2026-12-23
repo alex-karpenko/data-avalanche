@@ -793,6 +793,6 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
 - **The probes' Kafka names (Tasks 1–3, 6):** the Global Constraint's `k<n>_` holds for the
   database objects (K7's `k7_pg`, `k7_my`, `k7_pg_sink`, `k7_target`), but the Kafka-side names
   are `k<n>` plus a letter or a dash: topics and transactional ids `k1-<run>`, `k2a-<run>`…
-  `k2c-<run>`, `k3-markers-<run>`, `k4a-<run>`, `k6-<run>` (subjects `k6-<run>-value`), K7's
-  `k7pgj.…`/`k7ours….` topics and `k7-…` connectors. Each probe's names still start with its own
+  `k2c-<run>`, `k3-markers-<run>`, `k4a-<run>`, `k4b-…`, `k5-…`, `k5a-…`, `k5b-…`,
+  `k6-<run>` (subjects `k6-<run>-value`), K7's `k7pgj.…`/`k7pga.…`/`k7myj.…`/`k7mya.…`/`k7ours….` topics and `k7-…` connectors. Each probe's names still start with its own
   `k<n>` (K7's leftover check matches `k7`).

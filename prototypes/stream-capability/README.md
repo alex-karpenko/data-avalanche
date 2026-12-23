@@ -14,7 +14,8 @@ changelog path and the serialization crate planned for 1.3.0 rest on
   reader caveat).
 
 For 1.4.0's Kafka sink (M20b; `Sources_and_Sinks_Expansion.md` §5, DA-SINK-17, DA-SINK-19), on
-the brokers, the registry and Debezium Connect of this crate's own `compose.yaml`:
+the brokers, the registry and Debezium Connect of this crate's own `compose.yaml` (K7 also uses
+test-infra's PostgreSQL 19 and MySQL 9.7):
 - **K1, K2:** transactions and producer fencing (the sink's commit protocol);
 - **K3, K4, K5:** marker records in the data transaction, the transaction timeout and its stall,
   message size and compression;
