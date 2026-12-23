@@ -1,4 +1,4 @@
-# stream-capability: probes for 1.3.0's changelog path
+# stream-capability: probes for 1.3.0's changelog path and 1.4.0's Kafka sink
 
 Companion to `delta-capability/`, `source-capability/` and the others. It measures what the
 changelog path and the serialization crate planned for 1.3.0 rest on
@@ -12,6 +12,16 @@ changelog path and the serialization crate planned for 1.3.0 rest on
 - **O3:** whether DuckDB and Spark read the codec's files in the sink's Hive layout, across an
   added column, with the `uuid`, `json` and time types and the edge values (DA-SINK-19, Hop 3c's
   reader caveat).
+
+For 1.4.0's Kafka sink (M20b; `Sources_and_Sinks_Expansion.md` §5, DA-SINK-17, DA-SINK-19), on
+the brokers, the registry and Debezium Connect of this crate's own `compose.yaml`:
+- **K1, K2:** transactions and producer fencing (the sink's commit protocol);
+- **K3, K4, K5:** marker records in the data transaction, the transaction timeout and its stall,
+  message size and compression;
+- **K6:** the schema registry's BACKWARD answers for a table's column changes, and `arrow-avro`'s
+  Confluent-framed rows read by the registry's own tools;
+- **K7:** the `debezium` envelope against real Debezium output (the codec's golden files), and
+  Debezium's JDBC sink rebuilding a table from our topic.
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -218,7 +228,7 @@ Parquet with `mergeSchema`, CSV with `header` and `escape='"'`). The tables:
   `header`; Spark's Parquet needs `mergeSchema`; DuckDB needs `union_by_name` and
   `hive_partitioning`.
 
-## K1, K2 (2026-12-23, macOS arm64, `compose.yaml`: Kafka 4.4.0, Kafka 3.9.2, Redpanda v26.3.2)
+## K1, K2 (2026-12-23, macOS x86_64, `compose.yaml`: Kafka 4.4.0, Kafka 3.9.2, Redpanda v26.3.2)
 
 Transactions and producer fencing, measured with `rdkafka` 0.40.0 (librdkafka 2.16.0), for the Kafka
 sink's commit protocol (M20c, DA-SINK-17). The compose also holds the registry (8.4.1) and
@@ -228,7 +238,7 @@ touch `test-infra/`.
 ```sh
 docker compose -f compose.yaml up -d --wait     # kafka-44 :59244, kafka-39 :59239, redpanda :59226,
                                                 # schema-registry :58081, connect :58083
-cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1
+cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
 ```
 
 | Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
@@ -261,7 +271,7 @@ Marker records in the data transaction, the transaction timeout, and message siz
 sink (M20c, DA-SINK-17).
 
 ```sh
-cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # about 3 minutes
+cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # about 3 minutes; cmake on PATH (rdkafka)
 ```
 
 Every K5 producer is the sink's: idempotent, `acks=all`, `murmur2_random`, transactional id
@@ -297,7 +307,7 @@ across three runs, Kafka 4.4 committed twice and was `Fenced` once.
   can outlive its timeout by up to that interval; at 15 s past a 10 s timeout the commit still
   succeeded in two of three runs on Kafka 4.4. When the commit does fail the code is `Fenced` (fatal), the same as
   a fencing: the sink halts, its records were never visible. With the default 60 s timeout the
-  bound is about 70 s.
+  bound would be about 70 s (inferred: the timeout plus the 10 s check interval; not measured).
 - **An open transaction stalls every `read_committed` reader of its partition,** even for records
   other producers committed after it (0 of 5 records in 5 s), and releases them at once when it
   ends. A hung or slow owner is a stall for readers until the timeout above (or fencing) ends it;
@@ -321,7 +331,7 @@ make, and whether rows `arrow-avro` 59 writes with Confluent framing are read by
 tools (the Kafka sink's Avro mode, M20d, DA-SINK-17).
 
 ```sh
-cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # about 10 seconds
+cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # about 10 seconds; cmake on PATH (rdkafka)
 ```
 
 Compatibility is asked as `POST /compatibility/subjects/<s>/versions/latest?verbose=true` after

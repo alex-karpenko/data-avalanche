@@ -699,8 +699,9 @@ READMEs list the captured values.
 
 The key is `<topic>.Key` (the identifier's columns, required); the value is `<topic>.Envelope`
 version 2 (`before`, `after`, `source`, `transaction`, `op`, `ts_ms`, `ts_us`, `ts_ns`, in
-Debezium 3.8's order), where `<topic>` is `<name>.<schema>.<table>` (MySQL: `<name>.<database>.<table>`).
-The envelope's `ts_ms`, `ts_us` and `ts_ns` are the encode time (D-M20b.8).
+Debezium 3.8's order), where `<topic>` is `<name>.<schema>.<table>` (MySQL: `<name>.<database>.<table>`),
+as the codec's public `debezium_topic(&TableRef, &DebeziumSource)` returns it (unit-tested for
+both forms). The envelope's `ts_ms`, `ts_us` and `ts_ns` are the encode time (D-M20b.8).
 
 **Divergences** (D-M20b.3 as amended 2026-12-23). The golden tests assert each by field name; none
 is normalized away, and every other field is equal. The reason is each one's: forced by what our
@@ -794,6 +795,29 @@ MySQL's negative `time` can't go to PostgreSQL's `time` (the sink's limit, not t
 With tombstones, PostgreSQL rebuilt in both encodings and MySQL failed (the sink creates a missing
 table from the first record of its batch, a tombstone there; the ordering cause is inferred, not
 measured): see `Sources_and_Sinks_Expansion.md` §11.2 and D-M20b.7.
+
+**For the sink that produces them (M20c, M20d).** What the envelope leaves to the Kafka sink,
+each fact's source named:
+- **The topic.** `debezium_topic` is the topic the sink produces a table's events to, and the
+  base of its registry subjects (`<topic>-key`, `<topic>-value`, as `AvroSchemas`' docs name
+  them); the envelope's schema names (`<topic>.Key`, `<topic>.Envelope`) use the same function.
+- **Null keys.** A truncate's message (any table) and every event of a keyless table have a
+  null key (`KafkaMessage`'s docs; the code). Kafka refuses a record without a key on a compacted
+  topic (`cleanup.policy=compact`): Kafka's documented rule, **not measured** by K1–K7. Our
+  truncates are kept by default (D-M20b.6) where Debezium skips them, so a pipeline whose topics
+  are compacted would have a truncate refused, and with it, inferred, the flush's transaction.
+  M20c decides how: refuse compaction for such tables, skip or reroute truncates, or document it.
+- **Avro names.** In Avro, every part of a record name and every column must be an Avro name
+  (`[A-Za-z_][A-Za-z0-9_]*`), or `debezium_avro_schemas` (and `debezium_avro`) refuse the log
+  with `CodecError::Writer` (the code; a unit test covers a column). The record names carry the
+  topic, so `DebeziumSource.name`, the table's schema and the table name must all be Avro names.
+  V-055 lets a pipeline id contain `-` or start with a digit (`^[a-z0-9][a-z0-9_-]{0,62}$`), so a
+  topic prefix defaulted to the pipeline id would be refused in Avro for an id like `orders-pg`
+  (inferred from the code). M20c/M20d choose the default and its check.
+- **`DebeziumSource.version`.** The probe and the unit tests claim `"3.8.0.Final"`, the Debezium
+  release the envelope is checked against (K7's golden files; the golden comparison takes the
+  captured `source.version`, D-M20b.9). That is the version to claim until the envelope is
+  checked against another release: a recommendation, not a measurement.
 
 ---
 

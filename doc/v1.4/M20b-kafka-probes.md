@@ -188,6 +188,9 @@ Docker: `apache/kafka:4.4.0`, `apache/kafka:3.9.2`, `redpandadata/redpanda:v26.3
   null value. Measured 2026-12-23: Debezium 3.8's JDBC sink fails on Debezium's own tombstones
   ("Cannot invoke Struct.schema() because data is null"), and rebuilds the table once they are
   off. K7 records both runs. The Kafka sink's default is M20c's call.
+  **Refined by K7:** with our tombstones the sink rebuilt PostgreSQL's table in both encodings
+  and failed only on MySQL's (it creates a missing table from its batch's first record, a
+  tombstone there); without them all four runs rebuilt. See Deviations, Task 6, tombstones.
 - **D-M20b.8: the envelope's `ts_ms`, `ts_us` and `ts_ns` are the encode time** (`now_micros`), as
   Debezium's are processing times. `source.ts_ms` and `ts_us` are the commit time (`_ts`), and
   `source.ts_ns` is `_ts` × 1000.
@@ -787,3 +790,9 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   - Each run's times are from its own connector start.
   - Each `Known` difference must be met by its run.
   - A failed run records what its target held.
+- **The probes' Kafka names (Tasks 1–3, 6):** the Global Constraint's `k<n>_` holds for the
+  database objects (K7's `k7_pg`, `k7_my`, `k7_pg_sink`, `k7_target`), but the Kafka-side names
+  are `k<n>` plus a letter or a dash: topics and transactional ids `k1-<run>`, `k2a-<run>`…
+  `k2c-<run>`, `k3-markers-<run>`, `k4a-<run>`, `k6-<run>` (subjects `k6-<run>-value`), K7's
+  `k7pgj.…`/`k7ours….` topics and `k7-…` connectors. Each probe's names still start with its own
+  `k<n>` (K7's leftover check matches `k7`).

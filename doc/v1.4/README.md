@@ -24,7 +24,7 @@ nothing is tagged until the last one merges.
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 built its first part (`doc/v1.3/`) |
 | [`M20a-keyless-tables.md`](M20a-keyless-tables.md) | Tables without a primary key in changelog mode (DA-SINK-15): logged from the stream on, never copied (D-M20a.1, Oleksii, 2026-12-23); PostgreSQL needs `REPLICA IDENTITY FULL` | **Merged** 2026-12-23 (#100; gap §100: DA-SINK-15 ✅, DA-SNAP-24 found and fixed, DA-SNAP-25 and 26 open): 3 tasks, reviewed one by one, then the whole branch. Spec patches S-M20a.1–6 approved and applied. Two came from the final review: S-M20a.5 lets a job clear a keyless table's halt without a copy, and S-M20a.6 adds `dumps.json`, so that a table switched from a dump mode is copied again or warned. Q-M20a-1 decided as recommended (keyless tables tracked automatically). The final review took four fix waves, which also cover the gap warning and a keyless table's reposition after a source change (plan, Deviations) |
-| [`M20b-kafka-probes.md`](M20b-kafka-probes.md) | Probes K1–K7 and the `debezium` envelope (DA-SINK-17, DA-SINK-19) | **Plan approved** 2026-12-23: 7 tasks; no spec patch; Q-M20b-1 decided (B): the `source` block's MySQL server id and binlog name are per-source settings, PostgreSQL's `txId` null. **Tasks 1–7 done** (2026-12-23): K1–K7 measured (transactions and fencing on Kafka 4.4.0, 3.9.2 and Redpanda; markers, timeout, size and compression; registry compatibility and Avro framing; Debezium 3.8's JSON and Avro captured as golden files, and its JDBC sink rebuilding tables from our topic), and the `debezium` envelope built in JSON and Avro with seven asserted divergences (D-M20b.3 amended). The results are in `Sources_and_Sinks_Expansion.md` §11.2 and `Type_Mapping.md`'s Hop 3c. Next: the whole-branch review, when asked |
+| [`M20b-kafka-probes.md`](M20b-kafka-probes.md) | Probes K1–K7 and the `debezium` envelope (DA-SINK-17, DA-SINK-19) | **Plan approved** 2026-12-23: 7 tasks; no spec patch; Q-M20b-1 decided (B): the `source` block's MySQL server id and binlog name are per-source settings, PostgreSQL's `txId` null. **Tasks 1–7 done** (2026-12-23): K1–K7 measured (transactions and fencing on Kafka 4.4.0, 3.9.2 and Redpanda; markers, timeout, size and compression; registry compatibility and Avro framing; Debezium 3.8's JSON and Avro captured as golden files, and its JDBC sink rebuilding tables from our topic), and the `debezium` envelope built in JSON and Avro, with the divergences listed in `Type_Mapping.md`'s Hop 3c asserted by name (D-M20b.3 amended). The results are in `Sources_and_Sinks_Expansion.md` §11.2 and `Type_Mapping.md`'s Hop 3c. Next: the whole-branch review, when asked |
 | `M20c-kafka-sink.md` | The producer, transactions, markers and topics (DA-SINK-17, DA-DEP-7, DA-CFG-11) | Planned |
 | `M20d-kafka-registry.md` | The schema registry, Avro and Protobuf | Planned |
 | `M20e-kafka-upsert.md` | Mirror upsert topics | Planned |
@@ -54,16 +54,38 @@ Built as six plans, each on its own branch with its own PR, then the release rec
      Debezium parity. Kafka, a registry and Debezium join the probes' compose.
    - The `debezium` envelope in `data-avalanche-codec`, with K7's golden tests against real
      Debezium 3.x for PostgreSQL and MySQL, JSON and Avro (Q-SS-3; moved from M19d, Oleksii,
-     2026-12-18). Its `source` block needs fields the log doesn't carry yet.
+     2026-12-18). Its `source` block's facts the log doesn't carry (the topic prefix, the claimed
+     Debezium version, MySQL's server id and binlog base name) are per-source settings,
+     `DebeziumSource` (Q-M20b-1, decided B); PostgreSQL's `txId` is null.
 3. **M20c, the Kafka sink** (DA-SINK-17, DA-DEP-7, the rest of DA-CFG-11).
    - `sink.type: kafka`, `rdkafka` behind a Cargo feature (Q-SS-2).
    - One transactional producer per pipeline; each flush one transaction, its markers in the
      same transaction; `init_transactions` fences a zombie.
    - Topics created or checked; `state.bucket` for a sink without a bucket (a new V-rule).
    - librdkafka built statically into the image and CI; OpenSSL beside rustls in `cargo audit`.
+   - From M20b (probe README; `Sources_and_Sinks_Expansion.md` §5, §11.2; `Type_Mapping.md`
+     Hop 3c, "For the sink that produces them"):
+     - a fenced commit is a fatal `Fenced`, and a late send's delivery error
+       `InvalidProducerEpoch` is fencing too: both map to `CommitOutcome::Fenced` (K2);
+     - the message count isn't the log's event count: an update that changes the key is a `d`
+       and a `c` (with the old key's tombstone between them when tombstones are on, three
+       messages), and each delete of a keyed table adds a tombstone when they're on;
+     - the envelope writes no Debezium headers (`KafkaMessage` has none);
+     - the tombstone default is M20c's to decide: Debezium's JDBC sink failed on MySQL with our
+       tombstones and rebuilt PostgreSQL (K7, D-M20b.7);
+     - a truncate's message and a keyless table's events have a null key, which Kafka refuses on
+       a compacted topic (Kafka's documented rule, not measured);
+     - in Avro the topic prefix (`DebeziumSource.name`), schema, table and columns must be Avro
+       names, so a prefix defaulted to a pipeline id with `-` or a leading digit (V-055 allows
+       both) would be refused;
+     - the topic is the codec's `debezium_topic`; `DebeziumSource.version` claims
+       `"3.8.0.Final"`, the release the envelope is checked against (a recommendation).
 4. **M20d, the schema registry, Avro and Protobuf.** Confluent framing, subject strategies,
-   compatibility failures halting the table. Parquet is refused on Kafka; JSON lines and JSON
-   arrays as batch messages are an opt-in (Q-SS-5).
+   compatibility failures halting the table. From M20b: the subjects are `debezium_topic`'s
+   `<topic>-key` and `<topic>-value`; Avro needs the topic prefix, schema, table and columns to
+   be Avro names (`debezium_avro_schemas` refuses others; Hop 3c); K6's BACKWARD answers.
+   Parquet is refused on Kafka; JSON lines and JSON arrays as batch messages are an opt-in
+   (Q-SS-5).
 5. **M20e, mirror upsert topics.** `write_mode: mirror` on Kafka: the key is the primary key, the
    value the row, a delete a tombstone.
 6. **M20f, delivery** (DA-API-24).
