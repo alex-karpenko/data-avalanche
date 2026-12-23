@@ -103,6 +103,20 @@ table's halts that table with `SINK_REJECTED`: point it at another `sink.prefix`
 table and snapshot it again. A snapshot (the first one, or a job) appends the table's rows again as
 `r` events, and a job with `"truncate": true` appends a `T` event first.
 
+### Tables without a primary key
+
+A changelog pipeline logs a table without a primary key too. Its log starts where the stream first
+tracks the table: the existing rows aren't copied, because a snapshot can't line a copied row up
+with the stream without a key. A start that would copy such a table warns, and a snapshot job fails
+it. Copying the existing rows is yours to do, for example an `INSERT … SELECT` into the lake's table
+before the pipeline starts, or a one-off export.
+
+On PostgreSQL such a table needs `REPLICA IDENTITY FULL` (or `USING INDEX`). Without it the table is
+skipped when a pattern matched it, and halts (`TABLE_NOT_REPLICABLE`) when `tables.include` names it
+exactly; either way it is never added to the publication. MySQL and MariaDB need nothing extra. A
+table that gains a primary key later halts (`UNSAFE_DDL`); a snapshot job then copies it. Mirror
+mode doesn't track such a table: a pattern skips it, and a named one halts (`NO_IDENTIFIER`).
+
 ## The object-store sink
 
 `sink.type: object_store` appends each table's changes to files in the bucket, in a format any

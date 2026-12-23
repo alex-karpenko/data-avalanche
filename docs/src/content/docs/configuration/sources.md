@@ -30,12 +30,16 @@ it, but it is no longer tested.
 
 **Each table**
 
-- has a primary key, or a `tables.primary_key` override naming NOT NULL, non-floating columns;
+- has a primary key, or a `tables.primary_key` override naming NOT NULL, non-floating columns (in a
+  changelog pipeline, a table without a key instead needs `REPLICA IDENTITY FULL`);
 - has a `REPLICA IDENTITY` other than `NOTHING` that covers the key (the default, the primary key,
   does);
 - is a logged table: PostgreSQL doesn't publish `UNLOGGED` tables.
 
-A table without a key that a pattern matches is skipped with a warning; one named exactly halts.
+In mirror mode a table without a key that a pattern matches is skipped with a warning; one named
+exactly halts. In a changelog pipeline it is logged from the stream on, with `REPLICA IDENTITY FULL`;
+without it the table is skipped (a pattern matched it) or halts (`TABLE_NOT_REPLICABLE`), and is never
+published. See [Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
 
 **The slot and the publication.** `source.postgres.publication` and `slot` name them; both are
 required. A slot name is unique per source server (host and port: V-058), a publication per
@@ -129,7 +133,8 @@ logs only the parent's change. `innodb_native_foreign_keys` restores 8.4's behav
 
 **Tables.** `tables.include` and `exclude` take bare table names (`orders`, `payment_*`), never
 `db.table`: `source.db` is the one database the pipeline reads. Each table needs a primary key or
-a `tables.primary_key` override.
+a `tables.primary_key` override, except in a changelog pipeline (see
+[Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key)).
 
 **Positions.** `source.mysql.replication_type`:
 

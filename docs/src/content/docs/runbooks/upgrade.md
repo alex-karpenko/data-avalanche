@@ -66,6 +66,17 @@ The pipelines stop for as long as no node runs. Each one resumes from its commit
   refuses `changelog` (V-089) and doesn't know `object_store`. To go back to 1.2 later, remove
   such pipelines from the config first.
 
+## From 1.3 to 1.4: tables without a primary key
+
+A changelog pipeline now tracks a table without a primary key. If a pipeline's `tables.include`
+patterns match such a table, it starts tracking it after the upgrade, with a warning that the table
+isn't copied. On PostgreSQL that happens only for a table with `REPLICA IDENTITY FULL`; the others
+are skipped with a warning. Mirror pipelines are unchanged.
+
+To go back to 1.3, first exclude those tables from the pipeline: a 1.3 node can't read a keyless
+table's cached schema, so the pipeline doesn't start there. Then remove their schema documents under
+the pipeline's state location, `schemas/`.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

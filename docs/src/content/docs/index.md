@@ -65,7 +65,8 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
   expired transaction log, nothing more. The object-store sink's files are never compacted or
   expired: that's a bucket lifecycle rule or a job of yours.
 - **Transactions across tables** aren't atomic in the lake: each table commits on its own.
-- **Tables without a primary key** replicate only with a `tables.primary_key` override.
+- **Tables without a primary key** replicate with a `tables.primary_key` override, or as a
+  [changelog](/data-avalanche/configuration/sink/#tables-without-a-primary-key) from the stream on.
 
 ## Where to go next
 

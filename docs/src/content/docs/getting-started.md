@@ -26,8 +26,9 @@ one: `cdc` must own the tables (or be a superuser). Otherwise the pipeline stops
 be owner of table …". For a role that doesn't own them, a DBA creates the publication and the slot:
 see [Source privileges](/data-avalanche/runbooks/source-privileges/).
 
-Every table needs a primary key (or a `tables.primary_key` override), and its `REPLICA IDENTITY`
-must not be `NOTHING`.
+In mirror mode every table needs a primary key (or a `tables.primary_key` override), and its
+`REPLICA IDENTITY` must not be `NOTHING`. A changelog pipeline can also log a table without a key:
+see [Changelog mode](/data-avalanche/configuration/sink/#changelog-mode).
 
 ## 2. Prepare the storage
 
