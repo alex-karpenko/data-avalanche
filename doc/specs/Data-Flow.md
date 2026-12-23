@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-22
+updated: 2026-12-23
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -142,6 +142,11 @@ READ LOCK` model (which could not resume mid-table — an exported snapshot dies
 
 3. Last chunk done ⇒ table fully captured (snapshot_status = completed); streaming simply continues.
 ```
+
+**A keyless table** (changelog mode only) isn't snapshotted: without a key a chunk can't be
+reconciled with the stream (2c). Where its `snapshot_mode` would snapshot it, it streams, with a
+warning, and a dump mode stops it with nothing copied. Its log starts where the stream first
+tracked it (S-M20a.4).
 
 **Consistency is convergent, not a frozen instant.** Every table is PK-keyed and written as an upsert
 with keep-last-by-`_seq` (G-13), so a snapshot row that races a concurrent change converges: within a
@@ -502,7 +507,7 @@ order, uncollapsed, and hands the sink a `TableChangeLog`:
 
 ```
 TableChangeLog {
-    table, schema, identifier,      // as TableChangeSet's
+    table, schema, identifier,      // as TableChangeSet's; the identifier empty for a keyless table
     events:     Vec<RecordBatch>,   // every change, in source order: the source columns
                                     // (nullable), the lineage columns, `__data_avalanche_before`
                                     // (the before-image the source sent, a struct; NULL if none),
@@ -926,7 +931,8 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
    committed (fenced) before the start records the table running, so a crash in between empties
    it again and a restart after it resumes the copy without emptying it. In changelog mode the
    emptying is a `T` event recorded with the job's id: a restart that repeats it finds the table
-   holds it and appends nothing (of two truncating jobs asking for a table, the lower id's).
+   holds it and appends nothing (of two truncating jobs asking for a table, the lower id's). A
+   keyless table isn't copied: the job fails it, and a `truncate` job doesn't empty it.
 3. Tables not in the pipeline config: snapshot is written to the sink but the table is not added to
    the pipeline's streaming set. Such a table is described by its exact name and copied: read
    chunk by chunk, never streamed, so not reconciled.

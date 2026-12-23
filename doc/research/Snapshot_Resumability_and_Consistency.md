@@ -1,5 +1,5 @@
 ---
-updated: 2026-10-28
+updated: 2026-12-23
 domain: Data Flow
 tags: [snapshot, resumability, incremental-snapshot, watermark, keyset, consistency, on-demand, cdc]
 resolves: [G-6, G-7, G-20, DA-SNAP-9, DA-SNAP-10]
@@ -144,7 +144,8 @@ Pagination is a **row-value comparison**, supported by both engines:
 
 **The "no suitable cursor key" fallback is moot.** Per G-13 every replicated table has an identifier
 that is top-level, primitive, NOT NULL, and non-floating — i.e. always a valid, totally-ordered
-keyset key. PK-less tables already halt and never snapshot.
+keyset key. PK-less tables halt in mirror mode; in changelog mode they are tracked keyless and
+never snapshot (M20a, 2026-12-23).
 
 ### Collation pin (subtle, load-bearing)
 
