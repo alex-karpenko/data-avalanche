@@ -1,4 +1,4 @@
-# stream-capability: probes for 1.3.0's changelog path
+# stream-capability: probes for 1.3.0's changelog path and 1.4.0's Kafka sink
 
 Companion to `delta-capability/`, `source-capability/` and the others. It measures what the
 changelog path and the serialization crate planned for 1.3.0 rest on
@@ -12,6 +12,17 @@ changelog path and the serialization crate planned for 1.3.0 rest on
 - **O3:** whether DuckDB and Spark read the codec's files in the sink's Hive layout, across an
   added column, with the `uuid`, `json` and time types and the edge values (DA-SINK-19, Hop 3c's
   reader caveat).
+
+For 1.4.0's Kafka sink (M20b; `Sources_and_Sinks_Expansion.md` §5, DA-SINK-17, DA-SINK-19), on
+the brokers, the registry and Debezium Connect of this crate's own `compose.yaml` (K7 also uses
+test-infra's PostgreSQL 19 and MySQL 9.7):
+- **K1, K2:** transactions and producer fencing (the sink's commit protocol);
+- **K3, K4, K5:** marker records in the data transaction, the transaction timeout and its stall,
+  message size and compression;
+- **K6:** the schema registry's BACKWARD answers for a table's column changes, and `arrow-avro`'s
+  Confluent-framed rows read by the registry's own tools;
+- **K7:** the `debezium` envelope against real Debezium output (the codec's golden files), and
+  Debezium's JDBC sink rebuilding a table from our topic.
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -217,3 +228,405 @@ Parquet with `mergeSchema`, CSV with `header` and `escape='"'`). The tables:
 - **Reader options to document:** Spark's CSV needs `escape='"'` (RFC 4180's doubled quotes) and
   `header`; Spark's Parquet needs `mergeSchema`; DuckDB needs `union_by_name` and
   `hive_partitioning`.
+
+## K1, K2 (2026-12-23, macOS x86_64, `compose.yaml`: Kafka 4.4.0, Kafka 3.9.2, Redpanda v26.3.2)
+
+Transactions and producer fencing, measured with `rdkafka` 0.40.0 (librdkafka 2.16.0), for the Kafka
+sink's commit protocol (M20c, DA-SINK-17). The compose also holds the registry (8.4.1) and
+Debezium Connect (3.8.0.Final) that later probes use; it has its own project name, so it doesn't
+touch `test-infra/`.
+
+```sh
+docker compose -f compose.yaml up -d --wait     # kafka-44 :59244, kafka-39 :59239, redpanda :59226,
+                                                # schema-registry :58081, connect :58083
+cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
+```
+
+| Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
+|---|---|---|---|---|
+| K1 | A transaction commits 5 records, a second aborts 3, one partition | ✅ `read_committed` 5, `read_uncommitted` 8 | ✅ 5 / 8 | ✅ 5 / 8 |
+| K2 fence | A (id X) sends 2; B (X) `init_transactions`; A commits | ✅ A: `Fenced`, fatal=true, requires_abort=false; A's records never read; B commits 1, read | ✅ same | ✅ same |
+| K2 crash | A sends 2 and is leaked; B (X) inits and commits 1 | ✅ only B's record read; B's `init_transactions` took 595 ms | ✅ 589 ms | ✅ 572 ms |
+| K2 late send | After B's init, A sends again, then commits | ✅ send: `InvalidProducerEpoch`; commit: `Fenced`, fatal=true; nothing of A's read | ✅ same codes | ✅ same codes |
+
+The three brokers answered the same on every probe. Kafka 3.9 (before KIP-890) gave the same codes
+as 4.4.
+
+### K1, K2: what it means for M20c
+
+- **A fenced producer is a fatal `Fenced` error** on `commit_transaction`
+  (`RDKafkaErrorCode::Fenced`, `is_fatal()` true, no abort possible). The sink maps it to
+  `CommitOutcome::Fenced`: the owner halts, it doesn't retry or recreate the producer.
+- **A late `send`** after the new owner's `init_transactions` fails in the delivery report with
+  `InvalidProducerEpoch` (a `KafkaError::MessageProduction`, not a `Transaction` error). The sink
+  must treat it as fencing as well, not as a transient produce error.
+- **A crashed owner's open transaction is aborted by the next owner's `init_transactions`**
+  (about 0.6 s here, with `transaction.timeout.ms=60000`; it didn't wait for the timeout), so
+  `read_committed` readers never see the dead owner's records.
+- `read_committed` hides aborted and fenced records on all three brokers; only
+  `read_uncommitted` returns them.
+
+## K3, K4, K5 (2026-12-23, same brokers as K1, K2)
+
+Marker records in the data transaction, the transaction timeout, and message size, for the Kafka
+sink (M20c, DA-SINK-17).
+
+```sh
+cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # about 3 minutes; cmake on PATH (rdkafka)
+```
+
+Every K5 producer is the sink's: idempotent, `acks=all`, `murmur2_random`, transactional id
+`k5-<run>`, each send inside a transaction committed (or, for a refused send, aborted) before the
+read or the size measurement. A transaction's control batch adds a few dozen bytes per commit,
+which doesn't change the ratios.
+
+The bytes on the wire (K5) are the partition's log size from the broker's own tooling, run with
+`docker exec`: `kafka-log-dirs.sh --describe` on both Kafkas, `rpk cluster logdirs describe` on
+Redpanda. `rdkafka` 0.40 has no `describe_log_dirs`.
+
+| Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
+|---|---|---|---|---|
+| K3 | One transaction: 100 records to each of 10 data topics and 1,000 40-byte markers (`p/t0000`…) to a compacted topic, committed; a second writes the same keys and aborts | ✅ `read_committed` 1,000 records, 1,000 keys, all with transaction 1's value; each data topic 100; `read_uncommitted` 2,000; read-back 232 ms | ✅ same; 229 ms | ✅ same; 233 ms |
+| K4 timeout | `transaction.timeout.ms=10000`; begin, send 3, wait, commit | ⚠️ after 15 s the commit **succeeded** (3 records read); after 30 s `Fenced` fatal=true requires_abort=false, 0 read | after 15 s `Fenced` (fatal), 0 read; after 30 s the same | after 15 s `Fenced` (fatal), 0 read; after 30 s the same |
+| K4 stall | A (open) sends 1; B commits 5, same partition; `read_committed` reader | ✅ 0 records in 5 s; 1 ms after A's commit all 6, offsets 0–5, `a0 b0…b4` | ✅ same | ✅ 0 in 5 s; all 6 within 1 ms of A's commit, `a0 b0…b4`, offsets 1,3,4,5,6,7 (Redpanda's own control batches take offsets) |
+| K5 size | 2 MiB value | ✅ (each send in its own transaction) default producer and topic: refused in the client at produce, `MessageSizeTooLarge`; producer at 4 MiB, topic default: fails at delivery, `MessageSizeTooLarge`; topic at 4 MiB, producer default: refused in the client; both at 4 MiB: delivered | ✅ same | ✅ same |
+| K5 compression | 1,000 Debezium PostgreSQL `c` events as `JsonConverter` writes them with schemas on, 3,196 bytes each (3.2 MB), one partition, one transactional producer per codec, the 1,000 events in one committed transaction | ✅ log bytes none 3,209,096; zstd 53,374 (1.7%); lz4 157,221 (4.9%); gzip 85,467 (2.7%) | ✅ 3,209,096; 52,844 (1.6%); 157,207 (4.9%); 85,467 (2.7%) | ✅ 3,209,394; 53,056 (1.7%); 157,513 (4.9%); 85,772 (2.7%) |
+
+The three brokers answered the same, except the K4 timeout at 15 s (below). The K4 timeout probe
+waits 15 s as planned and records the result, then asserts at 30 s. The 15 s result is not stable:
+across three runs, Kafka 4.4 committed twice and was `Fenced` once.
+
+### K3, K4, K5: what it means for M20c
+
+- **A marker written in the data transaction is atomic with the data.** The aborted transaction's
+  markers were never visible to `read_committed`; a reader that keeps the last value per key sees
+  exactly the committed set. The marker topic is read to its end in about 0.2 s for 1,000 keys
+  (a cold consumer, local broker): fine for the start-up read.
+- **Never rely on `transaction.timeout.ms` as the moment a hung transaction ends.** The broker
+  checks for expired transactions every
+  `transaction.abort.timed.out.transaction.cleanup.interval.ms` (10 s by default), so a transaction
+  can outlive its timeout by up to that interval; at 15 s past a 10 s timeout the commit still
+  succeeded in two of three runs on Kafka 4.4. When the commit does fail the code is `Fenced` (fatal), the same as
+  a fencing: the sink halts, its records were never visible. With the default 60 s timeout the
+  bound would be about 70 s (inferred: the timeout plus the 10 s check interval; not measured).
+- **An open transaction stalls every `read_committed` reader of its partition,** even for records
+  other producers committed after it (0 of 5 records in 5 s), and releases them at once when it
+  ends. A hung or slow owner is a stall for readers until the timeout above (or fencing) ends it;
+  the docs should say so, with the transaction timeout as the knob.
+- **Offsets are not dense on Redpanda** (control batches take offsets, here 1,3,4…): the sink and
+  the docs must not assume consecutive offsets, only increasing ones.
+- **Message size has two limits and both must be raised:** the producer's `message.max.bytes`
+  (the client refuses at produce) and the topic's `max.message.bytes` (the broker refuses at
+  delivery). Both fail with `MessageSizeTooLarge`; the sink maps it to a halt that names the
+  event's size and both settings, not a retry. Same on all three brokers.
+- **Compression works on all three, and the Debezium envelope with its schema compresses very
+  well** (zstd 1.6%, gzip 2.7%, lz4 4.9% of the uncompressed log): the schema repeated in every
+  event is most of the bytes. The numbers are for this payload; a schemaless event, or one with
+  random content, will compress less. The values here are 3.2 kB each, twice the plan's
+  estimate, because before and after both carry the column schema.
+
+## K6 (2026-12-23, `compose.yaml`: Confluent Schema Registry 8.4.1, stored on Kafka 4.4.0)
+
+The schema registry's BACKWARD compatibility answers for the schema changes a table's columns can
+make, and whether rows `arrow-avro` 59 writes with Confluent framing are read by the registry's own
+tools (the Kafka sink's Avro mode, M20d, DA-SINK-17).
+
+```sh
+cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # about 10 seconds; cmake on PATH (rdkafka)
+```
+
+Compatibility is asked as `POST /compatibility/subjects/<s>/versions/latest?verbose=true` after
+`PUT /config/<s>` `{"compatibility":"BACKWARD"}`. The framing probe produces the 3 rows to `kafka-44`
+(a transactional producer, `k6-<run>`, committed before the read) and decodes them with
+`docker exec stream-capability-schema-registry-1 kafka-avro-console-consumer --bootstrap-server
+kafka-44:19092 --from-beginning --max-messages 3 --property schema.registry.url=http://localhost:8081`.
+Every subject is `k6-<run>-…`, deleted soft then permanent at the end (also on failure); the
+registry was empty (`[]`, also with `deleted=true`) after the runs.
+
+| Probe | Change (new schema against the latest version) | Registry's answer |
+|---|---|---|
+| K6a | v1 `id long, name ["null","string"]`; add `extra ["null","string"]` with default `null` | ✅ compatible |
+| K6a | same v1; add `extra ["null","string"]` without a default | ✅ incompatible: `READER_FIELD_MISSING_DEFAULT_VALUE` |
+| K6a | same v1; drop `name` | ✅ compatible |
+| K6a | same v1; `id` long to int | ✅ incompatible: `TYPE_MISMATCH` (reader INT, writer LONG) |
+| K6a | v1 `id int, s string`; `id` int to long | ✅ compatible |
+| K6a | same v1; `s` string to int | ✅ incompatible: `TYPE_MISMATCH` (reader INT, writer STRING) |
+| K6b | 3 non-null columns (`id` long, `name` string, `active` boolean), `arrow-avro`'s own schema registered (`{"fields":[…],"name":"topLevelRecord","type":"record"}`, id 4 on the second run), 3 rows encoded with `FingerprintStrategy::Id(id)` | ✅ each row starts `00 00 00 00 04` (magic, big-endian id); the console consumer exits 0 and prints `{"id":1,"name":"plain","active":true}`, `{"id":9223372036854775807,"name":"quote \" \\ ü→😀","active":false}`, `{"id":-3,"name":"","active":true}`: the batch's values, `i64::MAX` exact |
+
+All six answers were the brief's expectations. The registry names the failing field and rule in
+`messages` (with `verbose=true`).
+
+### K6: what it means for M20d
+
+- **For BACKWARD, a column added in the source must be a nullable Avro union with a default
+  `null`** (`["null", T]`, `default: null`), written with `null` first. The same union without a
+  default is refused. Not measured here: whether `arrow-avro`'s own schema for a nullable column
+  carries `default: null` (this probe's three columns are non-null, and its schema for them has no
+  defaults at all). M20d must check that, and add the defaults to the schema text it registers if
+  they are missing.
+- **A dropped column is compatible; a narrowed or retyped one is not** (`long` to `int`, `string`
+  to `int`): that is an evolution the sink halts on or registers under a relaxed subject
+  compatibility, by the plan's choice. A widened type (`int` to `long`) is compatible.
+- **The registry's refusal is specific** (`READER_FIELD_MISSING_DEFAULT_VALUE`, `TYPE_MISMATCH`
+  with the path): the halt message can quote it.
+- **Confluent framing is exactly what `arrow-avro` writes** with `FingerprintStrategy::Id`; the
+  registry's own consumer reads the rows, so the encoder is wire-compatible. The schema registered
+  must be the one the encoder was built from (here arrow-avro's own `topLevelRecord`, a record
+  named by arrow-avro, not by the table); the id comes from the register call (ids are global and
+  not reused: 2 and 3 for the compatibility run, 4 for this one).
+- The console consumer prints Avro `string` with JSON escapes (`😀` for 😀), so a
+  comparison is of parsed JSON, not text.
+
+## K7, the capture (2026-12-23, `compose.yaml`'s Debezium Connect 3.8.0.Final; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+Real Debezium output and our own source's change log, recorded on the same database changes and
+checked in as the codec's golden files: `crates/data-avalanche-codec/tests/golden/debezium/`
+(`pg`, `pg-keyed`, `mysql`). The README there says what the files hold and how to recapture
+them; each directory's README lists that table's divergences and the values that vary per run. The `debezium` envelope (M20b Tasks 5 and 6) is tested against them by
+`crates/data-avalanche-codec/tests/debezium_golden.rs`, which runs in the workspace's
+`cargo test`.
+
+```sh
+docker compose -f compose.yaml up -d --wait                       # and test-infra's postgres-19, mysql-97
+cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
+cargo test -p data-avalanche-codec --test debezium_golden         # from the workspace root
+```
+
+Per server, before the workload:
+- **Debezium:** two connectors on the fixture tables, `snapshot.mode=no_data`,
+  `tombstones.on.delete=true`, the defaults otherwise. `k7-<srv>-json` uses `JsonConverter` with
+  schemas on (topic prefix `k7pgj` / `k7myj`); `k7-<srv>-avro` uses Confluent's `AvroConverter`
+  (`k7pga` / `k7mya`, subjects `<topic>-key` and `-value`). PostgreSQL: `plugin.name=pgoutput`, slot
+  and publication `k7_pg_json` / `k7_pg_avro`, `publication.autocreate.mode=filtered`. MySQL:
+  `database.server.id` 184071 / 184072, schema history topics `k7myj-history` / `k7mya-history`.
+  Each connector is created stopped, its offsets cleared, then resumed, so an earlier run's
+  offsets can't move its start. The workload waits until Debezium reads: PostgreSQL both slots
+  active, MySQL two new binlog dumps in `performance_schema.processlist`.
+- **Ours:** `PgConnector` (slot and publication `k7_pg_ours`) or `MySqlConnector` (GTID, server id
+  184070) on a `sink.write_mode: changelog` pipeline: resolve, prepare, `open_stream` at the plan's
+  position, as `source-pg/tests/pg/common.rs` does. Each table's events go into a `TableLog`,
+  committed per transaction (the `Begin`'s identity, the `Commit`'s position) and flushed once
+  every workload transaction has committed.
+
+The workload is one transaction per statement: insert row 1 with Review Focus 2's edge values,
+insert row 2 with every nullable column NULL, update row 1, delete row 2; on MySQL also a change
+of row 1's key. On PostgreSQL also, on `k7_pg.keyed` (default identity, two `NOT NULL` non-key
+columns, six wide columns TOASTed out of line, checked with `pg_column_toast_chunk_id`): an insert,
+an update of `v` (the wide values unchanged), a change of the key, and a delete. Debezium's topics
+are read once they hold the expected count and have stayed put for 3 s, the JSON topic's with
+each message's headers.
+
+| Server | Table | Our events | Debezium JSON / Avro messages | Tombstones |
+|---|---|---|---|---|
+| PostgreSQL 19 | `k7_pg.types` (`REPLICA IDENTITY FULL`) | 4 | 5 / 5 | 1 |
+| PostgreSQL 19 | `k7_pg.keyed` (default identity, TOAST, `NOT NULL`, a key change) | 4 | 7 / 7 | 2 |
+| MySQL 9.7 | `k7_my.types` (a key change) | 5 | 8 / 8 | 2 |
+
+PostgreSQL has 8 events and 3 tombstones, and MySQL 5 and 2: the fixture was extended and
+recaptured in Task 5's review. Debezium's messages are our log's events in the same order
+(`golden_loads`), with two exceptions:
+- a tombstone follows each delete;
+- an update that changes the key is three messages (below).
+
+- **An update that changes the key** (measured 2026-12-23, both connectors) is:
+  - a `d` under the old key, its `before` the old row (PostgreSQL's default identity gives the key
+    alone);
+  - the old key's tombstone. The `d` and the tombstone both carry the header
+    `__debezium.newkey`, the new key's JSON;
+  - a `c` under the new key, with `__debezium.oldkey`.
+
+  Every Debezium 3.8 message also carries four `__debezium.context.*` headers
+  (`connectorLogicalName`, `connectorName`, `runId`, `taskId`).
+- **A key-only before-image** (a default-identity delete, a key change's old row): Debezium
+  writes the nullable columns as null. A `NOT NULL` column gets its type's fallback, `0` for the
+  `int` and `[]` for the `int[]`, and Debezium's schema marks it `"optional": false`.
+- **Unchanged TOAST, per type:** Debezium writes its placeholder `__debezium_unavailable_value`
+  in the column type's own form:
+  - as text in `text` and `jsonb`;
+  - as its UTF-8 bytes in `bytea`;
+  - as a one-element list in `text[]`;
+  - as its 28 bytes as numbers in `int[]` and `bigint[]`.
+
+  This is the same with `NOT NULL` (`a`) or without (`b`).
+
+- **Avro decodes with `arrow-avro`** (Step 3): every golden key and value, Confluent-framed, decodes
+  with the registry's writer schema (`SchemaStore` by id, `ReaderBuilder::build_decoder`). The
+  `connect.*` properties, the `["null", Value]` unions and the named-type reference from `after`
+  to `before`'s `Value` record are all accepted. `avro_golden_decodes` asserts the edge values
+  as they come back: PostgreSQL's NaN, Infinity and -Infinity as `Float32` / `Float64`;
+  `numeric(12,3)` and MySQL's `decimal(12,3)` as `Decimal128(12, 3)` (123456789.125, then
+  -98765.432); `VariableScaleDecimal` as a struct of its `scale` (9) and its unscaled `Binary`;
+  MySQL's `bigint unsigned` `u64::MAX` as `Int64` -1 and `time` as `Int64` -445506789012. Task 6
+  can compare Arrow values, so the fallback wasn't needed.
+- **Our types where Debezium's defaults differ** (for Task 5; D-M20b.3 asserts these rather than
+  normalizing them): MySQL `bigint unsigned` (Debezium `int64`, `u64::MAX` as `-1`; ours
+  `decimal(20,0)`), `tinyint(1)` (`int8` `1`; ours `Boolean`), `tinyint` (`int8`; ours `Int16`),
+  `set` (`EnumSet` text `"a,b"`; ours a list); PostgreSQL's unconstrained `numeric`
+  (`VariableScaleDecimal`; ours `Utf8`, `numeric_overflow_action: string`, not a decimal as
+  D-M20b.3 assumed), and `jsonb`'s text (Debezium PostgreSQL's spaced form, ours compact). Every time column is precision 6, so `adaptive` mode's millisecond types
+  don't appear.
+- **Unchanged TOAST and a default-identity delete** (`pg-keyed`): Debezium writes `before: null` on
+  the update and the placeholder for each unchanged column (above). The delete's `before` is the
+  key alone, the nullable columns null and the `NOT NULL` ones their fallback.
+- **PostgreSQL signals at every Relation message of a `REPLICA IDENTITY FULL` table**
+  (`SchemaSignal` with the same columns); the probe checks the names and types are the resolved
+  ones and goes on, as the worker's re-describe does.
+- **The Avro capture's `source.name` and record namespaces are `k7pga` / `k7mya`**, the JSON
+  capture's `k7pgj` / `k7myj`: each connector has its own topic prefix. `log.json`'s `source.name`
+  is the JSON one; Task 6 uses the Avro prefix for the Avro comparison.
+- **Cleanup runs on failure too**: the capture runs in its own task (a panic is caught), then the
+  connectors are stopped, their offsets cleared and deleted, walsenders on `k7%` slots ended, the
+  slots, publications, fixtures, `k7pg*` / `k7my*` topics and subjects dropped. Each step is
+  tried whatever the one before did. The test then checks that no `k7%` slot or publication,
+  `k7-<srv>-` connector, topic or subject is left, and fails with every error of the capture, the
+  cleanup and the check. Nothing was left, after the failed runs while writing the probe as well,
+  and after the two recaptures of Task 5's review (2026-12-23), each ending "no k7% slot,
+  publication, connector, topic or subject left".
+- **Partition 0 only**: `read_topic` checks from the metadata that the topic has one partition (the
+  compose brokers' default `num.partitions` is 1).
+
+## K7, the consumers (2026-12-23, `compose.yaml`'s Debezium Connect 3.8.0.Final and its JDBC sink; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+Debezium's own JDBC sink (`io.debezium.connector.jdbc.JdbcSinkConnector` 3.8.0.Final, in the
+Connect image) rebuilds each server's `types` table from a topic the `debezium` envelope wrote, in
+JSON and in Avro. Then, with our tombstones, the probe records what the sink does with them
+(D-M20b.7).
+
+```sh
+cargo test --features k7 --test probe_k7 k7_jdbc_sink -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
+```
+
+Per server, `k7_jdbc_sink_rebuilds_from_our_topic`:
+- **Our source** on the workload, as the capture runs it. PostgreSQL: `types` only (slot and
+  publication `k7_pg_sink`), its four statements. MySQL: its five statements, the key change
+  included, but row 1's `time` within a day (below). Then the source table holds the workload's
+  end state, which is what each target must hold.
+- **Four sink runs at once**, from that one log: JSON and Avro, tombstones off and on. Each run
+  has its own `source.name` and topic, `k7ours{j,a}[t].<schema>.types`. Its messages go in one
+  transaction of a transactional producer.
+  - JSON: `debezium_json` with schemas, the sink's `JsonConverter` with `schemas.enable`.
+  - Avro: `debezium_avro_schemas`' key and value schemas registered under the topic's `-key` and
+    `-value` subjects, and the returned ids framed by `debezium_avro`. The sink uses Confluent's
+    `AvroConverter`.
+- **The sink:** `insert.mode=upsert`, `delete.enabled=true`, `primary.key.mode=record_key`,
+  `schema.evolution=basic`, `consumer.override.isolation.level=read_committed`, and
+  `collection.name.format=k7_target.k7_<srv>_<enc>[_t]` (a schema on test-infra's PostgreSQL that
+  the probe creates).
+- **The check**, every second, per run (each time from that run's own connector start):
+  - the target's rows against the source table's, each column as text (binary as upper-case
+    hex; PostgreSQL's sessions at UTC, MySQL's too);
+  - the sink's consumer group (`connect-<connector>`) against the topic: its committed offset is
+    the number of records once the sink has taken every record, the tombstones included. The
+    high watermark is one further, past the transaction's commit marker, which a committed offset
+    doesn't pass (measured: `4/5`, `5/6`);
+  - the task's state.
+
+  A run is **rebuilt** when the rows are equal and the topic's end is committed with the task
+  running, and the task still runs 70 s later: one more commit interval, past the second commit,
+  where MySQL's failures show. It **fails** when its task does, and the target's state then is
+  recorded. It is **lost** when, past its end, the task leaves `RUNNING` without failing, or the
+  target stops matching; the state and the target's rows are recorded. No run was. It **times
+  out** after 200 s without its end, or after 270 s in all. "Landed" is when the target first
+  holds the source's ids. Each connector is removed when its run ends.
+
+| Server | Encoding | Tombstones | Outcome | Rows landed | Topic's end committed | Task still running at / failed at |
+|---|---|---|---|---|---|---|
+| PostgreSQL 19 | JSON | off | rebuilt, rows equal | 60.3 s | 60.5 s (4/4) | 131.2 s |
+| PostgreSQL 19 | Avro | off | rebuilt, rows equal | 61.2 s | 61.4 s (4/4) | 132.4 s |
+| PostgreSQL 19 | JSON | on (1) | rebuilt, rows equal | 60.3 s | 60.5 s (5/5, the tombstone taken) | 131.7 s |
+| PostgreSQL 19 | Avro | on (1) | rebuilt, rows equal | 61.2 s | 61.4 s (5/5) | 132.4 s |
+| MySQL 9.7 | JSON | off | rebuilt, rows equal | 60.1 s | 60.3 s (6/6) | 130.4 s |
+| MySQL 9.7 | Avro | off | rebuilt, rows equal | 61.0 s | 61.1 s (6/6) | 132.2 s |
+| MySQL 9.7 | JSON | on (2) | task failed: `NullPointerException: Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null`; no table created | — | — | failed at 121.3 s |
+| MySQL 9.7 | Avro | on (2) | task failed: the same; no table created | — | — | failed at 121.8 s |
+
+The table is the full probe run's (the review's re-run, 2026-12-23). "Rows equal" allows only the
+differences below, each asserted by name (`PG_KNOWN`, `MYSQL_KNOWN`). Each run must also meet each
+of them: a stale entry fails the run. The run before it watched the same end with the wrong
+offset (the high watermark), so it never ended. That made it a longer watch: PostgreSQL's
+tombstone runs had committed past their tombstone (`5/6`, the watermark counted) and ran until
+the 200 s deadline without failing. Four runs before those, while writing the probe, found the
+differences and the negative `time` below. Every run gave the same tombstone outcomes.
+
+- **The sink writes at Connect's offset commit**, about 60 s after its start
+  (`offset.flush.interval.ms`, Connect's default), and commits the topic's end in the same
+  round. A failure shows as the task's `FAILED` state at about 120 s, the second commit. At the
+  first commit, Connect's log has the sink's `Failed to flush buffered records, skipping offset
+  commit` (measured). Why the task fails one commit later isn't measured. Our inference: the
+  flush's retries (`flush.max.retries`), then the next commit's attempt.
+- **The key change:** MySQL's `UPDATE … SET id = 3` is our `d` under key 1, then `c` under key 3
+  (the d + tombstone + c split, Task 5). The sink deleted row 1 and wrote row 3: the target holds
+  row 3 alone, as the source does.
+- **The columns the sink created** (`schema.evolution=basic`) are the same in both encodings:
+  - PostgreSQL: `id integer`, `c_smallint smallint`, `c_bigint bigint`, `c_numeric numeric`,
+    `c_numeric_any text` (our `Utf8`), `c_real real`, `c_double double precision`,
+    `c_boolean boolean`, `c_text text`, `c_date date`, `c_time time`, `c_timestamp timestamp`,
+    `c_timestamptz timestamptz`, `c_uuid uuid`, `c_jsonb json`, `c_bytea bytea`,
+    `c_int_array int4[]`.
+  - MySQL: `id integer`, `c_tinyint smallint` (our `int16`), `c_bool boolean` (our boolean),
+    `c_ubigint numeric` (our `decimal(20,0)`: `u64::MAX` exact), `c_decimal numeric`,
+    `c_float real`, `c_double double precision`, `c_varchar text`, `c_date date`, `c_time time`,
+    `c_datetime timestamp`, `c_timestamp timestamptz`, `c_json json`, `c_blob bytea`,
+    `c_enum text`, `c_set text[]` (our list), `c_bit bytea`, `c_year integer`.
+- **The measured differences** (as text, source then target):
+  - PostgreSQL, JSON only: `c_real` `-Infinity` → `0`, `c_double` `Infinity` → `0`.
+    `JsonConverter` reads the string form of a non-finite float as 0. Debezium's JSON has the
+    same form (golden-pinned), so Debezium's own JSON events land the same. Avro carries them.
+  - Both servers: `jsonb`/`json` land as our compact text (`{"a":[1,2.5,null],"b":"x"}`), the
+    same JSON, in the `json` column the sink creates, which keeps the text as written. That's
+    D-M20b.3's fourth divergence. MySQL prints its own `json` spaced.
+  - MySQL, both encodings: `c_bool` `1` → `true`, `c_double` `1.5e300` → `1.5e+300`,
+    `c_timestamp` `2026-12-23 10:11:12.123456` → `… .123456+00` (each engine's text of the same
+    value), and `c_set` `a,b` → `{a,b}`. Our log doesn't mark a set, so it's a list and the sink
+    makes a `text[]` (D-M20b.3's seventh divergence).
+- **MySQL's negative `time` can't go to PostgreSQL** (measured 2026-12-23, both encodings): the
+  fixture's `-123:45:06.789012` is `MicroTime` -445506789012, as Debezium writes it too. The
+  sink's task fails at its first commit with `java.time.DateTimeException: Invalid value for
+  NanoOfDay (valid values 0 - 86399999999999): -445506789012000`. So the sink's MySQL workload
+  sets row 1's `time` to `12:45:06.789012`. That's a limit of the sink's PostgreSQL `time`, not
+  of the envelope.
+- **Tombstones (D-M20b.7), measured, not as expected on PostgreSQL:**
+  - On PostgreSQL the sink rebuilt `types` from our topic with tombstones, in both encodings. That
+    is 5 messages, the tombstone last, after the delete of row 2. The sink committed past the
+    tombstone, and its task still ran a commit interval later (and, in the run before, until
+    200 s). D-M20b.7's planning measurement, on Debezium's own tombstones, failed.
+  - On MySQL it failed, in both encodings, with D-M20b.7's error, and created no table. That's 8
+    messages: the key change's `d` and tombstone of key 1 come before the `c` of key 3, then the
+    delete of row 2 and its tombstone. Without tombstones, the same messages rebuilt the table.
+  - **What differs, from the trace** (Connect's log): the NPE is in creating the missing table.
+    The stack is `DefaultRecordWriter.write` → `resolveBatchByTable` → `tableFromRecord` →
+    `checkAndApplyTableChangesIfNeeded` → `createTable` →
+    `GeneralDatabaseDialect.getCreateTableStatement` → `JdbcKafkaSinkRecord.nonKeyFieldNames` →
+    `KafkaDebeziumSinkRecord.getFilteredPayload`, which reads the value's struct, and it is null.
+    The sink creates a table from the first record of the batch it writes. On MySQL that record
+    is a tombstone; on PostgreSQL it isn't, the table is created, and the later tombstone is
+    taken.
+  - Why the tombstone comes first on MySQL isn't measured. Our inference: the default
+    `buffer.mode=deduplication` keeps each key's last record in the order the keys first came.
+    Key 1's last record is its tombstone (the key change) on MySQL, and its update on
+    PostgreSQL. A table that already exists would then not hit this path.
+  - Either way, a consumer that rebuilds with Debezium's JDBC sink needs `tombstones: false`, as
+    with Debezium's own events. That's M20c's default to decide (D-M20b.7).
+- **Our Avro through Confluent's converter:** the sink's `AvroConverter` read our framed datums by
+  the ids the registry gave our schemas. It recovered the Connect types from our `connect.*`
+  properties: the `Decimal`, the `io.debezium.time.*` types, `Uuid`, `Json` and `int16`. Every
+  column landed the same as from JSON, the infinities aside.
+- **Cleanup runs on failure too**, as the capture's: the sink connectors, the slot and
+  publication, the `k7_pg` fixture and the `k7_target` schema, the `k7_my` database, the `k7ours*`
+  topics and subjects, and the sinks' `connect-k7-*` consumer groups. Then the leftover check, now
+  over every K7 name: `k7-` connectors, `k7` topics and subjects, `connect-k7-` groups,
+  PostgreSQL's `k7%` slots, publications and schemas, and MySQL's `k7%` databases. Every run ended
+  "no k7% slot, publication, schema, database, connector, topic, subject or consumer group left",
+  the failed runs while writing the probe included.
+
+### The Avro envelope's writer
+
+`debezium_avro` writes its datums with `arrow-avro`'s `Encoder` (`AvroSoeFormat`,
+`FingerprintStrategy::Id`: Confluent's `0x00` and big-endian id). Its writer schema is our schema's
+text, set as the Arrow schema's `avro.schema`. The encoder takes the envelope's nested unions:
+`["null", record]`, the named reference from `after` to `Value`, and `source.snapshot`'s
+`[string, "null"]` with its default. So the binary encoding isn't hand-written. The datums are
+built as Arrow arrays of the Avro types: `int` from `Int32` (a Connect `int16` too), `Decimal` from
+`Decimal128`, and the zoned timestamp and the uuid as text. The codec's golden tests decode each
+datum with our schema and Debezium's with the registry's, and compare them
+(`avro_matches_debezium`).

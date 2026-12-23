@@ -1,0 +1,49 @@
+{
+  "table": {
+    "schema": "k7_pg",
+    "name": "keyed"
+  },
+  "identifier": [
+    "id"
+  ],
+  "required": [
+    "id"
+  ],
+  "position": {
+    "start": "pg:1/332BDC70",
+    "end": "pg:1/332D4910",
+    "last_change": "pg:1/332D4910"
+  },
+  "txns": [
+    {
+      "txn": "pg:1/332D3C50",
+      "commit": "pg:1/332D3C80",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/332D3D70",
+      "commit": "pg:1/332D3DA0",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/332D3EE8",
+      "commit": "pg:1/332D3F18",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/332D48E0",
+      "commit": "pg:1/332D4910",
+      "first_event": 0,
+      "events": 1
+    }
+  ],
+  "source": {
+    "connector": "postgresql",
+    "name": "k7pgj",
+    "server_id": null,
+    "binlog_base": null
+  }
+}

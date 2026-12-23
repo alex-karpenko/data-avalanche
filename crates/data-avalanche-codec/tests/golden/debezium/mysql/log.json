@@ -1,0 +1,55 @@
+{
+  "table": {
+    "schema": "k7_my",
+    "name": "types"
+  },
+  "identifier": [
+    "id"
+  ],
+  "required": [
+    "id"
+  ],
+  "position": {
+    "start": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97383:m7a:1-11",
+    "end": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97388:m7a:1-11",
+    "last_change": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97388:m7a:1-11"
+  },
+  "txns": [
+    {
+      "txn": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:97384",
+      "commit": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97384:m7a:1-11",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:97385",
+      "commit": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97385:m7a:1-11",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:97386",
+      "commit": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97386:m7a:1-11",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:97387",
+      "commit": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97387:m7a:1-11",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:97388",
+      "commit": "mysql-gtid:c85c1416-f622-11f1-a812-625b64404105:1-97388:m7a:1-11",
+      "first_event": 0,
+      "events": 1
+    }
+  ],
+  "source": {
+    "connector": "mysql",
+    "name": "k7myj",
+    "server_id": 1,
+    "binlog_base": "mysql-bin"
+  }
+}

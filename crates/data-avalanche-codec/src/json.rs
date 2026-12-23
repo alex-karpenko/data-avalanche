@@ -11,8 +11,38 @@ use data_avalanche_core::{date_text, time_text, timestamp_text};
 use crate::CodecError;
 use crate::cell::{Cell, cell, decimal_text, minified_json};
 
-fn string(out: &mut Vec<u8>, s: &str) {
+/// Writes `s` as a JSON string.
+pub(crate) fn string(out: &mut Vec<u8>, s: &str) {
     serde_json::to_writer(&mut *out, s).expect("a string serializes");
+}
+
+/// A JSON object written key by key, in the order they come (the `debezium` envelope's JSON and
+/// its Avro schemas).
+pub(crate) struct Obj<'o> {
+    out: &'o mut Vec<u8>,
+    first: bool,
+}
+
+impl<'o> Obj<'o> {
+    pub(crate) fn new(out: &'o mut Vec<u8>) -> Self {
+        out.push(b'{');
+        Self { out, first: true }
+    }
+
+    /// Writes `key` and its `:`; the value goes into the returned buffer.
+    pub(crate) fn key(&mut self, key: &str) -> &mut Vec<u8> {
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        string(self.out, key);
+        self.out.push(b':');
+        self.out
+    }
+
+    pub(crate) fn end(self) {
+        self.out.push(b'}');
+    }
 }
 
 /// The text a non-finite float is written as: `NaN`, `Infinity`, `-Infinity`.
