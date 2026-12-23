@@ -84,7 +84,10 @@ the pipeline's state location, `schemas/`.
 A table a `dump_*` snapshot mode copied or stopped is now recorded in `dumps.json` under the
 pipeline's state location, and a start that streams it under another mode copies it again
 (`initial`, `always`) or warns that its changes before now are missing (`never`). The file is new
-and a 1.3 node never reads it, so a rollback leaves it in place without effect. A table a 1.3
+and a 1.3 node never reads it, so a rollback leaves it in place without effect. If a table listed
+there is switched to a streaming mode and streamed under 1.3, delete `dumps.json` (or remove the
+table from it) before upgrading to 1.4 again: otherwise that start snapshots the table again under
+`initial` (a changelog gets a second copy of its rows) or warns falsely under `never`. A table a 1.3
 pipeline dumped and then already switched to a streaming mode before the upgrade isn't caught:
 copy it with a snapshot job. One still under a dump mode at the upgrade is recorded by its first
 start on 1.4.
