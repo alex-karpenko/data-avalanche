@@ -172,8 +172,8 @@ async fn a_snapshot_chunk_lands_once_across_a_crash() {
 
 /// M20a: a table without a primary key in a changelog pipeline. The rows it held before the
 /// pipeline started aren't copied; each change after is logged once, a duplicate row's included,
-/// and so is a TRUNCATE. On PostgreSQL it needs REPLICA IDENTITY FULL: a keyless table without it
-/// is left out of the publication, so its own UPDATEs still work at the source.
+/// and so is a TRUNCATE. On PostgreSQL it needs REPLICA IDENTITY FULL (or USING INDEX): a keyless
+/// table without it is left out of the publication, so its own UPDATEs still work at the source.
 #[tokio::test]
 async fn a_keyless_table_is_logged_from_the_stream_on() {
     require_it!();

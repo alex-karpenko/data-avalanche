@@ -359,6 +359,38 @@ async fn a_changelog_pipeline_tracks_a_keyless_table_with_a_full_identity() {
         .expect("resolve");
     assert!(r.tables.is_empty());
     assert_eq!(r.halted, [(t("plain"), HaltReason::NoIdentifier)]);
-    assert_eq!(r.skipped.len(), 2);
+    // A mirror skips both for the missing key, before their identity is looked at.
+    let no_key = "no primary key and no tables.primary_key entry".to_string();
+    assert_eq!(
+        r.skipped,
+        [(t("log_full"), no_key.clone()), (t("log_plain"), no_key)]
+    );
+    cleanup(&a, &n).await;
+}
+
+/// M20a: a table without a primary key whose REPLICA IDENTITY is a unique index (on a NOT NULL
+/// column) sends that index's columns of the old row: a changelog pipeline tracks it keyless,
+/// with nothing skipped or halted.
+#[tokio::test]
+async fn a_changelog_pipeline_tracks_a_keyless_table_with_an_index_identity() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "resolve_keyless_index",
+        "CREATE TABLE log_indexed (code text NOT NULL, msg text);
+         CREATE UNIQUE INDEX log_indexed_code ON log_indexed (code);
+         ALTER TABLE log_indexed REPLICA IDENTITY USING INDEX log_indexed_code;",
+    )
+    .await;
+    let mut p = pipeline(&n, &["log_indexed"], "", "");
+    p.sink.write_mode = WriteMode::Changelog;
+    let r = connector(&p).resolve_tables().await.expect("resolve");
+    let names: Vec<TableRef> = r.tables.iter().map(|s| s.table().clone()).collect();
+    assert_eq!(names, [n.table("log_indexed")]);
+    assert!(r.tables[0].is_keyless());
+    assert!(r.tables[0].identifier().is_empty());
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    assert!(r.halted.is_empty(), "{:?}", r.halted);
     cleanup(&a, &n).await;
 }

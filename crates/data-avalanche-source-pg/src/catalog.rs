@@ -140,9 +140,9 @@ const UNLOGGED: &str =
 
 /// Why a keyless table whose replica identity is the default (no primary key to send) or `NOTHING`
 /// isn't replicated: published, its UPDATEs and DELETEs would fail at the source.
-pub const KEYLESS_IDENTITY: &str = "a table without a primary key needs REPLICA IDENTITY FULL: \
-     published without it, its UPDATEs and DELETEs fail at the source (ALTER TABLE … REPLICA \
-     IDENTITY FULL)";
+pub const KEYLESS_IDENTITY: &str = "a table without a primary key needs REPLICA IDENTITY FULL or \
+     USING INDEX: published without it, its UPDATEs and DELETEs fail at the source (ALTER TABLE … \
+     REPLICA IDENTITY FULL)";
 
 /// A table as the catalog describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]

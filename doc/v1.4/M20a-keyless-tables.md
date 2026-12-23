@@ -68,8 +68,9 @@ change; no new `HaltReason` variant (D-M20a.4).
   - `pub(crate) fn keyless(&self) -> bool` on `PgConnector` and `MySqlConnector`:
     `self.pipeline.sink.write_mode == WriteMode::Changelog` (the config's `WriteMode`).
   - `pub const KEYLESS_IDENTITY: &str` (`source-pg/src/catalog.rs`, re-exported at the crate
-    root), verbatim: `a table without a primary key needs REPLICA IDENTITY FULL: published without
-    it, its UPDATEs and DELETEs fail at the source (ALTER TABLE … REPLICA IDENTITY FULL)`.
+    root), verbatim: `a table without a primary key needs REPLICA IDENTITY FULL or USING INDEX:
+    published without it, its UPDATEs and DELETEs fail at the source (ALTER TABLE … REPLICA
+    IDENTITY FULL)`.
   - `pub(crate) const KEYLESS_NOT_COPIED: &str` (`pipeline/src/decide.rs`), verbatim: `it has no
     primary key, so it isn't copied: its changelog holds the changes the stream brought since the
     pipeline first tracked it`. It is a start's warning (the worker prefixes `table <t>: `) and a
