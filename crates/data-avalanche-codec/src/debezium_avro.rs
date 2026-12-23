@@ -26,8 +26,8 @@ use data_avalanche_core::TableChangeLog;
 use crate::avro::avro_name;
 use crate::cell::Cell;
 use crate::debezium::{
-    ConnectSchema, DebeziumSource, Envelope, KafkaMessage, Kind, Op, Scalar, envelope, uuid_text,
-    zoned_text,
+    ConnectSchema, DebeziumSource, Envelope, KafkaMessage, Kind, Scalar, encode_times, envelope,
+    push_event, uuid_text, zoned_text,
 };
 use crate::json::{Obj, string};
 use crate::{CodecError, Encoding};
@@ -122,14 +122,7 @@ pub fn debezium_avro(
             ),
             None => None,
         };
-        let tombstone = opts.tombstones && e.op == Op::Delete && key.is_some();
-        messages.push(KafkaMessage {
-            key: key.clone(),
-            value: Some(value),
-        });
-        if tombstone {
-            messages.push(KafkaMessage { key, value: None });
-        }
+        push_event(&mut messages, e.op, key, value, opts.tombstones);
     }
     Ok(messages)
 }
@@ -185,11 +178,7 @@ fn envelope_columns(
         })
         .collect();
     let n = env.events.len();
-    let times = [
-        now_micros.div_euclid(1000),
-        now_micros,
-        now_micros.saturating_mul(1000),
-    ];
+    let times = encode_times(now_micros);
     fields
         .iter()
         .map(|(name, f)| {
@@ -204,11 +193,8 @@ fn envelope_columns(
                     return array(f, &ops.iter().collect::<Vec<_>>(), name);
                 }
                 "ts_ms" | "ts_us" | "ts_ns" => {
-                    let at = ["ts_ms", "ts_us", "ts_ns"]
-                        .iter()
-                        .position(|t| t == name)
-                        .expect("a time field");
-                    let ts = Cell::Int(times[at]);
+                    let (_, at) = times.iter().find(|(t, _)| t == name).expect("a time field");
+                    let ts = Cell::Int(*at);
                     return array(f, &vec![&ts; n], name);
                 }
                 other => unreachable!("an envelope field {other}"),

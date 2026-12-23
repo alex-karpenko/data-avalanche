@@ -12,8 +12,8 @@ use data_avalanche_core::TableChangeLog;
 use crate::CodecError;
 use crate::cell::Cell;
 use crate::debezium::{
-    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Op, Scalar, envelope,
-    twos_complement, uuid_text, zoned_text,
+    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Scalar, encode_times,
+    envelope, push_event, twos_complement, uuid_text, zoned_text,
 };
 use crate::json::{Obj, non_finite, string};
 
@@ -55,14 +55,7 @@ pub fn debezium_json(
         let value = wrap(opts.schemas, &value_schema, |out| {
             payload(out, &env, e, opts.now_micros)
         })?;
-        let tombstone = opts.tombstones && e.op == Op::Delete && key.is_some();
-        messages.push(KafkaMessage {
-            key: key.clone(),
-            value: Some(value),
-        });
-        if tombstone {
-            messages.push(KafkaMessage { key, value: None });
-        }
+        push_event(&mut messages, e.op, key, value, opts.tombstones);
     }
     Ok(messages)
 }
@@ -163,11 +156,7 @@ fn payload(
     s.end();
     o.key("transaction").extend_from_slice(b"null");
     string(o.key("op"), e.op.code());
-    for (name, ts) in [
-        ("ts_ms", now_micros.div_euclid(1000)),
-        ("ts_us", now_micros),
-        ("ts_ns", now_micros.saturating_mul(1000)),
-    ] {
+    for (name, ts) in encode_times(now_micros) {
         write!(o.key(name), "{ts}").expect("a Vec takes writes");
     }
     o.end();

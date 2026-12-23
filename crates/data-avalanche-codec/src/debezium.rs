@@ -12,7 +12,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, TimeUnit};
 use data_avalanche_core::{
     BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, LOGICAL_TAG, LogTxn, SourcePosition, SourceSeq,
-    TRUNCATE_OP, TableChangeLog, UNCHANGED_MASK_PREFIX, timestamp_text,
+    TRUNCATE_OP, TableChangeLog, TableRef, UNCHANGED_MASK_PREFIX, timestamp_text,
 };
 
 use crate::CodecError;
@@ -65,12 +65,49 @@ pub struct DebeziumSource {
     pub binlog_base: Option<String>,
 }
 
+/// A table's Debezium topic, `<name>.<schema>.<table>` (MySQL and MariaDB:
+/// `<name>.<database>.<table>`, the database being the table's schema): what its events are
+/// produced to, and what its schemas are named after (`<topic>.Key`, `<topic>.Envelope`; in a
+/// registry, the subjects `<topic>-key` and `<topic>-value`).
+pub fn debezium_topic(table: &TableRef, source: &DebeziumSource) -> String {
+    format!("{}.{}.{}", source.name, table.schema, table.name)
+}
+
 /// One Kafka message: its key and value bytes. `key: None` is a null key (a keyless table, a
 /// truncate); `value: None` is a tombstone.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KafkaMessage {
     pub key: Option<Vec<u8>>,
     pub value: Option<Vec<u8>>,
+}
+
+/// An event's message, then its tombstone (the key, a null value) when `tombstones` and the
+/// event is a delete of a keyed table (D-M20b.7): what both writers push per event.
+pub(crate) fn push_event(
+    messages: &mut Vec<KafkaMessage>,
+    op: Op,
+    key: Option<Vec<u8>>,
+    value: Vec<u8>,
+    tombstones: bool,
+) {
+    let tombstone = tombstones && op == Op::Delete && key.is_some();
+    messages.push(KafkaMessage {
+        key: key.clone(),
+        value: Some(value),
+    });
+    if tombstone {
+        messages.push(KafkaMessage { key, value: None });
+    }
+}
+
+/// The envelope's `ts_ms`, `ts_us` and `ts_ns`, in the value schema's order: the encode time
+/// (D-M20b.8), `now_micros` microseconds since the Unix epoch.
+pub(crate) fn encode_times(now_micros: i64) -> [(&'static str, i64); 3] {
+    [
+        ("ts_ms", now_micros.div_euclid(1000)),
+        ("ts_us", now_micros),
+        ("ts_ns", now_micros.saturating_mul(1000)),
+    ]
 }
 
 /// Debezium's default `unavailable.value.placeholder`, what an unchanged (TOAST) column is
@@ -355,7 +392,7 @@ pub(crate) fn envelope<'a>(
     }
     Ok(Envelope {
         connector: source.connector,
-        topic: format!("{}.{}.{}", source.name, log.table.schema, log.table.name),
+        topic: debezium_topic(&log.table, source),
         key_columns: key_at.iter().map(|&i| value_columns[i]).collect(),
         value_columns,
         events,
@@ -855,6 +892,35 @@ pub(crate) fn twos_complement(v: i128) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debezium_topic_is_name_schema_table() {
+        let source = |connector, server_id: Option<u64>| DebeziumSource {
+            connector,
+            name: "dbserver1".into(),
+            version: "3.8.0.Final".into(),
+            server_id,
+            binlog_base: server_id.map(|_| "mysql-bin".into()),
+        };
+        // PostgreSQL: `<name>.<schema>.<table>`.
+        assert_eq!(
+            debezium_topic(
+                &TableRef::new("public", "orders"),
+                &source(Connector::Postgresql, None)
+            ),
+            "dbserver1.public.orders"
+        );
+        // MySQL and MariaDB: `<name>.<database>.<table>`, the database being the table's schema.
+        for connector in [Connector::Mysql, Connector::Mariadb] {
+            assert_eq!(
+                debezium_topic(
+                    &TableRef::new("inventory", "orders"),
+                    &source(connector, Some(1))
+                ),
+                "dbserver1.inventory.orders"
+            );
+        }
+    }
 
     #[test]
     fn twos_complement_is_minimal() {

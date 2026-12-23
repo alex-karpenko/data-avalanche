@@ -630,10 +630,43 @@ async fn cleanup_pg() -> Result<()> {
     failed.result()
 }
 
+/// The `k7%` slots, publications and the fixture's schema: each step tried, its error noted, so
+/// a failed one (a slot still held) doesn't leave the others behind.
 async fn drop_pg_objects() -> Result<()> {
     let admin = pg().await?;
-    // A walsender still holding a slot (ours dropped without close, or Debezium's stopping) is
-    // ended; then the inactive slots are dropped.
+    let mut failed = Failures::default();
+    failed.note("the slots", drop_slots(&admin).await);
+    match admin
+        .query(
+            "SELECT pubname FROM pg_publication WHERE pubname LIKE 'k7%'",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => {
+            for r in rows {
+                let name: String = r.get(0);
+                let dropped = admin
+                    .batch_execute(&format!("DROP PUBLICATION IF EXISTS \"{name}\""))
+                    .await;
+                failed.note(
+                    &format!("the publication {name}"),
+                    dropped.map_err(Into::into),
+                );
+            }
+        }
+        Err(e) => failed.note("the publications", Err(e.into())),
+    }
+    let schema = admin
+        .batch_execute("DROP SCHEMA IF EXISTS k7_pg CASCADE")
+        .await;
+    failed.note("the schema k7_pg", schema.map_err(Into::into));
+    failed.result()
+}
+
+/// A walsender still holding a slot (ours dropped without close, or Debezium's stopping) is
+/// ended; then the inactive slots are dropped, until none is left (30 s at most).
+async fn drop_slots(admin: &Client) -> Result<()> {
     for _ in 0..60 {
         admin
             .batch_execute(
@@ -652,25 +685,10 @@ async fn drop_pg_objects() -> Result<()> {
             .await?
             .get(0);
         if n == 0 {
-            break;
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    for r in admin
-        .query(
-            "SELECT pubname FROM pg_publication WHERE pubname LIKE 'k7%'",
-            &[],
-        )
-        .await?
-    {
-        let name: String = r.get(0);
-        admin
-            .batch_execute(&format!("DROP PUBLICATION IF EXISTS \"{name}\""))
-            .await?;
-    }
-    admin
-        .batch_execute("DROP SCHEMA IF EXISTS k7_pg CASCADE")
-        .await?;
     Ok(())
 }
 

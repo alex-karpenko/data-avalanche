@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_Expansion.md §11): K9 replay order, O2 writer type coverage, K11 PostgreSQL transaction identity"
+description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_Expansion.md §11): K9 replay order, O2 writer type coverage, K11 PostgreSQL transaction identity, O1, O3; and for 1.4.0's Kafka sink (§5): K1-K7 transactions, fencing, markers, timeouts, sizes, the registry, the debezium envelope"
 
 # Same convention as the other prototypes: the probe code is gated behind features and OFF by
 # default, so a plain `cargo test` stays instant and green.
@@ -15,8 +15,11 @@ description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_E
 #   cargo test --features k9 --test probe_k9_mysql -- --nocapture --test-threads=1
 #   cargo test --features k9 --test probe_k11_pg   -- --nocapture --test-threads=1
 #   cargo test --features o1 --test probe_o1       -- --nocapture --test-threads=1   # RustFS, Azurite
-#   cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # Kafka 4.4, registry (compose.yaml)
 #   cargo test --features o3 --test probe_o3       -- --nocapture   # Docker: DuckDB and Spark images
+#   docker compose -f compose.yaml up -d --wait                         # then, for K1-K7 (cmake on PATH, rdkafka):
+#   cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1   # Kafka 4.4, 3.9, Redpanda
+#   cargo test --features kafka --test probe_k3_k5 -- --nocapture --test-threads=1   # the same, about 3 minutes
+#   cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # Kafka 4.4, registry (compose.yaml)
 #   cargo test --features k7 --test probe_k7 k7_capture -- --nocapture --test-threads=1   # + Debezium Connect, test-infra
 #   cargo test --features k7 --test probe_k7 k7_jdbc_sink -- --nocapture --test-threads=1  # + the JDBC sink
 #

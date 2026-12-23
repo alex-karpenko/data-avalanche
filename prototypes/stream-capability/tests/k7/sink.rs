@@ -788,9 +788,16 @@ pub(super) async fn sink_mysql() -> Result<Vec<(SinkRun, Outcome)>> {
 pub(super) async fn cleanup_sink() -> Result<()> {
     let mut failed = Failures::default();
     let connect = Connect::new();
+    // Connect's listing failing (Connect down or restarting after a failed run) is noted, and
+    // the steps after it still run: the slot would otherwise hold the server's WAL.
     for srv in ["pg", "my"] {
-        for name in connect.named(&format!("k7-{srv}-sink-")).await? {
-            failed.note(&name, connect.remove(&name).await);
+        match connect.named(&format!("k7-{srv}-sink-")).await {
+            Ok(names) => {
+                for name in names {
+                    failed.note(&name, connect.remove(&name).await);
+                }
+            }
+            Err(e) => failed.note(&format!("the {srv} sink connectors"), Err(e)),
         }
     }
     failed.note(
