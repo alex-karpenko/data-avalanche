@@ -107,13 +107,18 @@ table and snapshot it again. A snapshot (the first one, or a job) appends the ta
 
 A changelog pipeline logs a table without a primary key too. Its log starts where the stream first
 tracks the table: the existing rows aren't copied, because a snapshot can't line a copied row up
-with the stream without a key. A start that would copy such a table warns, and a snapshot job fails
-it. Copying the existing rows is yours to do, for example an `INSERT … SELECT` into the lake's table
+with the stream without a key. A start that would copy such a table warns. Under a `dump_always` or
+`dump_initial` snapshot mode the table is stopped with nothing copied, with the start's warning. A
+snapshot job fails it with `it has no primary key, so it isn't copied: its changelog holds the
+changes the stream brought since the pipeline first tracked it`, and a job with `truncate: true`
+doesn't empty it (no `T` is appended). Copying the existing rows is yours to do, for example an `INSERT … SELECT` into the lake's table
 before the pipeline starts, or a one-off export.
 
 On PostgreSQL such a table needs `REPLICA IDENTITY FULL` (or `USING INDEX`). Without it the table is
 skipped when a pattern matched it, and halts (`TABLE_NOT_REPLICABLE`) when `tables.include` names it
-exactly; either way it is never added to the publication. MySQL and MariaDB need nothing extra. A
+exactly; either way it is never added to the publication. If you set the identity of a tracked table
+back to the default while the pipeline runs, that table's own UPDATEs and DELETEs fail at the
+source until the next start leaves it out. MySQL and MariaDB need nothing extra. A
 table that gains a primary key later halts (`UNSAFE_DDL`); a snapshot job then copies it. Mirror
 mode doesn't track such a table: a pattern skips it, and a named one halts (`NO_IDENTIFIER`).
 
