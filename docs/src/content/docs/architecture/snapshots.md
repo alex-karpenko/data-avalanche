@@ -25,8 +25,8 @@ A pipeline whose tables are all `dump_*` and done shows `actual_state: dumped`.
 
 A table a `dump_*` mode copied or stopped hasn't streamed since, so switched to a mode that streams
 it, it counts as never replicated: under `initial` (or `always`) the next start snapshots it again,
-and under `never` the start streams it and warns that its changes before now are missing. A keyless table (changelog mode) isn't copied either way: the
-start warns of the gap.
+and under `never` the start streams it and warns that its changes before now are missing. A keyless
+table (changelog mode) isn't copied either way: the start warns of the gap.
 
 ## How a snapshot reads
 
