@@ -233,7 +233,18 @@ type Txn<'a> = (u64, &'a [(i64, &'a str)], i64);
 /// One committed transaction per `(commit, rows)`, each row an insert of `(id, doc)` committed at
 /// `DAY` plus `hour` hours; the transaction's identity is its commit − 5.
 fn log(txns: &[Txn<'_>], note: bool) -> TableChangeLog {
-    let mut tl = TableLog::new(schema(note));
+    log_of(schema(note), txns)
+}
+
+/// `items` without a key: a table with no primary key, as a changelog pipeline tracks it.
+fn keyless() -> TableSchema {
+    TableSchema::new(items(), schema(false).columns().to_vec(), vec![]).unwrap()
+}
+
+/// [`log`] of `schema` (`items`, with a `note` column or not, keyed or not).
+fn log_of(schema: TableSchema, txns: &[Txn<'_>]) -> TableChangeLog {
+    let note = schema.columns().iter().any(|c| c.name == "note");
+    let mut tl = TableLog::new(schema);
     let mut seq = 0;
     for (commit, rows, hour) in txns {
         let txn = SourcePosition::Pg(Lsn(commit - 5));
@@ -769,6 +780,46 @@ async fn a_reposition_stores_its_own_position_and_writes_no_file() {
     let marker = state.marker.unwrap();
     assert_eq!(marker.committed_position, SourcePosition::Pg(Lsn(5)));
     assert_eq!(marker.pin, None);
+    assert_eq!(s.files(&items()).await.unwrap().len(), 1);
+}
+
+/// M20a (DA-SINK-15): a keyless table's log (an empty identifier) is repositioned onto another
+/// server's positions: the marker-only append under the empty identifier commits, stores the
+/// reposition's own position, and leaves the events as they were.
+#[tokio::test]
+async fn a_keyless_log_is_repositioned() {
+    let store = memory();
+    let s = sink_of(&store, "p", Compression::None);
+    s.ensure_table(&TableSpec::new(&keyless(), vec![]).unwrap())
+        .await
+        .unwrap();
+    // A duplicate row, as a table with no key can hold.
+    let l = log_of(keyless(), &[(100, &[(1, "a"), (1, "a")], 1)]);
+    assert!(l.identifier.is_empty());
+    let (schema, identifier) = (l.schema.clone(), l.identifier.clone());
+    assert!(matches!(
+        append(&s, l, 1).await,
+        CommitOutcome::Committed { .. }
+    ));
+    assert_eq!(ids(&s).await, [1, 1]);
+    // The new server's position sits below the old marker's.
+    let r = TableChangeLog::marker_only(
+        items(),
+        schema,
+        identifier,
+        SourcePosition::Pg(Lsn(5)),
+        true,
+    );
+    assert!(matches!(
+        append(&s, r, 1).await,
+        CommitOutcome::Committed { .. }
+    ));
+    let state = s.table_state(&items()).await.unwrap();
+    assert!(state.identifier.is_empty(), "{:?}", state.identifier);
+    let marker = state.marker.unwrap();
+    assert_eq!(marker.committed_position, SourcePosition::Pg(Lsn(5)));
+    assert_eq!(marker.pin, None);
+    assert_eq!(ids(&s).await, [1, 1], "the events as they were");
     assert_eq!(s.files(&items()).await.unwrap().len(), 1);
 }
 

@@ -33,6 +33,16 @@ pub(crate) fn orders() -> TableSchema {
     .unwrap()
 }
 
+/// `orders` without a key: a table with no primary key, as a changelog pipeline tracks it.
+pub(crate) fn keyless_orders() -> TableSchema {
+    TableSchema::new(
+        orders().table().clone(),
+        orders().columns().to_vec(),
+        vec![],
+    )
+    .unwrap()
+}
+
 pub(crate) fn spec(schema: &TableSchema) -> TableSpec {
     TableSpec::new(schema, vec![]).unwrap()
 }
@@ -177,6 +187,11 @@ impl Changelog {
     /// `split` is `sink.max_transaction_batch_rows`.
     pub(crate) fn new(split: Option<u64>) -> Self {
         Self::build(split, orders(), false)
+    }
+
+    /// Logs of [`keyless_orders`]: an empty identifier.
+    pub(crate) fn keyless() -> Self {
+        Self::build(None, keyless_orders(), false)
     }
 
     /// `orders` with a `note` text column added, a log made after the column was.
