@@ -7,7 +7,8 @@
 //! while the pipeline was down, so whether a change to a row of a later chunk is applied before
 //! the chunk is emitted isn't fixed. The placement is pinned where it is deterministic: the
 //! worker tests of the GTID chain and the unit tests of `made_order`; the PostgreSQL
-//! `(_lsn, _seq)` order isn't exercised here, the events are read by `_seq` alone.
+//! `(_lsn, _seq)` order isn't exercised here, the events are read by `_seq` alone. M20a: a
+//! table without a primary key is logged from the stream on, never copied.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use arrow_array::types::Int64Type;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use data_avalanche_testkit::require_it;
 
-use crate::harness::{Doc, E2e, Options, eventually};
+use crate::harness::{Doc, E2e, Options, Source, eventually};
 
 /// The table's events as (`_op`, `id`), in `_seq` order.
 async fn events(e: &E2e, table: &str) -> Vec<(String, i64)> {
@@ -165,6 +166,69 @@ async fn a_snapshot_chunk_lands_once_across_a_crash() {
         assert!(at("r", id) < at("D", 2), "r {id}: {all:?}");
     }
     assert_eq!(all.last(), Some(&("I".to_owned(), 11)));
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// M20a: a table without a primary key in a changelog pipeline. The rows it held before the
+/// pipeline started aren't copied; each change after is logged once, a duplicate row's included,
+/// and so is a TRUNCATE. On PostgreSQL it needs REPLICA IDENTITY FULL (or USING INDEX): a keyless
+/// table without it is left out of the publication, so its own UPDATEs still work at the source.
+#[tokio::test]
+async fn a_keyless_table_is_logged_from_the_stream_on() {
+    require_it!();
+    let e = E2e::new(
+        "changelog_keyless",
+        "CREATE TABLE items (id bigint, doc text);
+         CREATE TABLE plain (id bigint, doc text);
+         INSERT INTO plain VALUES (1, 'a');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            sink: ", write_mode: changelog",
+            ..Options::default()
+        },
+    )
+    .await;
+    let pg = matches!(e.source, Source::Postgres { .. });
+    if pg {
+        e.exec("ALTER TABLE items REPLICA IDENTITY FULL").await;
+    }
+    e.exec("INSERT INTO items VALUES (1, 'before'), (2, 'before')")
+        .await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.streaming().await;
+    e.exec("INSERT INTO items VALUES (3, 'x'), (3, 'x')").await;
+    e.exec("UPDATE items SET doc = 'y' WHERE id = 3").await;
+    e.exec("DELETE FROM items WHERE id = 1").await;
+    e.exec("TRUNCATE items").await;
+    e.exec("INSERT INTO items VALUES (4, 'after')").await;
+    if pg {
+        // Published without a full identity, this would fail: "cannot update table".
+        e.exec("UPDATE plain SET doc = 'b'").await;
+    }
+    eventually("every change", Duration::from_secs(60), || async {
+        events(&e, "items").await.len() >= 7
+    })
+    .await;
+    let all = events(&e, "items").await;
+    let ops: Vec<&str> = all.iter().map(|(o, _)| o.as_str()).collect();
+    assert_eq!(ops, ["I", "I", "U", "U", "D", "T", "I"], "{all:?}");
+    let ids: Vec<i64> = all
+        .iter()
+        .filter(|(o, _)| o != "T")
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(
+        ids,
+        [3, 3, 3, 3, 1, 4],
+        "the rows from before weren't copied"
+    );
+    assert!(e.snapshot("items").await.is_none(), "no snapshot");
+    if pg {
+        let plain = e.lake().events(&e.table("plain")).await.expect("reads");
+        assert!(plain.is_none(), "plain isn't tracked");
+    }
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

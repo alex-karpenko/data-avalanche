@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use data_avalanche_config::{Tables, check_partitioning};
-use data_avalanche_core::{ColumnSchema, HaltReason, TableRef, TableSchema};
+use data_avalanche_core::{
+    ColumnSchema, HaltReason, TableRef, TableSchema, first_reserved_collision,
+};
 use tokio_postgres::Client;
 
 use crate::types::{TypeCatalog, TypeInfo, missing, plan_column};
@@ -136,6 +138,12 @@ pub struct Attribute {
 const UNLOGGED: &str =
     "an unlogged table: PostgreSQL doesn't replicate it (ALTER TABLE … SET LOGGED)";
 
+/// Why a keyless table whose replica identity is the default (no primary key to send) or `NOTHING`
+/// isn't replicated: published, its UPDATEs and DELETEs would fail at the source.
+pub const KEYLESS_IDENTITY: &str = "a table without a primary key needs REPLICA IDENTITY FULL or \
+     USING INDEX: published without it, its UPDATEs and DELETEs fail at the source (ALTER TABLE … \
+     REPLICA IDENTITY FULL)";
+
 /// A table as the catalog describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Described {
@@ -187,15 +195,19 @@ fn identity_columns(d: &Described) -> Vec<&str> {
 
 /// A table's schema, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, numeric caps); the identifier (the `tables.primary_key` entry,
-/// else the primary key) passes [`TableSchema::new`] (reserved names, a non-empty identifier of
-/// usable columns); no identifier column is a `bit`, `varbit` or PostGIS one, whose value doesn't
-/// read back as its type's text for a snapshot's cursor (DA-SRC-14; a `string` override reads it
-/// as text, which does); the identifier is inside the REPLICA IDENTITY; partition columns exist
+/// else the primary key): no identifier column is a `bit`, `varbit` or PostGIS one, whose value
+/// doesn't read back as its type's text for a snapshot's cursor (DA-SRC-14; a `string` override
+/// reads it as text, which does); the identifier is non-empty, unless `keyless` (a changelog
+/// pipeline's: the table is then tracked without one; a mirror's keyless table halts on a reserved
+/// column name first, else `NoIdentifier`); it passes [`TableSchema::new`] (reserved names, usable
+/// identifier columns); a keyless table's REPLICA IDENTITY is FULL or an index, else it is
+/// [`KEYLESS_IDENTITY`]; the identifier is inside the REPLICA IDENTITY; partition columns exist
 /// and temporal transforms name temporal columns.
 pub fn table_schema(
     d: &Described,
     tables: &Tables,
     types: &TypeCatalog,
+    keyless: bool,
 ) -> Result<(TableSchema, Notes), HaltReason> {
     if !d.logged {
         return Err(HaltReason::NotReplicable {
@@ -254,8 +266,25 @@ pub fn table_schema(
             ),
         });
     }
+    // A mirror needs a key: what TableSchema::new checks first (a reserved name) still comes first.
+    if identifier.is_empty() && !keyless {
+        return Err(
+            match first_reserved_collision(columns.iter().map(|c| c.name.as_str())) {
+                Some(column) => HaltReason::ReservedColumnCollision {
+                    column: column.to_owned(),
+                },
+                None => HaltReason::NoIdentifier,
+            },
+        );
+    }
     let schema =
         TableSchema::new(d.table.clone(), columns, identifier)?.with_source_id(d.oid.into());
+    // FULL sends the whole old row; USING INDEX the index's columns.
+    if schema.is_keyless() && !matches!(d.replica_identity, b'f' | b'i') {
+        return Err(HaltReason::NotReplicable {
+            reason: KEYLESS_IDENTITY.into(),
+        });
+    }
     let identity = identity_columns(d);
     let missing: Vec<String> = schema
         .identifier()
@@ -621,7 +650,66 @@ mod tests {
             d,
             &pipeline_with("public.orders", tables).tables,
             &TypeCatalog::new(),
+            false,
         )
+    }
+
+    /// As a changelog pipeline plans it: a table without a key is tracked keyless.
+    fn changelog_schema_of(d: &Described) -> Result<(TableSchema, Notes), HaltReason> {
+        table_schema(
+            d,
+            &pipeline_with("public.orders", "").tables,
+            &TypeCatalog::new(),
+            true,
+        )
+    }
+
+    #[test]
+    fn a_keyless_table_needs_a_changelog_pipeline_and_a_full_identity() {
+        let keyless = |replica_identity| {
+            let mut d = orders(replica_identity);
+            d.primary_key.clear();
+            d
+        };
+        assert_eq!(
+            schema_of(&keyless(b'f'), "").unwrap_err(),
+            HaltReason::NoIdentifier,
+            "a mirror needs a key"
+        );
+        for identity in *b"fi" {
+            let (s, _) = changelog_schema_of(&keyless(identity)).unwrap();
+            assert!(s.is_keyless(), "{}", identity as char);
+        }
+        // The default (no primary key to send) and NOTHING: published, the table's UPDATEs and
+        // DELETEs would fail at the source.
+        for identity in *b"dn" {
+            assert_eq!(
+                changelog_schema_of(&keyless(identity)).unwrap_err(),
+                HaltReason::NotReplicable {
+                    reason: KEYLESS_IDENTITY.into()
+                },
+                "{}",
+                identity as char
+            );
+        }
+        // A table with a key plans as in a mirror.
+        assert_eq!(
+            changelog_schema_of(&orders(b'd')).unwrap().0.identifier(),
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn a_mirrors_keyless_table_halts_on_a_reserved_name_before_the_missing_key() {
+        let mut d = orders(b'f');
+        d.primary_key.clear();
+        d.columns.push(attr(6, "_op", 25, -1, false, "text"));
+        assert_eq!(
+            schema_of(&d, "").unwrap_err(),
+            HaltReason::ReservedColumnCollision {
+                column: "_op".into()
+            }
+        );
     }
 
     #[test]
@@ -798,7 +886,7 @@ mod tests {
                     transform,
                 }],
             );
-            table_schema(&orders(b'd'), &tables, &TypeCatalog::new()).map(|_| ())
+            table_schema(&orders(b'd'), &tables, &TypeCatalog::new(), false).map(|_| ())
         };
         use PartitionTransform as P;
         assert!(check("code", P::Identity).is_ok());

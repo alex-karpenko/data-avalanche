@@ -13,7 +13,7 @@ table always converges to the source's rows, however many times a change is repl
 A pipeline replays the changes since its last checkpoint after a crash, a failover, a restart, or
 a lost connection. Three things make that safe, the first one alone sufficient:
 
-1. **Idempotent writes.** Every table is keyed by its primary key (or `tables.primary_key`), and a
+1. **Idempotent writes.** In mirror mode every table is keyed by its primary key (or `tables.primary_key`), and a
    flush writes each key's last state: an upsert, or a delete. Writing the same change set twice
    leaves the same rows.
 2. **The position guard.** Each of the pipeline's Delta commits records the source position it

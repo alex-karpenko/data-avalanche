@@ -320,7 +320,7 @@ Which tables replicate, and per-table settings. Per-table keys name the table ex
 | `exclude` | list of string, or `null` | `[]` | pipeline restart, if the table set changes |  | Globs subtracted from `include`, in the same form. |
 | `column_type_overrides.<key>` | map of logical type | — | pipeline restart | [V-078](/data-avalanche/reference/validation-rules/#v-078) | A column's target type, keyed `table.column`, in the sink-neutral grammar: `int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`… |
 | `numeric_overflow_action` | `string` \| `error` | `string` | pipeline restart | [V-082](/data-avalanche/reference/validation-rules/#v-082) [V-079](/data-avalanche/reference/validation-rules/#v-079) | A `numeric` wider than 38 digits: `string` writes its text; `error` halts the table. |
-| `primary_key.<key>` | map of lists of string | — | pipeline restart |  | The key columns of one table, in place of its primary key (for example a unique index behind `REPLICA IDENTITY USING INDEX`). Changing it means a re-snapshot. |
+| `primary_key.<key>` | map of lists of string | — | pipeline restart |  | The key columns of one table, in place of its primary key (for example a unique index behind `REPLICA IDENTITY USING INDEX`). Changing it means a re-snapshot. A changelog pipeline doesn't need one: a table without a key is logged, not copied. |
 
 ## `pipelines.<name>.tables.snapshots`
 
@@ -351,7 +351,7 @@ The table format and where the tables are written.
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `type` | `iceberg` \| `delta` \| `object_store` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables) or `object_store` (change files). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
-| `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. |
+| `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
 | `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) | The bucket (Azure: container) of the pipeline's tables. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |

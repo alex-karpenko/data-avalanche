@@ -66,6 +66,33 @@ The pipelines stop for as long as no node runs. Each one resumes from its commit
   refuses `changelog` (V-089) and doesn't know `object_store`. To go back to 1.2 later, remove
   such pipelines from the config first.
 
+## From 1.3 to 1.4: tables without a primary key
+
+A changelog pipeline now tracks a table without a primary key. If a pipeline's `tables.include`
+patterns match such a table, it starts tracking it after the upgrade, with a warning that the table
+isn't copied. On PostgreSQL that happens only for a table with `REPLICA IDENTITY FULL` (or
+`USING INDEX`); without it, a table a pattern matched is skipped with a warning, and one named
+exactly in `tables.include` halts (`TABLE_NOT_REPLICABLE`). To track it, set the identity
+(`ALTER TABLE … REPLICA IDENTITY FULL`): a skipped table is tracked from the next start, and for a
+halted one ask a snapshot job for it, which clears the halt and streams the table, with nothing
+copied. Mirror pipelines are unchanged.
+
+To go back to 1.3, first exclude those tables from the pipeline: a 1.3 node can't read a keyless
+table's cached schema, so the pipeline doesn't start there. Then remove their schema documents under
+the pipeline's state location, `schemas/`.
+
+A table a `dump_*` snapshot mode copied or stopped is now recorded in `dumps.json` under the
+pipeline's state location, and a start that streams it under another mode copies it again
+(`initial`, `always`) or warns that its changes before now are missing (`never`). The file is new
+and a 1.3 node never reads it, so a rollback leaves it in place without effect. If a table listed
+there is switched to a streaming mode and streamed under 1.3, delete `dumps.json` (or remove the
+table from it) before upgrading to 1.4 again: otherwise that start snapshots the table again under
+`initial` (a changelog gets a second copy of its rows; a table without a primary key is only warned)
+or warns falsely under `never`. A table a 1.3
+pipeline dumped and then already switched to a streaming mode before the upgrade isn't caught:
+copy it with a snapshot job. One still under a dump mode at the upgrade is recorded by its first
+start on 1.4.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

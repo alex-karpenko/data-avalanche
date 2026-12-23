@@ -269,6 +269,10 @@ impl TableBuffer {
     /// `delete_extra` names the columns a delete carries besides the identifier (the partition
     /// columns a sink prunes by).
     pub fn new(schema: TableSchema, delete_extra: &[String]) -> Result<Self, HaltReason> {
+        // A mirror collapses by key: a keyless table is a changelog pipeline's only.
+        if schema.is_keyless() {
+            return Err(HaltReason::NoIdentifier);
+        }
         let (identifier, delete_columns) = layout(&schema, delete_extra)?;
         Ok(Self {
             schema,
@@ -653,6 +657,17 @@ mod tests {
 
     fn buffer() -> TableBuffer {
         TableBuffer::new(schema(), &["region".into()]).unwrap()
+    }
+
+    /// M20a: a mirror collapses by key, so it refuses a keyless table.
+    #[test]
+    fn a_mirror_buffer_refuses_a_keyless_table() {
+        let s = schema();
+        let keyless = TableSchema::new(s.table().clone(), s.columns().to_vec(), vec![]).unwrap();
+        assert_eq!(
+            TableBuffer::new(keyless, &[]).unwrap_err(),
+            HaltReason::NoIdentifier
+        );
     }
 
     fn row(id: i64, doc: ColumnValue) -> Row {

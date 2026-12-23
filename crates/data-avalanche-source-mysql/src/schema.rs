@@ -355,7 +355,12 @@ impl MySqlConnector {
         Ok(described
             .into_iter()
             .map(|(name, d)| {
-                let planned = plan_table(&d, &self.pipeline.tables, self.tinyint1_as_bool());
+                let planned = plan_table(
+                    &d,
+                    &self.pipeline.tables,
+                    self.tinyint1_as_bool(),
+                    self.keyless(),
+                );
                 (name, planned.map(|p| p.schema))
             })
             .collect())

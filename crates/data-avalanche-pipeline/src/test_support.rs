@@ -551,6 +551,8 @@ pub(crate) struct World {
     pub source: FakeSource,
     pub sink: MemorySink,
     pub docs: PipelineDocs,
+    /// The documents' store, for faults.
+    pub store: Arc<FlakyStore>,
     /// The observer of every core [`Self::core`] makes.
     pub ears: Arc<Ears>,
 }
@@ -562,11 +564,12 @@ impl World {
     }
 
     pub fn with(tables: Vec<TableSchema>) -> Self {
-        let (docs, _) = docs();
+        let (docs, store) = docs();
         Self {
             source: FakeSource::new(tables),
             sink: MemorySink::new(),
             docs,
+            store,
             ears: Arc::default(),
         }
     }

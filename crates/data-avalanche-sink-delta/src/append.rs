@@ -158,7 +158,8 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        Change, Changelog, change_set, local, log_marker, marker, orders, spec, upserts,
+        Change, Changelog, change_set, keyless_orders, local, log_marker, marker, orders, spec,
+        upserts,
     };
     use crate::{DeltaSink, DeltaSinkConfig};
 
@@ -546,6 +547,49 @@ mod tests {
         assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(4)));
         assert_eq!(m.pin, None, "a reposition carries no pin");
         assert_eq!(events(&s).await.len(), 1);
+    }
+
+    /// M20a (DA-SINK-15): a keyless table's log (an empty identifier) is repositioned onto
+    /// another server's positions: the marker-only append under the empty identifier commits,
+    /// stores the reposition's own position, and leaves the events as they were.
+    #[tokio::test]
+    async fn a_keyless_log_is_repositioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sink(&dir, WriteMode::Changelog);
+        s.ensure_table(&spec(&keyless_orders())).await.unwrap();
+        let mut cl = Changelog::keyless();
+        // A duplicate row, as a table with no key can hold.
+        cl.txn(
+            1,
+            0x30,
+            &[Change::Insert(1, Some("a")), Change::Insert(1, Some("a"))],
+        );
+        let log = cl.flush();
+        assert!(log.identifier.is_empty());
+        assert!(matches!(
+            append(&s, log, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        let held = events(&s).await;
+        assert_eq!(held, ["I|1|a|-|-", "I|1|a|-|-"]);
+        // The new server's position sits below the old marker's.
+        let log = TableChangeLog::marker_only(
+            orders().table().clone(),
+            upsert_schema(&keyless_orders()),
+            vec![],
+            SourcePosition::Pg(Lsn(4)),
+            true,
+        );
+        assert!(matches!(
+            append(&s, log, 1).await,
+            CommitOutcome::Committed { .. }
+        ));
+        let state = s.table_state(orders().table()).await.unwrap();
+        assert!(state.identifier.is_empty(), "{:?}", state.identifier);
+        let m = state.marker.unwrap();
+        assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(4)));
+        assert_eq!(m.pin, None, "a reposition carries no pin");
+        assert_eq!(events(&s).await, held);
     }
 
     #[tokio::test]

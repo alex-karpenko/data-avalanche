@@ -1,5 +1,6 @@
 //! Per-table documents beside the snapshot state (Data-Flow §State Layout): the schema cache,
-//! `schemas/<schema>.<table>.json`, one per tracked table, and the halt registry, `halts.json`.
+//! `schemas/<schema>.<table>.json`, one per tracked table, the halt registry, `halts.json`, and
+//! the tables a `dump_*` mode dumped or stopped, `dumps.json`.
 //!
 //! The schema cache holds each table's schema as of the pipeline's checkpoint, with the source's
 //! identity of the table (`TableSchema::source_id`): a restart opens the stream with it, and a
@@ -9,6 +10,13 @@
 //! A tracked table's halt is recorded before the checkpoint passes it: the halted table's changes
 //! after it are dropped, so resuming it from a later checkpoint would skip them. A recorded halt
 //! keeps the table halted at every start until a re-snapshot clears it.
+//!
+//! A table a `dump_*` mode dumped or stopped has no confirmed offset: its changes weren't
+//! streamed since (Data-Flow Phase 0 step 2 ‡). `dumps.json` names those tables, from the start
+//! that dumps or stops one to the first start that streams it, which treats it as added to the
+//! stream. It is written before the next checkpoint, and only once a dump mode has named a table.
+
+use std::collections::BTreeSet;
 
 use data_avalanche_core::{HaltReason, SourcePosition, TableRef, TableSchema};
 use data_avalanche_storage::escape_segment;
@@ -20,6 +28,7 @@ use crate::pipeline::PipelineDocs;
 
 pub const SCHEMAS_PREFIX: &str = "schemas";
 pub const HALTS_KEY: &str = "halts.json";
+pub const DUMPS_KEY: &str = "dumps.json";
 
 impl Document for TableSchema {
     const KIND: &'static str = "table schema";
@@ -85,6 +94,19 @@ impl HaltsDoc {
 
 impl Document for HaltsDoc {
     const KIND: &'static str = "halt registry";
+    const SCHEMA_VERSION: u64 = 1;
+}
+
+/// `dumps.json`: the tables a `dump_*` mode dumped or stopped and no start has streamed since,
+/// in table order, each once (Data-Flow Phase 0 step 2 ‡, S-M20a.6).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DumpsDoc {
+    pub tables: Vec<TableRef>,
+}
+
+impl Document for DumpsDoc {
+    const KIND: &'static str = "dumps";
     const SCHEMA_VERSION: u64 = 1;
 }
 
@@ -195,6 +217,39 @@ impl PipelineDocs {
             .await
     }
 
+    /// The tables a `dump_*` mode dumped or stopped and no start has streamed since; empty when
+    /// no dump mode ever named one.
+    ///
+    /// # Errors
+    /// A storage or decode failure.
+    pub async fn dumps(&self) -> Result<DumpsDoc, StateError> {
+        Ok(self
+            .docs
+            .load::<DumpsDoc>(DUMPS_KEY)
+            .await?
+            .map(|v| v.doc)
+            .unwrap_or_default())
+    }
+
+    /// Replaces the set of dumped tables with `tables`. Nothing is written when the set is
+    /// unchanged (an absent document is the empty set): a pipeline no dump mode named a table of
+    /// never gets the document. Returns whether it was written.
+    ///
+    /// # Errors
+    /// A storage or decode failure.
+    pub async fn save_dumps(&self, tables: &BTreeSet<TableRef>) -> Result<bool, StateError> {
+        let doc = DumpsDoc {
+            tables: tables.iter().cloned().collect(),
+        };
+        if self.dumps().await? == doc {
+            return Ok(false);
+        }
+        self.docs
+            .modify(DUMPS_KEY, |_: Option<DumpsDoc>| Ok(doc.clone()))
+            .await?;
+        Ok(true)
+    }
+
     /// Clears a table's halt (the re-snapshot that resumes it).
     ///
     /// # Errors
@@ -213,6 +268,7 @@ impl PipelineDocs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -457,6 +513,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.since(&TableRef::new("public", "orders")), None);
+    }
+
+    /// S-M20a.6: `dumps.json` reads empty while absent; a write replaces the set, sorted and
+    /// without duplicates, and an unchanged set isn't written again.
+    #[tokio::test]
+    async fn dumps_round_trip_and_read_empty_while_absent() {
+        let p = pipeline();
+        assert_eq!(p.dumps().await.unwrap(), DumpsDoc::default());
+        assert!(
+            !p.save_dumps(&BTreeSet::new()).await.unwrap(),
+            "an empty set isn't written while absent"
+        );
+        assert!(p.docs.store().get(DUMPS_KEY).await.unwrap().is_none());
+        let (a, b) = (TableRef::new("public", "a"), TableRef::new("public", "b"));
+        let set = BTreeSet::from([b.clone(), a.clone()]);
+        assert!(p.save_dumps(&set).await.unwrap());
+        assert_eq!(p.dumps().await.unwrap().tables, vec![a.clone(), b.clone()]);
+        let version = p.docs.store().get(DUMPS_KEY).await.unwrap().unwrap().1;
+        assert!(!p.save_dumps(&set).await.unwrap(), "unchanged");
+        assert_eq!(
+            p.docs.store().get(DUMPS_KEY).await.unwrap().unwrap().1,
+            version,
+            "not written again"
+        );
+        assert!(p.save_dumps(&BTreeSet::from([b.clone()])).await.unwrap());
+        assert_eq!(p.dumps().await.unwrap().tables, vec![b]);
+    }
+
+    #[test]
+    fn dumps_json_shape() {
+        let doc = DumpsDoc {
+            tables: vec![TableRef::new("public", "orders")],
+        };
+        assert_eq!(
+            json(&doc),
+            r#"{
+  "version": 1,
+  "tables": [
+    {
+      "schema": "public",
+      "name": "orders"
+    }
+  ]
+}"#
+        );
+        let e = serde_json::from_str::<DumpsDoc>(r#"{"tables":[],"extra":1}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{e}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Channel A against the target server: the globs select the table set, identifiers decide what
 //! halts and what is skipped, and each column plans per `Type_Mapping.md` (config §11.2).
 
-use data_avalanche_config::NumericOverflowAction;
+use data_avalanche_config::{NumericOverflowAction, WriteMode};
 use data_avalanche_core::{ColumnValueType as V, HaltReason, SourceConnector, TableRef};
 use data_avalanche_source_mysql::{CatalogColumn, Flavour, plan_column, plan_table};
 use data_avalanche_testkit::require_it;
@@ -50,6 +50,29 @@ async fn globs_and_identifiers_decide_the_table_set() {
         "{:?}",
         r.warnings
     );
+    cleanup(&n).await;
+}
+
+/// M20a: a changelog pipeline tracks a table without a primary key, keyless, found by a glob or
+/// listed; the binlog's full row images carry its rows whole.
+#[tokio::test]
+async fn a_changelog_pipeline_tracks_a_keyless_table() {
+    require_it!();
+    let (n, _a) = fresh(
+        "resolve_keyless",
+        "CREATE TABLE order_log (msg TEXT);
+         CREATE TABLE audit (msg TEXT);",
+    )
+    .await;
+    let mut p = pipeline(&n, &["order*", "audit"], "", "");
+    p.sink.write_mode = WriteMode::Changelog;
+    let r = connector(&p).resolve_tables().await.expect("resolve");
+    let t = |name: &str| TableRef::new(&n.db, name);
+    let names: Vec<_> = r.tables.iter().map(|s| s.table().clone()).collect();
+    assert_eq!(names, [t("audit"), t("order_log")]);
+    assert!(r.tables.iter().all(|s| s.is_keyless()));
+    assert!(r.halted.is_empty(), "{:?}", r.halted);
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
     cleanup(&n).await;
 }
 
@@ -127,7 +150,13 @@ async fn columns_plan_per_the_type_table() {
     // The schema alone plans every column as the catalog does: the stream decodes by it.
     let c = connector(&pipeline(&n, &["t"], "", ""));
     let described = c.describe(&["t".to_owned()]).await.unwrap();
-    let planned = plan_table(&described["t"], &pipeline(&n, &["t"], "", "").tables, true).unwrap();
+    let planned = plan_table(
+        &described["t"],
+        &pipeline(&n, &["t"], "", "").tables,
+        true,
+        false,
+    )
+    .unwrap();
     for (col, plan) in planned.schema.columns().iter().zip(&planned.plans) {
         let again = plan_column(
             &CatalogColumn::from_schema(col),

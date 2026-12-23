@@ -19,7 +19,7 @@ mod tls;
 pub mod types;
 pub mod value;
 
-pub use catalog::{Attribute, Described, Notes, Relation, Selection};
+pub use catalog::{Attribute, Described, KEYLESS_IDENTITY, Notes, Relation, Selection};
 pub use connect::{APPLICATION_NAME, IDLE_READS, SESSION_OPTIONS};
 pub use connector::{MIN_SERVER_VERSION, PgConnector};
 pub use pgoutput::{Datum, Message, OldKind, RelationColumn};

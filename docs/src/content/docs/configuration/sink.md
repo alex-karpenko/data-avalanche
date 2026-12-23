@@ -103,6 +103,39 @@ table's halts that table with `SINK_REJECTED`: point it at another `sink.prefix`
 table and snapshot it again. A snapshot (the first one, or a job) appends the table's rows again as
 `r` events, and a job with `"truncate": true` appends a `T` event first.
 
+### Tables without a primary key
+
+A changelog pipeline logs a table without a primary key too. Its log starts where the stream first
+tracks the table: the existing rows aren't copied, because a snapshot can't line a copied row up
+with the stream without a key. A start that would copy such a table warns. After a gap in the
+stream (the position lost, the source server changed), or when the table is added to the stream
+again, the warning says its log lacks the changes made before that start that the stream didn't
+bring. Under a `dump_always` or `dump_initial` snapshot mode the table is stopped with nothing
+copied, with the start's warning; switched later to a mode that streams it, the start warns of the
+same gap. A snapshot job fails it with `it has no primary key, so it isn't
+copied: its changelog holds the changes the stream brought since the pipeline first tracked it`,
+and a job with `truncate: true` doesn't empty it (no `T` is appended). A job that names such a
+table while it is halted, once the table can be replicated again, clears its halt: the table
+streams from the job's start on, nothing is copied, and the job fails it with `it has no primary
+key, so it isn't copied: its halt is cleared, and its changelog lacks the changes made while it was
+halted`.
+
+Copying the existing rows is yours to do: a one-off export of the source table, taken after the
+pipeline's first start (that start creates the lake's table, which holds the changes, not a copy
+of the rows). A row changed while the export runs can appear both in the export and in the log:
+your reader reconciles the two, for example by the events' before and after images.
+
+On PostgreSQL such a table needs `REPLICA IDENTITY FULL` (or `USING INDEX`). Without it the table is
+skipped when a pattern matched it, and halts (`TABLE_NOT_REPLICABLE`) when `tables.include` names it
+exactly; either way it is never added to the publication. If you set the identity of a tracked table
+back to the default while the pipeline runs, that table's own UPDATEs and DELETEs fail at the
+source until you restart the pipeline. The restart leaves the table out: it is skipped with a
+warning if a pattern matched it, and halts with `TABLE_NOT_REPLICABLE` if `tables.include` names it
+exactly. After fixing the identity, ask a snapshot job for a halted table to clear its halt.
+MySQL and MariaDB need nothing extra. A table that gains a primary key later halts (`UNSAFE_DDL`);
+a snapshot job then copies it. Mirror mode doesn't track such a table: a pattern skips it, and a
+named one halts (`NO_IDENTIFIER`).
+
 ## The object-store sink
 
 `sink.type: object_store` appends each table's changes to files in the bucket, in a format any

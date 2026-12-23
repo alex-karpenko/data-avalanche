@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-18
+updated: 2026-12-23
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -100,7 +100,7 @@ smallest unit so one bad pipeline never downs the fleet:
   unreachable catalog, insufficient source privileges or server settings (the start-time source
   preconditions in §11.2), etc. → the affected **pipeline** halts with an error, surfaced via the
   API and metrics, while other pipelines keep running.
-- A glob-discovered table with no primary key, an unsafe DDL change → the affected **table**
+- A glob-discovered table with no primary key (mirror mode), an unsafe DDL change → the affected **table**
   halts (skip + warning) while the rest of the pipeline continues.
 
 This mirrors the per-table halt philosophy in `System-Overview.md`. The boundary is the rule:
@@ -855,7 +855,7 @@ sink:
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
 | `type` | enum `iceberg`\|`delta`\|`object_store` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** `delta` and (from 1.3.0) `object_store` are implemented. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
-| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. Tables need an identifier, as in mirror. `object_store` appends only: `mirror` is an error (V-089). |
+| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. A mirror's tables need an identifier. In `changelog` a table without one is tracked keyless: its changes are logged from where the stream first tracked it, and it is never snapshotted (`Data-Flow.md` Phase 1). `object_store` appends only: `mirror` is an error (V-089). |
 | `bucket` | string | yes (resolvable) | — | PR | Object-storage bucket (Azure: container). |
 | `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. |
 | `flush` | object | no | (below) | R | Flush triggers (§9.4.1). |
@@ -1227,8 +1227,9 @@ on.
 | MySQL | **`binlog_row_metadata = FULL`** | error → halt pipeline; a table map without column names at run time (the setting turned back) → halt table | Column names and ENUM/SET strings in `TABLE_MAP`. A row is decoded by position against the schema as of its statement, which channel C builds partly from the catalog read later: the stream checks each table map's names, signedness, charsets and ENUM/SET strings against that schema and halts the table on a mismatch, instead of reading same-typed columns into each other (`Schema_Change…` §2.2). |
 | MySQL | **The source database's changes reach the binlog**: no binlog filter (`binlog_do_db` / `binlog_ignore_db` empty); a server that replicates from another logs what it applies (`log_replica_updates`, MariaDB `log_slave_updates` = ON) | error → halt pipeline; a server with the setting OFF whose replication status the user can't read → warning, naming the grant | Otherwise the snapshot copies the tables and the stream never sees a change to them, without an error. Even a filter that lets `source.db` through leaves out its DDL and `TRUNCATE` issued from another default database: the server filters a statement by the session's database, not its tables'. MariaDB's `log_slave_updates` default is OFF. |
 | MySQL | **`REPLICATION CLIENT` / `REPLICATION SLAVE`** privilege | error → halt pipeline | Binlog dump access. |
-| Both | Each table has an **identifier**: an inferred PK, or a `tables.primary_key` override whose columns exist and are top-level, primitive, NOT NULL, non-floating; on PostgreSQL no identifier column is `bit`, `varbit` or a hex-bytes type (PostGIS) unless `column_type_overrides` reads it as `string` | error → halt table (explicit table; `IDENTIFIER_NOT_USABLE` for the bit/hex-bytes key) / warning + skip (glob-matched PK-less table) | Upsert/delete keying (G-13, G-30). A bit or hex-bytes key's text isn't valid input for its type, so the snapshot's keyset cursor can't resume past the first chunk. |
+| Both | Each table has an **identifier**: an inferred PK, or a `tables.primary_key` override whose columns exist and are top-level, primitive, NOT NULL, non-floating; on PostgreSQL no identifier column is `bit`, `varbit` or a hex-bytes type (PostGIS) unless `column_type_overrides` reads it as `string` (mirror; in `changelog` a table without one is tracked keyless) | error → halt table (explicit table; `IDENTIFIER_NOT_USABLE` for the bit/hex-bytes key) / warning + skip (glob-matched PK-less table) | Upsert/delete keying (G-13, G-30). A bit or hex-bytes key's text isn't valid input for its type, so the snapshot's keyset cursor can't resume past the first chunk. |
 | PostgreSQL | Identifier columns ⊆ **REPLICA IDENTITY** columns | error → halt table, naming the missing columns | Before-image must carry the old key (`Ghost_Row…` §2). |
+| PostgreSQL | A keyless table (changelog) has **REPLICA IDENTITY FULL** or **USING INDEX** | error → halt table (explicit; `TABLE_NOT_REPLICABLE`) / warning + skip (glob-matched) | The default identity of a table without a primary key, and NOTHING, make its UPDATEs and DELETEs fail at the source once it is published; the table is never published (S-M20a.2). |
 | Both | `tables.partitioning` columns exist; temporal transforms target a date/time column | error → halt table | Partition spec validity (G-24). |
 | Both | No source column is named like a lineage column (`_op`, `_ts`, `_lsn`, `_seq`, `_source_db`, `_pipeline`) or prefixed `__data_avalanche_`, compared case-insensitively | error → halt table (`RESERVED_COLUMN_COLLISION`) | The accumulator injects these columns (§5, D-V1.1). |
 
@@ -1811,6 +1812,9 @@ Every deviation, so nothing is silent:
     capabilities decide at start (Q-SS-1). V-089 checks the value only.
 34. **M19b planning (2026-12-16, S-M19b.1–2)** — the Delta sink appends in changelog mode; a table
     keeps its write mode; `_seq` within a binlog rows event.
+35. **M20a planning (2026-12-23, S-M20a.1–3)** — a changelog pipeline tracks a table without an
+    identifier, keyless, and never snapshots it (§9.4 `write_mode`); on PostgreSQL it needs
+    REPLICA IDENTITY FULL or USING INDEX (§11.2); the glob-found PK-less skip is mirror mode's (§2).
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from

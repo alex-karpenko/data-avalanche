@@ -23,7 +23,7 @@ nothing is tagged until the last one merges.
 | File | What it is | Status |
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, exactly-once for append sinks, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 built its first part (`doc/v1.3/`) |
-| `M20a-keyless-tables.md` | Tables without a primary key in changelog mode (DA-SINK-15) | Next: the plan |
+| [`M20a-keyless-tables.md`](M20a-keyless-tables.md) | Tables without a primary key in changelog mode (DA-SINK-15): logged from the stream on, never copied (D-M20a.1, Oleksii, 2026-12-23); PostgreSQL needs `REPLICA IDENTITY FULL` | **Done** 2026-12-23, PR open: 3 tasks, reviewed one by one, then the whole branch. Spec patches S-M20a.1–6 approved and applied. Two came from the final review: S-M20a.5 lets a job clear a keyless table's halt without a copy, and S-M20a.6 adds `dumps.json`, so that a table switched from a dump mode is copied again or warned. Q-M20a-1 decided as recommended (keyless tables tracked automatically). The final review took four fix waves, which also cover the gap warning and a keyless table's reposition after a source change (plan, Deviations) |
 | `M20b-kafka-probes.md` | Probes K1–K7 and the `debezium` envelope (DA-SINK-17, DA-SINK-19) | Planned |
 | `M20c-kafka-sink.md` | The producer, transactions, markers and topics (DA-SINK-17, DA-DEP-7, DA-CFG-11) | Planned |
 | `M20d-kafka-registry.md` | The schema registry, Avro and Protobuf | Planned |

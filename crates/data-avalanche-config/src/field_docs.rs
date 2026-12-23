@@ -632,7 +632,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.tables.primary_key.*",
         Required,
-        "The key columns of one table, in place of its primary key (for example a unique index behind `REPLICA IDENTITY USING INDEX`). Changing it means a re-snapshot.",
+        "The key columns of one table, in place of its primary key (for example a unique index behind `REPLICA IDENTITY USING INDEX`). Changing it means a re-snapshot. A changelog pipeline doesn't need one: a table without a key is logged, not copied.",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].column",
@@ -662,7 +662,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.write_mode",
         Note("mirror; changelog for object_store"),
-        "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start.",
+        "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied.",
     ),
     f(
         "pipelines.*.sink.bucket",

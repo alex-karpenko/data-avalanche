@@ -5,11 +5,12 @@
 use std::collections::BTreeMap;
 
 use data_avalanche_config::{
-    Tables, Tinyint1Detection, check_column_keys, check_partitioning, check_table_set,
+    Tables, Tinyint1Detection, WriteMode, check_column_keys, check_partitioning, check_table_set,
     column_override, glob_match,
 };
 use data_avalanche_core::{
     ColumnSchema, HaltReason, ResolvedTables, SourceError, TableRef, TableSchema,
+    first_reserved_collision,
 };
 use mysql_async::prelude::Queryable;
 
@@ -152,14 +153,18 @@ pub struct Planned {
 
 /// A table's schema and plans, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, charsets, decimal caps); the identifier (the
-/// `tables.primary_key` entry, else the primary key) passes [`TableSchema::new`] (reserved names,
-/// a non-empty identifier of usable columns); `tables.partitioning` fits the columns. An override
+/// `tables.primary_key` entry, else the primary key) is non-empty, unless `keyless` (a changelog
+/// pipeline's: the binlog's full row images carry a keyless table's rows whole, so it needs no
+/// other rule; a mirror's keyless table halts on a reserved column name first, else
+/// `NoIdentifier`); it passes [`TableSchema::new`] (reserved names, usable identifier columns);
+/// `tables.partitioning` fits the columns. An override
 /// or a `primary_key` entry names its column without case, as MySQL compares column names
 /// (DA-SRC-35); the schema keeps the catalog's spelling.
 pub fn plan_table(
     d: &Described,
     tables: &Tables,
     tinyint1_as_bool: bool,
+    keyless: bool,
 ) -> Result<Planned, HaltReason> {
     let key = table_key(&d.table);
     let catalog = |name: &String| {
@@ -197,6 +202,17 @@ pub fn plan_table(
         });
         plans.push(p);
     }
+    // A mirror needs a key: what TableSchema::new checks first (a reserved name) still comes first.
+    if identifier.is_empty() && !keyless {
+        return Err(
+            match first_reserved_collision(columns.iter().map(|c| c.name.as_str())) {
+                Some(column) => HaltReason::ReservedColumnCollision {
+                    column: column.to_owned(),
+                },
+                None => HaltReason::NoIdentifier,
+            },
+        );
+    }
     let schema = TableSchema::new(d.table.clone(), columns, identifier)?;
     if let Some(fields) = tables.partitioning.get(key) {
         check_partitioning(&schema, fields)?;
@@ -216,6 +232,12 @@ impl MySqlConnector {
     pub(crate) fn tinyint1_as_bool(&self) -> bool {
         self.mysql.tinyint1_as_bool
             && self.mysql.tinyint1_detection == Tinyint1Detection::InformationSchema
+    }
+
+    /// Whether a table without an identifier is tracked: in a changelog pipeline only, which logs
+    /// its changes and never snapshots it.
+    pub(crate) fn keyless(&self) -> bool {
+        self.pipeline.sink.write_mode == WriteMode::Changelog
     }
 
     /// The tables of `source.db` the globs can select.
@@ -406,7 +428,12 @@ impl MySqlConnector {
             let Some(d) = described.remove(&listed.table.name) else {
                 continue; // dropped since it was listed
             };
-            match plan_table(&d, &self.pipeline.tables, self.tinyint1_as_bool()) {
+            match plan_table(
+                &d,
+                &self.pipeline.tables,
+                self.tinyint1_as_bool(),
+                self.keyless(),
+            ) {
                 Ok(p) => {
                     let columns: Vec<&str> =
                         p.schema.columns().iter().map(|c| c.name.as_str()).collect();
@@ -532,6 +559,73 @@ mod tests {
         let globbed = select(&strings(&["*"]), &[], &all);
         assert_eq!(globbed.skipped.len(), 1);
         assert_eq!(globbed.tables.len(), 3);
+    }
+
+    /// `tables` of a pipeline reading `shop.t`, with no other key.
+    fn tables() -> Tables {
+        let yaml = r#"
+config_version: 1
+globals:
+  state: { bucket: app-state }
+pipelines:
+  p:
+    id: p
+    source: { type: mysql, host: db.example.com, db: shop, user: cdc, password: pw, mysql: {} }
+    tables: { include: [t] }
+    sink: { type: delta, bucket: lake, delta: {} }
+"#;
+        let keys = data_avalanche_config::FingerprintKey::from_bytes([1; 32]);
+        data_avalanche_config::load_str(yaml, &BTreeMap::new(), &keys)
+            .unwrap_or_else(|r| panic!("test pipeline: {r:?}"))
+            .config
+            .pipelines
+            .into_values()
+            .next()
+            .unwrap()
+            .tables
+    }
+
+    /// `shop.t` without a primary key, of `int` columns named `names`.
+    fn keyless_table(names: &[&str]) -> Described {
+        let columns = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| CatalogColumn {
+                name: (*name).into(),
+                data_type: "int".into(),
+                column_type: "int".into(),
+                ordinal: i as u32 + 1,
+                nullable: true,
+                ..CatalogColumn::default()
+            })
+            .collect();
+        Described {
+            table: TableRef::new("shop", "t"),
+            columns,
+            primary_key: vec![],
+        }
+    }
+
+    /// M20a: a mirror (`keyless = false`) halts a table without a primary key on a column named
+    /// like a lineage column before the missing key, as `TableSchema::new` checks a reserved name
+    /// first; without such a column, on the missing key. As the PostgreSQL test of this name.
+    #[test]
+    fn a_mirrors_keyless_table_halts_on_a_reserved_name_before_the_missing_key() {
+        let reserved = keyless_table(&["a", "_op"]);
+        assert_eq!(
+            plan_table(&reserved, &tables(), true, false).unwrap_err(),
+            HaltReason::ReservedColumnCollision {
+                column: "_op".into()
+            }
+        );
+        let plain = keyless_table(&["a"]);
+        assert_eq!(
+            plan_table(&plain, &tables(), true, false).unwrap_err(),
+            HaltReason::NoIdentifier
+        );
+        // A changelog pipeline tracks the plain one keyless.
+        let planned = plan_table(&plain, &tables(), true, true).unwrap();
+        assert!(planned.schema.is_keyless());
     }
 
     /// An on-demand snapshot names its tables exactly, whatever the config's patterns say; a

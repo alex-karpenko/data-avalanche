@@ -1,5 +1,5 @@
 ---
-updated: 2026-06-20
+updated: 2026-12-23
 domain: Data Flow
 tags: [iceberg, equality-delete, dedup, primary-key, mor, ghost-row, replica-identity, cdc]
 resolves: [G-13, G-30]
@@ -88,6 +88,13 @@ prefer `USING INDEX` over `FULL` when only a unique index is needed.
 
 A table with **no PK and no `tables.primary_key` override halts** — the existing System-Overview line 50
 contract is kept verbatim. A PK-less table found via a glob is skipped with a warning, not halted.
+
+> **Amended 2026-12-23 (M20a, D-MS.6):** this holds for **mirror** mode. A **changelog** pipeline
+> tracks a PK-less table keyless: no dedup by key is needed to append its events, so none of the
+> surrogate-key risk below applies. It is never snapshotted (a chunk can't be reconciled with the
+> stream without a key; `Data-Flow.md` Phase 1): its log starts where the stream first tracked it.
+> On PostgreSQL it needs REPLICA IDENTITY FULL (or USING INDEX), else its UPDATEs and DELETEs fail
+> at the source once published (`doc/v1.4/M20a-keyless-tables.md`).
 
 This **resolves G-30 by rejection**: the previously-reserved `tables.surrogate_key` field is **removed**
 from the config §16 deferred list, and no append-only/changelog capture mode is added. Rationale: a
