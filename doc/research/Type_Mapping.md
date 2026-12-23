@@ -665,9 +665,13 @@ The `debezium` envelope (`before` / `after` / `source` / `op` / `ts_ms`, for Fli
 ClickHouse and Materialize) is the same codec's second envelope, in JSON (`debezium_json`) and in
 Avro (`debezium_avro`, Confluent framing). Its types follow Debezium 3.8's defaults
 (`decimal.handling.mode=precise`, `binary.handling.mode=bytes`, the micro time types), where our
-log's Arrow type and logical tag say what the column is. Every statement below was measured
-2026-12-23 (probe K7, `prototypes/stream-capability/README.md`) against Debezium 3.8.0.Final's real
-output, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium/`) and
+log's Arrow type and logical tag say what the column is. The statements about types, values,
+placeholders, key changes and headers were measured 2026-12-23 (probe K7,
+`prototypes/stream-capability/README.md`) against Debezium 3.8.0.Final's real output. Three kinds
+of statement are not measurements, and are labelled where they occur: **decisions** of ours
+(D-M20b.5 to .8, Q-M20b-1's per-source facts, the truncate message: Debezium skips truncates by
+default, so K7 has none), **assumptions** (the MariaDB `source` schema, which no golden checks) and
+**plan-stated facts** (D-M20b.4's "Debezium's own remedy is `REPLICA IDENTITY FULL`"). The golden files (`crates/data-avalanche-codec/tests/golden/debezium/`) are
 asserted by `crates/data-avalanche-codec/tests/debezium_golden.rs`; the golden's per-directory
 READMEs list the captured values.
 
@@ -740,13 +744,13 @@ type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or
 - a one-element list of the text in `text[]`;
 - the 28 bytes as numbers in `int[]` and `bigint[]`.
 
-Any other type is null: K7 measured no other. (Debezium's own remedy is `REPLICA IDENTITY FULL`.)
+Any other type is null: K7 measured no other. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
 A key column that was unchanged TOAST takes the before-image's value, since the placeholder isn't
 the key.
 
 **A truncate (D-M20b.6)** is a message with op `t`, a null key, and null `before` and `after`.
 Debezium skips truncates by default (`skipped.operations=t`); ours are kept, as the changelog
-keeps every change.
+keeps every change. This is a decision, not a measurement: K7 captured no truncate.
 
 **A key change (measured on both connectors).** An update that changes the key is split as
 Debezium splits it, into three messages: a `d` under the old key (its `before` the old row; with
@@ -756,10 +760,10 @@ keyless table's delete gets no tombstone, since a tombstone is a key's. Tombston
 optional, one after each delete: a key and a null value. A snapshot row has op `r` and
 `source.snapshot` `"incremental"` (D-M20b.5; stream events `"false"`).
 
-**The `source` block (Q-M20b-1, decided B).** The block is `io.debezium.connector.<connector>.Source`
+**The `source` block (Q-M20b-1, decided B: a decision, not a measurement).** The block is `io.debezium.connector.<connector>.Source`
 version 1 (`postgresql`, `mysql`, `mariadb`: the MariaDB schema is assumed to have MySQL's
 fields, and no golden checks it). From the log it takes `ts_ms`, `ts_us` and `ts_ns` (the commit
-time `_ts`, D-M20b.8), PostgreSQL's `lsn` and MySQL's `file` (the base name plus the six-digit
+time `_ts`, a decision, D-M20b.8), PostgreSQL's `lsn` and MySQL's `file` (the base name plus the six-digit
 file index), `pos` and `row`. From the per-source `DebeziumSource` it takes `name`, `version`, and
 for MySQL and MariaDB `server_id` and `binlog_base`; the transaction's GTID comes from
 `LogTxn::txn` in GTID mode and is null in file/position mode. PostgreSQL's `txId` and `xmin` stay

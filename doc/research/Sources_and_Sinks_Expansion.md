@@ -176,7 +176,7 @@ patches a plan would propose, and Q-SS-1's principle change still goes through a
 | enum / set / bit | string / array / string | `Enum`, `EnumSet`, `Bits` | string |
 | Unchanged (TOAST) | placeholder or omitted (option) | `__debezium_unavailable_value` | placeholder |
 
-**Measured against Debezium 3.8.0.Final (probe K7, 2026-12-23):** the table above is the plan; `Type_Mapping.md`'s Hop 3c holds what the golden tests pin. Where it differs from this table:
+**Measured against Debezium 3.8.0.Final (probe K7, 2026-12-23):** the table above is the plan; `Type_Mapping.md`'s Hop 3c holds what the golden tests pin. Where it differs from this table (the full divergence list, with `tinyint(1)`/`tinyint`, `jsonb`, `enum`/`bit`/`year`, `set` and the rest, is in `Type_Mapping.md`'s Hop 3c; this is a summary, not the whole list):
 - `UInt64` / `decimal(20,0)` is a `Decimal` (base64 two's complement), where Debezium's default writes MySQL `bigint unsigned` as `int64` and `u64::MAX` as `-1`.
 - An unconstrained PostgreSQL `numeric` is our log's `Utf8`, so the envelope writes a string where Debezium writes `VariableScaleDecimal {scale, value}`.
 - NaN and the infinities are the strings `"NaN"`, `"Infinity"` and `"-Infinity"` in Debezium's JSON, and native floats in Avro.
@@ -242,7 +242,7 @@ Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What
 | Concern | 3.x (3.9 the last line **(to verify)**) | 4.x | Consequence |
 |---|---|---|---|
 | Metadata | ZooKeeper or KRaft (KRaft production-ready from 3.3) | KRaft only | 3.9 tested in KRaft mode only (Q-SS-11) |
-| Transactions | since 0.11; no per-transaction epoch bump | KIP-890's server-side defense: the producer epoch bumps after each commit or abort (KAFKA-14562, fix 4.0.0) | on 3.x a zombie's late produce can land in the next transaction of the same producer id: our marker's `owner_epoch` and the lease stay the second fence. A 3.9 KRaft report of transactions stuck in `PrepareCommit` (KAFKA-18957) makes K2/K4 on 3.9 mandatory. **Measured 2026-12-23 (K2, K4):** Kafka 3.9.2 gave the same codes as 4.4.0 on every fencing, crash and late-send probe (`Fenced`, `InvalidProducerEpoch`), and the same stall; no stuck transaction appeared in those runs |
+| Transactions | since 0.11; no per-transaction epoch bump | KIP-890's server-side defense: the producer epoch bumps after each commit or abort (KAFKA-14562, fix 4.0.0) | on 3.x a zombie's late produce can land in the next transaction of the same producer id: our marker's `owner_epoch` and the lease stay the second fence. A 3.9 KRaft report of transactions stuck in `PrepareCommit` (KAFKA-18957) makes K2/K4 on 3.9 mandatory. **Measured 2026-12-23 (K2, K4):** Kafka 3.9.2 gave the same codes as 4.4.0 on every fencing, crash and late-send probe (`Fenced`, `InvalidProducerEpoch`), and the same stall; no stuck transaction was reported (inferred from every run completing; not stated in the README) |
 | Client protocol floor | old clients accepted | 4.0 drops very old request versions (KIP-896) **(to verify)** | librdkafka 2.x speaks both. No impact unless pinned old |
 | Consumer groups | classic protocol | KIP-848 protocol (optional) | none: the source assigns partitions itself, with no group membership |
 | Topic ids (KIP-516) | yes (2.8+) | yes | `ServerIdentity::Kafka`'s topic ids work on both |

@@ -173,6 +173,8 @@ Docker: `apache/kafka:4.4.0`, `apache/kafka:3.9.2`, `redpandadata/redpanda:v26.3
   - **MySQL `set`** isn't a divergence when our log marks the column as a set: the envelope joins
     the list into Debezium's comma-separated `io.debezium.data.EnumSet` text. If the log doesn't
     mark it, the envelope writes the list, and that is a seventh divergence.
+    **Taken:** our log doesn't mark a `set`, so the envelope writes the list (see Deviations,
+    Task 5).
 
   The golden tests assert each divergence; none is normalized away.
 - **D-M20b.4: unchanged TOAST** is Debezium's default placeholder, as text or bytes. Other types
