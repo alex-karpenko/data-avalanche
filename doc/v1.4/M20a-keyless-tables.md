@@ -50,7 +50,7 @@ change; no new `HaltReason` variant (D-M20a.4).
   mirror"), §11.2 (the identifier row), §2 (the glob-found PK-less table): **patched**,
   S-M20a.1–3.
 - `doc/specs/Data-Flow.md` Phase 1, Phase 3 (changelog) and the On-Demand Snapshot Flow:
-  **patched**, S-M20a.4.
+  **patched**, S-M20a.4. Applied 2026-12-23 with Oleksii's approval of the plan.
 - Design records: `doc/research/Ghost_Row_Dedup_and_Primary_Keys.md` §3 (D-13.2, "PK-less tables:
   halt"), amended for changelog mode as D-MS.6 decided (`Multi_Sink_Architecture_and_Delta_Lake.md`:
   "Yes, changelog only"); `doc/v1.3/M19a-changelog-core.md` Q-M19a-1;
@@ -153,11 +153,12 @@ change; no new `HaltReason` variant (D-M20a.4).
 - **Q-M20a-1 — Track keyless tables automatically, or only when asked?** In a changelog pipeline a
   glob that matches a keyless table tracks it from the upgrade on (Review Focus 2). An opt-in (a
   new `tables` key, a V-rule) would keep 1.3's behaviour until asked, and keep a rollback to 1.3
-  safe for pipelines that never opt in. **Recommended: automatic**, as D-MS.6 and config §9.4's
-  `changelog` described the mode; the release notes and the upgrade runbook call it out, with the
-  rollback step (remove the keyless tables' schema documents, or keep 1.4).
+  safe for pipelines that never opt in. **Decided (Oleksii, 2026-12-23): automatic**, as
+  recommended: as D-MS.6 and config §9.4's `changelog` described the mode; the release notes and
+  the upgrade runbook call it out, with the rollback step (remove the keyless tables' schema
+  documents, or keep 1.4).
 
-## Spec patches (applied before execution, with approval)
+## Spec patches (approved and applied 2026-12-23)
 
 - **S-M20a.1** — Configuration §9.4, `write_mode`'s note: "Tables need an identifier, as in
   mirror." becomes "A mirror's tables need an identifier. In `changelog` a table without one is
