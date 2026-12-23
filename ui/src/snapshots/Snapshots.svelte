@@ -77,7 +77,7 @@
   <p class="notice failing unreadable" role="alert">{u.pipeline}: {u.error}. Its jobs aren't listed.</p>
 {/each}
 
-<section class="panel running" class:stale>
+<section class={['panel running', { stale }]}>
   <h3>Running now · {cards.length} · queued {queued.length}</h3>
   {#each cards as c (c.href)}
     <div class="card">
@@ -94,12 +94,12 @@
   {/each}
 </section>
 
-<section class="panel" class:stale>
+<section class={['panel', { stale }]}>
   <h3>Last 24 hours</h3>
   <div {@attach measure}><Timeline t={day} {width} /></div>
 </section>
 
-<section class="panel" class:stale>
+<section class={['panel', { stale }]}>
   <h3>All jobs</h3>
   <nav class="chips" aria-label="Show">
     {#each SHOWS as s (s.id)}

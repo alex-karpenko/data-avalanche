@@ -198,7 +198,7 @@
   </p>
 </section>
 
-<section class="panel events" class:stale>
+<section class={['panel events', { stale }]}>
   {#if page.fresh.length > 0}
     <button type="button" class="fresh" onclick={() => page.showFresh()}>
       ↑ {page.fresh.length} new {page.fresh.length === 1 ? 'event' : 'events'}
@@ -214,7 +214,7 @@
     <h3>{d.day}</h3>
     <ul>
       {#each d.events as e (e.key)}
-        <li class:open={opened?.key === e.key}>
+        <li class={{ open: opened?.key === e.key }}>
           <button type="button" class="row" aria-expanded={opened?.key === e.key} onclick={() => toggle(e.key)}>
             <span class="time">{clock(at(e.at) ?? 0)}</span>
             <span class="chip {toneOf(e) === 'neutral' ? '' : toneOf(e)}">{tagOf(e.kind)}</span>

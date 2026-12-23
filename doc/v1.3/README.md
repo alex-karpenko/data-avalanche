@@ -32,6 +32,7 @@ nothing is tagged until the last one merges.
 | [`M19e-object-store-sink.md`](M19e-object-store-sink.md) | The object-store sink: change files in the bucket, a marker beside them, `sink.type: object_store` (DA-SINK-18, the config shape of DA-CFG-11) | **Plan approved** 2026-12-18: 6 tasks; spec patches S-M19e.1–4 approved and applied. Decided before it (Oleksii, 2026-12-18): `uuid` as text in Parquet, `time` as text in Parquet and Avro, Spark's CSV/Avro caveat documented, compression an option (none by default). Probes O1 and O3 done 2026-12-18. **Executed** 2026-12-18…22: 6 tasks, each reviewed (Tasks 1, 2 and 6 with one fix round each; Task 2's brought S-M19e.5, a lost commit and a reposition). The whole-branch review found an append deleting an earlier attempt's files before it claimed the marker; three fix waves (2026-12-18…22) closed it and the rest (S-M19e.6–8: the claim, the claim count, a reposition raising it), each with a scoped re-review. **Merged** 2026-12-22 (#90); DA-SINK-18 ✅, DA-CFG-11 🔄 (tracker §96), and one follow-up, DA-API-22 (the table page's sink reads, predates M19e) |
 | [`M19f-table-reads.md`](M19f-table-reads.md) | The table page's sink reads: the sink alone, on a read profile of timeouts, so a hung store ends the read within 30 s (DA-API-22) | **Plan approved** 2026-12-22: 2 tasks, no spec patch; fixed in 1.3.0 (Oleksii, 2026-12-22), with short timeouts rather than a kept reader (D-M19f.1, keeping D-M13d.7); Q-M19f-1 decided as recommended (15 s a request, 2 s to connect, 2 retries within 10 s). **Executed** 2026-12-22: 2 tasks, each reviewed (commits f1c84f2 and 60accda). The whole-branch review found a hung Delta store taking 30–50 s, since a table's reads wait in turn; the fix wave bounds the whole read at 30 s (`FACTS_READ_BOUND`, the plan's Deviations), with a scoped re-review. **Merged** 2026-12-22 (#92); DA-API-22 ✅ (tracker §97) |
 | [`M19g-console-sink-labels.md`](M19g-console-sink-labels.md) | The console shows another sink's tables by their version, without Delta's MERGE cost (DA-API-23) | **Plan approved** 2026-12-22: 1 task, no spec patch; in 1.3.0 (Oleksii, 2026-12-22: hide the files for a non-Delta sink, its version headed `Version`); Q-M19g-1 decided as recommended (the other Delta-only wording is a 1.4.0 gap, DA-API-24). **Executed** 2026-12-22: 1 task, reviewed (commit 222f37e). The whole-branch review found no Critical or Important issue; its fix wave (2d21e51), with a scoped re-review, ranks another sink's table never `costly`, rewords the docs and adds two tests (the plan's Deviations). **Merged** 2026-12-22 (#95); DA-API-23 ✅, DA-API-24 🆕 for 1.4.0 (tracker §98) |
+| [`v1.3.0-release.md`](v1.3.0-release.md) | The `1.3.0` release by `doc/v1.0/README.md`'s checklist: the refresh (`object_store` 0.14.3, Svelte 5.63 and its deprecations; TypeScript 6 and `mermaid` 12 held), the verification (bench and chaos on the new core), the docs, the bump | **Plan approved** 2026-12-22, Q-1.3.0-1…3 as recommended. The refresh done 2026-12-22 (RustFS held at 1.0.7). Verified 2026-12-22…23: IT 2,077, E2E 78/78 on PostgreSQL 19 (browser flows) and MySQL 9.7, bench and chaos on both (p99 30.6 / 30.7 s, failover 53.2 / 52.3 s; MySQL's churn writes 14.5 MB a MERGE, M19c's `_seq` index). The docs checked. The bump 2026-12-23 (uuid 1.30.0 and zstd 0.14.6 moved with it) |
 
 ## For 1.3.0
 
@@ -82,3 +83,26 @@ Built as seven plans, each on its own branch with its own PR (Q-SS-8), then the 
    - the dependency refresh, `object_store` 0.14.2 → 0.14.3 among it;
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
    - the verification, the bump and the tag.
+
+## For the 1.3.0 release notes
+
+Collected at the release (`v1.3.0-release.md`, R-1.3.0.7):
+
+- **Delta in changelog mode** (M19a–c): `sink.write_mode: changelog` makes each table an
+  append-only Delta table of every change, in the source's order, each one once: inserts, updates,
+  deletes, snapshot rows (`r`) and truncates, with the row's before-image where the source sends
+  it. Tables without a primary key still need a `tables.primary_key` override.
+- **The object-store sink** (M19d, M19e): `sink.type: object_store` writes that changelog as files
+  in the bucket, in Parquet (the default), Avro, JSON lines, JSON arrays, CBOR or CSV, optionally
+  gzip- or zstd-compressed, one file per table per UTC day per flush under
+  `<prefix>/<schema>/<table>/dt=<day>/`. A marker per table commits each append; a reader that
+  lists the files keeps the ones the marker counts (`configuration/sink.md`). Compaction and
+  expiry are the bucket's lifecycle rules or a job of yours.
+- **Upgrading from 1.2** (`runbooks/upgrade.md`, "From 1.2 to 1.3"): a rolling restart. A MySQL or
+  MariaDB change's `_seq` gains a third part, and a snapshot row's `_lsn` and `_seq` stand at
+  their place in the stream, in mirror tables too. Add a changelog or object-store pipeline once
+  every node runs 1.3; remove it before going back to 1.2.
+- **The console** (M19f, M19g): the table page's reads end within 30 s when the store hangs, and a
+  table of the object-store sink shows its version under "Version", without Delta's MERGE cost.
+- **Dependencies:** `object_store` 0.14.3, Svelte 5.63, and the rest at their newest
+  (`v1.3.0-release.md`, §1).

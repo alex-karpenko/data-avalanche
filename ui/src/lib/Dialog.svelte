@@ -76,7 +76,7 @@
     {#if blocked !== null}<p class="muted">{blocked}</p>{/if}
     <div class="buttons">
       <button type="button" onclick={onClose} disabled={busy}>Cancel</button>
-      <button type="button" class="go" class:destructive onclick={go} disabled={busy || blocked !== null}>
+      <button type="button" class={['go', { destructive }]} onclick={go} disabled={busy || blocked !== null}>
         {busy ? `${confirm}…` : confirm}
       </button>
     </div>

@@ -6,7 +6,7 @@
   let { tiles, stale = false }: { tiles: Tile[]; stale?: boolean } = $props();
 </script>
 
-<div class="tiles" class:stale>
+<div class={['tiles', { stale }]}>
   {#each tiles as t (t.key)}
     <div class="tile {t.tone}">
       <div class="k">{t.key}</div>

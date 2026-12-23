@@ -25,7 +25,7 @@
     {#if line.target !== null}
       <line class="target" x1="0" x2={W} y1={line.target} y2={line.target} />
     {/if}
-    <polyline class:over={line.over} points={line.points} />
+    <polyline class={{ over: line.over }} points={line.points} />
   </svg>
 {/if}
 

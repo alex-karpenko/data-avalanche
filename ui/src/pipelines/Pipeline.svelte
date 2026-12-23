@@ -133,7 +133,7 @@
   {#if can && target !== null}
     <div class="actions">
       {#each offered as v (v)}
-        <button type="button" class:destructive={ACTIONS[v].destructive} disabled={offline} onclick={() => (acting = v)}>
+        <button type="button" class={{ destructive: ACTIONS[v].destructive }} disabled={offline} onclick={() => (acting = v)}>
           {ACTIONS[v].label}
         </button>
       {/each}
@@ -149,7 +149,7 @@
     <p class="notice failing" role="alert">{failing}</p>
   {/if}
 
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     <Chart
       label="Lag, last 6 hours"
       unit="seconds"
@@ -164,7 +164,7 @@
   </section>
 
   <div class="cols">
-    <section class="panel" class:stale>
+    <section class={['panel', { stale }]}>
       <h3>Tables · {tables.length}</h3>
       <table>
         <thead>
@@ -189,7 +189,7 @@
     </section>
 
     <aside>
-      <section class="panel" class:stale>
+      <section class={['panel', { stale }]}>
         <h3>Source</h3>
         {#if page.figures?.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
@@ -205,7 +205,7 @@
         {/if}
         {#if readAt !== null}<p class="muted">read {ago(readAt, now)}</p>{/if}
       </section>
-      <section class="panel" class:stale>
+      <section class={['panel', { stale }]}>
         <h3>Snapshot</h3>
         {#if snap.current !== null}
           <p><a href={snap.current.href}>{snap.current.job}</a> {snap.current.what}</p>
@@ -225,13 +225,12 @@
     </aside>
   </div>
 
-  <section class="panel" class:stale>
+  <section class={['panel', { stale }]}>
     <h3>Activity on this pipeline</h3>
     <ul class="activity">
       {#each lines as e (e.key)}
         <li
-          class:on={e.key === hovered}
-          class={e.severity}
+          class={[e.severity, { on: e.key === hovered }]}
           onmouseenter={() => (hovered = e.key)}
           onmouseleave={() => (hovered = null)}
         >
@@ -246,7 +245,7 @@
   </section>
 
   {#if acting !== null && target !== null}
-    {@const v = acting}
+    {const v = $derived(acting)}
     <Dialog
       title="{ACTIONS[v].label} {id}?"
       lines={[ACTIONS[v].effect(target)]}

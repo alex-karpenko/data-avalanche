@@ -1,7 +1,7 @@
 # data-avalanche
 
-Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables on object storage
-(S3, GCS, Azure Blob), written in Rust. A cluster of nodes shares the pipelines: membership by
+Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables, or change files, on
+object storage (S3, GCS, Azure Blob), written in Rust. A cluster of nodes shares the pipelines: membership by
 gossip, ownership by a lease in the object store, so a node that leaves or dies hands its
 pipelines to the others. Each node serves a management API with an embedded admin console, and
 each release ships as a container image and a Helm chart, with a documentation site.
@@ -30,8 +30,12 @@ each release ships as a container image and a Helm chart, with a documentation s
 
 - **Sources:** PostgreSQL 15–19 (logical replication, `pgoutput`); MySQL 8.4 and 9.7 LTS and
   MariaDB 10.11–12.3 LTS (the binlog in row format, by GTID or by file and position).
-- **Sink:** Delta Lake, one table per source table, mirroring it (upserts and deletes by primary
-  key). Apache Iceberg is designed but not built: it waits on the `iceberg-rust` crate.
+- **Sinks:**
+  - Delta Lake, one table per source table. It mirrors the table (upserts and deletes by primary
+    key), or, in changelog mode, appends every change in the source's order.
+  - Change files in the bucket (the object-store sink): the changelog as Parquet, Avro, JSON lines,
+    JSON arrays, CBOR or CSV, in a Hive-style layout any reader opens without a table format.
+  - Apache Iceberg is designed but not built: it waits on the `iceberg-rust` crate.
 - **Storage:** Amazon S3 (and S3-compatible stores), Google Cloud Storage, Azure Blob Storage.
 
 ## Install and documentation
@@ -46,23 +50,23 @@ each release ships as a container image and a Helm chart, with a documentation s
 
 ## Status
 
-The current release is **1.2.2**. data-avalanche is released one minor release at a time, each
+The current release is **1.3.0**. data-avalanche is released one minor release at a time, each
 planned as milestones in its own folder under `doc/`:
 - v1 (1.0.0) in [`doc/v1.0/`](doc/v1.0/README.md), which also holds the conventions every release
   follows;
 - 1.1.0 in [`doc/v1.1/`](doc/v1.1/README.md);
 - 1.2.0 and the 1.2.1 and 1.2.2 patch releases in [`doc/v1.2/`](doc/v1.2/README.md);
-- 1.3.0, in progress, in [`doc/v1.3/`](doc/v1.3/README.md).
+- 1.3.0 in [`doc/v1.3/`](doc/v1.3/README.md).
 
 The newest folder's `README.md` says what has landed and what is next. The research for the next
-features (Kafka and object-store sinks, a Kafka source) is
+features (a Kafka sink, a Kafka source) is
 [`doc/research/Sources_and_Sinks_Expansion.md`](doc/research/Sources_and_Sinks_Expansion.md).
 
 ## Layout
 
 - `crates/`: the application, one crate per subsystem (core types, config, storage and state,
-  the PostgreSQL and MySQL sources, the pipeline, the Delta sink, the cluster, the management API,
-  telemetry, the test kit, the binary).
+  the PostgreSQL and MySQL sources, the pipeline, the serialization codec, the Delta and
+  object-store sinks, the cluster, the management API, telemetry, the test kit, the binary).
 - `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`: the generated reference
   pages, the release gates, and the acceptance runs.
 - `ui/`: the admin console (Svelte), embedded into the binary.
@@ -72,7 +76,7 @@ features (Kafka and object-store sinks, a Kafka source) is
 - `test-infra/`: the containers the integration and end-to-end tests run against
   (`test-infra/README.md`), and a k3s setup.
 - `doc/`: the specifications (`doc/specs/`), the research and design decisions (`doc/research/`),
-  the release plans (`doc/v1.0/`, `doc/v1.1/`, `doc/v1.2/`) and the design gap tracker
+  the release plans (`doc/v1.0/` to `doc/v1.3/`) and the design gap tracker
   (`doc/analysis/`).
 - `prototypes/`: the capability probes the design rests on.
 - `.github/workflows/`: CI on pull requests, the weekly and cloud runs, the docs site, the release.

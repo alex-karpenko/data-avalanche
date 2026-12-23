@@ -53,11 +53,18 @@ The pipelines stop for as long as no node runs. Each one resumes from its commit
 - A MySQL or MariaDB change's `_seq` gains a third part, `:<index>` (ten digits): the change's
   place among those that share a binlog offset. Rows written before the upgrade keep the two-part
   form, which sorts before any three-part one at the same place. A reader that parses `_seq`
-  must accept both.
+  must accept both. The rows of one multi-row statement shared a `_seq` and now each has its
+  own, so a table written by such statements compresses less: in the bench's churn (100 rows a
+  statement) each MERGE wrote 14.5 MB instead of 11.1 MB, and took 1.0 s instead of 0.9 s.
 - A snapshot row's `_lsn` and `_seq`, and a job's `T`, stand at the frontier (after the changes
   applied before them, before the later ones) instead of at the lowest value. This holds in
   mirror tables too: a row's lineage columns say where in the stream the snapshot read it.
   Rows written before the upgrade keep their old values.
+- Mirror pipelines roll as usual, a 1.2 node and a 1.3 node running them side by side.
+- A pipeline in changelog mode (`sink.write_mode: changelog`) or on the object-store sink
+  (`sink.type: object_store`) goes in a config reloaded once every node runs 1.3 (below): 1.2
+  refuses `changelog` (V-089) and doesn't know `object_store`. To go back to 1.2 later, remove
+  such pipelines from the config first.
 
 ## A new config with the upgrade
 

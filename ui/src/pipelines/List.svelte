@@ -200,7 +200,7 @@
   <div class="acting" role="toolbar" aria-label="Act on the selected pipelines">
     <b>{chosen.length} selected</b> ·
     {#each offered as v (v)}
-      <button type="button" class:destructive={ACTIONS[v].destructive} disabled={offline} onclick={() => (acting = v)}>
+      <button type="button" class={{ destructive: ACTIONS[v].destructive }} disabled={offline} onclick={() => (acting = v)}>
         {ACTIONS[v].label}…
       </button>
     {/each}
@@ -209,7 +209,7 @@
   </div>
 {/if}
 
-<table class:stale {@attach rowsNav((to) => router.go(to))}>
+<table class={{ stale }} {@attach rowsNav((to) => router.go(to))}>
   <thead>
     <tr>
       {#if can}
@@ -228,7 +228,7 @@
           aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}
         >
           {#if h.column !== null}
-            {@const column = h.column}
+            {const column = $derived(h.column)}
             <a href={at(sortBy(q, column))} onclick={(e) => (e.preventDefault(), set(sortBy(q, column)))}>
               {h.label}
             </a>
@@ -239,7 +239,7 @@
   </thead>
   <tbody>
     {#each shown as r (r.id)}
-      <tr class:selected={selected.includes(r.id)}>
+      <tr class={{ selected: selected.includes(r.id) }}>
         {#if can}
           <td><input type="checkbox" aria-label="Select {r.id}" checked={selected.includes(r.id)} onchange={() => toggle(r.id)} /></td>
         {/if}

@@ -102,7 +102,7 @@
   />
 </div>
 
-<table class:stale {@attach rowsNav((to) => router.go(to))}>
+<table class={{ stale }} {@attach rowsNav((to) => router.go(to))}>
   <thead>
     <tr>
       {#each headings as h (h.label)}
@@ -111,7 +111,7 @@
           aria-sort={h.column !== null && q.sort === h.column ? (q.desc ? 'descending' : 'ascending') : undefined}
         >
           {#if h.column !== null}
-            {@const column = h.column}
+            {const column = $derived(h.column)}
             <a href={at(sortBy(q, column))} onclick={(e) => (e.preventDefault(), set(sortBy(q, column)))}>{h.label}</a>
           {:else}{h.label}{/if}
         </th>
@@ -130,8 +130,8 @@
           {r.changes ?? '—'}
         </td>
         <td>{r.version ?? '—'}</td>
-        {#if anyDelta}<td class="files" class:orange={r.costly}>{r.files ?? '—'}</td>{/if}
-        <td class="schema" class:red={r.listed === 'halted'}>{r.schema}</td>
+        {#if anyDelta}<td class={['files', { orange: r.costly }]}>{r.files ?? '—'}</td>{/if}
+        <td class={['schema', { red: r.listed === 'halted' }]}>{r.schema}</td>
       </tr>
     {:else}
       <tr><td colspan={anyDelta ? 8 : 7} class="muted">No table shown: change the filters.</td></tr>

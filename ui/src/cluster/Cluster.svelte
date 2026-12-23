@@ -57,7 +57,7 @@
 
 <Tiles {tiles} {stale} />
 
-<section class="panel members" class:stale>
+<section class={['panel members', { stale }]}>
   <h3>Members</h3>
   <table>
     <thead>
@@ -88,7 +88,7 @@
 </section>
 
 {#if away.length > 0}
-  <section class="panel away" class:stale>
+  <section class={['panel away', { stale }]}>
     <h3>Away from their owner · {away.length}</h3>
     <table>
       <thead>
@@ -114,7 +114,7 @@
   </section>
 {/if}
 
-<section class="panel leases" class:stale>
+<section class={['panel leases', { stale }]}>
   <h3>Leases · {leases.length}</h3>
   <table>
     <thead>
@@ -136,7 +136,7 @@
 </section>
 
 {#if removals.length > 0}
-  <section class="panel removals" class:stale>
+  <section class={['panel removals', { stale }]}>
     <h3>Pending removals · {removals.length}</h3>
     <table>
       <thead>

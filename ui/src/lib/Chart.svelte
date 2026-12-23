@@ -173,8 +173,7 @@
     {#each placed as m (m.key)}
       <button
         type="button"
-        class="label"
-        class:on={m.key === hovered}
+        class={['label', { on: m.key === hovered }]}
         style:left="{m.left}px"
         style:top="{m.row * 16}px"
         onmouseenter={() => onHover(m.key)}
