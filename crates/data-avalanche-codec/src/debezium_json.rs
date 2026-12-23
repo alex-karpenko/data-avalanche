@@ -726,6 +726,64 @@ mod tests {
         assert_eq!(parse(&m[0].value).unwrap()["op"], "u");
     }
 
+    /// `l` with its single batch's `k` masked unchanged (a TOASTed key the source didn't
+    /// send) at every row: a log `TableLog` doesn't build (it halts on an unchanged key).
+    fn key_masked(mut l: TableChangeLog) -> TableChangeLog {
+        let b = &l.events[0];
+        let mut fields = b.schema().fields().to_vec();
+        fields.push(Arc::new(arrow_schema::Field::new(
+            format!("{}k", data_avalanche_core::UNCHANGED_MASK_PREFIX),
+            arrow_schema::DataType::Boolean,
+            false,
+        )));
+        let mut columns = b.columns().to_vec();
+        columns.push(Arc::new(arrow_array::BooleanArray::from(vec![
+            true;
+            b.num_rows()
+        ])));
+        let schema = Arc::new(arrow_schema::Schema::new(fields));
+        l.events = vec![arrow_array::RecordBatch::try_new(schema, columns).unwrap()];
+        l
+    }
+
+    #[test]
+    fn a_masked_key_isnt_a_key_change() {
+        let text_key = || {
+            TableSchema::new(
+                TableRef::new("public", "t"),
+                vec![
+                    ColumnSchema::new("k", V::Text, "text").not_null(),
+                    ColumnSchema::new("n", V::Int64, "bigint"),
+                ],
+                vec!["k".into()],
+            )
+            .unwrap()
+        };
+        let r = |n: i64| {
+            Row(vec![
+                ("k".into(), C::Text("a".into())),
+                ("n".into(), C::Int64(n)),
+            ])
+        };
+        // REPLICA IDENTITY FULL: the before-image has the key, so the message's key is its.
+        let full = log(
+            text_key(),
+            vec![event(O::Update, Some(r(1)), Some(r(2)))],
+            false,
+        );
+        let m = debezium_json(&key_masked(full), &pg(), &opts(false, true)).unwrap();
+        assert_eq!(m.len(), 1, "no split: {m:?}");
+        assert_eq!(parse(&m[0].key).unwrap(), json!({"k": "a"}));
+        let v = parse(&m[0].value).unwrap();
+        assert_eq!(v["op"], "u");
+        assert_eq!(v["after"]["k"], "__debezium_unavailable_value");
+        // No before-image: the key isn't known, and the update isn't split.
+        let none = log(text_key(), vec![event(O::Update, None, Some(r(2)))], false);
+        let m = debezium_json(&key_masked(none), &pg(), &opts(false, true)).unwrap();
+        assert_eq!(m.len(), 1, "no split: {m:?}");
+        assert_eq!(parse(&m[0].value).unwrap()["op"], "u");
+    }
+
     #[test]
     fn a_keyless_update_is_never_split() {
         let l = log(

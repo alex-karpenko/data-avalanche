@@ -858,6 +858,12 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
         );
         normalize(&mut theirs);
         normalize(&mut mine);
+        // Our `before` holds the key alone (a default-identity delete, a key change's old row):
+        // the only image where Debezium's fallback may stand against our null.
+        let key_only = mine["payload"]["before"].as_object().is_some_and(|b| {
+            b.iter()
+                .all(|(k, v)| g.log.identifier.contains(k) || v.is_null())
+        });
         for d in divergences {
             let (their_schemas, their_data) = take(&mut theirs, d.field);
             let (our_schemas, our_data) = take(&mut mine, d.field);
@@ -871,8 +877,17 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
             for s in &our_schemas {
                 assert_eq!(s, &d.ours, "{server} #{i}: our type of {}", d.field);
             }
-            for (t, o) in their_data.iter().zip(&our_data) {
+            for (image, (t, o)) in ["before", "after"]
+                .into_iter()
+                .zip(their_data.iter().zip(&our_data))
+            {
                 if o.is_null() && !t.is_null() && d.null_as.is_some() {
+                    assert!(
+                        image == "before" && key_only,
+                        "{server} #{i}: our {image}.{} is null, Debezium's {t}, outside a \
+                         key-only before-image",
+                        d.field
+                    );
                     assert_eq!(
                         Some(t),
                         d.null_as.as_ref(),

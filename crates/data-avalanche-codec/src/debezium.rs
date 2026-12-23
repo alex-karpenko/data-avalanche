@@ -455,17 +455,19 @@ fn batch_events<'a>(
             column: OP_COLUMN.to_string(),
             detail: format!("an _op {:?} has no Debezium op", ops.value(row)),
         })?;
+        let masked: Vec<bool> = values
+            .iter()
+            .map(|(_, _, mask)| mask.is_some_and(|m| m.is_valid(row) && m.value(row)))
+            .collect();
         let row_values = values
             .iter()
-            .map(|(a, f, mask)| {
-                if mask.is_some_and(|m| m.is_valid(row) && m.value(row)) {
-                    Ok(unavailable(f))
-                } else {
-                    cell(a, f, row, f.name())
-                }
+            .zip(&masked)
+            .map(|((a, f, _), masked)| match masked {
+                true => Ok(unavailable(f)),
+                false => cell(a, f, row, f.name()),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let before_image = match op {
+        let before_image: Option<Vec<Cell<'a>>> = match op {
             Op::Update | Op::Delete => {
                 match cell(before, before_field, row, BEFORE_IMAGE_COLUMN)? {
                     Cell::Struct(fields) => Some(fields.into_iter().map(|(_, c)| c).collect()),
@@ -474,9 +476,24 @@ fn batch_events<'a>(
             }
             _ => None,
         };
+        // A key column the source didn't send (unchanged TOAST) takes the before-image's value:
+        // the placeholder isn't the key. Without that value the key isn't known, and the event
+        // isn't split below.
+        let mut key_known = true;
         let key = match op {
             Op::Truncate => None,
-            _ => key_of(&row_values),
+            _ => key_of(&row_values).map(|mut key| {
+                for (cell, &i) in key.iter_mut().zip(columns.key_at) {
+                    if !masked[i] {
+                        continue;
+                    }
+                    match before_image.as_deref().and_then(|b| b.get(i)) {
+                        Some(old) if *old != Cell::Null => *cell = old.clone(),
+                        _ => key_known = false,
+                    }
+                }
+                key
+            }),
         };
         let after = matches!(op, Op::Create | Op::Update | Op::Read).then_some(row_values);
         let txn = txns.next_event();
@@ -496,7 +513,7 @@ fn batch_events<'a>(
         // under the old key (its tombstone after it), then a create under the new.
         let old_key = before_image
             .as_deref()
-            .filter(|_| op == Op::Update)
+            .filter(|_| op == Op::Update && key_known)
             .and_then(key_of)
             .filter(|old| old.iter().all(|c| *c != Cell::Null) && Some(old) != key.as_ref());
         match old_key {

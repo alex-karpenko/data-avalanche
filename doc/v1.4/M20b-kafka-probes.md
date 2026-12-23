@@ -701,8 +701,9 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   - The wide columns are TOASTed out of line; the probe checks it with
     `pg_column_toast_chunk_id`.
   - Both workloads gained a key change. That makes `pg-keyed` 4 events, 7 messages and 2
-    tombstones, and `mysql` 5, 8 and 2. These replace Task 4's counts (PostgreSQL 8 events and 3
-    tombstones, MySQL 5 and 2).
+    tombstones, and `mysql` 5, 8 and 2. The new totals replace Task 4's (7 events and 2
+    tombstones on PostgreSQL, 4 and 1 on MySQL): PostgreSQL 8 events and 3 tombstones, MySQL 5
+    and 2.
   - The probe now records the JSON topic's headers in `json.jsonl`.
   - It was recaptured twice. The first run showed `int[]`'s placeholder form, so the second
     added the other wide columns, to measure each type's placeholder rather than assume it.
