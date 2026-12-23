@@ -351,7 +351,9 @@ Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
   a Debezium message (JSON, the `debezium` envelope, `Type_Mapping.md` Hop 3c) in the table's
   topic, changelog mode only (`Data-Flow.md` Phase 4, Kafka realization). Consumers must read with
   `isolation.level=read_committed`. A topic name has `_data_avalanche_` only if it is a markers
-  topic: a table whose topic would have it halts." Then the table, every field PR:
+  topic: a table whose topic would have it halts. `sink.prefix` (§9.4, V-147, default the pipeline
+  id) is Debezium's topic prefix: `{prefix}` in `topic`, the events' `source.name` and their
+  schemas' names, and the start of the default `markers_topic`." Then the table, every field PR:
 
   | Field | Type | Required | Default | Notes |
   |---|---|---|---|---|
