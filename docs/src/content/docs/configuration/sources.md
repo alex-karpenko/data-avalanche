@@ -31,15 +31,17 @@ it, but it is no longer tested.
 **Each table**
 
 - has a primary key, or a `tables.primary_key` override naming NOT NULL, non-floating columns (in a
-  changelog pipeline, a table without a key instead needs `REPLICA IDENTITY FULL`);
+  changelog pipeline, a table without a key instead needs `REPLICA IDENTITY FULL`, or
+  `USING INDEX`);
 - has a `REPLICA IDENTITY` other than `NOTHING` that covers the key (the default, the primary key,
   does);
 - is a logged table: PostgreSQL doesn't publish `UNLOGGED` tables.
 
 In mirror mode a table without a key that a pattern matches is skipped with a warning; one named
-exactly halts. In a changelog pipeline it is logged from the stream on, with `REPLICA IDENTITY FULL`;
-without it the table is skipped (a pattern matched it) or halts (`TABLE_NOT_REPLICABLE`), and is never
-published. See [Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
+exactly halts. In a changelog pipeline it is logged from the stream on, with `REPLICA IDENTITY FULL`
+(or `USING INDEX`); without it the table is skipped (a pattern matched it) or halts
+(`TABLE_NOT_REPLICABLE`), and is never published. See
+[Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
 
 **The slot and the publication.** `source.postgres.publication` and `slot` name them; both are
 required. A slot name is unique per source server (host and port: V-058), a publication per

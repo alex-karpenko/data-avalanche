@@ -95,7 +95,8 @@ is granted `rds_replication` and `rds.logical_replication` is set; on Cloud SQL 
 
 **Each table**: in mirror mode, a primary key (or `tables.primary_key`), a `REPLICA IDENTITY` that
 covers it, and not `UNLOGGED`. A changelog pipeline also takes a table without a key, with
-`REPLICA IDENTITY FULL`: see [Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
+`REPLICA IDENTITY FULL` (or `USING INDEX`): see
+[Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key).
 
 </TabItem>
 <TabItem label="MySQL">

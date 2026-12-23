@@ -74,6 +74,14 @@ change; no new `HaltReason` variant (D-M20a.4).
     primary key, so it isn't copied: its changelog holds the changes the stream brought since the
     pipeline first tracked it`. It is a start's warning (the worker prefixes `table <t>: `) and a
     job table's error, unprefixed.
+  - `pub(crate) const KEYLESS_GAP: &str` (`pipeline/src/decide.rs`), verbatim: `it has no primary
+    key, so it isn't copied: its changelog lacks the changes made before this start that the stream
+    didn't bring`. A start's warning in place of `KEYLESS_NOT_COPIED` (and of `never`'s gap
+    warning) after a gap (the position lost, an orphan adopted, the source changed) or for a table
+    added to the stream again (`added` and `tracked_before`), whatever the mode.
+  - `pub(crate) const KEYLESS_HALT_CLEARED: &str` (`pipeline/src/decide.rs`), verbatim: `it has no
+    primary key, so it isn't copied: its halt is cleared, and its changelog lacks the changes made
+    while it was halted`. The error of a job table whose halt the job cleared (S-M20a.5).
   - `Facts::keyless: bool` (`pipeline/src/decide.rs`).
 - **Halt codes:** no new variant. A mirror's keyless table: `NO_IDENTIFIER`, as today. A changelog's
   keyless PostgreSQL table without a usable identity: `TABLE_NOT_REPLICABLE` with
@@ -86,8 +94,10 @@ change; no new `HaltReason` variant (D-M20a.4).
 - **The snapshot decision** (`decide`): for a keyless table, a decision to snapshot becomes
   `Stream` (or `Stop` for a dump), with the warning `KEYLESS_NOT_COPIED`. Every other decision
   stands, without a warning. A job's keyless table, in the config or outside it, goes to the job's
-  `failed` with `KEYLESS_NOT_COPIED`; a truncating job doesn't empty it; a job doesn't clear its
-  halt.
+  `failed` with `KEYLESS_NOT_COPIED`; a truncating job doesn't empty it. A job that asks for a
+  halted keyless table which resolves clears its halt, as for a keyed table (baselined, noted on the
+  job), and fails it with `KEYLESS_HALT_CLEARED` (S-M20a.5, final review); after a gap, or added to
+  the stream again, the start warns `KEYLESS_GAP` instead of `KEYLESS_NOT_COPIED`.
 - **Unchanged:** mirror pipelines (a keyless table skipped when a glob found it, halted
   `NO_IDENTIFIER` when listed); a keyed table in a changelog pipeline; an identifier change halts
   `UNSAFE_DDL` (a keyless table that gains a key included, D-M20a.6); the sinks; the API.
@@ -458,4 +468,17 @@ committed; Tasks 1 and 2 applied together:
 
 ## Deviations during execution
 
-(None yet.)
+- **No failing-first runs in Tasks 1 and 2.** Neither task ran its new tests red before the
+  implementation. Accepted by ruling: the spike's failing runs are Task 1's red evidence, and
+  Task 2's reviewer judged that each new test fails on `main`.
+- **Task 2: the mirror's halt order.** The mirror's keyless refusal first moved before
+  `TableSchema::new`. The review flagged that this changed `main`'s halt order, so it was restored
+  exactly (a reserved-name collision first, then `NO_IDENTIFIER`): fix `658e58b`.
+- **Final review: a halted keyless table had no way back.** Snapshot jobs skipped keyless tables, so
+  nothing cleared such a table's halt. S-M20a.5 (approved, Data-Flow On-Demand step 2) lets a job
+  clear it without a copy: the table is baselined and streams from the job's start, and the job
+  fails it with `KEYLESS_HALT_CLEARED`. The same review found that the start's warning after a gap
+  overstated the log: `KEYLESS_GAP` replaces it there. A keyless `dump_*` table is no longer listed
+  `copied` (nothing was copied).
+- **Task 3 docs, fix round:** the identity-reset hazard, the jobs and dumps, and the upgrade wording
+  were added.
