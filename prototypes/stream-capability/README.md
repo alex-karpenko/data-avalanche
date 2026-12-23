@@ -313,3 +313,55 @@ across three runs, Kafka 4.4 committed twice and was `Fenced` once.
   event is most of the bytes. The numbers are for this payload; a schemaless event, or one with
   random content, will compress less. The values here are 3.2 kB each, twice the plan's
   estimate, because before and after both carry the column schema.
+
+## K6 (2026-12-23, `compose.yaml`: Confluent Schema Registry 8.4.1, stored on Kafka 4.4.0)
+
+The schema registry's BACKWARD compatibility answers for the schema changes a table's columns can
+make, and whether rows `arrow-avro` 59 writes with Confluent framing are read by the registry's own
+tools (the Kafka sink's Avro mode, M20d, DA-SINK-17).
+
+```sh
+cargo test --features k6 --test probe_k6 -- --nocapture --test-threads=1   # about 10 seconds
+```
+
+Compatibility is asked as `POST /compatibility/subjects/<s>/versions/latest?verbose=true` after
+`PUT /config/<s>` `{"compatibility":"BACKWARD"}`. The framing probe produces the 3 rows to `kafka-44`
+(a transactional producer, `k6-<run>`, committed before the read) and decodes them with
+`docker exec stream-capability-schema-registry-1 kafka-avro-console-consumer --bootstrap-server
+kafka-44:19092 --from-beginning --max-messages 3 --property schema.registry.url=http://localhost:8081`.
+Every subject is `k6-<run>-…`, deleted soft then permanent at the end (also on failure); the
+registry was empty (`[]`, also with `deleted=true`) after the runs.
+
+| Probe | Change (new schema against the latest version) | Registry's answer |
+|---|---|---|
+| K6a | v1 `id long, name ["null","string"]`; add `extra ["null","string"]` with default `null` | ✅ compatible |
+| K6a | same v1; add `extra ["null","string"]` without a default | ✅ incompatible: `READER_FIELD_MISSING_DEFAULT_VALUE` |
+| K6a | same v1; drop `name` | ✅ compatible |
+| K6a | same v1; `id` long to int | ✅ incompatible: `TYPE_MISMATCH` (reader INT, writer LONG) |
+| K6a | v1 `id int, s string`; `id` int to long | ✅ compatible |
+| K6a | same v1; `s` string to int | ✅ incompatible: `TYPE_MISMATCH` (reader INT, writer STRING) |
+| K6b | 3 non-null columns (`id` long, `name` string, `active` boolean), `arrow-avro`'s own schema registered (`{"fields":[…],"name":"topLevelRecord","type":"record"}`, id 4 on the second run), 3 rows encoded with `FingerprintStrategy::Id(id)` | ✅ each row starts `00 00 00 00 04` (magic, big-endian id); the console consumer exits 0 and prints `{"id":1,"name":"plain","active":true}`, `{"id":9223372036854775807,"name":"quote \" \\ ü→😀","active":false}`, `{"id":-3,"name":"","active":true}`: the batch's values, `i64::MAX` exact |
+
+All six answers were the brief's expectations. The registry names the failing field and rule in
+`messages` (with `verbose=true`).
+
+### K6: what it means for M20d
+
+- **For BACKWARD, a column added in the source must be a nullable Avro union with a default
+  `null`** (`["null", T]`, `default: null`), written with `null` first. The same union without a
+  default is refused. Not measured here: whether `arrow-avro`'s own schema for a nullable column
+  carries `default: null` (this probe's three columns are non-null, and its schema for them has no
+  defaults at all). M20d must check that, and add the defaults to the schema text it registers if
+  they are missing.
+- **A dropped column is compatible; a narrowed or retyped one is not** (`long` to `int`, `string`
+  to `int`): that is an evolution the sink halts on or registers under a relaxed subject
+  compatibility, by the plan's choice. A widened type (`int` to `long`) is compatible.
+- **The registry's refusal is specific** (`READER_FIELD_MISSING_DEFAULT_VALUE`, `TYPE_MISMATCH`
+  with the path): the halt message can quote it.
+- **Confluent framing is exactly what `arrow-avro` writes** with `FingerprintStrategy::Id`; the
+  registry's own consumer reads the rows, so the encoder is wire-compatible. The schema registered
+  must be the one the encoder was built from (here arrow-avro's own `topLevelRecord`, a record
+  named by arrow-avro, not by the table); the id comes from the register call (ids are global and
+  not reused: 2 and 3 for the compatibility run, 4 for this one).
+- The console consumer prints Avro `string` with JSON escapes (`😀` for 😀), so a
+  comparison is of parsed JSON, not text.
