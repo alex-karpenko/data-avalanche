@@ -23,6 +23,10 @@ between stream transactions.
 
 A pipeline whose tables are all `dump_*` and done shows `actual_state: dumped`.
 
+A table a `dump_*` mode copied or stopped hasn't streamed since, so switched to a mode that streams
+it, it counts as never replicated: under `initial` (or `always`) the next start snapshots it again,
+and under `never` the start streams it and warns that its changes before now are missing.
+
 ## How a snapshot reads
 
 ```mermaid

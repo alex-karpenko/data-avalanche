@@ -81,6 +81,14 @@ To go back to 1.3, first exclude those tables from the pipeline: a 1.3 node can'
 table's cached schema, so the pipeline doesn't start there. Then remove their schema documents under
 the pipeline's state location, `schemas/`.
 
+A table a `dump_*` snapshot mode copied or stopped is now recorded in `dumps.json` under the
+pipeline's state location, and a start that streams it under another mode copies it again
+(`initial`, `always`) or warns that its changes before now are missing (`never`). The file is new
+and a 1.3 node never reads it, so a rollback leaves it in place without effect. A table a 1.3
+pipeline dumped and then already switched to a streaming mode before the upgrade isn't caught:
+copy it with a snapshot job. One still under a dump mode at the upgrade is recorded by its first
+start on 1.4.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

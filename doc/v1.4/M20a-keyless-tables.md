@@ -214,6 +214,7 @@ change; no new `HaltReason` variant (D-M20a.4).
 | `crates/data-avalanche-pipeline/src/log_buffer.rs` | 1 | test only |
 | `crates/data-avalanche-pipeline/src/decide.rs` | 1 | `Facts::keyless`, `KEYLESS_NOT_COPIED`, `decide` over `by_mode`; its test |
 | `crates/data-avalanche-pipeline/src/worker.rs` | 1 | the keyless fact, a job's keyless table failed, `cleared`; two tests |
+| `crates/data-avalanche-state/src/tables.rs`, `src/lib.rs` | wave 3 | `dumps.json`: `DUMPS_KEY`, `DumpsDoc`, `PipelineDocs::dumps` / `save_dumps`; two tests (S-M20a.6) |
 | `crates/data-avalanche-source-pg/src/catalog.rs`, `src/connector.rs`, `src/lib.rs` | 1, 2 | Task 1: refuse a keyless schema (today's behaviour). Task 2: `keyless`, `KEYLESS_IDENTITY`, the skip; tests |
 | `crates/data-avalanche-source-mysql/src/catalog.rs`, `src/schema.rs` | 1, 2 | as PostgreSQL's, without the identity |
 | `crates/data-avalanche-source-pg/tests/pg/resolve.rs`, `crates/data-avalanche-source-mysql/tests/mysql/resolve.rs` | 2 | the resolve tests |
@@ -507,3 +508,14 @@ committed; Tasks 1 and 2 applied together:
   fixed (a ruling is needed): a `dump_*` table switched to `initial` or `never` streams on with no
   snapshot and no warning, though the changes made while it was stopped never reached the sink
   (keyed tables too, both sources; outside M20a).
+- **Fix wave 3: a switch from a dump mode (Oleksii, 2026-12-23: a new `dumps.json`).** The defect
+  wave 2 found is fixed by S-M20a.6. A new per-pipeline document, `dumps.json` (`DumpsDoc`, in
+  `data-avalanche-state`'s `tables.rs`), names the tables a `dump_*` mode dumped or stopped. The
+  start records them, drops each one that streams from it, and writes the set before the
+  checkpoint (after the snapshot requests), only when it changed. `Facts::dumped` makes such a
+  table count as added under a mode that streams it: `initial` snapshots it, `never` warns `the
+  table was copied by a dump mode and not streamed since`, and a keyless one is warned
+  `KEYLESS_GAP`. Under a dump mode it changes nothing. A new file, not a field: every existing
+  document is `deny_unknown_fields`, and a 1.3 node never reads the new file, so a rollback still
+  works. A table switched from a dump mode before the upgrade isn't caught (the upgrade runbook
+  says so). Pinned by four worker tests and two `decide` tests.

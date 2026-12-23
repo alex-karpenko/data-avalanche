@@ -111,7 +111,8 @@ with the stream without a key. A start that would copy such a table warns. After
 stream (the position lost, the source server changed), or when the table is added to the stream
 again, the warning says its log lacks the changes made before that start that the stream didn't
 bring. Under a `dump_always` or `dump_initial` snapshot mode the table is stopped with nothing
-copied, with the start's warning. A snapshot job fails it with `it has no primary key, so it isn't
+copied, with the start's warning; switched later to a mode that streams it, the start warns of the
+same gap. A snapshot job fails it with `it has no primary key, so it isn't
 copied: its changelog holds the changes the stream brought since the pipeline first tracked it`,
 and a job with `truncate: true` doesn't empty it (no `T` is appended). A job that names such a
 table while it is halted, once the table can be replicated again, clears its halt: the table
