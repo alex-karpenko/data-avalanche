@@ -178,8 +178,7 @@ impl TableChangeLog {
         }
     }
 
-    /// Checks the invariants, in this order:
-    /// - the identifier isn't empty;
+    /// Checks the invariants, in this order (an empty identifier is a keyless table's, M20a):
     /// - a reposition carries no events and no split, and a snapshot log isn't a slice;
     /// - every event batch starts with [`log_schema`] of the upsert schema, then only unchanged
     ///   masks (non-nullable booleans), the same ones in every batch;
@@ -193,9 +192,6 @@ impl TableChangeLog {
             table: self.table.clone(),
             detail,
         };
-        if self.identifier.is_empty() {
-            return Err(err("a change log with no identifier columns".into()));
-        }
         if self.reposition && (!self.events.is_empty() || self.split.is_some()) {
             return Err(err("a reposition carries no events and no split".into()));
         }
@@ -724,6 +720,10 @@ mod tests {
     #[test]
     fn a_log_is_validated() {
         ok().validate().unwrap();
+        // A keyless table's log (M20a).
+        let mut keyless = ok();
+        keyless.identifier.clear();
+        keyless.validate().unwrap();
         let detail = |l: TableChangeLog| l.validate().unwrap_err().detail;
 
         let mut miscount = ok();

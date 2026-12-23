@@ -153,7 +153,7 @@ pub struct Planned {
 /// A table's schema and plans, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, charsets, decimal caps); the identifier (the
 /// `tables.primary_key` entry, else the primary key) passes [`TableSchema::new`] (reserved names,
-/// a non-empty identifier of usable columns); `tables.partitioning` fits the columns. An override
+/// usable identifier columns) and the table has an identifier; `tables.partitioning` fits the columns. An override
 /// or a `primary_key` entry names its column without case, as MySQL compares column names
 /// (DA-SRC-35); the schema keeps the catalog's spelling.
 pub fn plan_table(
@@ -198,6 +198,9 @@ pub fn plan_table(
         plans.push(p);
     }
     let schema = TableSchema::new(d.table.clone(), columns, identifier)?;
+    if schema.is_keyless() {
+        return Err(HaltReason::NoIdentifier);
+    }
     if let Some(fields) = tables.partitioning.get(key) {
         check_partitioning(&schema, fields)?;
     }

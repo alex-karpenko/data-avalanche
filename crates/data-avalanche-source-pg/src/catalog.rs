@@ -187,8 +187,8 @@ fn identity_columns(d: &Described) -> Vec<&str> {
 
 /// A table's schema, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, numeric caps); the identifier (the `tables.primary_key` entry,
-/// else the primary key) passes [`TableSchema::new`] (reserved names, a non-empty identifier of
-/// usable columns); no identifier column is a `bit`, `varbit` or PostGIS one, whose value doesn't
+/// else the primary key) passes [`TableSchema::new`] (reserved names, usable identifier
+/// columns) and the table has an identifier; no identifier column is a `bit`, `varbit` or PostGIS one, whose value doesn't
 /// read back as its type's text for a snapshot's cursor (DA-SRC-14; a `string` override reads it
 /// as text, which does); the identifier is inside the REPLICA IDENTITY; partition columns exist
 /// and temporal transforms name temporal columns.
@@ -256,6 +256,9 @@ pub fn table_schema(
     }
     let schema =
         TableSchema::new(d.table.clone(), columns, identifier)?.with_source_id(d.oid.into());
+    if schema.is_keyless() {
+        return Err(HaltReason::NoIdentifier);
+    }
     let identity = identity_columns(d);
     let missing: Vec<String> = schema
         .identifier()

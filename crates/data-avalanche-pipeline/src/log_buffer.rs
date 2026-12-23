@@ -690,6 +690,28 @@ mod tests {
         ));
     }
 
+    /// M20a: a keyless table's log holds each event, a duplicate row's included; gaining a key
+    /// is an identifier change, which halts it.
+    #[test]
+    fn a_keyless_log_keeps_duplicates_and_halts_when_the_table_gains_a_key() {
+        let keyless = TableSchema::new(
+            TableRef::new("public", "docs"),
+            table().columns().to_vec(),
+            vec![],
+        )
+        .unwrap();
+        let mut log = TableLog::new(keyless);
+        log.apply(&insert(1, "a", 1)).unwrap();
+        log.apply(&insert(1, "a", 2)).unwrap();
+        assert!(matches!(
+            log.set_schema(table()),
+            Err(AccumulatorError::Halt {
+                reason: HaltReason::UnsafeDdl { detail },
+                ..
+            }) if detail == "the identifier changed"
+        ));
+    }
+
     #[test]
     fn a_buffered_value_that_doesnt_fit_the_new_type_halts_the_table() {
         let mut log = TableLog::new(table());

@@ -225,10 +225,12 @@ impl TryFrom<StoredTableSchema> for TableSchema {
 }
 
 impl TableSchema {
-    /// Checks the table can be replicated, in this order: no reserved column name (config §5), a
-    /// non-empty identifier (Ghost_Row §3), identifier columns listed once that exist and are NOT
-    /// NULL, non-floating and primitive (Ghost_Row §1), unique column names, and every column's
-    /// logical type reachable from its value type ([`hop2_compatible`]).
+    /// Checks the table can be replicated, in this order: no reserved column name (config §5),
+    /// identifier columns listed once that exist and are NOT NULL, non-floating and primitive
+    /// (Ghost_Row §1), unique column names, and every column's logical type reachable from its
+    /// value type ([`hop2_compatible`]). An empty identifier is a keyless table, which only a
+    /// changelog pipeline tracks (Ghost_Row §3): the source refuses one otherwise
+    /// ([`HaltReason::NoIdentifier`]).
     pub fn new(
         table: TableRef,
         columns: Vec<ColumnSchema>,
@@ -238,9 +240,6 @@ impl TableSchema {
             return Err(HaltReason::ReservedColumnCollision {
                 column: c.to_owned(),
             });
-        }
-        if identifier.is_empty() {
-            return Err(HaltReason::NoIdentifier);
         }
         for (i, id) in identifier.iter().enumerate() {
             let unusable = |reason: &str| HaltReason::IdentifierNotUsable {
@@ -315,6 +314,12 @@ impl TableSchema {
 
     pub fn identifier(&self) -> &[String] {
         &self.identifier
+    }
+
+    /// No identifier: a changelog pipeline's table without a primary key (Ghost_Row §3). Its
+    /// changes are logged, never collapsed, and it isn't snapshotted (Data-Flow Phase 1).
+    pub fn is_keyless(&self) -> bool {
+        self.identifier.is_empty()
     }
 
     pub fn column(&self, name: &str) -> Option<&ColumnSchema> {
@@ -393,7 +398,12 @@ mod tests {
 
     #[test]
     fn identifier_rules() {
-        assert_eq!(halt(cols(), &[]), HaltReason::NoIdentifier);
+        // No identifier: a keyless table, which a stored schema keeps.
+        let keyless = TableSchema::new(t(), cols(), vec![]).unwrap();
+        assert!(keyless.is_keyless());
+        let stored: TableSchema =
+            serde_json::from_str(&serde_json::to_string(&keyless).unwrap()).unwrap();
+        assert_eq!(stored, keyless);
         let reason = |columns, id| match halt(columns, &[id]) {
             HaltReason::IdentifierNotUsable { reason, .. } => reason,
             other => panic!("{other:?}"),

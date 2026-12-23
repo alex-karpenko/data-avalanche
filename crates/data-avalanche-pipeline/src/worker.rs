@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 
 use crate::batch;
-use crate::decide::{Decision, Facts, Plan, decide};
+use crate::decide::{Decision, Facts, KEYLESS_NOT_COPIED, Plan, decide};
 use crate::jobs::{Jobs, Taken};
 use crate::schema_change::{Planned, missing_columns, soft_dropped};
 use crate::session::{Core, End, Session};
@@ -642,10 +642,11 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         .into_iter()
         .map(|t| (t.table().clone(), t))
         .collect();
-    // A job asks for a halted table: its halt is cleared once its schema is baselined.
+    // A job asks for a halted table: its halt is cleared once its schema is baselined. A keyless
+    // one's isn't: the job doesn't copy it.
     let cleared: BTreeSet<TableRef> = recorded
         .iter()
-        .filter(|t| asked.contains(*t) && resolved_tables.contains_key(*t))
+        .filter(|t| asked.contains(*t) && resolved_tables.get(*t).is_some_and(|s| !s.is_keyless()))
         .cloned()
         .collect();
     let recorded: BTreeSet<TableRef> = recorded.difference(&cleared).cloned().collect();
@@ -820,9 +821,13 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             in_progress: in_progress && !gap && !cancelling.contains_key(table),
             sink_has_table: state.exists,
             added: added.contains(table),
+            keyless: now.is_keyless(),
         };
         let dump = matches!(mode, SnapshotMode::DumpAlways | SnapshotMode::DumpInitial);
-        let (decision, warning) = if asked.contains(table) {
+        // A job's keyless table isn't copied: the job fails it (below).
+        let (decision, warning) = if now.is_keyless() {
+            decide(mode, plan, facts)
+        } else if asked.contains(table) {
             (
                 Decision::Snapshot {
                     resume: false,
@@ -1008,6 +1013,11 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         .chain(resolved.halted.iter().map(|(t, _)| t))
         .collect();
     let mut failed: BTreeMap<TableRef, String> = BTreeMap::new();
+    for (table, now) in &resolved_tables {
+        if now.is_keyless() && (asked.contains(table) || running.contains(table)) {
+            failed.insert(table.clone(), KEYLESS_NOT_COPIED.to_owned());
+        }
+    }
     let mut outside = BTreeSet::new();
     for table in asked
         .iter()
@@ -1037,6 +1047,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         failed.extend(described.skipped);
         for schema in described.tables {
             let table = schema.table().clone();
+            if schema.is_keyless() {
+                failed.insert(table, KEYLESS_NOT_COPIED.to_owned());
+                continue;
+            }
             let is_asked = asked.contains(&table);
             if !is_asked {
                 let doc = core.docs.table_snapshot(&table).await?.map(|v| v.doc);
@@ -2525,6 +2539,82 @@ mod tests {
             1,
             "the second start tried the truncate and the table skipped it as covered"
         );
+    }
+
+    /// The fake's `a`, without its key.
+    fn keyless(name: &str) -> TableSchema {
+        TableSchema::new(t(name), schema(name).columns().to_vec(), vec![]).unwrap()
+    }
+
+    /// M20a: a keyless table in a changelog pipeline is never snapshotted, whatever its mode says:
+    /// the rows it held before aren't copied, each change the stream brings is logged, a
+    /// duplicate row's included, and the start warns once.
+    #[tokio::test]
+    async fn a_keyless_table_streams_without_a_snapshot() {
+        let w = World::with(vec![keyless("a")]);
+        w.source.load(&t("a"), rows(1..=3));
+        let p = changelog("mode: initial, chunk_size: 2");
+        let (end, st) = run(&w, &p, async |status| {
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(4, "x"))
+                    .insert(&t("a"), row(4, "x"))
+                    .delete(&t("a"), row(4, "x")),
+            );
+            streamed(&status, &w).await;
+        })
+        .await;
+        assert_eq!(end.unwrap(), Exit::Drained);
+        let ev = |op: &str| (op.to_owned(), 4);
+        assert_eq!(events(&w, "a"), [ev("I"), ev("I"), ev("D")]);
+        assert!(w.docs.table_snapshot(&t("a")).await.unwrap().is_none());
+        let warned: Vec<&String> = st
+            .warnings
+            .iter()
+            .filter(|w| w.contains(KEYLESS_NOT_COPIED))
+            .collect();
+        assert_eq!(warned.len(), 1, "{:?}", st.warnings);
+        assert!(warned[0].starts_with("table public.a: "), "{}", warned[0]);
+    }
+
+    /// M20a: a truncating job that asks for a keyless table fails it, and neither empties nor
+    /// copies it, in the config or outside it; the job's keyed table is copied.
+    #[tokio::test]
+    async fn a_job_fails_a_keyless_table_without_emptying_it() {
+        let w = World::with(vec![keyless("a"), schema("b"), keyless("c")]);
+        w.started(&["a", "b"]).await;
+        w.source.load(&t("b"), rows(1..=2));
+        // `c` is outside the config: a job's copy, described by name.
+        w.source.outside_config(&t("c"));
+        let p = changelog("mode: never");
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("a"), t("b"), t("c")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        let (end, _) = run(&w, &p, async |status| {
+            wait_until("b is copied", || events(&w, "b").len() == 3).await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(events(&w, "a").is_empty(), "no T and no r");
+        let j = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
+        let a = j.tables.iter().find(|x| x.table == t("a")).unwrap();
+        assert_eq!(a.status, JobTableStatus::Failed);
+        assert_eq!(a.error.as_deref(), Some(KEYLESS_NOT_COPIED));
+        let c = j.tables.iter().find(|x| x.table == t("c")).unwrap();
+        assert_eq!(c.status, JobTableStatus::Failed);
+        assert_eq!(c.error.as_deref(), Some(KEYLESS_NOT_COPIED));
+        assert!(w.sink.log(&t("c")).is_empty(), "no sink table written");
+        // The keyed table's copy ran; the owner's controller sees its job table to its end.
+        let b = j.tables.iter().find(|x| x.table == t("b")).unwrap();
+        assert_eq!(b.status, JobTableStatus::Running);
+        let b_ops: Vec<String> = events(&w, "b").into_iter().map(|(op, _)| op).collect();
+        assert_eq!(b_ops, ["T", "r", "r"]);
     }
 
     #[tokio::test]

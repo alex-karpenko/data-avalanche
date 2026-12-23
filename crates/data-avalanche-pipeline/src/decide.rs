@@ -26,7 +26,14 @@ pub(crate) struct Facts {
     /// `prepare` began publishing it at this start (`Prepared::added`): its changes before now
     /// never reached the stream.
     pub added: bool,
+    /// It has no identifier (a changelog pipeline's table without a primary key): it is never
+    /// snapshotted, since a chunk can't be reconciled with the stream without a key.
+    pub keyless: bool,
 }
+
+/// Why a keyless table isn't copied: at a start that would snapshot it, and for a job that asks.
+pub(crate) const KEYLESS_NOT_COPIED: &str = "it has no primary key, so it isn't copied: its \
+     changelog holds the changes the stream brought since the pipeline first tracked it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -44,6 +51,22 @@ pub(crate) enum Decision {
 /// position lost, an orphan adopted) a snapshot in progress starts over: rows before its cursor
 /// may have changed in the gap (D-M6a.8).
 pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
+    match by_mode(mode, plan, f) {
+        // A keyless table streams where it would snapshot, and a dump has nothing to copy.
+        (Decision::Snapshot { dump, .. }, _) if f.keyless => {
+            let decision = if dump {
+                Decision::Stop
+            } else {
+                Decision::Stream
+            };
+            (decision, Some(KEYLESS_NOT_COPIED.to_owned()))
+        }
+        decided => decided,
+    }
+}
+
+/// [`decide`] by the snapshot mode alone.
+fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
     let recovery = matches!(
         plan,
         Plan::Fresh(
@@ -106,6 +129,28 @@ mod tests {
             in_progress,
             sink_has_table,
             added,
+            keyless: false,
+        }
+    }
+
+    /// M20a: a keyless table streams wherever a keyed one would snapshot, with the warning; a dump
+    /// stops it; where a keyed one streams, it streams the same.
+    #[test]
+    fn a_keyless_table_is_never_snapshotted() {
+        let keyless = |f: Facts| Facts { keyless: true, ..f };
+        let new = keyless(facts(false, false, false, false));
+        let known = keyless(facts(true, false, true, false));
+        let warned = Some(KEYLESS_NOT_COPIED.to_owned());
+        for (mode, plan, f, want) in [
+            (M::Initial, FIRST, new, (Decision::Stream, warned.clone())),
+            (M::Initial, LOST, known, (Decision::Stream, warned.clone())),
+            (M::Always, RESUME, known, (Decision::Stream, warned.clone())),
+            (M::DumpAlways, FIRST, new, (Decision::Stop, warned.clone())),
+            (M::DumpInitial, FIRST, new, (Decision::Stop, warned.clone())),
+            (M::Initial, RESUME, known, (Decision::Stream, None)),
+            (M::Never, FIRST, new, (Decision::Stream, None)),
+        ] {
+            assert_eq!(decide(mode, plan, f), want, "{mode:?} {plan:?}");
         }
     }
 
