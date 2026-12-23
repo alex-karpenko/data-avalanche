@@ -2541,7 +2541,7 @@ mod tests {
         );
     }
 
-    /// The fake's `a`, without its key.
+    /// The fake's table `name`, without its key.
     fn keyless(name: &str) -> TableSchema {
         TableSchema::new(t(name), schema(name).columns().to_vec(), vec![]).unwrap()
     }

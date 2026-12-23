@@ -1,8 +1,10 @@
 //! Preflight and channel A: the globs against a live catalog (config §11.2).
 
+use data_avalanche_config::WriteMode;
 use data_avalanche_core::{
     ColumnValueType as V, HaltReason, LogicalType, SourceConnector, SourcePosition, TableRef,
 };
+use data_avalanche_source_pg::KEYLESS_IDENTITY;
 use data_avalanche_testkit::require_it;
 
 use crate::common::{admin, cleanup, connector, fresh, pipeline, resolved};
@@ -319,5 +321,44 @@ async fn named_tables_are_described_whatever_the_config_includes() {
     assert!(r.tables[0].source_id().is_some(), "the table's oid");
     assert_eq!(r.halted, [(t("nopk"), HaltReason::NoIdentifier)]);
     assert_eq!(r.skipped, [(t("missing"), "no such table".to_string())]);
+    cleanup(&a, &n).await;
+}
+
+/// M20a: a changelog pipeline tracks a table without a primary key, keyless, when its REPLICA
+/// IDENTITY sends whole rows; the default identity (no key to send) would fail the table's UPDATEs
+/// and DELETEs once published: skipped when a glob found it, halted when listed.
+#[tokio::test]
+async fn a_changelog_pipeline_tracks_a_keyless_table_with_a_full_identity() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "resolve_keyless",
+        "CREATE TABLE log_full (msg text);
+         ALTER TABLE log_full REPLICA IDENTITY FULL;
+         CREATE TABLE log_plain (msg text);
+         CREATE TABLE plain (msg text);",
+    )
+    .await;
+    let mut p = pipeline(&n, &["log_*", "plain"], "", "");
+    p.sink.write_mode = WriteMode::Changelog;
+    let r = connector(&p).resolve_tables().await.expect("resolve");
+    let t = |name: &str| n.table(name);
+    let names: Vec<TableRef> = r.tables.iter().map(|s| s.table().clone()).collect();
+    assert_eq!(names, [t("log_full")]);
+    assert!(r.tables[0].is_keyless());
+    let identity = HaltReason::NotReplicable {
+        reason: KEYLESS_IDENTITY.into(),
+    };
+    assert_eq!(r.halted, [(t("plain"), identity)]);
+    assert_eq!(r.skipped, [(t("log_plain"), KEYLESS_IDENTITY.to_string())]);
+    // A mirror pipeline skips the globbed ones and halts the listed one, as before.
+    let r = connector(&pipeline(&n, &["log_*", "plain"], "", ""))
+        .resolve_tables()
+        .await
+        .expect("resolve");
+    assert!(r.tables.is_empty());
+    assert_eq!(r.halted, [(t("plain"), HaltReason::NoIdentifier)]);
+    assert_eq!(r.skipped.len(), 2);
     cleanup(&a, &n).await;
 }

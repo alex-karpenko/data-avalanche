@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use data_avalanche_config::{
-    Tables, Tinyint1Detection, check_column_keys, check_partitioning, check_table_set,
+    Tables, Tinyint1Detection, WriteMode, check_column_keys, check_partitioning, check_table_set,
     column_override, glob_match,
 };
 use data_avalanche_core::{
@@ -153,13 +153,16 @@ pub struct Planned {
 /// A table's schema and plans, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, charsets, decimal caps); the identifier (the
 /// `tables.primary_key` entry, else the primary key) passes [`TableSchema::new`] (reserved names,
-/// usable identifier columns) and the table has an identifier; `tables.partitioning` fits the columns. An override
+/// usable identifier columns) and the table has an identifier, unless `keyless` (a changelog
+/// pipeline's: the binlog's full row images carry a keyless table's rows whole, so it needs no
+/// other rule); `tables.partitioning` fits the columns. An override
 /// or a `primary_key` entry names its column without case, as MySQL compares column names
 /// (DA-SRC-35); the schema keeps the catalog's spelling.
 pub fn plan_table(
     d: &Described,
     tables: &Tables,
     tinyint1_as_bool: bool,
+    keyless: bool,
 ) -> Result<Planned, HaltReason> {
     let key = table_key(&d.table);
     let catalog = |name: &String| {
@@ -172,6 +175,9 @@ pub fn plan_table(
         Some(entry) => entry.iter().map(catalog).collect(),
         None => d.primary_key.clone(),
     };
+    if identifier.is_empty() && !keyless {
+        return Err(HaltReason::NoIdentifier);
+    }
     let mut notes = Notes::default();
     let mut columns = Vec::with_capacity(d.columns.len());
     let mut plans = Vec::with_capacity(d.columns.len());
@@ -198,9 +204,6 @@ pub fn plan_table(
         plans.push(p);
     }
     let schema = TableSchema::new(d.table.clone(), columns, identifier)?;
-    if schema.is_keyless() {
-        return Err(HaltReason::NoIdentifier);
-    }
     if let Some(fields) = tables.partitioning.get(key) {
         check_partitioning(&schema, fields)?;
     }
@@ -219,6 +222,12 @@ impl MySqlConnector {
     pub(crate) fn tinyint1_as_bool(&self) -> bool {
         self.mysql.tinyint1_as_bool
             && self.mysql.tinyint1_detection == Tinyint1Detection::InformationSchema
+    }
+
+    /// Whether a table without an identifier is tracked: in a changelog pipeline only, which logs
+    /// its changes and never snapshots it.
+    pub(crate) fn keyless(&self) -> bool {
+        self.pipeline.sink.write_mode == WriteMode::Changelog
     }
 
     /// The tables of `source.db` the globs can select.
@@ -409,7 +418,12 @@ impl MySqlConnector {
             let Some(d) = described.remove(&listed.table.name) else {
                 continue; // dropped since it was listed
             };
-            match plan_table(&d, &self.pipeline.tables, self.tinyint1_as_bool()) {
+            match plan_table(
+                &d,
+                &self.pipeline.tables,
+                self.tinyint1_as_bool(),
+                self.keyless(),
+            ) {
                 Ok(p) => {
                     let columns: Vec<&str> =
                         p.schema.columns().iter().map(|c| c.name.as_str()).collect();

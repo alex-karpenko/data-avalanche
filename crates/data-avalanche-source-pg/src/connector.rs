@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use data_avalanche_config::{
-    Pipeline, Postgres, SlotOnOrphan, SourceChangeAction, SourceType, Tables, check_column_keys,
-    check_table_set, check_unbounded_numeric,
+    Pipeline, Postgres, SlotOnOrphan, SourceChangeAction, SourceType, Tables, WriteMode,
+    check_column_keys, check_table_set, check_unbounded_numeric,
 };
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, HaltReason, InFlightTxn, KeysetCursor, Preflight, Prepared,
@@ -88,6 +88,12 @@ impl PgConnector {
             conn: Connector::new(source)?,
             types: Mutex::new(TypeCatalog::new()),
         })
+    }
+
+    /// Whether a table without an identifier is tracked: in a changelog pipeline only, which logs
+    /// its changes and never snapshots it.
+    pub(crate) fn keyless(&self) -> bool {
+        self.pipeline.sink.write_mode == WriteMode::Changelog
     }
 
     /// The reloadable settings in force.
@@ -211,15 +217,17 @@ impl PgConnector {
         Ok(described
             .into_iter()
             .map(|(oid, d)| {
-                let s = table_schema(&d, &self.pipeline.tables, &types);
+                let s = table_schema(&d, &self.pipeline.tables, &types, self.keyless());
                 (oid, (d, s))
             })
             .collect())
     }
 
     /// Channel A (`Schema_Change…` §3): the include/exclude globs against the live catalog, each
-    /// table checked (config §11.2). A table without an identifier is skipped with a warning when
-    /// a glob found it, and halts when its name was listed; every other problem halts the table.
+    /// table checked (config §11.2). A table without an identifier (in a mirror pipeline), or a keyless
+    /// one without REPLICA IDENTITY FULL or an index (in a changelog pipeline), is skipped with a
+    /// warning when a glob found it, and halts when its name was listed; every other problem halts
+    /// the table.
     pub async fn resolve_tables(&self) -> Result<ResolvedTables, SourceError> {
         let relations = self.relations().await?;
         let live = self.live();
@@ -310,6 +318,11 @@ impl PgConnector {
                     relation.table,
                     "no primary key and no tables.primary_key entry".into(),
                 )),
+                // A keyless table a glob found, whose replica identity would fail the source's
+                // writes once published.
+                Err(HaltReason::NotReplicable { reason }) if !explicit => {
+                    out.skipped.push((relation.table, reason))
+                }
                 Err(reason) => out.halted.push((relation.table, reason)),
             }
         }
