@@ -501,31 +501,44 @@ Per server, `k7_jdbc_sink_rebuilds_from_our_topic`:
   `schema.evolution=basic`, `consumer.override.isolation.level=read_committed`, and
   `collection.name.format=k7_target.k7_<srv>_<enc>[_t]` (a schema on test-infra's PostgreSQL that
   the probe creates).
-- **The check:** every second, each target's rows against the source table's, each column as
-  text (binary as upper-case hex; PostgreSQL's sessions at UTC, MySQL's too). A run ends when the
-  rows are equal, when its task fails, or after 200 s. The time is measured from the
-  connector's start: "landed" is when the target first holds the source's ids. Each connector is
-  removed when its run ends.
+- **The check**, every second, per run (each time from that run's own connector start):
+  - the target's rows against the source table's, each column as text (binary as upper-case
+    hex; PostgreSQL's sessions at UTC, MySQL's too);
+  - the sink's consumer group (`connect-<connector>`) against the topic: its committed offset is
+    the number of records once the sink has taken every record, the tombstones included. The
+    high watermark is one further, past the transaction's commit marker, which a committed offset
+    doesn't pass (measured: `4/5`, `5/6`);
+  - the task's state.
 
-| Server | Encoding | Tombstones | Outcome | Rows landed / task failed after |
-|---|---|---|---|---|
-| PostgreSQL 19 | JSON | off | rebuilt, rows equal | 59.9 s |
-| PostgreSQL 19 | Avro | off | rebuilt, rows equal | 60.0 s |
-| PostgreSQL 19 | JSON | on (1) | rebuilt, rows equal | 60.4 s |
-| PostgreSQL 19 | Avro | on (1) | rebuilt, rows equal | 60.6 s |
-| MySQL 9.7 | JSON | off | rebuilt, rows equal | 59.8 s |
-| MySQL 9.7 | Avro | off | rebuilt, rows equal | 60.0 s |
-| MySQL 9.7 | JSON | on (2) | task failed: `NullPointerException: Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null` | 120.4 s |
-| MySQL 9.7 | Avro | on (2) | task failed: the same | 121.4 s |
+  A run is **rebuilt** when the rows are equal and the topic's end is committed with the task
+  running, and the task still runs 70 s later: one more commit interval, past the second commit,
+  where MySQL's failures show. It **fails** when its task does, and the target's state then is
+  recorded. It **times out** after 200 s without its end. "Landed" is when the target first
+  holds the source's ids. Each connector is removed when its run ends.
 
-The table is the full probe run's. "Rows equal" allows only the differences below, each asserted
-by name (`PG_KNOWN`, `MYSQL_KNOWN`). Three earlier runs, while writing the probe, found those
-differences and the negative `time` below. All four runs gave the same tombstone outcomes:
-PostgreSQL's runs never failed, and MySQL's failed at about 120 s.
+| Server | Encoding | Tombstones | Outcome | Rows landed | Topic's end committed | Task still running at / failed at |
+|---|---|---|---|---|---|---|
+| PostgreSQL 19 | JSON | off | rebuilt, rows equal | 60.3 s | 60.5 s (4/4) | 131.2 s |
+| PostgreSQL 19 | Avro | off | rebuilt, rows equal | 61.2 s | 61.4 s (4/4) | 132.4 s |
+| PostgreSQL 19 | JSON | on (1) | rebuilt, rows equal | 60.3 s | 60.5 s (5/5, the tombstone taken) | 131.7 s |
+| PostgreSQL 19 | Avro | on (1) | rebuilt, rows equal | 61.2 s | 61.4 s (5/5) | 132.4 s |
+| MySQL 9.7 | JSON | off | rebuilt, rows equal | 60.1 s | 60.3 s (6/6) | 130.4 s |
+| MySQL 9.7 | Avro | off | rebuilt, rows equal | 61.0 s | 61.1 s (6/6) | 132.2 s |
+| MySQL 9.7 | JSON | on (2) | task failed: `NullPointerException: Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null`; no table created | — | — | failed at 121.3 s |
+| MySQL 9.7 | Avro | on (2) | task failed: the same; no table created | — | — | failed at 121.8 s |
+
+The table is the full probe run's (the review's re-run, 2026-12-23). "Rows equal" allows only the
+differences below, each asserted by name (`PG_KNOWN`, `MYSQL_KNOWN`). Each run must also meet each
+of them: a stale entry fails the run. The run before it watched the same end with the wrong
+offset (the high watermark), so it never ended. That made it a longer watch: PostgreSQL's
+tombstone runs had committed past their tombstone (`5/6`, the watermark counted) and ran until
+the 200 s deadline without failing. Four runs before those, while writing the probe, found the
+differences and the negative `time` below. Every run gave the same tombstone outcomes.
 
 - **The sink writes at Connect's offset commit**, about 60 s after its start
-  (`offset.flush.interval.ms`, Connect's default). A failure shows at the second commit, about
-  120 s.
+  (`offset.flush.interval.ms`, Connect's default), and commits the topic's end in the same
+  round. A failure shows at the second commit, about 120 s: the first flush's failure is retried
+  (`flush.max.retries`) and the task gives up at the next commit.
 - **The key change:** MySQL's `UPDATE … SET id = 3` is our `d` under key 1, then `c` under key 3
   (the d + tombstone + c split, Task 5). The sink deleted row 1 and wrote row 3: the target holds
   row 3 alone, as the source does.
@@ -558,15 +571,25 @@ PostgreSQL's runs never failed, and MySQL's failed at about 120 s.
   sets row 1's `time` to `12:45:06.789012`. That's a limit of the sink's PostgreSQL `time`, not
   of the envelope.
 - **Tombstones (D-M20b.7), measured, not as expected on PostgreSQL:**
-  - On PostgreSQL the sink rebuilt `types` from our topic with tombstones, in both encodings.
-    That's 5 messages, the tombstone last, after the delete of row 2. D-M20b.7's planning
-    measurement, on Debezium's own tombstones, failed.
-  - On MySQL it failed, in both encodings, with D-M20b.7's error. That's 8 messages: the key
-    change's `d` and tombstone of key 1 come before the `c` of key 3, then the delete of row 2 and
-    its tombstone. Without tombstones, the same messages rebuilt the table.
-  - What makes the difference isn't measured. The sink's default `buffer.mode=deduplication`
-    keeps one record per key in a batch. A tombstone that isn't the topic's last record is a
-    candidate, not a finding.
+  - On PostgreSQL the sink rebuilt `types` from our topic with tombstones, in both encodings. That
+    is 5 messages, the tombstone last, after the delete of row 2. The sink committed past the
+    tombstone, and its task still ran a commit interval later (and, in the run before, until
+    200 s). D-M20b.7's planning measurement, on Debezium's own tombstones, failed.
+  - On MySQL it failed, in both encodings, with D-M20b.7's error, and created no table. That's 8
+    messages: the key change's `d` and tombstone of key 1 come before the `c` of key 3, then the
+    delete of row 2 and its tombstone. Without tombstones, the same messages rebuilt the table.
+  - **What differs, from the trace** (Connect's log): the NPE is in creating the missing table.
+    The stack is `DefaultRecordWriter.write` → `resolveBatchByTable` → `tableFromRecord` →
+    `checkAndApplyTableChangesIfNeeded` → `createTable` →
+    `GeneralDatabaseDialect.getCreateTableStatement` → `JdbcKafkaSinkRecord.nonKeyFieldNames` →
+    `KafkaDebeziumSinkRecord.getFilteredPayload`, which reads the value's struct, and it is null.
+    The sink creates a table from the first record of the batch it writes. On MySQL that record
+    is a tombstone; on PostgreSQL it isn't, the table is created, and the later tombstone is
+    taken.
+  - Why the tombstone comes first on MySQL isn't measured. Our inference: the default
+    `buffer.mode=deduplication` keeps each key's last record in the order the keys first came.
+    Key 1's last record is its tombstone (the key change) on MySQL, and its update on
+    PostgreSQL. A table that already exists would then not hit this path.
   - Either way, a consumer that rebuilds with Debezium's JDBC sink needs `tombstones: false`, as
     with Debezium's own events. That's M20c's default to decide (D-M20b.7).
 - **Our Avro through Confluent's converter:** the sink's `AvroConverter` read our framed datums by

@@ -761,12 +761,27 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   Debezium's JSON has the same form. `jsonb`/`json` land as our compact text. The MySQL rows also
   differ in each engine's text of the same values, and in `set` as a `text[]` (the seventh
   divergence).
-- **Task 6, tombstones (ruling 7):** on PostgreSQL the sink rebuilt `types` from our topic
-  with tombstones, in both encodings, where D-M20b.7 expected the failure. On MySQL it failed, in
-  both encodings, with D-M20b.7's "Cannot invoke Struct.schema() because data is null". Recorded
-  in the probe's README.
+- **Task 6, tombstones (ruling 7), watched to the topic's end:**
+  - A run is rebuilt only when its rows are equal, the sink's consumer group has committed the
+    topic's end (the tombstones taken) with the task running, and the task still runs 70 s later.
+  - On PostgreSQL the sink rebuilt `types` from our topic with tombstones, in both encodings. It
+    committed past the tombstone at about 61 s and still ran at about 132 s (until 200 s in the
+    run before), where D-M20b.7 expected the failure.
+  - On MySQL it failed, in both encodings, at about 121 s, with D-M20b.7's "Cannot invoke
+    Struct.schema() because data is null", and created no table.
+  - The trace puts the NPE in creating the missing table from the batch's first record
+    (`DefaultRecordWriter.createTable` → `nonKeyFieldNames` → `getFilteredPayload`). On MySQL
+    that record is a tombstone: key 1's last record after the key change, the default
+    deduplicating buffer, as inferred.
+  - Recorded in the probe's README.
 - **Task 6, cleanup:** K7's leftover check covers every K7 name: `k7-` connectors, `k7` topics and
   subjects, `connect-k7-` consumer groups, PostgreSQL's `k7%` slots, publications and schemas, and
   MySQL's `k7%` databases. `run` returns the probe's value. The probe's `k7` feature takes the
-  codec. The probe's lib gains `register_schema`, `groups`, `delete_groups` and
-  `Connect::task_failure`.
+  codec. The probe's lib gains `register_schema`, `groups`, `delete_groups`, `group_at_end` and
+  `Connect::task_state`.
+- **Task 6, review:**
+  - The sink half is its own module, `tests/k7/sink.rs`, included by `probe_k7.rs`; the test
+    names are unchanged.
+  - Each run's times are from its own connector start.
+  - Each `Known` difference must be met by its run.
+  - A failed run records what its target held.

@@ -12,25 +12,25 @@ use crate::CodecError;
 use crate::cell::{Cell, cell, decimal_text, minified_json};
 
 /// Writes `s` as a JSON string.
-pub fn string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn string(out: &mut Vec<u8>, s: &str) {
     serde_json::to_writer(&mut *out, s).expect("a string serializes");
 }
 
 /// A JSON object written key by key, in the order they come (the `debezium` envelope's JSON and
 /// its Avro schemas).
-pub struct Obj<'o> {
+pub(crate) struct Obj<'o> {
     out: &'o mut Vec<u8>,
     first: bool,
 }
 
 impl<'o> Obj<'o> {
-    pub fn new(out: &'o mut Vec<u8>) -> Self {
+    pub(crate) fn new(out: &'o mut Vec<u8>) -> Self {
         out.push(b'{');
         Self { out, first: true }
     }
 
     /// Writes `key` and its `:`; the value goes into the returned buffer.
-    pub fn key(&mut self, key: &str) -> &mut Vec<u8> {
+    pub(crate) fn key(&mut self, key: &str) -> &mut Vec<u8> {
         if !self.first {
             self.out.push(b',');
         }
@@ -40,7 +40,7 @@ impl<'o> Obj<'o> {
         self.out
     }
 
-    pub fn end(self) {
+    pub(crate) fn end(self) {
         self.out.push(b'}');
     }
 }

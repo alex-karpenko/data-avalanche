@@ -322,8 +322,9 @@ pub mod k7 {
             reset
         }
 
-        /// The trace of the connector's first failed task; `None` while none has failed.
-        pub async fn task_failure(&self, name: &str) -> Result<Option<String>> {
+        /// The state of the connector's task (`RUNNING`, `FAILED`, …; `NONE` before it has one)
+        /// and, for a failed one, its trace.
+        pub async fn task_state(&self, name: &str) -> Result<(String, Option<String>)> {
             let s: Value = self
                 .http
                 .get(format!("{CONNECT}/connectors/{name}/status"))
@@ -331,10 +332,12 @@ pub mod k7 {
                 .await?
                 .json()
                 .await?;
-            Ok(s["tasks"]
-                .as_array()
-                .and_then(|tasks| tasks.iter().find(|t| t["state"] == "FAILED"))
-                .map(|t| t["trace"].as_str().unwrap_or_default().to_string()))
+            let Some(t) = s["tasks"].as_array().and_then(|t| t.first()) else {
+                return Ok(("NONE".into(), None));
+            };
+            let state = t["state"].as_str().unwrap_or("NONE").to_string();
+            let trace = t["trace"].as_str().map(str::to_string);
+            Ok((state, trace))
         }
 
         /// The connectors whose name starts with `prefix`.
@@ -546,6 +549,45 @@ pub mod k7 {
             .as_u64()
             .ok_or_else(|| anyhow!("register {subject}: {status} {body}"))?;
         Ok(u32::try_from(id)?)
+    }
+
+    /// Whether consumer group `group` has committed `records` on `topic`, a topic of one
+    /// partition written in one transaction from offset 0: its committed offset is `records`, one
+    /// past the last record. (The high watermark is one further, past the transaction's commit
+    /// marker, which a consumer's committed offset doesn't pass.) And the `committed/records`
+    /// text, with the watermark.
+    pub fn group_at_end(group: &str, topic: &str, records: i64) -> Result<(bool, String)> {
+        use rdkafka::consumer::{BaseConsumer, Consumer};
+        use rdkafka::{Offset, TopicPartitionList};
+        let t = Duration::from_secs(10);
+        // Not subscribed: it reads the group's committed offsets without joining it.
+        let c: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", BROKER)
+            .set("group.id", group)
+            .set("enable.auto.commit", "false")
+            .create()?;
+        let md = c.fetch_metadata(Some(topic), t)?;
+        let partitions = md
+            .topics()
+            .iter()
+            .find(|m| m.name() == topic)
+            .map_or(0, |m| m.partitions().len());
+        if partitions != 1 {
+            bail!("{topic} has {partitions} partitions; the check is of one");
+        }
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(topic, 0);
+        let committed = c.committed_offsets(tpl, t)?;
+        let at = match committed.find_partition(topic, 0).map(|e| e.offset()) {
+            Some(Offset::Offset(o)) => Some(o),
+            _ => None,
+        };
+        let (_, high) = c.fetch_watermarks(topic, 0, t)?;
+        let text = format!(
+            "{}/{records} (high watermark {high})",
+            at.map_or("none".to_string(), |o| o.to_string())
+        );
+        Ok((at == Some(records), text))
     }
 
     /// The consumer groups whose name starts with `prefix` (a sink connector's is
