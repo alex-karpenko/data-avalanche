@@ -155,15 +155,26 @@ Docker: `apache/kafka:4.4.0`, `apache/kafka:3.9.2`, `redpandadata/redpanda:v26.3
     zone), `ZonedTimestamp` (ISO text, `Z`), `io.debezium.data.Uuid` and `io.debezium.data.Json`
     (text).
 
-  Three divergences, each recorded in Type_Mapping's Debezium column:
+  Six divergences, each recorded in Type_Mapping's Debezium column (`jsonb`, the two `tinyint`s and
+  the `numeric` one's type measured by K7; amended and approved 2026-12-23):
   - **`decimal(20,0)` for `BIGINT UNSIGNED`.** Debezium's default writes `long`, so `u64::MAX`
     becomes `-1` (measured 2026-12-23). We keep the exact value, as Debezium's
     `bigint.unsigned.handling.mode=precise` would.
   - **Microsecond time types at every precision.** Debezium's `adaptive` mode writes
     `io.debezium.time.Time` and `Timestamp` (milliseconds) for a column of precision 0–3. Our log
     doesn't carry the precision.
-  - **An unconstrained PostgreSQL `numeric`** is written as our Arrow decimal type gives it, not as
-    `VariableScaleDecimal`. K7 records exactly what our type is.
+  - **An unconstrained PostgreSQL `numeric`** is written as our log's type gives it, not as
+    `VariableScaleDecimal`. K7 measured that type: `Utf8` (`numeric_overflow_action: string`), so
+    the envelope writes the decimal's text, as Debezium's `decimal.handling.mode=string` would.
+  - **PostgreSQL `jsonb`** is our log's compact text; Debezium writes PostgreSQL's spaced text. The
+    same JSON: the golden test compares it parsed, not as text.
+  - **MySQL `tinyint(1)`** is a `boolean` (our source's boolean detection), and **MySQL
+    `tinyint`** an `int16` (our log's `Int16`, a lossless widening); Debezium writes `int8` for both.
+  - **MySQL `set`** isn't a divergence when our log marks the column as a set: the envelope joins
+    the list into Debezium's comma-separated `io.debezium.data.EnumSet` text. If the log doesn't
+    mark it, the envelope writes the list, and that is a seventh divergence.
+
+  The golden tests assert each divergence; none is normalized away.
 - **D-M20b.4: unchanged TOAST** is Debezium's default placeholder, as text or bytes. Other types
   are null: Debezium needs `REPLICA IDENTITY FULL` to avoid the placeholder for them as well.
 - **D-M20b.5: a snapshot row's `source.snapshot` is `"incremental"`.** Our snapshot reads chunks
@@ -658,3 +669,6 @@ wave. Then push and open the PR, "1.4.0 M20b: the Kafka probes and the Debezium 
   spaced text (`{"a": [1, 2.5, null], "b": "x"}`); ours, in `log.arrow`, is compact
   (`{"a":[1,2.5,null],"b":"x"}`). Task 5 decides whether to compare it as parsed JSON or to
   assert it as a divergence.
+- **D-M20b.3 amended (approved 2026-12-23)** after K7's findings: the unconstrained `numeric` is
+  written as text; `jsonb` is compared parsed; MySQL `tinyint(1)` → `boolean` and `tinyint` →
+  `int16` are divergences; `set` matches Debezium's `EnumSet` text when the log marks the column.
