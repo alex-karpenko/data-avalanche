@@ -2926,6 +2926,29 @@ mod tests {
         assert_eq!(w.source.reads(&t("a")), 0, "never copied");
     }
 
+    /// S-M20a.6: a start switching a dumped table to `initial` that dies at its `dumps.json`
+    /// write has written the table's `in_progress` snapshot document before, so the next start
+    /// snapshots it. The write moved above the requests would lose the table silently.
+    #[tokio::test]
+    async fn a_crash_after_dumps_is_written_still_snapshots_the_switched_table() {
+        let w = World::new(&["a", "b"]);
+        dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        let reads = w.source.reads(&t("a"));
+        w.store.fail_writes(data_avalanche_state::DUMPS_KEY, 1);
+        let (end, _) = run(&w, &mode("mode: initial"), async |_| {}).await;
+        assert!(end.is_err(), "the start fails at the dumps write");
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::InProgress, "requested first");
+        let (end, st) = run(&w, &mode("mode: initial"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(w.source.reads(&t("a")) > reads, "snapshotted");
+        assert_eq!(w.ids("a"), [1, 2, 7]);
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+    }
+
     /// S-M20a.6: the first start that streams a dumped table drops it from `dumps.json`, so a
     /// later start under `initial` doesn't snapshot it again.
     #[tokio::test]
@@ -3532,10 +3555,12 @@ mod tests {
         )
         .unwrap();
         w.source.alter(&t("a"), noted);
+        let (fresh_docs, store) = docs();
         let wiped = World {
             source: w.source.clone(),
             sink: w.sink.clone(),
-            docs: docs().0,
+            docs: fresh_docs,
+            store,
             ears: Arc::default(),
         };
         let (end, st) = run(&wiped, &mode("mode: initial"), async |status| {
