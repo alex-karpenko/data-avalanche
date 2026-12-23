@@ -35,19 +35,34 @@ async fn send(p: &FutureProducer, topic: &str, payload: &str) -> Result<()> {
     .map_err(|(e, _)| anyhow!("{e}"))
 }
 
-/// The payloads of partition 0, read from the beginning until 3 s pass with nothing new.
+/// The payloads of partition 0, read from the beginning up to the partition's high watermark
+/// (for a `read_committed` consumer the last stable offset), fetched before reading. Reaching
+/// the end is judged by the consumer's position, so aborted records and control records, which
+/// the consumer doesn't return, still count. A deadline that passes first is an error.
 fn read_all(brokers: &str, isolation: &str, topic: &str) -> Result<Vec<String>> {
     let c: BaseConsumer = consumer(brokers, isolation)?;
+    let (_, high) = c.fetch_watermarks(topic, 0, T)?;
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, 0, Offset::Beginning)?;
     c.assign(&tpl)?;
     let mut out = Vec::new();
-    let mut last = Instant::now();
-    while last.elapsed() < Duration::from_secs(3) {
+    let mut next = 0i64;
+    let deadline = Instant::now() + T;
+    while next < high {
+        if Instant::now() > deadline {
+            return Err(anyhow!(
+                "{isolation} read of {topic} stopped at {next} before the watermark {high}"
+            ));
+        }
         if let Some(m) = c.poll(Duration::from_millis(200)) {
             let m = m?;
             out.push(String::from_utf8_lossy(m.payload().unwrap_or_default()).into_owned());
-            last = Instant::now();
+            next = next.max(m.offset() + 1);
+        }
+        if let Ok(pos) = c.position()
+            && let Some(Offset::Offset(o)) = pos.elements().first().map(|e| e.offset())
+        {
+            next = next.max(o);
         }
     }
     Ok(out)
@@ -185,9 +200,13 @@ async fn k2_a_fenced_producers_late_send_lands_nowhere() -> Result<()> {
         );
         assert!(late.is_err(), "{name}: the late send succeeded");
         assert!(commit.is_err(), "{name}: the late commit succeeded");
+        // Positive control: B's record is read, and nothing of A's.
+        b.begin_transaction()?;
+        send(&b, &topic, "b0").await?;
+        b.commit_transaction(T)?;
         let got = read_all(brokers, "read_committed", &topic)?;
         println!("K2 late send {name}: read_committed={got:?}");
-        assert!(got.is_empty(), "{name}: {got:?}");
+        assert_eq!(got, vec!["b0".to_string()], "{name}");
     }
     Ok(())
 }
