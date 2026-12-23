@@ -429,8 +429,10 @@ async fn highest_marker<'a>(
 /// where names fold (DA-SRC-25). A truncate reaches here only when the sink table records the
 /// session's key or none (the truncate loop halts any other), so for a truncate the recorded key
 /// is defence in depth. A table the lake doesn't hold, or a reposition of one without a marker,
-/// has nothing to commit. `Ok(false)` when there was no key to commit under: a reposition of a
-/// table that records none, which the pipeline neither resolves nor caches.
+/// has nothing to commit. A changelog's log needs no key: a keyless table's (or one whose sink
+/// table records none and the pipeline doesn't know) is committed under an empty identifier.
+/// `Ok(false)` when a mirror's change set had no key to commit under: a reposition of a table that
+/// records none, which the pipeline neither resolves nor caches.
 async fn commit_empty(
     core: &Core,
     tuning: &Tuning,
@@ -451,7 +453,7 @@ async fn commit_empty(
         false => state.identifier,
         true => identifier.to_vec(),
     };
-    if identifier.is_empty() {
+    if identifier.is_empty() && core.settings.write_mode == WriteMode::Mirror {
         return Ok(false);
     }
     let changes = match core.settings.write_mode {
@@ -1378,9 +1380,9 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             {
                 Ok(true) => {}
                 Ok(false) => warnings.push(format!(
-                    "table {table}: the lake holds it, but its table records no key and the \
-                     pipeline doesn't track it, so its marker stays on the old server; track it \
-                     and re-snapshot it before its changes stream"
+                    "table {table}: the lake holds it, but its mirror table records no key and \
+                     the pipeline doesn't track it, so its marker stays on the old server; track \
+                     it and re-snapshot it before its changes stream"
                 )),
                 Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                     let reason = HaltReason::SinkRejected {
@@ -2678,6 +2680,58 @@ mod tests {
         assert_eq!(a.status, JobTableStatus::Failed);
         assert_eq!(a.error.as_deref(), Some(KEYLESS_HALT_CLEARED));
         assert_eq!(a.from_halt.as_deref(), Some("TABLE_NOT_REPLICABLE"));
+    }
+
+    /// M20a: a source change repositions a keyless changelog table too (DA-SRC-20): its sink table
+    /// records no key, but its marker moves to the new server's position, so a change there below
+    /// the old marker lands after the old events, and the start doesn't call it untracked.
+    #[tokio::test]
+    async fn a_source_change_repositions_a_keyless_log() {
+        let w = World::with(vec![keyless("a")]);
+        let pg = |timeline| ServerIdentity::Postgres {
+            system_identifier: 7,
+            timeline,
+        };
+        w.source.set_server(Some(pg(1)));
+        run(&w, &changelog("mode: initial"), async |status| {
+            for id in 3..=6 {
+                w.source
+                    .commit(FakeTxn::new().insert(&t("a"), row(id, "before")));
+            }
+            streamed(&status, &w).await;
+        })
+        .await
+        .0
+        .unwrap();
+        let marked = w.sink.table_state(&t("a")).await.unwrap().marker.unwrap();
+        w.source.fail_over(pg(2), Lsn(0x100));
+        let (end, st) = run(&w, &changelog("mode: never"), async |status| {
+            streamed(&status, &w).await;
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(9, "on the new server")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        let ev = |id| ("I".to_owned(), id);
+        assert_eq!(events(&w, "a"), [ev(3), ev(4), ev(5), ev(6), ev(9)]);
+        let moved = w.sink.table_state(&t("a")).await.unwrap().marker.unwrap();
+        assert!(
+            !moved
+                .committed_position
+                .covers(&marked.committed_position)
+                .unwrap(),
+            "{moved:?}"
+        );
+        assert_eq!(
+            w.docs.slot().await.unwrap().unwrap().doc.server,
+            Some(pg(2))
+        );
+        assert!(
+            !st.warnings.iter().any(|w| w.contains("re-snapshot it")),
+            "{:?}",
+            st.warnings
+        );
     }
 
     /// M20a: a keyless `dump_*` table copies nothing, so it isn't listed `copied`; a keyed dump

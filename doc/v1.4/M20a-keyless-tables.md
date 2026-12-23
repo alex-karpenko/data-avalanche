@@ -482,3 +482,10 @@ committed; Tasks 1 and 2 applied together:
   `copied` (nothing was copied).
 - **Task 3 docs, fix round:** the identity-reset hazard, the jobs and dumps, and the upgrade wording
   were added.
+- **Fix wave: a source change didn't reposition a keyless table.** `commit_empty` returned
+  `Ok(false)` for an empty identifier, so after a failover a changelog's keyless table kept its
+  marker on the old server, and the guard skipped the new server's changes below it (DA-SRC-20).
+  A changelog's log needs no key: the marker-only log is now committed under the empty
+  identifier, and `Ok(false)` (with its warning) is a mirror's only. No spec change: the spec
+  already repositions every table the lake holds (DA-SRC-20/32). Pinned by
+  `a_source_change_repositions_a_keyless_log`.
