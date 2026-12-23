@@ -188,7 +188,7 @@ Docker: `apache/kafka:4.4.0`, `apache/kafka:3.9.2`, `redpandadata/redpanda:v26.3
   - `source.gtid` when Q-M20b-1 leaves it out.
 
   Every other field must be equal.
-- **Q-M20b-1: the `source` block's facts the log doesn't carry** (Oleksii to decide).
+- **Q-M20b-1: the `source` block's facts the log doesn't carry.** **Decided (B)** (Oleksii, 2026-12-23, with the plan's approval).
 
   The required fields Debezium declares:
   - PostgreSQL: `version`, `connector`, `name`, `ts_ms`, `db`, `schema`, `table`;
@@ -205,7 +205,7 @@ Docker: `apache/kafka:4.4.0`, `apache/kafka:3.9.2`, `redpandadata/redpanda:v26.3
     and binlog base name.
     - A core and source change, and a Data-Flow Phase 3 spec patch.
     - Every optional field filled, as Debezium fills them.
-  - **(B) Per-source constants, recommended:** `DebeziumSource` carries `server_id` and
+  - **(B) Per-source constants, decided:** `DebeziumSource` carries `server_id` and
     `binlog_base`. M20c's sink gets them from the source's start, which already reads
     `@@server_id` and the binlog name.
     - The GTID comes from `LogTxn::txn` in GTID mode.
