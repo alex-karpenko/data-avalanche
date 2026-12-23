@@ -264,8 +264,8 @@ async fn k4_an_open_transaction_stalls_read_committed() -> Result<()> {
 
 /// The sink's producer: idempotent, `acks=all`, `murmur2_random`, transactional id `k5-<run>`,
 /// with the probe's size or codec settings, already `init_transactions`'d.
-fn k5_producer(brokers: &str, run: &str, overrides: &[(&str, &str)]) -> Result<FutureProducer> {
-    let p = producer_with(brokers, &format!("k5-{run}"), overrides)?;
+fn k5_producer(brokers: &str, id: &str, overrides: &[(&str, &str)]) -> Result<FutureProducer> {
+    let p = producer_with(brokers, id, overrides)?;
     p.init_transactions(T)?;
     Ok(p)
 }
@@ -315,10 +315,14 @@ async fn k5_an_oversized_message_is_refused() -> Result<()> {
         let value = vec![b'x'; 2 * 1024 * 1024];
 
         // Defaults everywhere.
-        let p = k5_producer(brokers, &run, &[])?;
+        let p = k5_producer(brokers, &format!("k5-{run}"), &[])?;
         let default_result = try_send(&p, &dflt, &value).await;
         // Producer raised, topic at its default: the broker's limit.
-        let p4 = k5_producer(brokers, &run, &[("message.max.bytes", "4194304")])?;
+        let p4 = k5_producer(
+            brokers,
+            &format!("k5-{run}-4"),
+            &[("message.max.bytes", "4194304")],
+        )?;
         let topic_limit = try_send(&p4, &dflt, &value).await;
         // Topic raised, producer at its default: the client's limit.
         let client_limit = try_send(&p, &big, &value).await;
@@ -427,7 +431,7 @@ async fn k5_compression_shrinks_debezium_json() -> Result<()> {
         for (codec, topic) in codecs.iter().zip(&topics) {
             let p = k5_producer(
                 brokers,
-                &run,
+                &format!("k5-{run}"),
                 &[
                     ("compression.type", codec),
                     ("linger.ms", "200"),
