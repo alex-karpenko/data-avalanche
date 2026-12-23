@@ -10,6 +10,7 @@ use data_avalanche_config::{
 };
 use data_avalanche_core::{
     ColumnSchema, HaltReason, ResolvedTables, SourceError, TableRef, TableSchema,
+    first_reserved_collision,
 };
 use mysql_async::prelude::Queryable;
 
@@ -152,10 +153,11 @@ pub struct Planned {
 
 /// A table's schema and plans, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, charsets, decimal caps); the identifier (the
-/// `tables.primary_key` entry, else the primary key) passes [`TableSchema::new`] (reserved names,
-/// usable identifier columns) and the table has an identifier, unless `keyless` (a changelog
+/// `tables.primary_key` entry, else the primary key) is non-empty, unless `keyless` (a changelog
 /// pipeline's: the binlog's full row images carry a keyless table's rows whole, so it needs no
-/// other rule); `tables.partitioning` fits the columns. An override
+/// other rule; a mirror's keyless table halts on a reserved column name first, else
+/// `NoIdentifier`); it passes [`TableSchema::new`] (reserved names, usable identifier columns);
+/// `tables.partitioning` fits the columns. An override
 /// or a `primary_key` entry names its column without case, as MySQL compares column names
 /// (DA-SRC-35); the schema keeps the catalog's spelling.
 pub fn plan_table(
@@ -175,9 +177,6 @@ pub fn plan_table(
         Some(entry) => entry.iter().map(catalog).collect(),
         None => d.primary_key.clone(),
     };
-    if identifier.is_empty() && !keyless {
-        return Err(HaltReason::NoIdentifier);
-    }
     let mut notes = Notes::default();
     let mut columns = Vec::with_capacity(d.columns.len());
     let mut plans = Vec::with_capacity(d.columns.len());
@@ -202,6 +201,17 @@ pub fn plan_table(
             source_ordinal: Some(c.ordinal as i32),
         });
         plans.push(p);
+    }
+    // A mirror needs a key: what TableSchema::new checks first (a reserved name) still comes first.
+    if identifier.is_empty() && !keyless {
+        return Err(
+            match first_reserved_collision(columns.iter().map(|c| c.name.as_str())) {
+                Some(column) => HaltReason::ReservedColumnCollision {
+                    column: column.to_owned(),
+                },
+                None => HaltReason::NoIdentifier,
+            },
+        );
     }
     let schema = TableSchema::new(d.table.clone(), columns, identifier)?;
     if let Some(fields) = tables.partitioning.get(key) {

@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use data_avalanche_config::{Tables, check_partitioning};
-use data_avalanche_core::{ColumnSchema, HaltReason, TableRef, TableSchema};
+use data_avalanche_core::{
+    ColumnSchema, HaltReason, TableRef, TableSchema, first_reserved_collision,
+};
 use tokio_postgres::Client;
 
 use crate::types::{TypeCatalog, TypeInfo, missing, plan_column};
@@ -193,12 +195,13 @@ fn identity_columns(d: &Described) -> Vec<&str> {
 
 /// A table's schema, checked in this order (config §11.2): every column plans
 /// ([`plan_column`]: overrides, numeric caps); the identifier (the `tables.primary_key` entry,
-/// else the primary key) is non-empty, unless `keyless` (a changelog pipeline's: the table is then
-/// tracked without one), and passes [`TableSchema::new`] (reserved names, usable identifier
-/// columns); a keyless table's REPLICA IDENTITY is FULL or an index, else it is
-/// [`KEYLESS_IDENTITY`] (checked after the schema is built); no identifier column is a `bit`, `varbit` or PostGIS one, whose value doesn't
-/// read back as its type's text for a snapshot's cursor (DA-SRC-14; a `string` override reads it
-/// as text, which does); the identifier is inside the REPLICA IDENTITY; partition columns exist
+/// else the primary key): no identifier column is a `bit`, `varbit` or PostGIS one, whose value
+/// doesn't read back as its type's text for a snapshot's cursor (DA-SRC-14; a `string` override
+/// reads it as text, which does); the identifier is non-empty, unless `keyless` (a changelog
+/// pipeline's: the table is then tracked without one; a mirror's keyless table halts on a reserved
+/// column name first, else `NoIdentifier`); it passes [`TableSchema::new`] (reserved names, usable
+/// identifier columns); a keyless table's REPLICA IDENTITY is FULL or an index, else it is
+/// [`KEYLESS_IDENTITY`]; the identifier is inside the REPLICA IDENTITY; partition columns exist
 /// and temporal transforms name temporal columns.
 pub fn table_schema(
     d: &Described,
@@ -250,9 +253,6 @@ pub fn table_schema(
         .get(&key)
         .cloned()
         .unwrap_or_else(|| d.primary_key.clone());
-    if identifier.is_empty() && !keyless {
-        return Err(HaltReason::NoIdentifier);
-    }
     if let Some((column, kind)) = uncursored
         .iter()
         .find(|(c, _)| identifier.iter().any(|k| k == c))
@@ -265,6 +265,17 @@ pub fn table_schema(
                  (column_type_overrides: string)"
             ),
         });
+    }
+    // A mirror needs a key: what TableSchema::new checks first (a reserved name) still comes first.
+    if identifier.is_empty() && !keyless {
+        return Err(
+            match first_reserved_collision(columns.iter().map(|c| c.name.as_str())) {
+                Some(column) => HaltReason::ReservedColumnCollision {
+                    column: column.to_owned(),
+                },
+                None => HaltReason::NoIdentifier,
+            },
+        );
     }
     let schema =
         TableSchema::new(d.table.clone(), columns, identifier)?.with_source_id(d.oid.into());
@@ -685,6 +696,19 @@ mod tests {
         assert_eq!(
             changelog_schema_of(&orders(b'd')).unwrap().0.identifier(),
             ["id"]
+        );
+    }
+
+    #[test]
+    fn a_mirrors_keyless_table_halts_on_a_reserved_name_before_the_missing_key() {
+        let mut d = orders(b'f');
+        d.primary_key.clear();
+        d.columns.push(attr(6, "_op", 25, -1, false, "text"));
+        assert_eq!(
+            schema_of(&d, "").unwrap_err(),
+            HaltReason::ReservedColumnCollision {
+                column: "_op".into()
+            }
         );
     }
 
