@@ -36,8 +36,8 @@ use data_avalanche_core::{
     CdcEvent, ChangeStream, Checkpoint, Chunk, ChunkVisibility, ColumnSchema, ColumnValue,
     HaltReason, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, RescanReport, ResolvedTables,
     RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotReason,
-    SourceConnector, SourceDetail, SourceError, SourcePosition, SourceSeq, StartPlan, StreamItem,
-    TableRef, TableSchema, TransactionBoundary, XidSnapshot, identifier_values,
+    SourceConnector, SourceDetail, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan,
+    StreamItem, TableRef, TableSchema, TransactionBoundary, XidSnapshot, identifier_values,
 };
 use tokio::sync::Notify;
 
@@ -234,6 +234,8 @@ impl std::fmt::Debug for Action {
 #[derive(Debug)]
 struct Db {
     catalog: BTreeMap<TableRef, TableSchema>,
+    /// [`FakeSource::set_origin`].
+    origin: Option<SourceOrigin>,
     /// [`FakeSource::outside_config`].
     unconfigured: BTreeSet<TableRef>,
     next_source_id: u64,
@@ -343,6 +345,7 @@ impl FakeSource {
     pub fn new(tables: Vec<TableSchema>) -> Self {
         let mut db = Db {
             catalog: BTreeMap::new(),
+            origin: None,
             unconfigured: BTreeSet::new(),
             next_source_id: 1000,
             rows: BTreeMap::new(),
@@ -721,6 +724,11 @@ impl FakeSource {
         let mut db = self.db();
         db.server = server;
         db.followed = false;
+    }
+
+    /// The origin the preflight reports from now on (`None`, the default: none).
+    pub fn set_origin(&self, origin: Option<SourceOrigin>) {
+        self.db().origin = origin;
     }
 
     /// Chunk reads of `table` so far.
@@ -1148,10 +1156,12 @@ impl SourceConnector for FakeSource {
 
     async fn preflight(&self) -> Result<Preflight, SourceError> {
         self.take_fault(Method::Preflight)?;
+        let db = self.db();
         Ok(Preflight {
             server_version: "fake".into(),
             warnings: vec![],
-            server: self.db().server.clone(),
+            server: db.server.clone(),
+            origin: db.origin.clone(),
         })
     }
 

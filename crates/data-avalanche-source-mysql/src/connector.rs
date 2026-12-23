@@ -348,11 +348,36 @@ impl MySqlConnector {
                     .into(),
             ));
         }
+        let origin = self
+            .conn
+            .command("read the server's id and binlog name", move |c| {
+                Box::pin(async move {
+                    let row: Option<(u64, Option<String>)> = c
+                        .query_first("SELECT @@server_id, @@log_bin_basename")
+                        .await?;
+                    let (id, basename) = row.unwrap_or_default();
+                    let first = match basename {
+                        Some(_) => None,
+                        None => c
+                            .query_first::<mysql_async::Row, _>("SHOW BINARY LOGS")
+                            .await?
+                            .and_then(|r| r.get::<String, _>(0)),
+                    };
+                    Ok((id, basename, first))
+                })
+            })
+            .await?;
+        let (server_id, basename, first) = origin;
         Ok(Preflight {
             server_version: settings.version,
             warnings,
             // A binlog position means nothing on another server: no continuation (DA-SRC-33).
             server: None,
+            origin: Some(crate::server::origin(
+                flavour,
+                server_id,
+                crate::server::binlog_base(basename.as_deref(), first.as_deref()),
+            )),
         })
     }
 

@@ -13,7 +13,7 @@ use data_avalanche_config::{
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, HaltReason, InFlightTxn, KeysetCursor, Preflight, Prepared,
     RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SourceConnector,
-    SourceDetail, SourceError, SourcePosition, TableRef, TableSchema,
+    SourceDetail, SourceEngine, SourceError, SourceOrigin, SourcePosition, TableRef, TableSchema,
 };
 use tokio::sync::Mutex;
 
@@ -189,6 +189,11 @@ impl PgConnector {
             server_version: version,
             warnings,
             server: Some(crate::slot::parse_identity(&id, &timeline)?),
+            origin: Some(SourceOrigin {
+                engine: SourceEngine::Postgres,
+                server_id: None,
+                binlog_base: None,
+            }),
         })
     }
 

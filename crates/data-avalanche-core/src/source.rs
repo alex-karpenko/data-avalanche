@@ -83,6 +83,28 @@ pub struct Preflight {
     /// the checkpoint's to tell [`SourceConnector::prepare_marked`] the lake's highest marker
     /// (DA-SRC-33). `None` for a source that doesn't continue across a server change.
     pub server: Option<ServerIdentity>,
+    /// The server's facts a sink's output names (Q-M20b-1): `None` from a source that has none to
+    /// give.
+    pub origin: Option<SourceOrigin>,
+}
+
+/// The engine a source reads, as an event envelope names it (Debezium's `connector`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceEngine {
+    Postgres,
+    Mysql,
+    Mariadb,
+}
+
+/// The facts about the server a source reads that an event envelope names and the change log
+/// doesn't carry (Q-M20b-1, decided B): the engine, and for MySQL and MariaDB the server's
+/// `@@server_id` and its binlog files' base name (`mysql-bin`, from `@@log_bin_basename`).
+/// Read by the preflight; [`Sink::bind_source`](crate::Sink::bind_source) passes it on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceOrigin {
+    pub engine: SourceEngine,
+    pub server_id: Option<u64>,
+    pub binlog_base: Option<String>,
 }
 
 /// The tracked table set at start (channel A): the configured include/exclude globs resolved

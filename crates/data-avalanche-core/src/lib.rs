@@ -6,6 +6,7 @@
 //! - errors are `thiserror` types named after what failed (`DecimalError`, `PositionError`), and
 //!   `FromStr::Err` is that type.
 
+pub mod append;
 pub mod change_log;
 pub mod change_set;
 pub mod classify;
@@ -21,6 +22,7 @@ pub mod source;
 pub mod table;
 pub mod value;
 
+pub use append::{appended_schema, check_log_columns, with_fields};
 pub use change_log::{
     BEFORE_IMAGE_COLUMN, LogTxn, TRUNCATE_OP, TableChangeLog, TableChanges, UNCHANGED_COLUMN,
     log_schema, unchanged_field, unchanged_names,
@@ -46,7 +48,7 @@ pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,
     PgDetail, Preflight, Prepared, PublicationDetail, RescanReport, ResolvedTables, RetainedLog,
     SchemaHint, ServerIdentity, SlotDetail, SnapshotReason, SourceConnector, SourceDetail,
-    SourceError, StartPlan, StreamItem, XidSnapshot, identifier_values,
+    SourceEngine, SourceError, SourceOrigin, StartPlan, StreamItem, XidSnapshot, identifier_values,
 };
 pub use table::{
     INTERNAL_COLUMN_PREFIX, LINEAGE_COLUMNS, TableRef, differ_by_case_alone,

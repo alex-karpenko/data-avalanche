@@ -12,8 +12,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    ChangeSetError, HaltReason, LINEAGE_COLUMNS, PositionError, SchemaDelta, SourcePosition,
-    TableChangeLog, TableChangeSet, TableRef, TableSchema, upsert_schema,
+    ChangeSetError, HaltReason, LINEAGE_COLUMNS, PositionError, SchemaDelta, SourceOrigin,
+    SourcePosition, TableChangeLog, TableChangeSet, TableRef, TableSchema, upsert_schema,
 };
 
 /// The table format a sink writes (`sink.type`). The text is what pipeline state records as
@@ -23,6 +23,7 @@ pub enum SinkKind {
     Delta,
     Iceberg,
     ObjectStore,
+    Kafka,
 }
 
 impl SinkKind {
@@ -31,6 +32,7 @@ impl SinkKind {
             Self::Delta => "delta",
             Self::Iceberg => "iceberg",
             Self::ObjectStore => "object_store",
+            Self::Kafka => "kafka",
         }
     }
 }
@@ -393,6 +395,13 @@ pub trait Sink: Send + Sync {
     /// root with a `_delta_log` under the pipeline's `sink.prefix`), whether the pipeline
     /// resolves or caches them or not: a source change repositions every one (DA-SRC-32).
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError>;
+    /// Tells the sink about the server the pipeline's source reads (Data-Flow Phase 0): called at
+    /// every start, after the preflight and before any table call that writes. A sink whose
+    /// output names the source (the Kafka sink's Debezium `source` block) keeps it; the others
+    /// ignore it.
+    fn bind_source(&self, origin: &SourceOrigin) {
+        let _ = origin;
+    }
     /// Creates the table when it's absent; a present table is left as it is.
     async fn ensure_table(&self, spec: &TableSpec) -> Result<(), SinkError>;
     /// Applies a schema delta, idempotently. `owner_epoch` is the writer's lease epoch: a table a
@@ -509,6 +518,7 @@ mod tests {
         assert_eq!(SinkKind::Delta.to_string(), "delta");
         assert_eq!(SinkKind::Iceberg.as_str(), "iceberg");
         assert_eq!(SinkKind::ObjectStore.as_str(), "object_store");
+        assert_eq!(SinkKind::Kafka.as_str(), "kafka");
     }
 
     #[test]
