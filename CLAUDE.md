@@ -232,7 +232,10 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   3. Execute task by task (one implementer and one reviewer per task). **Pause after every task**
      and wait for Oleksii's "go" before starting the next.
   4. After the last task, **pause**. Start the whole-branch review and its fixes only when Oleksii
-     asks.
+     asks. The review may take more than one fix wave, even after the PR is open: each wave is
+     one fixer with the whole findings list, then a scoped re-review of its range. Start another
+     wave when that re-review, or Oleksii, finds more to fix. This overrides the SDD skill's
+     single fix wave.
   5. After the review and its fixes, push the milestone branch and open its PR against `main`.
      Don't merge it.
 - **Commits.** Inside this flow, commit as the plan says: one commit per task, plus plan, doc and
