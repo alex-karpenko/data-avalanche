@@ -1,0 +1,482 @@
+//! The schema registry an Avro sink registers its schemas with (M20d): Confluent Schema
+//! Registry's REST API (`POST /subjects/<subject>/versions`), which Karapace and Apicurio's
+//! compatibility API speak too. Registering is idempotent: the same schema under the same subject
+//! answers the id it was given first, so each (subject, schema) pair is asked once per process
+//! and its id kept. The registry's compatibility check decides whether a new schema is taken: a
+//! refusal names the rule and the field (probe K6).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::client::Tls;
+
+/// How long one registry request may take.
+pub const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The subjects a table's schemas are registered under, as Confluent's serializers name them
+/// (`subject.name.strategy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubjectStrategy {
+    /// `<topic>-key` and `<topic>-value` (`TopicNameStrategy`, the serializers' default).
+    #[default]
+    Topic,
+    /// The record's full name (`RecordNameStrategy`).
+    Record,
+    /// `<topic>-<record's full name>` (`TopicRecordNameStrategy`).
+    TopicRecord,
+}
+
+impl SubjectStrategy {
+    /// The subject of a key's (`key`) or a value's schema, `record` its record's full name.
+    pub fn subject(self, topic: &str, record: &str, key: bool) -> String {
+        match self {
+            Self::Topic => format!("{topic}-{}", if key { "key" } else { "value" }),
+            Self::Record => record.to_owned(),
+            Self::TopicRecord => format!("{topic}-{record}"),
+        }
+    }
+}
+
+/// Basic authentication's user and password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BasicAuth {
+    pub user: String,
+    pub password: String,
+}
+
+impl fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("user", &self.user)
+            .field("password", &"••••••")
+            .finish()
+    }
+}
+
+/// Where the registry is and how to authenticate to it (config `sink.kafka.schema_registry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryConfig {
+    /// `http(s)://host[:port][/path]`.
+    pub url: String,
+    pub auth: Option<BasicAuth>,
+    /// The CA (`None`: the system's roots) and a client certificate, for an `https://` URL.
+    pub tls: Tls,
+    pub subject_strategy: SubjectStrategy,
+}
+
+impl RegistryConfig {
+    /// No authentication, the system's roots, the topic strategy.
+    pub fn new(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            auth: None,
+            tls: Tls::default(),
+            subject_strategy: SubjectStrategy::Topic,
+        }
+    }
+}
+
+/// Why a registration failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    /// The client can't be built (a CA or a client certificate that isn't PEM).
+    #[error("the schema registry's client: {0}")]
+    Client(String),
+    /// No answer: the registry is down, unreachable, or slower than [`REGISTRY_TIMEOUT`].
+    #[error("the schema registry at {url} doesn't answer: {detail}")]
+    Unreachable { url: String, detail: String },
+    /// The registry refused the request (a 4xx): an incompatible schema (409), an invalid one
+    /// (422), credentials it doesn't take (401, 403).
+    #[error("the schema registry refused subject {subject:?}'s schema ({status}): {message}")]
+    Refused {
+        subject: String,
+        status: u16,
+        message: String,
+    },
+    /// The registry failed (a 5xx, a 429), or answered something that isn't an id.
+    #[error("the schema registry failed on subject {subject:?} ({status}): {message}")]
+    Failed {
+        subject: String,
+        status: u16,
+        message: String,
+    },
+}
+
+impl RegistryError {
+    /// Whether the same request may succeed later: the registry down, failing or busy; not a
+    /// refusal or a client the config can't build.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unreachable { .. } | Self::Failed { .. })
+    }
+}
+
+/// The registry's answer to a registration, and its error body.
+#[derive(serde::Deserialize)]
+struct Registered {
+    id: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct ErrorBody {
+    message: Option<String>,
+}
+
+/// A registry client and the ids it was given.
+pub struct SchemaRegistry {
+    url: String,
+    http: reqwest::Client,
+    auth: Option<BasicAuth>,
+    strategy: SubjectStrategy,
+    ids: Mutex<HashMap<(String, String), u32>>,
+}
+
+impl fmt::Debug for SchemaRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchemaRegistry")
+            .field("url", &self.url)
+            .field("auth", &self.auth)
+            .field("strategy", &self.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SchemaRegistry {
+    /// A client of `config`: over TLS it trusts `tls.ca` alone when given, else the system's
+    /// roots, and presents `tls.cert` when given; redirects and proxies aren't followed (a
+    /// redirect would carry the credentials elsewhere).
+    ///
+    /// # Errors
+    /// [`RegistryError::Client`]: a PEM that doesn't parse, or a client that can't be built.
+    pub fn new(config: &RegistryConfig) -> Result<Self, RegistryError> {
+        let client = |e: reqwest::Error| RegistryError::Client(e.to_string());
+        let mut b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(REGISTRY_TIMEOUT);
+        if let Some(ca) = &config.tls.ca {
+            let certs = reqwest::Certificate::from_pem_bundle(ca.as_bytes()).map_err(client)?;
+            // Text without a certificate parses as none, and would trust nothing.
+            if certs.is_empty() {
+                return Err(RegistryError::Client(
+                    "tls.ca holds no PEM certificate".into(),
+                ));
+            }
+            b = b.tls_certs_only(certs);
+        }
+        if let (Some(cert), Some(key)) = (&config.tls.cert, &config.tls.key) {
+            let pem = format!("{cert}\n{key}");
+            b = b.identity(reqwest::Identity::from_pem(pem.as_bytes()).map_err(client)?);
+        }
+        Ok(Self {
+            url: config.url.trim_end_matches('/').to_owned(),
+            http: b.build().map_err(client)?,
+            auth: config.auth.clone(),
+            strategy: config.subject_strategy,
+            ids: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The subject strategy the registry's subjects follow.
+    pub fn strategy(&self) -> SubjectStrategy {
+        self.strategy
+    }
+
+    /// The id of Avro `schema` under `subject`: the one kept, else registered (the registry
+    /// checks it against the subject's earlier versions first).
+    ///
+    /// # Errors
+    /// [`RegistryError`]: unreachable or failing (transient), or refused (permanent).
+    pub async fn register(&self, subject: &str, schema: &str) -> Result<u32, RegistryError> {
+        let key = (subject.to_owned(), schema.to_owned());
+        if let Some(id) = self.ids.lock().expect("not poisoned").get(&key) {
+            return Ok(*id);
+        }
+        let body = serde_json::json!({ "schema": schema }).to_string();
+        let mut req = self
+            .http
+            .post(format!(
+                "{}/subjects/{}/versions",
+                self.url,
+                path_segment(subject)
+            ))
+            .header("content-type", "application/vnd.schemaregistry.v1+json")
+            .header("accept", "application/vnd.schemaregistry.v1+json")
+            .body(body);
+        if let Some(a) = &self.auth {
+            req = req.basic_auth(&a.user, Some(&a.password));
+        }
+        let unreachable = |e: reqwest::Error| RegistryError::Unreachable {
+            url: self.url.clone(),
+            detail: cause(&e),
+        };
+        let answer = req.send().await.map_err(unreachable)?;
+        let status = answer.status().as_u16();
+        let text = answer.text().await.map_err(unreachable)?;
+        let message = || {
+            serde_json::from_str::<ErrorBody>(&text)
+                .ok()
+                .and_then(|b| b.message)
+                .unwrap_or_else(|| text.chars().take(512).collect())
+        };
+        let id = match status {
+            200..=299 => {
+                serde_json::from_str::<Registered>(&text)
+                    .map_err(|e| RegistryError::Failed {
+                        subject: subject.to_owned(),
+                        status,
+                        message: format!("an answer without an id ({e})"),
+                    })?
+                    .id
+            }
+            429 => {
+                return Err(RegistryError::Failed {
+                    subject: subject.to_owned(),
+                    status,
+                    message: message(),
+                });
+            }
+            400..=499 => {
+                return Err(RegistryError::Refused {
+                    subject: subject.to_owned(),
+                    status,
+                    message: message(),
+                });
+            }
+            _ => {
+                return Err(RegistryError::Failed {
+                    subject: subject.to_owned(),
+                    status,
+                    message: message(),
+                });
+            }
+        };
+        self.ids.lock().expect("not poisoned").insert(key, id);
+        Ok(id)
+    }
+}
+
+/// `subject` as one URL path segment: every byte but the unreserved ones percent-encoded.
+fn path_segment(subject: &str) -> String {
+    let mut out = String::with_capacity(subject.len());
+    for b in subject.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A request error with its sources: reqwest's own text alone hides why a connection failed.
+fn cause(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::Receiver;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use data_avalanche_testkit::{HttpRequest, ServerTls, fake_http};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+    use super::*;
+
+    fn answering(status: u16, body: &str) -> (String, Receiver<HttpRequest>) {
+        let body = body.to_owned();
+        fake_http(Box::new(move |_| (status, body.clone())), None)
+    }
+
+    #[test]
+    fn each_strategy_names_its_subjects() {
+        let (topic, record) = ("shop.public.t", "shop.public.t.Envelope");
+        assert_eq!(
+            SubjectStrategy::Topic.subject(topic, record, false),
+            "shop.public.t-value"
+        );
+        assert_eq!(
+            SubjectStrategy::Topic.subject(topic, "shop.public.t.Key", true),
+            "shop.public.t-key"
+        );
+        assert_eq!(
+            SubjectStrategy::Record.subject(topic, record, false),
+            record
+        );
+        assert_eq!(
+            SubjectStrategy::TopicRecord.subject("cdc.events", record, false),
+            "cdc.events-shop.public.t.Envelope"
+        );
+        assert_eq!(path_segment("a/b c"), "a%2Fb%20c");
+    }
+
+    #[tokio::test]
+    async fn a_schema_is_registered_once_and_its_id_kept() {
+        let (url, requests) = answering(200, r#"{"id":5,"version":1}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&format!("{url}/"))).unwrap();
+        assert_eq!(r.register("shop.public.t-value", "\"long\"").await, Ok(5));
+        assert_eq!(r.register("shop.public.t-value", "\"long\"").await, Ok(5));
+        let req = requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err(), "asked once");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/subjects/shop.public.t-value/versions");
+        assert_eq!(
+            req.header("content-type"),
+            Some("application/vnd.schemaregistry.v1+json")
+        );
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body, serde_json::json!({ "schema": "\"long\"" }));
+        assert_eq!(req.header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn basic_authentication_goes_with_every_request() {
+        let (url, requests) = answering(200, r#"{"id":1}"#);
+        let mut c = RegistryConfig::new(&url);
+        c.auth = Some(BasicAuth {
+            user: "sr".into(),
+            password: "sr-secret".into(),
+        });
+        let r = SchemaRegistry::new(&c).unwrap();
+        r.register("s", "\"int\"").await.unwrap();
+        let want = format!("Basic {}", STANDARD.encode("sr:sr-secret"));
+        assert_eq!(
+            requests.try_recv().unwrap().header("authorization"),
+            Some(want.as_str())
+        );
+        assert!(!format!("{r:?}").contains("sr-secret"), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_permanent_and_a_failure_transient() {
+        let incompatible = r#"{"error_code":40901,"message":"Schema being registered is incompatible with an earlier schema for subject \"s\", details: [{errorType:\"READER_FIELD_MISSING_DEFAULT_VALUE\"}]"}"#;
+        for (status, body, transient, said) in [
+            (
+                409,
+                incompatible,
+                false,
+                "READER_FIELD_MISSING_DEFAULT_VALUE",
+            ),
+            (
+                422,
+                r#"{"error_code":42201,"message":"Invalid schema"}"#,
+                false,
+                "Invalid schema",
+            ),
+            (401, "Unauthorized", false, "Unauthorized"),
+            (
+                500,
+                r#"{"error_code":50001,"message":"store error"}"#,
+                true,
+                "store error",
+            ),
+            (429, "slow down", true, "slow down"),
+            (200, r#"{"version":1}"#, true, "without an id"),
+        ] {
+            let (url, _requests) = answering(status, body);
+            let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+            let e = r.register("s", "\"int\"").await.unwrap_err();
+            assert_eq!(e.is_transient(), transient, "{status}: {e}");
+            assert!(e.to_string().contains(said), "{status}: {e}");
+            // Nothing kept: the next call asks again.
+            assert!(r.ids.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_isnt_there_is_unreachable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let r =
+            SchemaRegistry::new(&RegistryConfig::new(&format!("http://127.0.0.1:{port}"))).unwrap();
+        let e = r.register("s", "\"int\"").await.unwrap_err();
+        assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
+        assert!(e.is_transient());
+    }
+
+    /// A CA, the server's certificate for `localhost` and a client's, all signed by it: PEMs.
+    struct Pki {
+        ca: String,
+        server: (String, String),
+        client: (String, String),
+    }
+
+    fn pki() -> Pki {
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+        let leaf = |names: Vec<String>| {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(names)
+                .unwrap()
+                .signed_by(&key, &ca)
+                .unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        Pki {
+            ca: ca.pem(),
+            server: leaf(vec!["localhost".into()]),
+            client: leaf(vec!["avalanche".into()]),
+        }
+    }
+
+    #[tokio::test]
+    async fn over_tls_it_trusts_the_ca_and_presents_its_certificate() {
+        let pki = pki();
+        let (url, requests) = fake_http(
+            Box::new(|_| (200, r#"{"id":3}"#.into())),
+            Some(ServerTls {
+                cert_pem: pki.server.0.clone(),
+                key_pem: pki.server.1.clone(),
+                client_ca_pem: Some(pki.ca.clone()),
+            }),
+        );
+        let mut c = RegistryConfig::new(&url);
+        c.tls = Tls {
+            ca: Some(pki.ca.clone()),
+            cert: Some(pki.client.0.clone()),
+            key: Some(pki.client.1.clone()),
+        };
+        let r = SchemaRegistry::new(&c).unwrap();
+        assert_eq!(r.register("s", "\"int\"").await, Ok(3));
+        assert!(requests.try_recv().is_ok());
+        // Without the client certificate the server refuses the handshake.
+        c.tls.cert = None;
+        c.tls.key = None;
+        let e = SchemaRegistry::new(&c)
+            .unwrap()
+            .register("s", "\"int\"")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
+        // Without the CA the server's certificate isn't trusted (the system's roots don't
+        // have it).
+        c.tls = Tls::default();
+        let e = SchemaRegistry::new(&c)
+            .unwrap()
+            .register("s", "\"int\"")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
+        assert!(requests.try_recv().is_err(), "no request got through");
+        // A CA that isn't PEM is the client's error.
+        c.tls.ca = Some("not a certificate".into());
+        assert!(matches!(
+            SchemaRegistry::new(&c),
+            Err(RegistryError::Client(_))
+        ));
+    }
+}

@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
+pub mod fake_http;
 pub mod fake_source;
 pub mod memory_sink;
 pub mod otlp;
+pub use fake_http::{Answer, HttpRequest, ServerTls, fake_http};
 pub use fake_source::{FakeSource, FakeTxn, Method};
 pub use memory_sink::{MemorySink, SinkOp};
 pub use otlp::{OtlpRequest, otlp_collector, otlp_collector_answering, otlp_collector_tls};

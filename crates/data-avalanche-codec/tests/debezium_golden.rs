@@ -1117,8 +1117,8 @@ fn take_avro_field(envelope: &mut Value, name: &str) -> Value {
 /// on both sides by name, then taken out.
 fn avro_schemas_match(server: &str, divergences: &[Divergence]) {
     let g = golden(server);
-    let ours =
-        debezium_avro_schemas(&g.log, &avro_source(&g)).unwrap_or_else(|e| panic!("{server}: {e}"));
+    let ours = debezium_avro_schemas(&g.log, &avro_source(&g), false)
+        .unwrap_or_else(|e| panic!("{server}: {e}"));
     let our_key = ours.key.as_deref().map(avro_schema_json);
     let their_key = g.avro_schemas.0.as_deref().map(avro_schema_json);
     assert_eq!(our_key, their_key, "{server}: the key schema");
@@ -1230,10 +1230,11 @@ fn avro_matches(server: &str, divergences: &[Divergence]) {
             now_micros: 0,
             key_schema_id: key_id,
             value_schema_id: value_id,
+            table_in_key: false,
         },
     )
     .unwrap_or_else(|e| panic!("{server}: {e}"));
-    let schemas = debezium_avro_schemas(&g.log, &source).expect("our schemas");
+    let schemas = debezium_avro_schemas(&g.log, &source, false).expect("our schemas");
     assert_eq!(ours.len(), g.avro.len(), "{server}: the messages");
     for (i, (m, (_, v))) in ours.iter().zip(&g.avro).enumerate() {
         let key = m.key.as_deref().expect("a key");

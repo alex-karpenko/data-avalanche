@@ -11,6 +11,7 @@ mod config;
 mod error;
 mod markers;
 mod record;
+mod registry;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -21,4 +22,7 @@ pub use client::{
 pub use config::{Compression, DEBEZIUM_VERSION, KafkaSinkConfig, MARKERS_SUFFIX, TOPIC_DEFAULT};
 pub use error::Errors;
 pub use record::{MARKER_VERSION, MarkerRecord, PinDoc, StepDoc, marker_key, parse_marker_key};
+pub use registry::{
+    BasicAuth, REGISTRY_TIMEOUT, RegistryConfig, RegistryError, SchemaRegistry, SubjectStrategy,
+};
 pub use sink::KafkaSink;
