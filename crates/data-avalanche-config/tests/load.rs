@@ -1481,3 +1481,65 @@ fn console_settings_resolve_with_their_secrets_hidden() {
         "{shown}"
     );
 }
+
+// An unset variable in the registry's url is V-063 under Avro. Under json V-156 refuses the
+// block in Phase 1, which ends the load before substitution runs, so V-156 is what is reported.
+fn registry_url_yaml(encoding: &str) -> String {
+    MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        &format!("      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: {{ user: cdc, password: \"${{PW}}\" }}\n        {encoding}\n        schema_registry: {{ url: \"${{UNSET}}\" }}\n    state: {{ bucket: pipeline-state }}\n"),
+    )
+}
+
+#[test]
+fn a_registry_url_s_unset_variable_is_v063_under_avro() {
+    let report = load_str(
+        &registry_url_yaml("encoding: avro"),
+        &env(&[("PW", "pw")]),
+        &fp_key(),
+    )
+    .unwrap_err();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|d| d.rule == "V-063" && d.path.ends_with("schema_registry.url")),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_registry_under_json_is_refused_before_its_variables_are_read() {
+    let report = load_str(
+        &registry_url_yaml("encoding: json"),
+        &env(&[("PW", "pw")]),
+        &fp_key(),
+    )
+    .unwrap_err();
+    assert!(
+        report.errors.iter().any(|d| d.rule == "V-156"),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn an_https_registry_with_an_inline_ca_resolves_it() {
+    let yaml = MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        "      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: \"${PW}\" }\n        encoding: avro\n        schema_registry: { url: \"https://registry:8081\", tls: { ca: \"${CA}\" } }\n    state: { bucket: pipeline-state }\n",
+    );
+    let loaded = load_str(
+        &yaml,
+        &env(&[("PW", "pw"), ("CA", support::cert())]),
+        &fp_key(),
+    )
+    .unwrap_or_else(|r| panic!("{r:#?}"));
+    let kafka = loaded.config.pipelines["orders"]
+        .sink
+        .kafka
+        .clone()
+        .unwrap();
+    let tls = kafka.schema_registry.unwrap().tls;
+    assert!(matches!(tls.ca.as_ref().unwrap().origin, Origin::Inline));
+    assert!(tls.cert.is_none() && tls.key.is_none());
+}

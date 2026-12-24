@@ -320,7 +320,10 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
         ctx.error(
             "V-159",
             &at.key("prefix"),
-            s.prefix.as_ref().and_then(|l| l.loc()),
+            s.prefix
+                .as_ref()
+                .or(p.id.as_ref())
+                .and_then(|l| l.loc()),
             format!(
                 "with sink.kafka.encoding avro the prefix {prefix:?}{why} names the tables' Avro schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be an Avro name, a letter or '_' then letters, digits and '_'"
             ),
@@ -342,7 +345,7 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
         None | Some(None) => true,
         Some(l) => ctx.peek(l) == Some(SubjectStrategy::Topic),
     };
-    if shared && topic_strategy {
+    if shared && topic_strategy && k.schema_registry.is_some() {
         ctx.error(
             "V-160",
             &r_at,

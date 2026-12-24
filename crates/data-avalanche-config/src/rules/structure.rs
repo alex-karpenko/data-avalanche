@@ -195,7 +195,8 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
                 None,
                 "sink.kafka.schema_registry.tls applies only to an https:// url",
             );
-        } else if tls.cert.is_some() != tls.key.is_some() {
+        }
+        if tls.cert.is_some() != tls.key.is_some() {
             ctx.error(
                 "V-157",
                 &r_at.key("tls"),

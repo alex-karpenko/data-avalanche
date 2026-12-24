@@ -53,6 +53,17 @@ pub fn cases() -> Vec<Case> {
                 json!({ "url": "http://registry:8081" }),
             )
         }),
+        case(
+            "V-156",
+            Silent,
+            "an unknown encoding with a registry",
+            || {
+                kafka("encoding", json!("protobuf")).set(
+                    "/pipelines/p/sink/kafka/schema_registry",
+                    json!({ "url": "http://registry:8081" }),
+                )
+            },
+        ),
         case("V-156", Silent, "avro with a registry", avro),
         case("V-157", Error, "a registry without a url", || {
             avro().del("/pipelines/p/sink/kafka/schema_registry/url")
@@ -89,6 +100,15 @@ pub fn cases() -> Vec<Case> {
                 json!({ "cert": "/c.pem" }),
             )
         }),
+        case("V-157", Error, "a url with surrounding whitespace", || {
+            registry("url", json!(" https://registry "))
+        }),
+        case(
+            "V-157",
+            Error,
+            "a tls with http and a cert without its key",
+            || registry("tls", json!({ "cert": "/c.pem" })),
+        ),
         case("V-157", Silent, "a url with a path", || {
             registry("url", json!("https://registry.example/apis/ccompat/v7"))
         }),
@@ -97,6 +117,9 @@ pub fn cases() -> Vec<Case> {
                 "/pipelines/p/sink/kafka/schema_registry/password",
                 json!("${PW}"),
             )
+        }),
+        case("V-158", Warning, "a credentials file over http", || {
+            registry("credentials_file", json!("${NONE:-/etc/registry/creds}"))
         }),
         case("V-158", Silent, "credentials over https", || {
             registry("url", json!("https://registry"))

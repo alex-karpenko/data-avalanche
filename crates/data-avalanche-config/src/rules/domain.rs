@@ -1088,7 +1088,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
         if let Some(l) = &r.url
             && let Some(url) = ctx.text(l, &r_at.key("url"))
             && !url.trim().is_empty()
-            && (!http_url(url.trim()) || url.contains(['?', '#']) || has_userinfo(url.trim()))
+            && (!http_url(&url) || url.contains(['?', '#']) || has_userinfo(&url))
         {
             ctx.error(
                 "V-157",
