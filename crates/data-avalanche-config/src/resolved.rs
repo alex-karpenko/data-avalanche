@@ -489,7 +489,7 @@ pub struct Kafka {
     pub tombstones: bool,
     pub schemas: bool,
     pub encoding: KafkaEncoding,
-    /// Set iff `encoding` is `avro` (V-156).
+    /// Set iff `encoding` is `avro` or `protobuf` (V-156).
     pub schema_registry: Option<SchemaRegistry>,
     pub compression: KafkaCompression,
     pub max_message_bytes: u64,

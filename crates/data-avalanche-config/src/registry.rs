@@ -1234,7 +1234,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy"#,
-        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro}; schema_registry.subject_strategy ∈ {topic, record, topic_record}."#,
+        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}."#,
     ),
     rule(
         "V-149",
@@ -1298,7 +1298,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.kafka.schema_registry"#,
-        r#"Required with encoding avro; not allowed with encoding json (the default)."#,
+        r#"Required with encoding avro or protobuf; not allowed with encoding json (the default)."#,
     ),
     rule(
         "V-157",
@@ -1321,8 +1321,8 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.prefix, when sink.kafka.encoding = avro"#,
-        r#"Each dot-separated part of the prefix (by default the pipeline's id) is an Avro name, a letter or '_' then letters, digits and '_': the prefix names the tables' Avro schemas, <prefix>.<schema>.<table>.Envelope."#,
+        r#"sink.prefix, when sink.kafka.encoding = avro or protobuf"#,
+        r#"Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope (an Avro record's full name, a Protobuf package)."#,
     ),
     rule(
         "V-160",
@@ -1330,7 +1330,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.kafka.schema_registry.subject_strategy with tables sharing a topic"#,
-        r#"With encoding avro and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject."#,
+        r#"With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject."#,
     ),
 ];
 

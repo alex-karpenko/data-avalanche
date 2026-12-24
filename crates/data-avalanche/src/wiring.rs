@@ -51,6 +51,13 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
         (data_avalanche_config::KafkaEncoding::Avro, Some(r)) => {
             k::MessageEncoding::Avro(registry_config(r))
         }
+        // Task 4 maps Protobuf onto the Kafka sink; until then it is refused here.
+        (data_avalanche_config::KafkaEncoding::Protobuf, _) => {
+            return Err(format!(
+                "pipeline {}: sink.kafka.encoding protobuf isn't wired yet",
+                p.name
+            ));
+        }
         (data_avalanche_config::KafkaEncoding::Avro, None) => {
             return Err(format!(
                 "pipeline {}: sink.kafka.encoding avro without a schema_registry",

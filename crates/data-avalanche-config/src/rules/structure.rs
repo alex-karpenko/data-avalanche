@@ -131,30 +131,31 @@ fn pipeline(name: &str, p: &RawPipeline, ctx: &mut Ctx) {
     required_fields(p, &at, ctx);
 }
 
-/// V-156, V-157 and V-158: a registry iff the messages are Avro; its URL, credentials and TLS
-/// material consistent; basic credentials not sent in clear.
+/// V-156, V-157 and V-158: a registry iff the messages are Avro or Protobuf; its URL,
+/// credentials and TLS material consistent; basic credentials not sent in clear.
 fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     let r_at = at.key("schema_registry");
-    let avro = ctx.peek(&k.encoding) == Some(KafkaEncoding::Avro);
+    let encoding = ctx.peek(&k.encoding);
+    let registered = encoding.is_some_and(KafkaEncoding::registered);
     let Some(r) = &k.schema_registry else {
-        if avro {
+        if let Some(e) = encoding.filter(|e| e.registered()) {
             ctx.error(
                 "V-156",
                 &r_at,
                 None,
-                "sink.kafka.encoding avro needs a schema_registry (its url): the messages carry their schemas' registry ids",
+                format!("sink.kafka.encoding {} needs a schema_registry (its url): the messages carry their schemas' registry ids", e.as_str()),
             );
         }
         return;
     };
-    if !avro {
+    if !registered {
         // An unknown encoding is V-148's.
         if k.encoding.is_none() || ctx.peek(&k.encoding) == Some(KafkaEncoding::Json) {
             ctx.error(
                 "V-156",
                 &r_at,
                 None,
-                "sink.kafka.schema_registry applies only to encoding avro (the default is json, whose messages carry their schemas)",
+                "sink.kafka.schema_registry applies only to encoding avro or protobuf (the default is json, whose messages carry their schemas)",
             );
         }
         return;

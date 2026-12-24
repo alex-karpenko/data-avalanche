@@ -149,9 +149,19 @@ config_enum!(
     }
 );
 config_enum!(
-    /// `sink.kafka.encoding`: the messages' format (V-148); `avro` needs `schema_registry` (V-156).
-    KafkaEncoding, rule = "V-148", { Json => "json", Avro => "avro" }
+    /// `sink.kafka.encoding`: the messages' format (V-148); `avro` and `protobuf` need
+    /// `schema_registry` (V-156).
+    KafkaEncoding, rule = "V-148", { Json => "json", Avro => "avro", Protobuf => "protobuf" }
 );
+
+impl KafkaEncoding {
+    /// The messages carry their schemas' registry ids (`avro`, `protobuf`): a `schema_registry`
+    /// is required (V-156), the prefix's parts are names (V-159), shared topics need a record
+    /// subject strategy (V-160).
+    pub fn registered(self) -> bool {
+        matches!(self, Self::Avro | Self::Protobuf)
+    }
+}
 config_enum!(
     /// `sink.kafka.schema_registry.subject_strategy`: the subjects a table's schemas are
     /// registered under, as Confluent's serializers name them (V-148).

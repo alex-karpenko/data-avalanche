@@ -22,6 +22,10 @@ fn avro() -> Value {
     )
 }
 
+fn protobuf() -> Value {
+    avro().set("/pipelines/p/sink/kafka/encoding", json!("protobuf"))
+}
+
 fn registry(key: &str, value: Value) -> Value {
     avro().set(
         &format!("/pipelines/p/sink/kafka/schema_registry/{key}"),
@@ -32,9 +36,10 @@ fn registry(key: &str, value: Value) -> Value {
 pub fn cases() -> Vec<Case> {
     vec![
         // the Kafka sink's registry (§9.4.5, M20d)
-        case("V-148", Error, "encoding protobuf", || {
-            kafka("encoding", json!("protobuf"))
+        case("V-148", Error, "encoding thrift", || {
+            kafka("encoding", json!("thrift"))
         }),
+        case("V-148", Silent, "encoding protobuf", protobuf),
         case("V-148", Error, "subject_strategy record_name", || {
             registry("subject_strategy", json!("record_name"))
         }),
@@ -58,13 +63,17 @@ pub fn cases() -> Vec<Case> {
             Silent,
             "an unknown encoding with a registry",
             || {
-                kafka("encoding", json!("protobuf")).set(
+                kafka("encoding", json!("thrift")).set(
                     "/pipelines/p/sink/kafka/schema_registry",
                     json!({ "url": "http://registry:8081" }),
                 )
             },
         ),
         case("V-156", Silent, "avro with a registry", avro),
+        case("V-156", Error, "protobuf without a registry", || {
+            kafka("encoding", json!("protobuf"))
+        }),
+        case("V-156", Silent, "protobuf with a registry", protobuf),
         case("V-157", Error, "a registry without a url", || {
             avro().del("/pipelines/p/sink/kafka/schema_registry/url")
         }),
@@ -144,6 +153,9 @@ pub fn cases() -> Vec<Case> {
             "the default prefix, an id with a dash",
             || avro().set("/pipelines/p/id", json!("shop-eu")),
         ),
+        case("V-159", Error, "a protobuf prefix with a dash", || {
+            protobuf().set("/pipelines/p/sink/prefix", json!("shop-eu"))
+        }),
         case("V-159", Silent, "a dotted prefix of Avro names", || {
             avro().set("/pipelines/p/sink/prefix", json!("prod.shop_eu"))
         }),
@@ -155,6 +167,12 @@ pub fn cases() -> Vec<Case> {
             Error,
             "a shared topic under the topic strategy",
             || avro().set("/pipelines/p/sink/kafka/topic", json!("cdc.events")),
+        ),
+        case(
+            "V-160",
+            Error,
+            "a protobuf shared topic under the topic strategy",
+            || protobuf().set("/pipelines/p/sink/kafka/topic", json!("cdc.events")),
         ),
         case(
             "V-160",

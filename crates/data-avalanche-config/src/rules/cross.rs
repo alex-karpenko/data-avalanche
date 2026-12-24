@@ -312,14 +312,16 @@ fn avro_name(s: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// V-159 and V-160, for `sink.kafka.encoding: avro`: the prefix names the tables' Avro schemas
-/// (`<prefix>.<schema>.<table>.Envelope`), so each of its dot-separated parts is an Avro name;
+/// V-159 and V-160, for `sink.kafka.encoding` `avro` or `protobuf`: the prefix names the tables'
+/// schemas (`<prefix>.<schema>.<table>.Envelope`, an Avro record's full name or a Protobuf
+/// package), so each of its dot-separated parts is a name of both (`[A-Za-z_][A-Za-z0-9_]*`);
 /// tables that share a topic register their schemas under the record's name, not the topic's.
 fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) {
     let Some(k) = &s.kafka else { return };
-    if ctx.peek(&k.encoding) != Some(KafkaEncoding::Avro) {
+    let Some(encoding) = ctx.peek(&k.encoding).filter(|e| e.registered()) else {
         return;
-    }
+    };
+    let encoding = encoding.as_str();
     // V-159: a prefix or id still a `${VAR}` (the structural pass) isn't judged; the resolving
     // pass is. An explicit prefix that isn't known yet never falls back to the id.
     let known = match &s.prefix {
@@ -348,7 +350,7 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
             &at.key("prefix"),
             judged.and_then(|l| l.loc()),
             format!(
-                "with sink.kafka.encoding avro the prefix {shown_prefix}{why} names the tables' Avro schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be an Avro name, a letter or '_' then letters, digits and '_'"
+                "with sink.kafka.encoding {encoding} the prefix {shown_prefix}{why} names the tables' schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be a name, a letter or '_' then letters, digits and '_'"
             ),
         );
     }
