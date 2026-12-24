@@ -251,11 +251,27 @@ mod tests {
         r.sequence = 7;
         let back = MarkerRecord::parse(&r.to_bytes()).unwrap();
         assert_eq!(back, r);
-        assert_eq!(back.marker().unwrap(), Some(marker));
+        assert_eq!(back.marker().unwrap(), Some(marker.clone()));
         assert_eq!(
             back.table_schema().unwrap(),
             schema(),
             "types and tags kept"
+        );
+        let chunk = CommitMarker {
+            snapshot: Some(SnapshotStep::Chunk {
+                run: "run-1".into(),
+                rows_before: 500,
+                cursor: "{\"id\":500}".into(),
+            }),
+            ..marker
+        };
+        r.set_marker(&chunk);
+        let back = MarkerRecord::parse(&r.to_bytes()).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(
+            back.marker().unwrap(),
+            Some(chunk),
+            "a chunk is not a truncate"
         );
     }
 

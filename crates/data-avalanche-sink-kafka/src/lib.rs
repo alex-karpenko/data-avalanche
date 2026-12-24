@@ -7,9 +7,6 @@
 
 mod client;
 mod config;
-// Task 4's `sink.rs` calls the classification and `Errors::reason`/`clear`; until it lands they
-// are unused in the lib. Remove this allow with it.
-#[allow(dead_code)]
 mod error;
 mod record;
 

@@ -2,9 +2,10 @@
 # Entrypoint of the `kafka` service: a fresh throwaway CA, server certificate (localhost) and
 # client certificate (CN avalanche) at every start; the CA and the client pair are copied to
 # /tls/kafka (the git-ignored test-infra/.tls/kafka) for the tests, the server's key stays in the
-# container. The image's own start script isn't used: it wants JAAS files and /etc/kafka/secrets. Then a single KRaft node with
-# four client listeners: PLAINTEXT, SASL_PLAINTEXT, SSL (a client certificate required) and
-# SASL_SSL. SASL users: `avalanche` for PLAIN (the JAAS line) and SCRAM-SHA-512 (made at format).
+# container. The image's own start script isn't used: it wants JAAS files and
+# /etc/kafka/secrets. Then a single KRaft node with four client listeners: PLAINTEXT,
+# SASL_PLAINTEXT, SSL (a client certificate required) and SASL_SSL.
+# SASL users: `avalanche` for PLAIN (the JAAS line) and SCRAM-SHA-512 (made at format).
 set -euo pipefail
 dir=/tmp/kafka-tls
 mkdir -p "$dir" /tls/kafka
