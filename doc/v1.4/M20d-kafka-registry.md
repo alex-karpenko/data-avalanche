@@ -595,4 +595,11 @@ listener.
 
 ## Deviations during execution
 
-None yet.
+- **Task 1** (`78a8b8a`, review fixes `77c78f7`, `37a4d98`).
+  - The review added what the plan's field docs lacked: the `topic` and `prefix` rows' Avro notes (S-M20d.1, S-M20d.2), and the `url` row in S-M20d.1's words.
+  - V-157 checks the URL as written: surrounding whitespace is refused, not trimmed.
+  - V-157's two TLS checks report both problems. V-160 is silent when V-156 already reports a missing registry. V-159 points at the id's line when the prefix is the id.
+  - Two items aren't as planned:
+    - The generated configuration page links V-157 from no key row: the generator's `named_paths` reads only a rule's leading key, so a comma-listed field text (V-157's, as V-151's) matches none. The generator is unchanged.
+    - V-063 can't be tested on a registry block under `encoding: json`: V-156 refuses the block in Phase 1, before substitution. It is tested under Avro, and V-156 under json.
+  - The workspace tests: 2,186 passed.
