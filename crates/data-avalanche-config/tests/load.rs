@@ -1796,5 +1796,10 @@ fn v155_waits_for_a_templated_prefix_then_judges_it() {
     assert!(ok && errs.is_empty(), "{errs:?}");
     let (_, errs) = diags(&yaml, &[("P", "a")], "V-155");
     assert_eq!(errs.len(), 1, "{errs:?}");
+    // The templated pipeline is placed second so that its text is the one shown.
     assert!(errs[0].contains("${P}."), "{errs:?}");
+    assert!(
+        !errs[0].contains("\"a._data_avalanche_markers\""),
+        "{errs:?}"
+    );
 }
