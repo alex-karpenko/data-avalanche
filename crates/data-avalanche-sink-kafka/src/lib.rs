@@ -5,9 +5,11 @@
 //! carries the table's marker record in the pipeline's compacted markers topic; consumers read
 //! with `isolation.level=read_committed`. [`KafkaClient`] is shared with the 1.5 source.
 
+mod admin;
 mod client;
 mod config;
 mod error;
+mod markers;
 mod record;
 mod sink;
 #[cfg(test)]

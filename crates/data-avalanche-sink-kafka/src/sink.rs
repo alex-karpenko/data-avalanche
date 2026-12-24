@@ -22,40 +22,35 @@ use data_avalanche_core::{
     TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, WriteMode, appended_schema,
     check_log_columns,
 };
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::admin::{NewTopic, TopicReplication};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::Message;
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
-use rdkafka::{Offset, TopicPartitionList};
 
+use crate::admin::is_compact;
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig};
 use crate::error::{Class, Errors, classify, classify_code};
-use crate::record::{MarkerRecord, marker_key, parse_marker_key};
+use crate::record::{MarkerRecord, marker_key};
 
 /// How long the start's `init_transactions`, an admin call or a read of the markers may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long the sink waits before it asks again for a topic just created.
-const VISIBLE_WAIT: Duration = Duration::from_millis(100);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a send waits for room in librdkafka's queue before it tries again.
 const QUEUE_WAIT: Duration = Duration::from_millis(10);
 
-fn permanent(reason: impl Into<String>) -> SinkError {
+pub(crate) fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
         reason: reason.into(),
     }
 }
 
-fn transient(reason: impl Into<String>) -> SinkError {
+pub(crate) fn transient(reason: impl Into<String>) -> SinkError {
     SinkError::Transient {
         reason: reason.into(),
     }
 }
 
 /// A blocking librdkafka call on tokio's blocking pool.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SinkError> {
     tokio::task::spawn_blocking(f)
@@ -89,9 +84,9 @@ enum State {
 
 /// The pipeline's tables as Kafka topics, `<prefix>.<schema>.<table>`.
 pub struct KafkaSink {
-    config: KafkaSinkConfig,
+    pub(crate) config: KafkaSinkConfig,
     capabilities: SinkCapabilities,
-    errors: Errors,
+    pub(crate) errors: Errors,
     /// `false` for a reader (the API's table facts): it never builds a producer, which would
     /// fence the writer, and reads the markers afresh each call.
     writes: bool,
@@ -221,153 +216,6 @@ impl KafkaSink {
             markers,
             topics: BTreeMap::new(),
         })
-    }
-
-    fn admin(&self) -> Result<AdminClient<Errors>, SinkError> {
-        self.config
-            .client()
-            .create_with_context(self.errors.clone())
-            .map_err(|e| permanent(self.errors.reason("the Kafka admin client's settings", &e)))
-    }
-
-    fn admin_options() -> AdminOptions {
-        AdminOptions::new()
-            .request_timeout(Some(CALL_TIMEOUT))
-            .operation_timeout(Some(CALL_TIMEOUT))
-    }
-
-    /// Whether `topic` exists (the metadata, no auto-creation).
-    async fn exists(&self, topic: &str) -> Result<bool, SinkError> {
-        let admin = self.admin()?;
-        let name = topic.to_owned();
-        let md = blocking(move || admin.inner().fetch_metadata(Some(&name), CALL_TIMEOUT))
-            .await?
-            .map_err(|e| transient(self.errors.reason(&format!("the metadata of {topic}"), &e)))?;
-        Ok(md
-            .topics()
-            .iter()
-            .any(|t| t.name() == topic && t.error().is_none()))
-    }
-
-    /// Creates `topic` (another's creation first is fine), then waits until the metadata shows
-    /// it: just after a create, a broker can still answer that it doesn't know the topic, and
-    /// describe its config as empty (measured, V7).
-    async fn create(&self, topic: NewTopic<'_>) -> Result<(), SinkError> {
-        let name = topic.name.to_owned();
-        let results = self
-            .admin()?
-            .create_topics(&[topic], &Self::admin_options())
-            .await
-            .map_err(|e| transient(self.errors.reason(&format!("creating {name}"), &e)))?;
-        for r in results {
-            match r {
-                Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-                Err((_, code)) => {
-                    use RDKafkaErrorCode as C;
-                    let e = KafkaError::AdminOp(code);
-                    let reason = self.errors.reason(&format!("creating topic {name}"), &e);
-                    // A broker's refusal of the topic's settings won't change on a retry.
-                    let refused = matches!(
-                        code,
-                        C::PolicyViolation
-                            | C::InvalidConfig
-                            | C::InvalidReplicationFactor
-                            | C::InvalidPartitions
-                    );
-                    return Err(if refused || classify(&e) == Class::Permanent {
-                        permanent(reason)
-                    } else {
-                        transient(reason)
-                    });
-                }
-            }
-        }
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        while !self.exists(&name).await? {
-            if Instant::now() >= deadline {
-                return Err(transient(format!(
-                    "topic {name} was created but isn't in the metadata after {CALL_TIMEOUT:?}"
-                )));
-            }
-            tokio::time::sleep(VISIBLE_WAIT).await;
-        }
-        Ok(())
-    }
-
-    /// The topic's `cleanup.policy`. Every topic has one (the broker's default at least): an
-    /// answer without it is a broker that doesn't know the topic yet, so it is asked again.
-    async fn cleanup_policy(&self, topic: &str) -> Result<String, SinkError> {
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        loop {
-            let results = self
-                .admin()?
-                .describe_configs(&[ResourceSpecifier::Topic(topic)], &Self::admin_options())
-                .await
-                .map_err(|e| {
-                    transient(self.errors.reason(&format!("the config of {topic}"), &e))
-                })?;
-            let resource = results
-                .into_iter()
-                .next()
-                .ok_or_else(|| transient(format!("the config of {topic}: no answer")))?
-                .map_err(|code| {
-                    transient(self.errors.reason(
-                        &format!("the config of {topic}"),
-                        &KafkaError::AdminOp(code),
-                    ))
-                })?;
-            if let Some(policy) = resource.get("cleanup.policy").and_then(|e| e.value.clone()) {
-                return Ok(policy);
-            }
-            if Instant::now() >= deadline {
-                return Err(transient(format!(
-                    "the config of {topic}: no cleanup.policy after {CALL_TIMEOUT:?}"
-                )));
-            }
-            tokio::time::sleep(VISIBLE_WAIT).await;
-        }
-    }
-
-    /// The markers topic: created compacted with one partition, or checked to be compacted (a
-    /// table's marker must outlive any retention).
-    async fn ensure_markers_topic(&self) -> Result<(), SinkError> {
-        let topic = self.config.markers_topic();
-        if !self.exists(&topic).await? {
-            if !self.config.create_topics {
-                return Err(permanent(format!(
-                    "the markers topic {topic} doesn't exist and sink.kafka.create_topics is false: create it with one partition and cleanup.policy=compact"
-                )));
-            }
-            let rf = self.config.replication_factor.map_or(-1, |r| r as i32);
-            self.create(
-                NewTopic::new(&topic, 1, TopicReplication::Fixed(rf))
-                    .set("cleanup.policy", "compact"),
-            )
-            .await?;
-        }
-        let policy = self.cleanup_policy(&topic).await?;
-        if !is_compact(&policy) {
-            return Err(permanent(format!(
-                "the markers topic {topic} has cleanup.policy={policy}: it must be compact, or a table's marker would expire with the topic's retention"
-            )));
-        }
-        Ok(())
-    }
-
-    /// The markers topic's records, read to its end, committed only: the last per table.
-    async fn read_markers(&self) -> Result<BTreeMap<TableRef, MarkerRecord>, SinkError> {
-        let topic = self.config.markers_topic();
-        if !self.exists(&topic).await? {
-            return Ok(BTreeMap::new());
-        }
-        let consumer: BaseConsumer<Errors> = self
-            .config
-            .consumer()
-            .create_with_context(self.errors.clone())
-            .map_err(|e| permanent(self.errors.reason("the Kafka consumer's settings", &e)))?;
-        let errors = self.errors.clone();
-        let pipeline = self.config.pipeline_id.clone();
-        blocking(move || read_to_end(&consumer, &topic, &pipeline, &errors)).await?
     }
 
     /// `f` of the markers: the writer's cache, or a fresh read (a reader's, or a fenced
@@ -580,11 +428,6 @@ impl KafkaSink {
     }
 }
 
-/// Whether a `cleanup.policy` value includes `compact`.
-fn is_compact(policy: &str) -> bool {
-    policy.split(',').any(|p| p.trim() == "compact")
-}
-
 /// A message's bytes against `max_message_bytes`: key and value.
 fn message_size(m: &KafkaMessage) -> usize {
     m.key.as_ref().map_or(0, Vec::len) + m.value.as_ref().map_or(0, Vec::len)
@@ -639,67 +482,6 @@ async fn abort(producer: &FutureProducer<Errors>) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::warn!("abort_transaction: {e}"),
         Err(e) => tracing::warn!("abort_transaction: {e}"),
-    }
-}
-
-/// Reads partition 0 of the markers topic from its start to its end: `pipeline`'s records, the
-/// last per table (another pipeline's are skipped: config V-155 refuses a shared markers topic,
-/// but another deployment's config may not know of this one).
-fn read_to_end(
-    consumer: &BaseConsumer<Errors>,
-    topic: &str,
-    pipeline: &str,
-    errors: &Errors,
-) -> Result<BTreeMap<TableRef, MarkerRecord>, SinkError> {
-    let mut tpl = TopicPartitionList::new();
-    tpl.add_partition_offset(topic, 0, Offset::Beginning)
-        .and_then(|()| consumer.assign(&tpl))
-        .map_err(|e| transient(errors.reason(&format!("reading {topic}"), &e)))?;
-    let deadline = Instant::now() + CALL_TIMEOUT;
-    let mut out = BTreeMap::new();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(transient(format!(
-                "reading {topic}: its end wasn't reached in {CALL_TIMEOUT:?} (an open transaction holds it?)"
-            )));
-        }
-        match consumer.poll(left) {
-            None => {}
-            Some(Err(KafkaError::PartitionEOF(0))) => return Ok(out),
-            Some(Err(e)) => {
-                return Err(transient(errors.reason(&format!("reading {topic}"), &e)));
-            }
-            Some(Ok(m)) => {
-                let Some((owner, table)) = m.key().and_then(parse_marker_key) else {
-                    tracing::warn!(
-                        topic,
-                        offset = m.offset(),
-                        "a record that names no table, skipped"
-                    );
-                    continue;
-                };
-                if owner != pipeline {
-                    tracing::debug!(
-                        topic,
-                        offset = m.offset(),
-                        owner,
-                        "another pipeline's marker, skipped"
-                    );
-                    continue;
-                }
-                match m.payload() {
-                    None => {
-                        out.remove(&table);
-                    }
-                    Some(v) => {
-                        let r = MarkerRecord::parse(v)
-                            .map_err(|e| permanent(format!("table {table}: {e}")))?;
-                        out.insert(table, r);
-                    }
-                }
-            }
-        }
     }
 }
 
