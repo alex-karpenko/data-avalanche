@@ -45,7 +45,8 @@ fake HTTP server), the binary (`wiring.rs`), `xtask`, `docs/` (generated pages),
 in `test-infra/compose.yaml`, its schemas in the test broker's `_schemas` topic.
 
 **Spec:**
-- `doc/specs/Configuration_Specification.md` §9.4, §9.4.5, §13: **patched**, S-M20d.1–3.
+- `doc/specs/Configuration_Specification.md` §9.4, §9.4.5, §13: **patched**, S-M20d.1–3
+  (approved by Oleksii, 2026-12-24, with the plan).
 - `doc/specs/Data-Flow.md` Phase 4 (the Kafka realization): **patched**, S-M20d.4.
 - `doc/specs/Schema_Change_Detection_and_Evolution.md` §7.1.4: **patched**, S-M20d.5.
 - Design records: `doc/research/Sources_and_Sinks_Expansion.md` §4 (Avro on Kafka), §5 (the
@@ -209,7 +210,7 @@ in `test-infra/compose.yaml`, its schemas in the test broker's `_schemas` topic.
   tokens; a subject's compatibility level set by the sink; the registry's schema references and
   contexts.
 
-## Spec patches (proposed: applied in the plan's commit once approved)
+## Spec patches (approved by Oleksii, 2026-12-24; applied in the spec commit after the plan's)
 
 - **S-M20d.1 — Configuration §9.4.5 `sink.kafka`.**
   - The intro's first sentence: "Every change as a Debezium message (JSON or Avro, the `debezium`
