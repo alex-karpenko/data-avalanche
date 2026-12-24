@@ -299,13 +299,14 @@ fn pipeline(name: &str, p: &RawPipeline, cloud: Option<Cloud>, ctx: &mut Ctx) {
     if let Some(s) = &p.sink {
         sink(s, &at.key("sink"), sink_kind, cloud, ctx);
         if sink_kind == Some(SinkType::Kafka) {
-            kafka_avro(name, p, s, &at.key("sink"), ctx);
+            kafka_registered(name, p, s, &at.key("sink"), ctx);
         }
     }
 }
 
-/// An Avro name (`[A-Za-z_][A-Za-z0-9_]*`), what every part of an Avro schema's full name is.
-fn avro_name(s: &str) -> bool {
+/// A schema name (`[A-Za-z_][A-Za-z0-9_]*`): what every part of an Avro record's full name or
+/// a Protobuf package is.
+fn schema_name(s: &str) -> bool {
     let mut b = s.bytes();
     b.next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -316,7 +317,7 @@ fn avro_name(s: &str) -> bool {
 /// schemas (`<prefix>.<schema>.<table>.Envelope`, an Avro record's full name or a Protobuf
 /// package), so each of its dot-separated parts is a name of both (`[A-Za-z_][A-Za-z0-9_]*`);
 /// tables that share a topic register their schemas under the record's name, not the topic's.
-fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) {
+fn kafka_registered(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) {
     let Some(k) = &s.kafka else { return };
     let Some(encoding) = ctx.peek(&k.encoding).filter(|e| e.registered()) else {
         return;
@@ -334,7 +335,7 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
     // The leaf judged: the message names its written text, never a resolved value (§11.1).
     let judged = s.prefix.as_ref().or(p.id.as_ref());
     if let Some((prefix, from_id)) = known
-        && !prefix.split('.').all(avro_name)
+        && !prefix.split('.').all(schema_name)
     {
         let shown_prefix = match judged {
             Some(l) => shown(l, &prefix),

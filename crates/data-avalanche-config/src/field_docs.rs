@@ -987,7 +987,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.encoding",
         Value("json"),
-        "The messages' format: `json` (Debezium's `JsonConverter`), `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum) or `protobuf` (Confluent's `ProtobufConverter` with `optional.for.nullables`: `0x00`, the schema's id, the message index `0`, then the message; a nullable column is an `optional` field, an array a `repeated` one, and an array holding a null halts the table, as a repeated field can't hold one); `avro` and `protobuf` need `schema_registry`. A table's encoding doesn't change: another one halts the table.",
+        "The messages' format: `json` (Debezium's `JsonConverter`), `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum) or `protobuf` (Confluent's `ProtobufConverter` with `optional.for.nullables`: `0x00`, the schema's id, the message index `0`, then the message; a nullable column is an `optional` field, an array a `repeated` one, and a null array reads as an empty one, and an array holding a null halts the table, as a repeated field has no presence and can't hold a null; fields are numbered by position, so a dropped column or one added before the last can halt the table); `avro` and `protobuf` need `schema_registry`. A table's encoding doesn't change: another one halts the table.",
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.url",
