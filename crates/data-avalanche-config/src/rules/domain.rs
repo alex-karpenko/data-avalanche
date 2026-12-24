@@ -985,6 +985,7 @@ pub(crate) const KAFKA_OWNED_PROPERTIES: &[&str] = &[
     "metadata.broker.list",
     "request.required.acks",
     "auto.commit.enable",
+    // Not an alias: it makes the client load a shared library (S-M20c.10).
     "plugin.library.paths",
 ];
 
