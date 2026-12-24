@@ -82,10 +82,9 @@ enum State {
     /// No producer yet, or the last one was dropped after a failure.
     Idle,
     Live(Box<Writer>),
-    /// A newer producer fenced ours: every write is `Fenced` from now on (D-M20c.5).
-    Fenced {
-        current_epoch: u64,
-    },
+    /// A newer producer fenced ours: every write is `Fenced` from now on (D-M20c.5). The epoch
+    /// reported is the call's own plus one: the calls don't all have the same one.
+    Fenced,
 }
 
 /// The pipeline's tables as Kafka topics, `<prefix>.<schema>.<table>`.
@@ -111,6 +110,10 @@ pub(crate) enum BeforeCommit {
     Continue,
     Crash,
     LoseAnswer,
+    /// The call never reaches the commit (a session aborted it).
+    HangBefore,
+    /// The commit goes out, and the call never returns (a session aborted it).
+    HangAfter,
 }
 
 impl std::fmt::Debug for KafkaSink {
@@ -166,20 +169,28 @@ impl KafkaSink {
             .map_err(|why| permanent(format!("table {table}: {why}")))
     }
 
-    /// The writer, started if it isn't.
-    async fn live<'a>(
-        &self,
-        state: &'a mut State,
-    ) -> Result<Result<&'a mut Writer, u64>, SinkError> {
-        if let State::Fenced { current_epoch } = state {
-            return Ok(Err(*current_epoch));
+    /// The writer, started if it isn't; `None` when a newer producer fenced it.
+    async fn live<'a>(&self, state: &'a mut State) -> Result<Option<&'a mut Writer>, SinkError> {
+        if matches!(state, State::Fenced) {
+            return Ok(None);
         }
         if matches!(state, State::Idle) {
             *state = State::Live(Box::new(self.start().await?));
         }
         match state {
-            State::Live(w) => Ok(Ok(w)),
+            State::Live(w) => Ok(Some(w)),
             _ => unreachable!("started above"),
+        }
+    }
+
+    /// A reader never writes: its producer would fence the writer.
+    fn writer_only(&self, what: &str) -> Result<(), SinkError> {
+        if self.writes {
+            Ok(())
+        } else {
+            Err(permanent(format!(
+                "{what}: a reader doesn't write (it never builds a producer)"
+            )))
         }
     }
 
@@ -335,7 +346,7 @@ impl KafkaSink {
             .await?;
         }
         let policy = self.cleanup_policy(&topic).await?;
-        if !policy.split(',').any(|p| p.trim() == "compact") {
+        if !is_compact(&policy) {
             return Err(permanent(format!(
                 "the markers topic {topic} has cleanup.policy={policy}: it must be compact, or a table's marker would expire with the topic's retention"
             )));
@@ -359,17 +370,25 @@ impl KafkaSink {
         blocking(move || read_to_end(&consumer, &topic, &pipeline, &errors)).await?
     }
 
-    /// The markers: the writer's cache, or a reader's fresh read.
-    async fn markers(&self) -> Result<BTreeMap<TableRef, MarkerRecord>, SinkError> {
+    /// `f` of the markers: the writer's cache, or a fresh read (a reader's, or a fenced
+    /// writer's: what the newer owner wrote).
+    async fn with_markers<T>(
+        &self,
+        f: impl FnOnce(&BTreeMap<TableRef, MarkerRecord>) -> T,
+    ) -> Result<T, SinkError> {
         if !self.writes {
-            return self.read_markers().await;
+            return Ok(f(&self.read_markers().await?));
         }
         let mut state = self.state.lock().await;
         match self.live(&mut state).await? {
-            Ok(w) => Ok(w.markers.clone()),
-            // A fenced writer reads what the newer owner wrote.
-            Err(_) => self.read_markers().await,
+            Some(w) => Ok(f(&w.markers)),
+            None => Ok(f(&self.read_markers().await?)),
         }
+    }
+
+    /// The table's marker record.
+    async fn marker_of(&self, table: &TableRef) -> Result<Option<MarkerRecord>, SinkError> {
+        self.with_markers(|m| m.get(table).cloned()).await
     }
 
     /// The facts of a table's topic, read once per producer.
@@ -379,7 +398,7 @@ impl KafkaSink {
         }
         let policy = self.cleanup_policy(topic).await?;
         let facts = TopicFacts {
-            compacted: policy.split(',').any(|p| p.trim() == "compact"),
+            compacted: is_compact(&policy),
         };
         w.topics.insert(topic.to_owned(), facts);
         Ok(facts)
@@ -419,8 +438,14 @@ impl KafkaSink {
     }
 
     /// One transaction: `messages` to `topic` (none for a reposition or an evolve), then the
-    /// table's marker record. `Ok(None)` when it committed; `Ok(Some(epoch))` when a newer
-    /// producer fenced ours. Any other failure drops the producer (the next call starts again).
+    /// table's marker record. `Ok(false)` when it committed; `Ok(true)` when a newer producer
+    /// fenced ours (the caller names the epoch). Any other failure drops the producer (the next
+    /// call starts again and reads what landed).
+    ///
+    /// Cancel-safe: the writer is taken out of the state first and put back only after a
+    /// commit, so a call dropped at any await (a session aborts its writer task on any error)
+    /// leaves `Idle`, whatever the commit did: the next call's `init_transactions` ends an open
+    /// transaction, and the markers read says whether the commit landed.
     async fn transact(
         &self,
         state: &mut State,
@@ -428,53 +453,62 @@ impl KafkaSink {
         table: &TableRef,
         messages: Vec<KafkaMessage>,
         record: &MarkerRecord,
-        owner_epoch: u64,
-    ) -> Result<Option<u64>, SinkError> {
-        let State::Live(w) = state else {
+    ) -> Result<bool, SinkError> {
+        let key = marker_key(&self.config.pipeline_id, table);
+        let value = record.to_bytes();
+        let limit = self.config.max_message_bytes;
+        if (key.len() + value.len()) as u64 > limit {
+            return Err(permanent(format!(
+                "table {table}: its marker record is {} bytes, over sink.kafka.max_message_bytes ({limit}), and it goes to the markers topic {}: raise the limit and the topic's max.message.bytes (a very wide schema?)",
+                key.len() + value.len(),
+                self.config.markers_topic()
+            )));
+        }
+        let State::Live(mut w) = std::mem::replace(state, State::Idle) else {
             unreachable!("a transaction runs on a live writer")
         };
         let producer = w.producer.clone();
         let began = Instant::now();
         let outcome = self
-            .transact_on(&producer, topic, table, messages, record)
+            .transact_on(&producer, topic, messages, &key, &value)
             .await;
-        let e = match outcome {
+        let (what, e) = match outcome {
             Ok(()) => {
                 w.markers.insert(table.clone(), record.clone());
-                return Ok(None);
+                *state = State::Live(w);
+                return Ok(false);
             }
-            Err(Failure::Sink(e)) => {
-                // Not a Kafka failure (a test's crash): the producer goes, its transaction open.
-                *state = State::Idle;
-                return Err(e);
-            }
+            // Not a Kafka failure (a test's crash): the producer goes, its transaction open.
+            Err(Failure::Sink(e)) => return Err(e),
             Err(Failure::Kafka(what, e)) => (what, e),
         };
-        let (what, e) = e;
         let reason = self.errors.reason(&format!("table {table}: {what}"), &e);
         // A fenced producer fails what it still has queued as `PurgeQueue`: its fatal error,
         // not the call's, says it was fenced (measured, V8).
-        let class = match producer.client().fatal_error() {
-            Some((code, _)) => classify_code(Some(code)),
+        let fatal = producer.client().fatal_error();
+        let class = match &fatal {
+            Some((code, _)) => classify_code(Some(*code)),
             None => classify(&e),
         };
+        // The state stays `Idle` below, but for a fence.
         match class {
             // A transaction older than its timeout is aborted by the broker the same way
             // (probe K4): the producer is rebuilt and the append retried.
             Class::Fenced if began.elapsed() < self.config.transaction_timeout => {
                 tracing::error!(pipeline = %self.config.pipeline_id, "{reason}: fenced by a newer producer");
-                let current_epoch = owner_epoch.saturating_add(1);
-                *state = State::Fenced { current_epoch };
-                Ok(Some(current_epoch))
+                *state = State::Fenced;
+                Ok(true)
             }
             Class::Permanent => {
-                abort(&producer).await;
+                // A producer with a fatal error can't abort. After an abort the producer is
+                // dropped too: its next transaction's first message was purged (measured, the
+                // broker's own size limit), and the next call's init starts clean.
+                if fatal.is_none() {
+                    abort(&producer).await;
+                }
                 Err(permanent(reason))
             }
-            Class::Fenced | Class::Transient => {
-                *state = State::Idle;
-                Err(transient(reason))
-            }
+            Class::Fenced | Class::Transient => Err(transient(reason)),
         }
     }
 
@@ -482,9 +516,9 @@ impl KafkaSink {
         &self,
         producer: &FutureProducer<Errors>,
         topic: &str,
-        table: &TableRef,
         messages: Vec<KafkaMessage>,
-        record: &MarkerRecord,
+        key: &[u8],
+        value: &[u8],
     ) -> Result<(), Failure> {
         let p = producer.clone();
         blocking(move || p.begin_transaction())
@@ -495,10 +529,8 @@ impl KafkaSink {
         for m in &messages {
             sent.push(send(producer, topic, None, m.key.as_deref(), m.value.as_deref()).await?);
         }
-        let key = marker_key(&self.config.pipeline_id, table);
-        let value = record.to_bytes();
         let markers = self.config.markers_topic();
-        sent.push(send(producer, &markers, Some(0), Some(&key), Some(&value)).await?);
+        sent.push(send(producer, &markers, Some(0), Some(key), Some(value)).await?);
         for d in sent {
             match d.await {
                 Ok(Ok(_)) => {}
@@ -529,6 +561,15 @@ impl KafkaSink {
                     "the commit's answer was lost (test)",
                 )));
             }
+            BeforeCommit::HangBefore => std::future::pending().await,
+            BeforeCommit::HangAfter => {
+                let p = producer.clone();
+                let committed = blocking(move || p.commit_transaction(CALL_TIMEOUT))
+                    .await
+                    .map_err(Failure::Sink)?;
+                committed.map_err(|e| Failure::Kafka("commit_transaction", e))?;
+                std::future::pending().await
+            }
         }
         let p = producer.clone();
         let timeout = self.config.transaction_timeout;
@@ -537,6 +578,23 @@ impl KafkaSink {
             .map_err(Failure::Sink)?
             .map_err(|e| Failure::Kafka("commit_transaction", e))
     }
+}
+
+/// Whether a `cleanup.policy` value includes `compact`.
+fn is_compact(policy: &str) -> bool {
+    policy.split(',').any(|p| p.trim() == "compact")
+}
+
+/// A message's bytes against `max_message_bytes`: key and value.
+fn message_size(m: &KafkaMessage) -> usize {
+    m.key.as_ref().map_or(0, Vec::len) + m.value.as_ref().map_or(0, Vec::len)
+}
+
+/// A keyless table can't write to a compacted topic: Kafka refuses a message without a key.
+fn keyless_on_compacted(table: &TableRef, topic: &str, hint: &str) -> SinkError {
+    permanent(format!(
+        "table {table} has no key, and its topic {topic} is compacted (cleanup.policy compact): Kafka refuses a message without a key there{hint}"
+    ))
 }
 
 /// How a transaction failed.
@@ -645,6 +703,10 @@ fn read_to_end(
     }
 }
 
+fn fenced_ensure(table: &TableRef) -> SinkError {
+    transient(format!("table {table}: fenced by a newer owner"))
+}
+
 fn now_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -677,7 +739,7 @@ impl Sink for KafkaSink {
     }
 
     async fn table_state(&self, table: &TableRef) -> Result<SinkTableState, SinkError> {
-        Ok(match self.markers().await?.remove(table) {
+        Ok(match self.marker_of(table).await? {
             None => SinkTableState {
                 exists: false,
                 schema: None,
@@ -698,7 +760,7 @@ impl Sink for KafkaSink {
     }
 
     async fn facts(&self, table: &TableRef) -> Result<Option<TableFacts>, SinkError> {
-        Ok(self.markers().await?.remove(table).map(|r| TableFacts {
+        Ok(self.marker_of(table).await?.map(|r| TableFacts {
             location: Some(r.topic.clone()),
             version: r.sequence,
             files: None,
@@ -708,13 +770,14 @@ impl Sink for KafkaSink {
     }
 
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {
-        let mut out: Vec<TableRef> = self.markers().await?.into_keys().collect();
+        let mut out: Vec<TableRef> = self.with_markers(|m| m.keys().cloned().collect()).await?;
         out.sort_by_key(ToString::to_string);
         Ok(out)
     }
 
     async fn ensure_table(&self, spec: &TableSpec) -> Result<(), SinkError> {
         let table = &spec.table;
+        self.writer_only(&format!("table {table}"))?;
         if !spec.partition_by.is_empty() {
             return Err(permanent(format!(
                 "table {table}: the Kafka sink partitions by the key only"
@@ -722,18 +785,14 @@ impl Sink for KafkaSink {
         }
         let topic = self.topic(table)?;
         let mut state = self.state.lock().await;
-        let epoch = match self.live(&mut state).await? {
-            Ok(ref w) if let Some(r) = w.markers.get(table) => {
+        match self.live(&mut state).await? {
+            Some(ref w) if let Some(r) = w.markers.get(table) => {
                 return self.check_record(table, r);
             }
-            Ok(_) => 0,
+            Some(_) => {}
             // A fenced writer creates nothing.
-            Err(current_epoch) => {
-                return Err(transient(format!(
-                    "table {table}: fenced by a newer owner (epoch {current_epoch})"
-                )));
-            }
-        };
+            None => return Err(fenced_ensure(table)),
+        }
         if !self.exists(&topic).await? {
             if !self.config.create_topics {
                 return Err(permanent(format!(
@@ -753,9 +812,11 @@ impl Sink for KafkaSink {
         };
         let facts = self.topic_facts(w, &topic).await?;
         if facts.compacted && spec.identifier.is_empty() {
-            return Err(permanent(format!(
-                "table {table} has no key, and its topic {topic} is compacted (cleanup.policy compact): Kafka refuses a message without a key there. Use a topic with cleanup.policy=delete"
-            )));
+            return Err(keyless_on_compacted(
+                table,
+                &topic,
+                ". Use a topic with cleanup.policy=delete",
+            ));
         }
         let record = MarkerRecord::new(
             &self.config.pipeline_id,
@@ -764,15 +825,15 @@ impl Sink for KafkaSink {
             &spec.identifier,
         )
         .map_err(permanent)?;
-        match self
-            .transact(&mut state, &topic, table, vec![], &record, epoch)
+        // The trait gives `ensure_table` no epoch to report: a fence is a transient failure,
+        // and the next call finds the writer fenced (the append's own call says `Fenced`).
+        if self
+            .transact(&mut state, &topic, table, vec![], &record)
             .await?
         {
-            None => Ok(()),
-            Some(current_epoch) => Err(transient(format!(
-                "table {table}: fenced by a newer owner (epoch {current_epoch})"
-            ))),
+            return Err(fenced_ensure(table));
         }
+        Ok(())
     }
 
     async fn evolve(
@@ -781,10 +842,13 @@ impl Sink for KafkaSink {
         delta: &SchemaDelta,
         owner_epoch: u64,
     ) -> Result<EvolveOutcome, SinkError> {
+        self.writer_only(&format!("table {table}"))?;
         let mut state = self.state.lock().await;
-        let w = match self.live(&mut state).await? {
-            Ok(w) => w,
-            Err(current_epoch) => return Ok(EvolveOutcome::Fenced { current_epoch }),
+        let fenced = EvolveOutcome::Fenced {
+            current_epoch: owner_epoch.saturating_add(1),
+        };
+        let Some(w) = self.live(&mut state).await? else {
+            return Ok(fenced);
         };
         let Some(r) = w.markers.get(table).cloned() else {
             return Err(SinkError::NoTable {
@@ -819,12 +883,13 @@ impl Sink for KafkaSink {
         next.set_schema(&schema).map_err(permanent)?;
         let topic = r.topic.clone();
         Ok(
-            match self
-                .transact(&mut state, &topic, table, vec![], &next, owner_epoch)
+            if self
+                .transact(&mut state, &topic, table, vec![], &next)
                 .await?
             {
-                None => outcome,
-                Some(current_epoch) => EvolveOutcome::Fenced { current_epoch },
+                fenced
+            } else {
+                outcome
             },
         )
     }
@@ -834,6 +899,7 @@ impl Sink for KafkaSink {
         cs: TableChangeSet,
         _marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError> {
+        self.writer_only(&format!("table {}", cs.table))?;
         Err(permanent(format!(
             "table {}: the Kafka sink appends only (write_mode changelog)",
             cs.table
@@ -845,6 +911,7 @@ impl Sink for KafkaSink {
         log: TableChangeLog,
         marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError> {
+        self.writer_only(&format!("table {}", log.table))?;
         log.validate()?;
         if marker.committed_position != log.position.end {
             return Err(permanent(format!(
@@ -873,9 +940,11 @@ impl Sink for KafkaSink {
         }
         let table = log.table.clone();
         let mut state = self.state.lock().await;
-        let w = match self.live(&mut state).await? {
-            Ok(w) => w,
-            Err(current_epoch) => return Ok(CommitOutcome::Fenced { current_epoch }),
+        let fenced = CommitOutcome::Fenced {
+            current_epoch: marker.owner_epoch.saturating_add(1),
+        };
+        let Some(w) = self.live(&mut state).await? else {
+            return Ok(fenced);
         };
         let Some(r) = w.markers.get(&table).cloned() else {
             return Err(SinkError::NoTable { table });
@@ -899,9 +968,7 @@ impl Sink for KafkaSink {
         let topic = r.topic.clone();
         let facts = self.topic_facts(w, &topic).await?;
         if facts.compacted && r.identifier.is_empty() {
-            return Err(permanent(format!(
-                "table {table} has no key, and its topic {topic} is compacted (cleanup.policy compact): Kafka refuses a message without a key there"
-            )));
+            return Err(keyless_on_compacted(&table, &topic, ""));
         }
         let mut messages = if log.events.is_empty() {
             vec![]
@@ -932,11 +999,11 @@ impl Sink for KafkaSink {
             }
         }
         let limit = self.config.max_message_bytes;
-        if let Some(m) = messages.iter().find(|m| {
-            (m.key.as_ref().map_or(0, Vec::len) + m.value.as_ref().map_or(0, Vec::len)) as u64
-                > limit
-        }) {
-            let size = m.key.as_ref().map_or(0, Vec::len) + m.value.as_ref().map_or(0, Vec::len);
+        if let Some(size) = messages
+            .iter()
+            .map(message_size)
+            .find(|&size| size as u64 > limit)
+        {
             return Err(permanent(format!(
                 "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
             )));
@@ -967,22 +1034,16 @@ impl Sink for KafkaSink {
                 .or_else(|| stored.and_then(|s| s.snapshot)),
         });
         Ok(
-            match self
-                .transact(
-                    &mut state,
-                    &topic,
-                    &table,
-                    messages,
-                    &next,
-                    marker.owner_epoch,
-                )
+            if self
+                .transact(&mut state, &topic, &table, messages, &next)
                 .await?
             {
-                None => CommitOutcome::Committed {
+                fenced
+            } else {
+                CommitOutcome::Committed {
                     version: next.sequence,
                     cost: CommitCost::default(),
-                },
-                Some(current_epoch) => CommitOutcome::Fenced { current_epoch },
+                }
             },
         )
     }

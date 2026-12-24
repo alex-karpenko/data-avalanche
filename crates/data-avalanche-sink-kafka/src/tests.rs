@@ -406,6 +406,78 @@ async fn a_lost_commit_answer_is_found_in_the_markers() {
     assert_eq!(ops(&prefix), ["c 1"]);
 }
 
+/// A session aborts its writer on any error: the append's future is dropped wherever it is.
+async fn cancelled(s: &KafkaSink, l: TableChangeLog) {
+    let r = tokio::time::timeout(Duration::from_secs(5), append(s, l, 1)).await;
+    assert!(r.is_err(), "the call should hang: {r:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_append_whose_commit_landed_is_skipped_on_replay() {
+    require_it!();
+    let prefix = unique("cancelafter");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let l = log(&[(10, &[(INS, 1, "a"), (INS, 2, "b")])]);
+    *s.before_commit.lock().unwrap() = BeforeCommit::HangAfter;
+    cancelled(&s, l.clone()).await;
+    *s.before_commit.lock().unwrap() = BeforeCommit::Continue;
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    ));
+    assert_eq!(ops(&prefix), ["c 1", "c 2"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_append_before_its_commit_writes_once_on_replay() {
+    require_it!();
+    let prefix = unique("cancelbefore");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let l = log(&[(10, &[(INS, 1, "a"), (INS, 2, "b")])]);
+    *s.before_commit.lock().unwrap() = BeforeCommit::HangBefore;
+    cancelled(&s, l.clone()).await;
+    *s.before_commit.lock().unwrap() = BeforeCommit::Continue;
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(ops(&prefix), ["c 1", "c 2"]);
+}
+
+#[tokio::test]
+async fn a_brokers_size_refusal_halts_the_table_and_the_producer_goes_on() {
+    require_it!();
+    let prefix = unique("brokersize");
+    // The topic's own limit is under the sink's: the broker answers MessageSizeTooLarge
+    // mid-transaction, and the sink aborts.
+    create_topic(
+        &format!("{prefix}.public.items"),
+        &[("max.message.bytes", "2048")],
+    )
+    .await;
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    // Text that doesn't compress: the broker's limit is on the compressed batch.
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let big: String = (0..8192)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'a' + (x % 26) as u8)
+        })
+        .collect();
+    let e = append(&s, log(&[(10, &[(INS, 1, &big)])]), 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+    assert!(s.table_state(&items()).await.unwrap().marker.is_none());
+    append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    assert_eq!(ops(&prefix), ["c 1"]);
+}
+
 #[tokio::test]
 async fn a_newer_producer_fences_the_older_and_a_newer_marker_fences_a_restart() {
     require_it!();
@@ -781,6 +853,20 @@ async fn the_reader_never_fences_the_writer() {
         2,
         "read afresh"
     );
+    // It doesn't write either: a producer would fence the writer.
+    let e = r.ensure_table(&spec(true)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("reader")),
+        "{e}"
+    );
+    let e = append(&r, log(&[(30, &[(INS, 3, "c")])]), 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+    assert!(matches!(
+        append(&w, log(&[(30, &[(INS, 3, "c")])]), 1).await.unwrap(),
+        CommitOutcome::Committed { version: 3, .. }
+    ));
 }
 
 fn tls_file(name: &str) -> String {

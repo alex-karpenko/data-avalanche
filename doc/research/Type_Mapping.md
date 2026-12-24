@@ -818,7 +818,7 @@ each fact's source named:
   (inferred from the code). M20c/M20d choose the default and its check.
 - **MariaDB's InnoDB-based binlog.** With it the source's `@@log_bin_basename` is NULL, so the
   sink's base is the stem of the first file `SHOW BINARY LOGS` lists (`binlog-004477.ibb` gives
-  `binlog`), and Debezium's `source.file` is then `binlog.000NNN`, not the server's own file name
+  `binlog`), and Debezium's `source.file` is then `binlog.NNNNNN`, not the server's own file name
   (D-M20c.8; the file names are those the source reports, the `source.file` form is the envelope's
   own).
 - **A shared topic's key.** When `sink.kafka.topic` lacks `{schema}` or `{table}`, tables share a

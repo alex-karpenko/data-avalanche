@@ -132,7 +132,7 @@ fn script(txns: &[Vec<Action>], flush_after: &[bool]) -> Vec<Txn> {
                     source_pos: txn.clone(),
                     change_seq: SourceSeq::Pg(Lsn(seq)),
                     xid,
-                    // Nine hours apart: a run's events span days, so appends write a file per day.
+                    // Nine hours apart: the events' commit times differ (a topic has no day files).
                     commit_ts_micros: i as i64 * 9 * 3_600_000_000,
                 })
             };
