@@ -55,6 +55,11 @@ const SECRET_KEYS: &[(&str, Pem)] = &[
     ("pipelines.*.source.ssl_key", Pem::Inline),
     ("pipelines.*.sink.kafka.sasl.password", Pem::No),
     ("pipelines.*.sink.kafka.tls.key", Pem::Inline),
+    ("pipelines.*.sink.kafka.schema_registry.password", Pem::No),
+    (
+        "pipelines.*.sink.kafka.schema_registry.tls.key",
+        Pem::Inline,
+    ),
     ("pipelines.*.sink.iceberg.catalog.hive.password", Pem::No),
     ("pipelines.*.sink.iceberg.catalog.rest.token", Pem::No),
     (
@@ -1223,6 +1228,16 @@ pipelines:
         assert!(!out.contains("KAFKAKEYBODY"), "{out}");
         assert!(out.contains(MASK), "{out}");
         assert!(out.contains("user: cdc"), "{out}");
+    }
+
+    /// A Kafka sink's registry password and inline client key are masked in the written config.
+    #[test]
+    fn a_kafka_registrys_password_and_key_are_masked() {
+        let text = "config_version: 1\npipelines:\n  p:\n    sink:\n      type: kafka\n      kafka:\n        encoding: avro\n        schema_registry:\n          url: https://r\n          user: sr\n          password: REGISTRYSECRET\n          tls:\n            key: |\n              -----BEGIN PRIVATE KEY-----\n              REGISTRYKEYBODY\n              -----END PRIVATE KEY-----\n";
+        let out = mask_secrets(text, &key()).unwrap();
+        assert!(!out.contains("REGISTRYSECRET"), "{out}");
+        assert!(!out.contains("REGISTRYKEYBODY"), "{out}");
+        assert!(out.contains("user: sr"), "{out}");
     }
 
     /// The list follows the model: every key it names exists, and every key named like a

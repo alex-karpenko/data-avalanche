@@ -358,6 +358,8 @@ pub(crate) struct RawKafka {
     pub tls: Option<RawKafkaTls>,
     pub tombstones: L<bool>,
     pub schemas: L<bool>,
+    pub encoding: L<KafkaEncoding>,
+    pub schema_registry: Option<RawSchemaRegistry>,
     pub compression: L<KafkaCompression>,
     pub max_message_bytes: L<ByteSize>,
     pub transaction_timeout: L<Duration>,
@@ -383,6 +385,17 @@ pub(crate) struct RawKafkaTls {
     pub ca: L<String>,
     pub cert: L<String>,
     pub key: L<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSchemaRegistry {
+    pub url: L<String>,
+    pub user: L<String>,
+    pub password: L<String>,
+    pub credentials_file: L<String>,
+    pub tls: Option<RawKafkaTls>,
+    pub subject_strategy: L<SubjectStrategy>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

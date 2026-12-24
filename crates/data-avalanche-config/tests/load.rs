@@ -308,6 +308,32 @@ fn a_kafka_sink_with_brokers_and_credentials_takes_every_default() {
 }
 
 #[test]
+fn a_kafka_sink_writing_avro_resolves_its_registry() {
+    // JSON by default; Avro with a registry, basic credentials, the topic subject strategy.
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"https://registry:8081\", user: sr, password: \"${SR}\" }",
+    );
+    assert!(yaml.contains("encoding: avro"), "{yaml}");
+    let loaded = load_str(&yaml, &env(&[("PW", "pw"), ("SR", "sr-secret")]), &fp_key())
+        .unwrap_or_else(|r| panic!("{r:#?}"));
+    assert!(loaded.warnings.is_empty(), "{:#?}", loaded.warnings);
+    let kafka = loaded.config.pipelines["orders"]
+        .sink
+        .kafka
+        .clone()
+        .unwrap();
+    assert_eq!(kafka.encoding, KafkaEncoding::Avro);
+    let registry = kafka.schema_registry.unwrap();
+    assert_eq!(registry.url, "https://registry:8081");
+    assert_eq!(registry.subject_strategy, SubjectStrategy::Topic);
+    let credentials = registry.credentials.unwrap();
+    assert_eq!(credentials.user(), "sr");
+    assert_eq!(credentials.password().expose(), "sr-secret");
+    assert_eq!(registry.tls, KafkaTls::default());
+}
+
+#[test]
 fn a_mysql_server_id_and_heartbeat_resolve() {
     let mysql = |extra: &str| {
         MINIMAL
@@ -1453,5 +1479,327 @@ fn console_settings_resolve_with_their_secrets_hidden() {
     assert!(
         !shown.contains(&key) && !shown.contains("pr0m") && shown.contains("blake3:"),
         "{shown}"
+    );
+}
+
+/// MINIMAL with a Kafka sink: `encoding` is a line of its settings (`encoding: avro`, or empty)
+/// and `registry` the flow-mapping of its `schema_registry`.
+fn kafka_yaml(encoding: &str, registry: &str) -> String {
+    MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        &format!("      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: {{ user: cdc, password: \"${{PW}}\" }}\n        {encoding}\n        schema_registry: {registry}\n    state: {{ bucket: pipeline-state }}\n"),
+    )
+}
+
+// An unset variable in the registry's url is V-063 under Avro. Under json V-156 refuses the
+// block in Phase 1, which ends the load before substitution runs, so V-156 is what is reported.
+#[test]
+fn a_registry_url_s_unset_variable_is_v063_under_avro() {
+    let report = load_str(
+        &kafka_yaml("encoding: avro", "{ url: \"${UNSET}\" }"),
+        &env(&[("PW", "pw")]),
+        &fp_key(),
+    )
+    .unwrap_err();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|d| d.rule == "V-063" && d.path.ends_with("schema_registry.url")),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_registry_under_json_is_refused_before_its_variables_are_read() {
+    let report = load_str(
+        &kafka_yaml("encoding: json", "{ url: \"${UNSET}\" }"),
+        &env(&[("PW", "pw")]),
+        &fp_key(),
+    )
+    .unwrap_err();
+    assert!(
+        report.errors.iter().any(|d| d.rule == "V-156"),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn an_https_registry_with_an_inline_ca_resolves_it() {
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"https://registry:8081\", tls: { ca: \"${CA}\" } }",
+    );
+    let loaded = load_str(
+        &yaml,
+        &env(&[("PW", "pw"), ("CA", support::cert())]),
+        &fp_key(),
+    )
+    .unwrap_or_else(|r| panic!("{r:#?}"));
+    let kafka = loaded.config.pipelines["orders"]
+        .sink
+        .kafka
+        .clone()
+        .unwrap();
+    let tls = kafka.schema_registry.unwrap().tls;
+    assert!(matches!(tls.ca.as_ref().unwrap().origin, Origin::Inline));
+    assert!(tls.cert.is_none() && tls.key.is_none());
+}
+
+// V-157's two TLS checks are independent: a client certificate without its key under an http://
+// url is both errors, not the first only.
+#[test]
+fn a_registry_s_tls_over_http_and_a_cert_without_its_key_are_both_reported() {
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"http://registry:8081\", tls: { cert: /etc/registry/cert.pem } }",
+    );
+    let report = load_str(&yaml, &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
+    let v157: Vec<&str> = report
+        .errors
+        .iter()
+        .filter(|d| d.rule == "V-157")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(v157.len(), 2, "{report:#?}");
+    assert!(
+        v157.iter().any(|m| m.contains("only to an https:// url")),
+        "{v157:?}"
+    );
+    assert!(
+        v157.iter().any(|m| m.contains("cert and key go together")),
+        "{v157:?}"
+    );
+}
+
+/// An Avro Kafka pipeline with the given `id` line and, when `prefix` isn't empty, a `sink.prefix`.
+fn avro_yaml(id: &str, prefix: &str) -> String {
+    let mut y = kafka_yaml("encoding: avro", "{ url: \"https://registry:8081\" }")
+        .replace("    id: orders\n", &format!("    id: {id}\n"));
+    if !prefix.is_empty() {
+        y = y.replace(
+            "      type: kafka\n",
+            &format!("      type: kafka\n      prefix: {prefix}\n"),
+        );
+    }
+    y
+}
+
+/// The messages of rule `rule` from loading `yaml` with `vars` (and `PW`); the load's own result
+/// is returned beside them, so a "no diagnostic" case can assert the load succeeded.
+fn diags(yaml: &str, vars: &[(&str, &str)], rule: &str) -> (bool, Vec<String>) {
+    let mut all = vec![("PW", "pw")];
+    all.extend_from_slice(vars);
+    match load_str(yaml, &env(&all), &fp_key()) {
+        Ok(_) => (true, Vec::new()),
+        Err(r) => (
+            false,
+            r.errors
+                .iter()
+                .filter(|d| d.rule == rule)
+                .map(|d| d.message.clone())
+                .collect(),
+        ),
+    }
+}
+
+/// Exactly one `rule` message, naming the templated leaf's `${VAR}` text and never `secret`.
+fn assert_hidden(
+    yaml: &str,
+    vars: &[(&str, &str)],
+    rule: &str,
+    shown: &str,
+    secret: &str,
+) -> String {
+    let (_, errs) = diags(yaml, vars, rule);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains(&format!("\"{shown}\" (resolved value hidden)")),
+        "{errs:?}"
+    );
+    assert!(!errs[0].contains(secret), "{errs:?}");
+    errs.into_iter().next().unwrap()
+}
+
+// A prefix set to a `${VAR}` isn't known in the structural pass: V-159 waits for the pass that
+// resolves it and judges the resolved prefix, never the id it would have defaulted to; the
+// message shows the prefix's `${VAR}` text, never the resolved value (spec §11.1).
+#[test]
+fn v159_judges_a_templated_prefix_once_resolved() {
+    let yaml = avro_yaml("shop-eu", "\"${P}\"");
+    let (ok, errs) = diags(&yaml, &[("P", "shop_eu")], "V-159");
+    assert!(ok && errs.is_empty());
+    let m = assert_hidden(&yaml, &[("P", "shop-eu")], "V-159", "${P}", "shop-eu");
+    assert!(!m.contains("the pipeline's id"), "{m}");
+}
+
+#[test]
+fn v159_waits_for_a_templated_id_without_a_prefix() {
+    let yaml = avro_yaml("\"${ID}\"", "").replace("  orders:\n", "  shop-eu:\n");
+    let (ok, errs) = diags(&yaml, &[("ID", "shop_eu")], "V-159");
+    assert!(ok && errs.is_empty());
+    let m = assert_hidden(&yaml, &[("ID", "shop-eu")], "V-159", "${ID}", "shop-eu");
+    assert!(
+        m.contains("(the pipeline's id, the default prefix: set sink.prefix)"),
+        "{m}"
+    );
+}
+
+#[test]
+fn v159_shows_a_literal_prefix_quoted() {
+    let yaml = avro_yaml("orders", "shop-eu");
+    let (_, errs) = diags(&yaml, &[], "V-159");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"shop-eu\"") && !errs[0].contains("hidden"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v160_hides_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n",
+    );
+    assert_hidden(
+        &yaml,
+        &[("T", "{prefix}.all")],
+        "V-160",
+        "${T}",
+        "{prefix}.all",
+    );
+}
+
+#[test]
+fn v147_hides_a_templated_prefix() {
+    let yaml = avro_yaml("orders", "\"${P}\"");
+    assert_hidden(&yaml, &[("P", "a b")], "V-147", "${P}", "a b");
+}
+
+#[test]
+fn v153_and_v154_hide_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n        markers_topic: \"${M}\"\n",
+    );
+    let vars = [("T", "bad topic!"), ("M", "bad markers!")];
+    assert_hidden(&yaml, &vars, "V-153", "${T}", "bad topic!");
+    assert_hidden(&yaml, &vars, "V-154", "${M}", "bad markers!");
+}
+
+#[test]
+fn v149_hides_a_templated_protocol() {
+    let yaml = kafka_yaml("", "")
+        .replace("        schema_registry: \n", "")
+        .replace(
+            "        brokers: [\"k:9092\"]\n",
+            "        brokers: [\"k:9092\"]\n        security_protocol: \"${SP}\"\n",
+        );
+    let (_, errs) = diags(&yaml, &[("SP", "plaintext")], "V-149");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"${SP}\" (resolved value hidden)") && !errs[0].contains("not plaintext"),
+        "{errs:?}"
+    );
+}
+
+/// Two Kafka pipelines on a shared markers topic and broker, each leaf given as written.
+fn two_kafka_yaml(prefix: &str, broker: &str) -> String {
+    let p = |id: &str, slot: &str, pre: &str| {
+        format!(
+            "  {id}:\n    id: {id}\n    source:\n      host: db.example.com\n      db: shop\n      user: cdc\n      password: ${{PW}}\n      postgres: {{ publication: {slot}_pub, slot: {slot}_slot }}\n    tables:\n      include: [public.orders]\n    sink:\n      type: kafka\n      prefix: {pre}\n      kafka:\n        brokers: [{broker}]\n        security_protocol: plaintext\n    state: {{ bucket: pipeline-state }}\n"
+        )
+    };
+    format!(
+        "config_version: 1\nglobals:\n  state: {{ bucket: app-state }}\npipelines:\n{}{}",
+        p("a", "a", prefix),
+        p("b", "b", prefix)
+    )
+}
+
+#[test]
+fn v155_hides_a_templated_prefix_and_broker() {
+    let yaml = two_kafka_yaml("\"${P}\"", "\"${B}\"");
+    let (_, errs) = diags(
+        &yaml,
+        &[("P", "shopeu"), ("B", "broker-secret:9092")],
+        "V-155",
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("${P}") && errs[0].contains("${B}"),
+        "{errs:?}"
+    );
+    assert!(
+        !errs[0].contains("shopeu") && !errs[0].contains("broker-secret"),
+        "{errs:?}"
+    );
+    let (_, errs) = diags(&two_kafka_yaml("shop", "\"k:9092\""), &[], "V-155");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"shop.") && errs[0].contains("k:9092"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v143_hides_a_templated_encoding() {
+    let yaml = MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        "      type: object_store\n      bucket: lake\n      write_mode: changelog\n      object_store: { encoding: \"${E}\", compression: gzip }\n",
+    );
+    let (_, errs) = diags(&yaml, &[("E", "parquet")], "V-143");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("${E}") && !errs[0].contains("parquet"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v153_hides_the_reason_s_placeholder_for_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n",
+    );
+    let m = assert_hidden(
+        &yaml,
+        &[("T", "{secretname}")],
+        "V-153",
+        "${T}",
+        "secretname",
+    );
+    assert!(
+        m.contains("it isn't a valid topic template (see sink.kafka.topic: its placeholders and the characters a topic allows)"),
+        "{m}"
+    );
+    let literal = yaml.replace("\"${T}\"", "\"{secretname}\"");
+    let (_, errs) = diags(&literal, &[], "V-153");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("{secretname} isn't a placeholder"),
+        "{errs:?}"
+    );
+}
+
+// A pipeline whose prefix isn't known yet (a `${VAR}` in the structural pass) never collides on
+// the id it would have defaulted to: V-155 judges it once resolved.
+#[test]
+fn v155_waits_for_a_templated_prefix_then_judges_it() {
+    let yaml = two_kafka_yaml("\"${P}\"", "\"k:9092\"")
+        .replacen("      prefix: \"${P}\"\n", "      prefix: a\n", 2)
+        .rsplit_once("      prefix: a\n")
+        .map(|(h, t)| format!("{h}      prefix: \"${{P}}\"\n{t}"))
+        .unwrap();
+    let (ok, errs) = diags(&yaml, &[("P", "c")], "V-155");
+    assert!(ok && errs.is_empty(), "{errs:?}");
+    let (_, errs) = diags(&yaml, &[("P", "a")], "V-155");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    // The templated pipeline is placed second so that its text is the one shown.
+    assert!(errs[0].contains("${P}."), "{errs:?}");
+    assert!(
+        !errs[0].contains("\"a._data_avalanche_markers\""),
+        "{errs:?}"
     );
 }

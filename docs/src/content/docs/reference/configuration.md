@@ -39,6 +39,8 @@ Where the cluster keeps its own state.
 
 The management API, `/metrics` and the health probes.
 
+Rules for the whole block: [V-065](/data-avalanche/reference/validation-rules/#v-065).
+
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `address` | host:port | `0.0.0.0:8080` | process restart |  | Where the management API, `/metrics` and the health probes listen. |
@@ -57,7 +59,7 @@ Token verification for `auth: jwt`.
 |---|---|---|---|---|---|
 | `issuer` | string | — | applied |  | The `iss` a token must carry (`auth: jwt`). |
 | `audience` | string | — | applied |  | The `aud` a token must carry, when set. |
-| `jwks_url` | string | — | applied |  | Where the API fetches the issuer's signing keys. |
+| `jwks_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the issuer's signing keys. |
 | `roles_claim` | string | `roles` | applied |  | The claim, a dotted JSON path, that holds the caller's roles. |
 
 ## `globals.api.oauth2`
@@ -353,7 +355,7 @@ The table format and where the tables are written.
 | `type` | `iceberg` \| `delta` \| `object_store` \| `kafka` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
 | `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store and kafka | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
 | `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) [V-146](/data-avalanche/reference/validation-rules/#v-146) | The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics. |
-| `prefix` | string | the pipeline's id | pipeline restart | [V-147](/data-avalanche/reference/validation-rules/#v-147) | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). |
+| `prefix` | string | the pipeline's id | pipeline restart | [V-147](/data-avalanche/reference/validation-rules/#v-147) [V-159](/data-avalanche/reference/validation-rules/#v-159) | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). With `sink.kafka.encoding: avro` the prefix also names the Avro schemas, so each of its dot-separated parts is an Avro name: a letter or `_`, then letters, digits and `_`. |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |
 | `max_transaction_buffer_bytes` | byte size | `1GiB` | applied | [V-110](/data-avalanche/reference/validation-rules/#v-110) | The most one transaction may buffer. Without slicing, reaching it halts the pipeline rather than run the node out of memory. |
 | `buffer_capacity_rows` | integer | `200000` | applied | [V-111](/data-avalanche/reference/validation-rules/#v-111) | The capacity of the pipeline's internal queues: when the sink can't keep up, reading stops once they fill. |
@@ -421,13 +423,14 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `brokers` | list of host:port | — | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the sink connects to first, each `host:port`. |
-| `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-153](/data-avalanche/reference/validation-rules/#v-153) | Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. |
+| `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-153](/data-avalanche/reference/validation-rules/#v-153) | Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. With `encoding: avro` such shared-topic tables need `schema_registry.subject_strategy` `record` or `topic_record`. |
 | `markers_topic` | string | &lt;prefix&gt;._data_avalanche_markers | pipeline restart | [V-154](/data-avalanche/reference/validation-rules/#v-154) [V-155](/data-avalanche/reference/validation-rules/#v-155) | The compacted (`cleanup.policy` `compact`: a policy with `delete` would age markers out, and is refused), one-partition topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see. |
 | `security_protocol` | `plaintext` \| `ssl` \| `sasl_plaintext` \| `sasl_ssl` | `sasl_ssl` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the sink reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS). |
 | `tombstones` | boolean | `true` | pipeline restart |  | After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key. |
-| `schemas` | boolean | `true` | pipeline restart |  | Wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. |
+| `schemas` | boolean | `true` | pipeline restart |  | With `encoding: json`, wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. Avro messages carry their schemas' registry ids instead. |
+| `encoding` | `json` \| `avro` | `json` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The messages' format: `json` (Debezium's `JsonConverter`) or `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum), which needs `schema_registry`. A table's encoding doesn't change: another one halts the table. |
 | `compression` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` | `zstd` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The producer's compression: `none`, `gzip`, `snappy`, `lz4` or `zstd`. |
-| `max_message_bytes` | byte size | `1MiB` | pipeline restart |  | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range. |
+| `max_message_bytes` | byte size | `1MiB` | pipeline restart | [V-151](/data-avalanche/reference/validation-rules/#v-151) | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range. |
 | `transaction_timeout` | duration | `60s` | pipeline restart |  | How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. |
 | `create_topics` | boolean | `true` | pipeline restart |  | Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table. |
 | `partitions` | integer | the broker's num.partitions | pipeline restart |  | The partition count of the topics the sink creates (the markers topic always has one partition). |
@@ -438,6 +441,8 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 ## `pipelines.<name>.sink.kafka.sasl`
 
 SASL authentication, for `security_protocol` `sasl_plaintext` or `sasl_ssl`.
+
+Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v-149).
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
@@ -454,6 +459,30 @@ TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
 | `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
+| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+
+## `pipelines.<name>.sink.kafka.schema_registry`
+
+The schema registry, for `encoding: avro`.
+
+Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v-156), [V-158](/data-avalanche/reference/validation-rules/#v-158).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `url` | string | — | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried. |
+| `user` | string | none | pipeline restart |  | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
+| `password` | string | none | pipeline restart |  | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
+| `credentials_file` | string | none | pipeline restart |  | A JSON file of `{user, password}`, instead of `user` and `password`. |
+| `subject_strategy` | `topic` \| `record` \| `topic_record` | `topic` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-160](/data-avalanche/reference/validation-rules/#v-160) | The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`. |
+
+## `pipelines.<name>.sink.kafka.schema_registry.tls`
+
+TLS material (PEM) for an `https://` registry.
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `ca` | string | the system's roots | pipeline restart |  | The CA certificates that sign the registry's certificate: a path or inline PEM. Only with an `https://` URL. |
+| `cert` | string | none | pipeline restart |  | A client certificate, for a registry that asks for one: a path or inline PEM, with `key`. |
 | `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
 
 ## `pipelines.<name>.state`

@@ -22,6 +22,7 @@ on `PATH`; it fetches DuckDB itself.
 | mariadb-123-innodb | mariadb:12.3 (InnoDB binlog, 64 KiB files, `gtid_strict_mode=1`); start it: `docker compose -f test-infra/compose.yaml up -d --wait mariadb-123-innodb` | 53324 | root / avalanche | default |
 | mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
 | kafka (the Kafka sink's broker, KRaft) | apache/kafka:4.4.0 | 59092 (PLAINTEXT), 59093 (SASL_PLAINTEXT), 59094 (SSL, client certificate required), 59095 (SASL_SSL) | SASL `avalanche` / `avalanche` (PLAIN, SCRAM-SHA-512) | default |
+| schema-registry (the Kafka sink's Avro schemas) | confluentinc/cp-schema-registry:8.4.1 | 58081 (HTTP) | none | default |
 | rustfs (S3) | rustfs/rustfs:1.0.7 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |
 | jaeger (OTLP/HTTP collector, query API) | jaegertracing/jaeger:2.23.0 | 54318 (OTLP), 56686 (query) | — | default |

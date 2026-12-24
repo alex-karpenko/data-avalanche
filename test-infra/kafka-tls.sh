@@ -4,7 +4,8 @@
 # /tls/kafka (the git-ignored test-infra/.tls/kafka) for the tests, the server's key stays in the
 # container. The image's own start script isn't used: it wants JAAS files and
 # /etc/kafka/secrets. Then a single KRaft node with four client listeners: PLAINTEXT,
-# SASL_PLAINTEXT, SSL (a client certificate required) and SASL_SSL.
+# SASL_PLAINTEXT, SSL (a client certificate required) and SASL_SSL; and DOCKER (plaintext, as
+# kafka:19094) for the containers beside it (the schema registry stores its schemas here).
 # SASL users: `avalanche` for PLAIN (the JAAS line) and SCRAM-SHA-512 (made at format).
 set -euo pipefail
 dir=/tmp/kafka-tls
@@ -29,12 +30,12 @@ plain='org.apache.kafka.common.security.plain.PlainLoginModule required'
 plain="$plain username=\"avalanche\" password=\"avalanche\" user_avalanche=\"avalanche\";"
 scram='org.apache.kafka.common.security.scram.ScramLoginModule required;'
 listeners=INTERNAL://:19092,CONTROLLER://:9093,PLAINTEXT://:59092,SASL_PLAINTEXT://:59093
-listeners="$listeners,SSL://:59094,SASL_SSL://:59095"
+listeners="$listeners,SSL://:59094,SASL_SSL://:59095,DOCKER://:19094"
 advertised=INTERNAL://localhost:19092,PLAINTEXT://localhost:59092
 advertised="$advertised,SASL_PLAINTEXT://localhost:59093,SSL://localhost:59094"
-advertised="$advertised,SASL_SSL://localhost:59095"
+advertised="$advertised,SASL_SSL://localhost:59095,DOCKER://kafka:19094"
 protocols=INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-protocols="$protocols,SASL_PLAINTEXT:SASL_PLAINTEXT,SSL:SSL,SASL_SSL:SASL_SSL"
+protocols="$protocols,SASL_PLAINTEXT:SASL_PLAINTEXT,SSL:SSL,SASL_SSL:SASL_SSL,DOCKER:PLAINTEXT"
 cat > "$dir/server.properties" <<PROPS
 process.roles=broker,controller
 node.id=1

@@ -8,6 +8,7 @@ use data_avalanche_core::TableRef;
 use rdkafka::config::ClientConfig;
 
 use crate::client::{KafkaClient, RESERVED, topic_name_error};
+use crate::registry::RegistryConfig;
 
 /// The suffix of the default markers topic, after the sink's prefix:
 /// `<prefix>._data_avalanche_markers`. It has [`RESERVED`], which no table's topic has.
@@ -43,6 +44,26 @@ impl Compression {
     }
 }
 
+/// `sink.kafka.encoding`: the messages' format (M20d).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MessageEncoding {
+    /// Debezium's `JsonConverter`; `schemas` says whether each message carries its schema.
+    #[default]
+    Json,
+    /// Confluent's `AvroConverter`: each key and value framed with its schema's registry id.
+    Avro(RegistryConfig),
+}
+
+impl MessageEncoding {
+    /// The name a table's marker record keeps: `json` or `avro`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Avro(_) => "avro",
+        }
+    }
+}
+
 /// The pipeline's Kafka sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaSinkConfig {
@@ -57,7 +78,9 @@ pub struct KafkaSinkConfig {
     /// `sink.kafka.markers_topic`; `None` = `<prefix>._data_avalanche_markers`.
     pub markers_topic: Option<String>,
     pub tombstones: bool,
+    /// With [`MessageEncoding::Json`]: each message wrapped with its Connect schema.
     pub schemas: bool,
+    pub encoding: MessageEncoding,
     pub compression: Compression,
     pub max_message_bytes: u64,
     pub transaction_timeout: Duration,
@@ -79,6 +102,7 @@ impl KafkaSinkConfig {
             markers_topic: None,
             tombstones: true,
             schemas: true,
+            encoding: MessageEncoding::Json,
             compression: Compression::Zstd,
             max_message_bytes: 1 << 20,
             transaction_timeout: Duration::from_secs(60),

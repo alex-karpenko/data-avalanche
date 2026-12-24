@@ -1233,8 +1233,8 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.security_protocol, sasl.mechanism, compression"#,
-        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}."#,
+        r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy"#,
+        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro}; schema_registry.subject_strategy ∈ {topic, record, topic_record}."#,
     ),
     rule(
         "V-149",
@@ -1292,6 +1292,46 @@ pub const RULES: &[RuleMeta] = &[
         r#"sink.kafka.markers_topic across pipelines"#,
         r#"Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too."#,
     ),
+    rule(
+        "V-156",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.schema_registry"#,
+        r#"Required with encoding avro; not allowed with encoding json (the default)."#,
+    ),
+    rule(
+        "V-157",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.schema_registry.url, user, password, credentials_file, tls"#,
+        r#"url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together."#,
+    ),
+    rule(
+        "V-158",
+        Warning,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.schema_registry credentials with an http:// url"#,
+        r#"Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted."#,
+    ),
+    rule(
+        "V-159",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.prefix, when sink.kafka.encoding = avro"#,
+        r#"Each dot-separated part of the prefix (by default the pipeline's id) is an Avro name, a letter or '_' then letters, digits and '_': the prefix names the tables' Avro schemas, <prefix>.<schema>.<table>.Envelope."#,
+    ),
+    rule(
+        "V-160",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.schema_registry.subject_strategy with tables sharing a topic"#,
+        r#"With encoding avro and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1305,7 +1345,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 149);
+        assert_eq!(RULES.len(), 154);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

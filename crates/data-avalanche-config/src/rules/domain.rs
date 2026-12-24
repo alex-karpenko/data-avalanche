@@ -476,12 +476,13 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx, cross_field: bool) {
         && let Some(prefix) = ctx.text(l, &at.key("prefix"))
         && !kafka_prefix(&prefix)
     {
+        let shown_prefix = shown(l, &prefix);
         ctx.error(
             "V-147",
             &at.key("prefix"),
             l.loc(),
             format!(
-                "a kafka sink's prefix starts its topics' names: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-', got {prefix:?}"
+                "a kafka sink's prefix starts its topics' names: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-', got {shown_prefix}"
             ),
         );
     }
@@ -1050,7 +1051,7 @@ pub(crate) fn kafka_topic_template(t: &str) -> Option<String> {
     None
 }
 
-/// V-148 (the values), V-150, V-151, V-153 and V-154.
+/// V-148 (the values), V-150, V-151, V-153, V-154 and V-157 (the registry URL's shape).
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     // V-153
     let t_at = at.key("topic");
@@ -1062,7 +1063,17 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-153",
             &t_at,
             l.loc(),
-            format!("sink.kafka.topic {t:?}: {why}"),
+            format!(
+                "sink.kafka.topic {}: {}",
+                shown(l, &t),
+                // a templated topic's reason would quote part of the resolved text
+                if is_templated(l) {
+                    "it isn't a valid topic template (see sink.kafka.topic: its placeholders and the characters a topic allows)"
+                        .to_owned()
+                } else {
+                    why
+                }
+            ),
         );
     }
     // V-154
@@ -1075,11 +1086,29 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-154",
             &m_at,
             l.loc(),
-            format!("sink.kafka.markers_topic {m:?}: a topic name of 1 to 249 of a-z, A-Z, 0-9, '.', '_' and '-' that contains {KAFKA_RESERVED:?} (reserved for markers topics)"),
+            format!("sink.kafka.markers_topic {}: a topic name of 1 to 249 of a-z, A-Z, 0-9, '.', '_' and '-' that contains {KAFKA_RESERVED:?} (reserved for markers topics)", shown(l, &m)),
         );
     }
     val(ctx, &k.security_protocol, &at.key("security_protocol"));
     val(ctx, &k.compression, &at.key("compression"));
+    val(ctx, &k.encoding, &at.key("encoding"));
+    if let Some(r) = &k.schema_registry {
+        let r_at = at.key("schema_registry");
+        val(ctx, &r.subject_strategy, &r_at.key("subject_strategy"));
+        // V-157: the URL's shape (its presence is structure's)
+        if let Some(l) = &r.url
+            && let Some(url) = ctx.text(l, &r_at.key("url"))
+            && !url.trim().is_empty()
+            && (!http_url(&url) || url.contains(['?', '#']) || has_userinfo(&url))
+        {
+            ctx.error(
+                "V-157",
+                &r_at.key("url"),
+                l.loc(),
+                "sink.kafka.schema_registry.url must be an absolute http:// or https:// URL with no user information (user@: give user and password), query or fragment",
+            );
+        }
+    }
     if let Some(sasl) = &k.sasl {
         val(ctx, &sasl.mechanism, &at.key("sasl").key("mechanism"));
     }

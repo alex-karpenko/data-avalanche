@@ -175,6 +175,24 @@ services:
       start_period: 20s
       interval: 2s
       retries: 60
+  # Confluent Schema Registry 8.4.1 for the Kafka sink's Avro (M20d, D-M20d.11), as probe K6 measured it:
+  # plain HTTP without authentication on 58081, its schemas in the broker's `_schemas` topic
+  # (through the broker's DOCKER listener). Basic authentication and TLS are tested against a
+  # fake registry in the sink's own tests.
+  schema-registry:
+    image: "confluentinc/cp-schema-registry:8.4.1"
+    depends_on:
+      kafka: { condition: service_healthy }
+    ports: ["58081:8081"]
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:19094
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request as u; u.urlopen(\"http://localhost:8081/subjects\")'"]
+      start_period: 20s
+      interval: 2s
+      retries: 60
   rustfs:
     image: "rustfs/rustfs:1.0.7"
     environment:

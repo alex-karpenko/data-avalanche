@@ -1250,6 +1250,15 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) -> Option<Kafka> {
     let markers_topic = opt(ctx, &k.markers_topic, at, "markers_topic");
     let tombstones = or(ctx, &k.tombstones, at, "tombstones", true);
     let schemas = or(ctx, &k.schemas, at, "schemas", true);
+    let encoding = or(ctx, &k.encoding, at, "encoding", KafkaEncoding::Json);
+    let raw_registry = k.schema_registry.clone().unwrap_or_default();
+    let registry_at = at.key("schema_registry");
+    let schema_registry = if encoding == Some(KafkaEncoding::Avro) {
+        schema_registry(&raw_registry, &registry_at, ctx).map(Some)
+    } else {
+        touch_registry(&raw_registry, &registry_at, ctx);
+        Some(None)
+    };
     let compression = or(
         ctx,
         &k.compression,
@@ -1281,6 +1290,8 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) -> Option<Kafka> {
         markers_topic: markers_topic?,
         tombstones: tombstones?,
         schemas: schemas?,
+        encoding: encoding?,
+        schema_registry: schema_registry?,
         compression: compression?,
         max_message_bytes: max_message_bytes?.bytes(),
         transaction_timeout: transaction_timeout?,
@@ -1289,6 +1300,65 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) -> Option<Kafka> {
         replication_factor: replication_factor?,
         topic_config: topic_config?,
     })
+}
+
+/// `sink.kafka.schema_registry`, for `encoding: avro`: basic authentication when a user, a
+/// password or a credentials file is given, the TLS material only for an `https://` URL.
+fn schema_registry(r: &RawSchemaRegistry, at: &At, ctx: &mut Ctx) -> Option<SchemaRegistry> {
+    let url = req(ctx, &r.url, at, "url");
+    let credentials = if r.user.is_some() || r.password.is_some() || r.credentials_file.is_some() {
+        credentials(ctx, &r.user, &r.password, &r.credentials_file, at).map(Some)
+    } else {
+        Some(None)
+    };
+    let https = url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"));
+    let raw_tls = r.tls.clone().unwrap_or_default();
+    let tls_at = at.key("tls");
+    let tls = if https {
+        let ca = pem(ctx, &raw_tls.ca, &tls_at, "ca", PemKind::Certificates);
+        let cert = pem(ctx, &raw_tls.cert, &tls_at, "cert", PemKind::Certificates);
+        let key = pem(ctx, &raw_tls.key, &tls_at, "key", PemKind::PrivateKey);
+        Some(KafkaTls {
+            ca: ca?,
+            cert: cert?,
+            key: key?,
+        })
+    } else {
+        touch(ctx, &raw_tls.ca, &tls_at, "ca");
+        touch(ctx, &raw_tls.cert, &tls_at, "cert");
+        touch(ctx, &raw_tls.key, &tls_at, "key");
+        Some(KafkaTls::default())
+    };
+    let subject_strategy = or(
+        ctx,
+        &r.subject_strategy,
+        at,
+        "subject_strategy",
+        SubjectStrategy::Topic,
+    );
+    Some(SchemaRegistry {
+        url: url?,
+        credentials: credentials?,
+        tls: tls?,
+        subject_strategy: subject_strategy?,
+    })
+}
+
+/// A registry block's leaves under `encoding: json` (V-156 refuses the block): `${VAR}`s still
+/// substituted (V-063).
+fn touch_registry(r: &RawSchemaRegistry, at: &At, ctx: &mut Ctx) {
+    touch(ctx, &r.url, at, "url");
+    touch(ctx, &r.user, at, "user");
+    touch(ctx, &r.password, at, "password");
+    touch(ctx, &r.credentials_file, at, "credentials_file");
+    let raw_tls = r.tls.clone().unwrap_or_default();
+    let tls_at = at.key("tls");
+    touch(ctx, &raw_tls.ca, &tls_at, "ca");
+    touch(ctx, &raw_tls.cert, &tls_at, "cert");
+    touch(ctx, &raw_tls.key, &tls_at, "key");
+    touch(ctx, &r.subject_strategy, at, "subject_strategy");
 }
 
 /// A Kafka client's leaves, wherever its block is (the sink's; from 1.5 the source's).

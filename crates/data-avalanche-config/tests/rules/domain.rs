@@ -14,8 +14,163 @@ fn kafka(key: &str, value: Value) -> Value {
     pg_kafka().set(&format!("/pipelines/p/sink/kafka/{key}"), value)
 }
 
+/// A Kafka sink writing Avro, its registry at `http://registry:8081`.
+fn avro() -> Value {
+    kafka("encoding", json!("avro")).set(
+        "/pipelines/p/sink/kafka/schema_registry",
+        json!({ "url": "http://registry:8081" }),
+    )
+}
+
+fn registry(key: &str, value: Value) -> Value {
+    avro().set(
+        &format!("/pipelines/p/sink/kafka/schema_registry/{key}"),
+        value,
+    )
+}
+
 pub fn cases() -> Vec<Case> {
     vec![
+        // the Kafka sink's registry (§9.4.5, M20d)
+        case("V-148", Error, "encoding protobuf", || {
+            kafka("encoding", json!("protobuf"))
+        }),
+        case("V-148", Error, "subject_strategy record_name", || {
+            registry("subject_strategy", json!("record_name"))
+        }),
+        case("V-148", Silent, "subject_strategy topic_record", || {
+            registry("subject_strategy", json!("topic_record"))
+        }),
+        case("V-156", Error, "avro without a registry", || {
+            kafka("encoding", json!("avro"))
+        }),
+        case("V-156", Error, "a registry with the default json", || {
+            avro().del("/pipelines/p/sink/kafka/encoding")
+        }),
+        case("V-156", Error, "a registry with json", || {
+            kafka("encoding", json!("json")).set(
+                "/pipelines/p/sink/kafka/schema_registry",
+                json!({ "url": "http://registry:8081" }),
+            )
+        }),
+        case(
+            "V-156",
+            Silent,
+            "an unknown encoding with a registry",
+            || {
+                kafka("encoding", json!("protobuf")).set(
+                    "/pipelines/p/sink/kafka/schema_registry",
+                    json!({ "url": "http://registry:8081" }),
+                )
+            },
+        ),
+        case("V-156", Silent, "avro with a registry", avro),
+        case("V-157", Error, "a registry without a url", || {
+            avro().del("/pipelines/p/sink/kafka/schema_registry/url")
+        }),
+        case("V-157", Error, "a url that isn't http", || {
+            registry("url", json!("registry:8081"))
+        }),
+        case("V-157", Error, "a url with a user", || {
+            registry("url", json!("https://cdc:pw@registry"))
+        }),
+        case("V-157", Error, "a url with a query", || {
+            registry("url", json!("https://registry/?x=1"))
+        }),
+        case("V-157", Error, "a user without a password", || {
+            registry("user", json!("cdc"))
+        }),
+        case("V-157", Error, "a user pair and a credentials file", || {
+            registry("user", json!("cdc"))
+                .set(
+                    "/pipelines/p/sink/kafka/schema_registry/password",
+                    json!("${PW}"),
+                )
+                .set(
+                    "/pipelines/p/sink/kafka/schema_registry/credentials_file",
+                    json!("/etc/registry/creds"),
+                )
+        }),
+        case("V-157", Error, "tls with an http url", || {
+            registry("tls", json!({ "ca": "/etc/registry/ca.pem" }))
+        }),
+        case("V-157", Error, "a cert without its key", || {
+            registry("url", json!("https://registry")).set(
+                "/pipelines/p/sink/kafka/schema_registry/tls",
+                json!({ "cert": "/c.pem" }),
+            )
+        }),
+        case("V-157", Error, "a url with surrounding whitespace", || {
+            registry("url", json!(" https://registry "))
+        }),
+        case(
+            "V-157",
+            Error,
+            "a tls with http and a cert without its key",
+            || registry("tls", json!({ "cert": "/c.pem" })),
+        ),
+        case("V-157", Silent, "a url with a path", || {
+            registry("url", json!("https://registry.example/apis/ccompat/v7"))
+        }),
+        case("V-158", Warning, "credentials over http", || {
+            registry("user", json!("cdc")).set(
+                "/pipelines/p/sink/kafka/schema_registry/password",
+                json!("${PW}"),
+            )
+        }),
+        case("V-158", Warning, "a credentials file over http", || {
+            registry("credentials_file", json!("${NONE:-/etc/registry/creds}"))
+        }),
+        case("V-158", Silent, "credentials over https", || {
+            registry("url", json!("https://registry"))
+                .set("/pipelines/p/sink/kafka/schema_registry/user", json!("cdc"))
+                .set(
+                    "/pipelines/p/sink/kafka/schema_registry/password",
+                    json!("${PW}"),
+                )
+        }),
+        case("V-159", Error, "a prefix with a dash", || {
+            avro().set("/pipelines/p/sink/prefix", json!("shop-eu"))
+        }),
+        case(
+            "V-159",
+            Error,
+            "a prefix part starting with a digit",
+            || avro().set("/pipelines/p/sink/prefix", json!("prod.1shop")),
+        ),
+        case(
+            "V-159",
+            Error,
+            "the default prefix, an id with a dash",
+            || avro().set("/pipelines/p/id", json!("shop-eu")),
+        ),
+        case("V-159", Silent, "a dotted prefix of Avro names", || {
+            avro().set("/pipelines/p/sink/prefix", json!("prod.shop_eu"))
+        }),
+        case("V-159", Silent, "a prefix with a dash in json", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("shop-eu"))
+        }),
+        case(
+            "V-160",
+            Error,
+            "a shared topic under the topic strategy",
+            || avro().set("/pipelines/p/sink/kafka/topic", json!("cdc.events")),
+        ),
+        case(
+            "V-160",
+            Silent,
+            "a shared topic under the record strategy",
+            || {
+                registry("subject_strategy", json!("record"))
+                    .set("/pipelines/p/sink/kafka/topic", json!("cdc.events"))
+            },
+        ),
+        case(
+            "V-160",
+            Silent,
+            "a topic per table under the topic strategy",
+            avro,
+        ),
         // the Kafka sink (§9.4.5)
         case("V-144", Error, "no brokers", || kafka("brokers", json!([]))),
         case("V-144", Silent, "two brokers", pg_kafka),

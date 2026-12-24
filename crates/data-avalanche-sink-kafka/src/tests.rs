@@ -28,6 +28,8 @@ use serde_json::Value;
 use crate::sink::BeforeCommit;
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
+mod avro;
+
 const BROKER: &str = "localhost:59092";
 
 fn items() -> TableRef {

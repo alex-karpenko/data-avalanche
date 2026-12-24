@@ -40,18 +40,28 @@ pub struct DebeziumAvro {
     /// The encode time, microseconds since the Unix epoch: the envelope's `ts_ms`, `ts_us` and
     /// `ts_ns` (D-M20b.8).
     pub now_micros: i64,
-    /// The registry's id of [`AvroSchemas::key`] (`<topic>-key`), framed into every key.
+    /// The id of the key's subject's schema ([`AvroSchemas::key`]; the subject depends on the
+    /// registry's strategy), framed into every key.
     pub key_schema_id: u32,
-    /// The registry's id of [`AvroSchemas::value`] (`<topic>-value`), framed into every value.
+    /// The id of the value's subject's schema ([`AvroSchemas::value`]), framed into every value.
     pub value_schema_id: u32,
+    /// Tables share the topic: each key also carries the field Debezium's topic router adds,
+    /// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD), valued with the table's own topic
+    /// (`<prefix>.<schema>.<table>`), as in [`DebeziumJson`](crate::DebeziumJson).
+    pub table_in_key: bool,
 }
 
 /// A log's Avro schemas, as JSON text: the key's (`<topic>.Key`; `None` for a keyless table) and
-/// the value's (`<topic>.Envelope`), to register under `<topic>-key` and `<topic>-value`.
+/// the value's (`<topic>.Envelope`), to register under `<topic>-key` and `<topic>-value` (the
+/// topic strategy), or under their records' full names (the record strategies).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvroSchemas {
     pub key: Option<String>,
     pub value: String,
+    /// The key record's full name, `<prefix>.<schema>.<table>.Key`; `None` for a keyless table.
+    pub key_name: Option<String>,
+    /// The value record's full name, `<prefix>.<schema>.<table>.Envelope`.
+    pub value_name: String,
 }
 
 fn writer_error(e: impl std::fmt::Display) -> CodecError {
@@ -62,23 +72,33 @@ fn writer_error(e: impl std::fmt::Display) -> CodecError {
 }
 
 /// The log's key and value schemas, as Confluent's converter derives them from Debezium's
-/// Connect schemas. A column, or a segment of the topic, that isn't an Avro name
-/// (`[A-Za-z_][A-Za-z0-9_]*`) is refused, naming it.
+/// Connect schemas; with `table_in_key` (a shared topic) the key's ends with
+/// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD). A column, or a segment of the topic, that isn't
+/// an Avro name (`[A-Za-z_][A-Za-z0-9_]*`) is refused, naming it.
 pub fn debezium_avro_schemas(
     log: &TableChangeLog,
     source: &DebeziumSource,
+    table_in_key: bool,
 ) -> Result<AvroSchemas, CodecError> {
     let env = envelope(log, source)?;
-    schemas(&env)
+    schemas(&env, table_in_key)
 }
 
-fn schemas(env: &Envelope<'_>) -> Result<AvroSchemas, CodecError> {
-    let key = env
-        .key_schema(false)?
-        .map(|s| schema_text(&s))
-        .transpose()?;
-    let value = schema_text(&env.value_schema()?)?;
-    Ok(AvroSchemas { key, value })
+fn schemas(env: &Envelope<'_>, table_in_key: bool) -> Result<AvroSchemas, CodecError> {
+    let key_schema = env.key_schema(table_in_key)?;
+    let key = key_schema.as_ref().map(schema_text).transpose()?;
+    let key_name = key_schema.and_then(|s| s.name);
+    let value_schema = env.value_schema()?;
+    let value = schema_text(&value_schema)?;
+    let value_name = value_schema
+        .name
+        .ok_or_else(|| CodecError::Shape("the value schema has no name".into()))?;
+    Ok(AvroSchemas {
+        key,
+        value,
+        key_name,
+        value_name,
+    })
 }
 
 /// The log's events as Debezium's Avro messages, in source order, framed with the given schema
@@ -92,7 +112,7 @@ pub fn debezium_avro(
     opts: &DebeziumAvro,
 ) -> Result<Vec<KafkaMessage>, CodecError> {
     let env = envelope(log, source)?;
-    let texts = schemas(&env)?;
+    let texts = schemas(&env, opts.table_in_key)?;
     if env.events.is_empty() {
         return Ok(Vec::new());
     }
@@ -103,13 +123,20 @@ pub fn debezium_avro(
         opts.value_schema_id,
         envelope_columns(&env, &value_schema, opts.now_micros)?,
     )?;
-    let mut keys = match (env.key_schema(false)?, &texts.key) {
+    let mut keys = match (env.key_schema(opts.table_in_key)?, &texts.key) {
         (Some(schema), Some(text)) => {
             let Kind::Struct(fields) = &schema.kind else {
                 unreachable!("a key schema is a struct")
             };
-            let rows: Vec<&[Cell<'_>]> =
-                env.events.iter().filter_map(|e| e.key.as_deref()).collect();
+            // A shared topic's key ends with the table's own topic (`TABLE_KEY_FIELD`).
+            let table = opts.table_in_key.then(|| Cell::Text(&env.topic));
+            let rows: Vec<Vec<Cell<'_>>> = env
+                .events
+                .iter()
+                .filter_map(|e| e.key.as_deref())
+                .map(|k| k.iter().cloned().chain(table.clone()).collect())
+                .collect();
+            let rows: Vec<&[Cell<'_>]> = rows.iter().map(Vec::as_slice).collect();
             let columns = struct_columns(fields, &rows)?;
             encode(&schema, text, opts.key_schema_id, columns)?
         }
@@ -587,6 +614,7 @@ mod tests {
     use data_avalanche_core::{ColumnSchema, ColumnValueType as V, Op as O, TableRef, TableSchema};
 
     use super::*;
+    use crate::TABLE_KEY_FIELD;
     use crate::debezium_json::tests::{event, full, log, pg, table};
 
     fn opts(tombstones: bool) -> DebeziumAvro {
@@ -595,6 +623,7 @@ mod tests {
             now_micros: 1_000_000_001,
             key_schema_id: 7,
             value_schema_id: 0x0102_0304,
+            table_in_key: false,
         }
     }
 
@@ -633,7 +662,7 @@ mod tests {
             ],
             false,
         );
-        let schemas = debezium_avro_schemas(&l, &pg()).unwrap();
+        let schemas = debezium_avro_schemas(&l, &pg(), false).unwrap();
         assert_eq!(schemas.key, None);
         let m = debezium_avro(&l, &pg(), &opts(true)).unwrap();
         assert_eq!(m.len(), 3, "no tombstone without a key");
@@ -676,7 +705,7 @@ mod tests {
             ],
             true,
         );
-        let schemas = debezium_avro_schemas(&l, &pg()).unwrap();
+        let schemas = debezium_avro_schemas(&l, &pg(), false).unwrap();
         let m = debezium_avro(&l, &pg(), &opts(true)).unwrap();
         assert_eq!(m.len(), 3);
         assert!(m[0].key.is_some() && m[1].key.is_some());
@@ -702,6 +731,44 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_topic_s_key_names_its_table() {
+        let l = log(
+            table(&["id"]),
+            vec![event(O::Insert, None, Some(full(1)))],
+            false,
+        );
+        let schemas = debezium_avro_schemas(&l, &pg(), true).unwrap();
+        assert_eq!(schemas.key_name.as_deref(), Some("srv.public.t.Key"));
+        assert_eq!(schemas.value_name, "srv.public.t.Envelope");
+        let key: serde_json::Value = serde_json::from_str(schemas.key.as_deref().unwrap()).unwrap();
+        let names: Vec<&str> = key["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["id", TABLE_KEY_FIELD]);
+        assert_eq!(key["fields"][1]["type"], "string", "a required string");
+        let m = debezium_avro(
+            &l,
+            &pg(),
+            &DebeziumAvro {
+                table_in_key: true,
+                ..opts(true)
+            },
+        )
+        .unwrap();
+        // 0x00, id 7, `id` 1 (zigzag 2), then the table's topic as an Avro string: its length
+        // (zigzag) and its bytes.
+        let topic = b"srv.public.t";
+        let mut want = vec![0, 0, 0, 0, 7, 2, (topic.len() * 2) as u8];
+        want.extend_from_slice(topic);
+        assert_eq!(m[0].key.as_deref(), Some(&want[..]));
+        let unshared = debezium_avro_schemas(&l, &pg(), false).unwrap();
+        assert!(!unshared.key.unwrap().contains(TABLE_KEY_FIELD));
+    }
+
+    #[test]
     fn a_column_that_isnt_an_avro_name_is_refused() {
         let schema = TableSchema::new(
             TableRef::new("public", "t"),
@@ -713,7 +780,7 @@ mod tests {
         )
         .unwrap();
         let l = log(schema, vec![], false);
-        match debezium_avro_schemas(&l, &pg()) {
+        match debezium_avro_schemas(&l, &pg(), false) {
             Err(CodecError::Writer { encoding, detail }) => {
                 assert_eq!(encoding, Encoding::Avro);
                 assert!(detail.contains("\"a-b\""), "{detail}");
