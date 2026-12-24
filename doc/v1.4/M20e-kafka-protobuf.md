@@ -217,6 +217,20 @@ registry (M20d) and broker.
   another type the registry refuses the schema (`FIELD_SCALAR_KIND_CHANGED`, M20e) and the table
   halts."
 
+- **S-M20e.6 — Schema_Change §7.1.4, the Protobuf paragraph (from the whole-branch review;
+  approved by Oleksii, 2026-12-24).** "In Protobuf the fields are numbered by position, as
+  Confluent's converter numbers Debezium's. Under BACKWARD a column added at the end and a rename
+  pass. A drop, or a column added before the last (MySQL's `ADD COLUMN … FIRST` or `AFTER`),
+  renumbers the fields after it. A field that takes the number of a field of another type makes
+  the registry refuse the schema (`FIELD_SCALAR_KIND_CHANGED`, M20e), and the table halts. One
+  that takes a number of its own type passes, and only consumers that decode with the writer's
+  schema (by its id) read it right."
+- **S-M20e.7 — Configuration §9.4.5, the `encoding` row (from the whole-branch review; approved
+  by Oleksii, 2026-12-24).** The Protobuf clause gains: "… an array a `repeated` one, so a null
+  array reads as an empty one, and an array holding a null halts the table; fields are numbered
+  by position, so a dropped column, or one added before the last, can halt the table,
+  Schema_Change §7.1.4)."
+
 ## File map
 
 | File | Task | Change |
@@ -574,8 +588,8 @@ milestone no longer needs it.
     presence, in Debezium's output too.
     - The field docs, Hop 3c, the golden and probe READMEs, Review Focus 1 and D-M20e.1 now say
       both.
-    - The spec's wording is proposed as S-M20e.6 (Schema_Change §7.1.4) and S-M20e.7
-      (Configuration §9.4.5), for approval.
+    - The spec says it too: S-M20e.6 (Schema_Change §7.1.4) and S-M20e.7 (Configuration §9.4.5),
+      approved by Oleksii 2026-12-24 and applied after the review.
   - **The golden test** now compares the keys' bytes with Debezium's. New unit tests pin a
     `Decimal`'s bytes (a zero scale omitted, the digit count), a negative scale's 10-byte
     varint, and fixed-width fields without `optional` (0.0 skipped, -0.0 and NaN written).
