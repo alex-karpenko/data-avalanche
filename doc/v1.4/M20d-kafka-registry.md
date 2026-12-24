@@ -609,3 +609,8 @@ listener.
   - The registry's `message` is capped at 512 characters, whether it comes from the JSON body or the text. `Unreachable`'s detail drops reqwest's copy of the URL (`without_url`).
   - `fake_http` answers a malformed request with 400 instead of panicking, and gives each connection a 10 s read timeout.
   - The workspace tests: 2,196 passed.
+- **Task 3** (`b9435dc`, review fixes `f21df52`).
+  - Two broken invariants halt the table (`Permanent`) instead of panicking: an Avro writer without a registry client, and a key schema without a name.
+  - The review added two broker tests: `a_registry_client_that_cant_be_built_halts_the_table` (D-M20d.10's `Client` route) and `a_registry_s_server_error_is_retried` (a 5xx is `Transient`, through `fake_http`). Both assert no marker and no message.
+  - The wiring's PEM reading is one private fn, shared by the broker's TLS and the registry's.
+  - The workspace tests: 2,205 passed. The broker run (`DATA_AVALANCHE_IT=1`): 57 lib tests and the property.
