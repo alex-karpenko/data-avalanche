@@ -12,6 +12,11 @@ COPY ui/ ./
 RUN npm run build
 
 FROM rust:1.100.1-trixie AS build
+# The Kafka sink's librdkafka is built from source by cmake (the image has perl, make and g++
+# for its vendored OpenSSL already).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 COPY --from=ui /src/ui/dist ui/dist

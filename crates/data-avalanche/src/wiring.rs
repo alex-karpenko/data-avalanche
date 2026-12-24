@@ -24,6 +24,79 @@ use crate::startup::backend;
 /// The Iceberg sink's refusal, for a worker's parts and a reader alike.
 const ICEBERG_IN_V2: &str = "the Iceberg sink ships in v2 (D-V1.4); other pipelines run";
 
+/// A build without the Kafka sink refuses its pipelines, for a worker's parts and a reader alike.
+#[cfg(not(feature = "kafka"))]
+const NO_KAFKA: &str = "this build has no Kafka sink (the `kafka` feature); other pipelines run";
+
+/// The Kafka sink of `p` (`sink.kafka`, config §9.4.5): the topics `sink.kafka.topic` names, the
+/// pipeline's transactional id and markers topic.
+///
+/// # Errors
+/// The pipeline's sink isn't Kafka.
+#[cfg(feature = "kafka")]
+pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSinkConfig, String> {
+    use data_avalanche_config::KafkaCompression;
+    use data_avalanche_sink_kafka as k;
+    let Some(c) = &p.sink.kafka else {
+        return Err(format!("pipeline {}: the sink isn't Kafka", p.name));
+    };
+    let mut out = k::KafkaSinkConfig::new(&p.id, &p.sink.prefix, vec![]);
+    out.client = kafka_client(&c.client);
+    out.topic = c.topic.clone();
+    out.markers_topic = c.markers_topic.clone();
+    out.tombstones = c.tombstones;
+    out.schemas = c.schemas;
+    out.compression = match c.compression {
+        KafkaCompression::None => k::Compression::None,
+        KafkaCompression::Gzip => k::Compression::Gzip,
+        KafkaCompression::Snappy => k::Compression::Snappy,
+        KafkaCompression::Lz4 => k::Compression::Lz4,
+        KafkaCompression::Zstd => k::Compression::Zstd,
+    };
+    out.max_message_bytes = c.max_message_bytes;
+    out.transaction_timeout = c.transaction_timeout;
+    out.create_topics = c.create_topics;
+    out.partitions = c.partitions;
+    out.replication_factor = c.replication_factor;
+    out.topic_config = c.topic_config.clone();
+    Ok(out)
+}
+
+/// A Kafka client's settings (the config's `KafkaClient`): the sink's now, the 1.5 source's too.
+#[cfg(feature = "kafka")]
+pub fn kafka_client(
+    c: &data_avalanche_config::KafkaClient,
+) -> data_avalanche_sink_kafka::KafkaClient {
+    use data_avalanche_config::{KafkaSecurity, SaslMechanism};
+    use data_avalanche_sink_kafka as k;
+    let pem =
+        |p: &Option<data_avalanche_config::Pem>| p.as_ref().map(|p| p.text.expose().to_owned());
+    k::KafkaClient {
+        brokers: c.brokers.iter().map(ToString::to_string).collect(),
+        security: match c.security_protocol {
+            KafkaSecurity::Plaintext => k::Security::Plaintext,
+            KafkaSecurity::Ssl => k::Security::Ssl,
+            KafkaSecurity::SaslPlaintext => k::Security::SaslPlaintext,
+            KafkaSecurity::SaslSsl => k::Security::SaslSsl,
+        },
+        sasl: c.sasl.as_ref().map(|s| k::Sasl {
+            mechanism: match s.mechanism {
+                SaslMechanism::Plain => k::SaslMechanism::Plain,
+                SaslMechanism::ScramSha256 => k::SaslMechanism::ScramSha256,
+                SaslMechanism::ScramSha512 => k::SaslMechanism::ScramSha512,
+            },
+            user: s.credentials.user().to_owned(),
+            password: s.credentials.password().expose().to_owned(),
+        }),
+        tls: k::Tls {
+            ca: pem(&c.tls.ca),
+            cert: pem(&c.tls.cert),
+            key: pem(&c.tls.key),
+        },
+        properties: c.properties.clone(),
+    }
+}
+
 /// The Delta sink of `p` (`sink.delta`, config §9.4.3): tables at `<bucket>/<prefix>/…`.
 ///
 /// # Errors
@@ -215,7 +288,12 @@ impl WorkerFactory for Factory {
         let sink: Arc<dyn Sink> = match p.sink.kind {
             SinkType::Delta => Arc::new(self.delta_sink(p)?),
             SinkType::ObjectStore => Arc::new(self.object_sink(p)?),
-            SinkType::Kafka => return Err("the Kafka sink isn't built yet".into()),
+            #[cfg(feature = "kafka")]
+            SinkType::Kafka => {
+                Arc::new(data_avalanche_sink_kafka::KafkaSink::new(kafka_config(p)?))
+            }
+            #[cfg(not(feature = "kafka"))]
+            SinkType::Kafka => return Err(NO_KAFKA.into()),
             SinkType::Iceberg => {
                 return Err(ICEBERG_IN_V2.into());
             }
@@ -235,7 +313,13 @@ impl WorkerFactory for Factory {
         Ok(match p.sink.kind {
             SinkType::Delta => Arc::new(DeltaSink::new(delta_reader_config(&self.backend, p)?)),
             SinkType::ObjectStore => Arc::new(self.object_sink_with(p, Timeouts::READ)?),
-            SinkType::Kafka => return Err("the Kafka sink isn't built yet".into()),
+            // A reader never builds a producer: that would fence the pipeline's writer.
+            #[cfg(feature = "kafka")]
+            SinkType::Kafka => Arc::new(data_avalanche_sink_kafka::KafkaSink::reader(
+                kafka_config(p)?,
+            )),
+            #[cfg(not(feature = "kafka"))]
+            SinkType::Kafka => return Err(NO_KAFKA.into()),
             SinkType::Iceberg => return Err(ICEBERG_IN_V2.into()),
         })
     }
@@ -308,6 +392,86 @@ pipelines:
         factory
             .build(&config().pipelines["orders"])
             .expect("the PostgreSQL parts");
+    }
+
+    /// A `kafka` pipeline's sink settings reach the Kafka sink; the factory's writer and reader
+    /// are Kafka sinks, and neither connects when built.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn the_kafka_sink_takes_the_pipelines_sink_settings() {
+        use data_avalanche_core::SinkKind;
+        use data_avalanche_sink_kafka as k;
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  events:
+    id: events
+    source:
+      host: db.example.com
+      db: shop
+      user: cdc
+      password: pw
+      postgres: { publication: p, slot: s }
+    tables:
+      include: [public.orders]
+    sink:
+      type: kafka
+      prefix: shop
+      kafka:
+        brokers: ["k1:9092", "k2:9093"]
+        topic: "{prefix}.cdc.{table}"
+        markers_topic: ops._data_avalanche_markers.events
+        security_protocol: sasl_plaintext
+        sasl: { mechanism: scram-sha-256, user: cdc, password: pw }
+        tombstones: false
+        compression: lz4
+        max_message_bytes: 2MiB
+        transaction_timeout: 30s
+        partitions: 6
+        topic_config: { retention.ms: "86400000" }
+        properties: { client.id: cdc }
+    state: { bucket: state }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let p = &c.pipelines["events"];
+        let k = kafka_config(p).unwrap();
+        assert_eq!(k.pipeline_id, "events");
+        assert_eq!(k.prefix, "shop");
+        assert_eq!(k.client.brokers, ["k1:9092", "k2:9093"]);
+        assert_eq!(k.topic, "{prefix}.cdc.{table}");
+        assert_eq!(
+            k.topic(&data_avalanche_core::TableRef::new("public", "orders")),
+            Ok("shop.cdc.orders".to_owned())
+        );
+        assert!(
+            k.shares_topics(),
+            "two schemas' tables of one name would share one"
+        );
+        assert_eq!(k.markers_topic(), "ops._data_avalanche_markers.events");
+        assert_eq!(k.client.security, k::Security::SaslPlaintext);
+        let sasl = k.client.sasl.as_ref().unwrap();
+        assert_eq!(
+            (sasl.mechanism, sasl.user.as_str(), sasl.password.as_str()),
+            (k::SaslMechanism::ScramSha256, "cdc", "pw")
+        );
+        assert!(!k.tombstones && k.schemas);
+        assert_eq!(k.compression, k::Compression::Lz4);
+        assert_eq!(k.max_message_bytes, 2 << 20);
+        assert_eq!(k.transaction_timeout, Duration::from_secs(30));
+        assert!(k.create_topics);
+        assert_eq!((k.partitions, k.replication_factor), (Some(6), None));
+        assert_eq!(k.topic_config["retention.ms"], "86400000");
+        assert_eq!(k.client.properties["client.id"], "cdc");
+        let factory = Factory::new(&c.globals).unwrap();
+        assert_eq!(factory.build(p).unwrap().sink.kind(), SinkKind::Kafka);
+        assert_eq!(factory.reader(p).unwrap().kind(), SinkKind::Kafka);
     }
 
     /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit

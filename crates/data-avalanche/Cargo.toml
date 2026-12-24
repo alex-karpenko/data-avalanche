@@ -20,6 +20,7 @@ data-avalanche-core.workspace = true
 data-avalanche-pipeline.workspace = true
 data-avalanche-sink-delta.workspace = true
 data-avalanche-sink-object.workspace = true
+data-avalanche-sink-kafka = { workspace = true, optional = true }
 data-avalanche-source-mysql.workspace = true
 data-avalanche-source-pg.workspace = true
 data-avalanche-state.workspace = true
@@ -36,6 +37,10 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 
 [features]
+default = ["kafka"]
+# The Kafka sink (Q-SS-2): librdkafka, built from source into the binary. Without it a
+# `sink.type: kafka` pipeline is refused at start; the others run.
+kafka = ["dep:data-avalanche-sink-kafka"]
 # E2E crash points (Q-M6b-5): DATA_AVALANCHE_E2E_CRASH aborts the process at a worker hook point.
 e2e-hooks = []
 
