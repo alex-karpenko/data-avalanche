@@ -21,6 +21,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::Message;
+use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::Value;
 
@@ -531,6 +532,40 @@ async fn a_newer_producer_fences_the_older_and_a_newer_marker_fences_a_restart()
 }
 
 #[tokio::test]
+async fn a_fence_first_seen_in_ensure_table_starts_the_writer_again() {
+    require_it!();
+    let prefix = unique("refence");
+    let old = bound(config(&prefix));
+    old.ensure_table(&spec(true)).await.unwrap();
+    append(&old, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap();
+    // A second sink of the pipeline starts (its init fences the first) and writes at epoch 2.
+    let new = bound(config(&prefix));
+    append(&new, log(&[(20, &[(INS, 2, "b")])]), 2)
+        .await
+        .unwrap();
+    // The first sees the fence in an ensure_table: no epoch to report, so it is transient.
+    let other = TableSpec::new(
+        &schema_of(TableRef::new("public", "other"), false, true),
+        vec![],
+    )
+    .unwrap();
+    let e = old.ensure_table(&other).await.unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    // Its retry starts the writer again: the call succeeds (the lease says who owns the pipeline).
+    old.ensure_table(&other).await.unwrap();
+    // The newer owner's marker still fences a write at the old epoch.
+    assert_eq!(
+        append(&old, log(&[(30, &[(INS, 3, "c")])]), 1)
+            .await
+            .unwrap(),
+        CommitOutcome::Fenced { current_epoch: 2 }
+    );
+    assert_eq!(ops(&prefix), ["c 1", "c 2"]);
+}
+
+#[tokio::test]
 async fn tables_in_one_topic_have_keys_that_name_them() {
     require_it!();
     let prefix = unique("shared");
@@ -629,6 +664,61 @@ async fn a_named_markers_topic_keeps_each_pipeline_s_markers_apart() {
         .marker
         .unwrap();
     assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(10)));
+}
+
+/// Another pipeline's transaction on the markers partition, left open: a record of pipeline
+/// `owner`'s, sent and flushed, its commit not yet sent.
+fn open_transaction(markers: &str, owner: &str) -> BaseProducer {
+    let mut c = plain();
+    c.set("transactional.id", unique("open"));
+    let p: BaseProducer = c.create().unwrap();
+    p.init_transactions(Duration::from_secs(20)).unwrap();
+    p.begin_transaction().unwrap();
+    let key = crate::marker_key(owner, &items());
+    p.send(BaseRecord::to(markers).partition(0).key(&key).payload("{}"))
+        .map_err(|(e, _)| e)
+        .unwrap();
+    p.flush(Duration::from_secs(20)).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn another_pipeline_s_open_transaction_never_hides_a_newer_marker() {
+    require_it!();
+    let markers = format!("{}._data_avalanche_markers", unique("held"));
+    let (a, b) = (unique("a"), unique("b"));
+    let sink = |pipeline: &str| {
+        let mut c = config(pipeline);
+        c.markers_topic = Some(markers.clone());
+        bound(c)
+    };
+    let sa = sink(&a);
+    sa.ensure_table(&spec(true)).await.unwrap();
+    append(&sa, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap();
+    // Pipeline b's transaction opens on the markers partition; a commits after it.
+    let open = open_transaction(&markers, &b);
+    let later = log(&[(20, &[(INS, 2, "b")])]);
+    append(&sa, later.clone(), 1).await.unwrap();
+    // A fresh start of a can't read past b's open transaction: it waits, then says why.
+    let fresh = sink(&a);
+    *fresh.markers_timeout.lock().unwrap() = Duration::from_secs(3);
+    match fresh.table_state(&items()).await {
+        Err(SinkError::Transient { reason }) => {
+            assert!(reason.contains("open transaction"), "{reason}");
+        }
+        other => panic!("a stale read: {other:?}"),
+    }
+    open.abort_transaction(Duration::from_secs(20)).unwrap();
+    // Once it ends, a's latest marker is read, and the replay is skipped.
+    let m = fresh.table_state(&items()).await.unwrap().marker.unwrap();
+    assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(20)));
+    assert!(matches!(
+        append(&fresh, later, 1).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    ));
+    assert_eq!(ops(&a), ["c 1", "c 2"]);
 }
 
 #[tokio::test]

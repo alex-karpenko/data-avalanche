@@ -77,8 +77,9 @@ enum State {
     /// No producer yet, or the last one was dropped after a failure.
     Idle,
     Live(Box<Writer>),
-    /// A newer producer fenced ours: every write is `Fenced` from now on (D-M20c.5). The epoch
-    /// reported is the call's own plus one: the calls don't all have the same one.
+    /// A newer producer fenced ours: every append and evolve is `Fenced` from now on
+    /// (D-M20c.5), the epoch reported the call's own plus one (the calls don't all have the same
+    /// one). An `ensure_table`, which has no epoch to report, starts the writer again.
     Fenced,
 }
 
@@ -95,6 +96,9 @@ pub struct KafkaSink {
     /// Tests: what happens just before an append's commit.
     #[cfg(test)]
     pub(crate) before_commit: Mutex<BeforeCommit>,
+    /// Tests: how long the markers read may wait for the partition's end.
+    #[cfg(test)]
+    pub(crate) markers_timeout: Mutex<Duration>,
 }
 
 /// Tests: just before an append's `commit_transaction`, the process dies (the producer is
@@ -145,6 +149,8 @@ impl KafkaSink {
             state: tokio::sync::Mutex::new(State::Idle),
             #[cfg(test)]
             before_commit: Mutex::new(BeforeCommit::Continue),
+            #[cfg(test)]
+            markers_timeout: Mutex::new(CALL_TIMEOUT),
         }
     }
 
@@ -162,6 +168,17 @@ impl KafkaSink {
         self.config
             .topic(table)
             .map_err(|why| permanent(format!("table {table}: {why}")))
+    }
+
+    /// How long the markers read may wait for the partition's high watermark.
+    #[cfg(not(test))]
+    pub(crate) fn markers_timeout(&self) -> Duration {
+        CALL_TIMEOUT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markers_timeout(&self) -> Duration {
+        *self.markers_timeout.lock().expect("not poisoned")
     }
 
     /// The writer, started if it isn't; `None` when a newer producer fenced it.
@@ -567,13 +584,18 @@ impl Sink for KafkaSink {
         }
         let topic = self.topic(table)?;
         let mut state = self.state.lock().await;
-        match self.live(&mut state).await? {
-            Some(ref w) if let Some(r) = w.markers.get(table) => {
-                return self.check_record(table, r);
-            }
-            Some(_) => {}
-            // A fenced writer creates nothing.
-            None => return Err(fenced_ensure(table)),
+        // The trait gives `ensure_table` no epoch to report a fence with, so nothing here would
+        // ever leave `Fenced`: the writer starts again (its `init_transactions`, its markers
+        // read). The lease says who owns the pipeline; a newer owner's marker still fences this
+        // writer's next append or evolve by its epoch.
+        if matches!(*state, State::Fenced) {
+            *state = State::Idle;
+        }
+        let Some(w) = self.live(&mut state).await? else {
+            unreachable!("not fenced: started above")
+        };
+        if let Some(r) = w.markers.get(table) {
+            return self.check_record(table, r);
         }
         if !self.exists(&topic).await? {
             if !self.config.create_topics {
@@ -607,8 +629,7 @@ impl Sink for KafkaSink {
             &spec.identifier,
         )
         .map_err(permanent)?;
-        // The trait gives `ensure_table` no epoch to report: a fence is a transient failure,
-        // and the next call finds the writer fenced (the append's own call says `Fenced`).
+        // A fence is a transient failure: the retry starts the writer again (above).
         if self
             .transact(&mut state, &topic, table, vec![], &record)
             .await?
