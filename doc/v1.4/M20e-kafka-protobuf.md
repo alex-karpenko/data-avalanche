@@ -41,10 +41,10 @@ Probe K12: `compose.yaml`'s Debezium Connect 3.8.0.Final, with Confluent's Proto
 registry (M20d) and broker.
 
 **Spec:**
-- `doc/specs/Configuration_Specification.md` §9.4, §9.4.5, §13: to be patched, S-M20e.1–3
-  (proposed below, for approval).
-- `doc/specs/Data-Flow.md` Phase 4 (the Kafka realization): S-M20e.4.
-- `doc/specs/Schema_Change_Detection_and_Evolution.md` §7.1.4: S-M20e.5.
+- `doc/specs/Configuration_Specification.md` §9.4, §9.4.5, §13: **patched**, S-M20e.1–3
+  (approved by Oleksii, 2026-12-24, with the plan).
+- `doc/specs/Data-Flow.md` Phase 4 (the Kafka realization): **patched**, S-M20e.4.
+- `doc/specs/Schema_Change_Detection_and_Evolution.md` §7.1.4: **patched**, S-M20e.5.
 - Design records: `doc/v1.4/M20d-kafka-registry.md` (D-M20d.1, .4, .6, .7, .9); `M20b-kafka-probes.md`
   (D-M20b.3–9); `doc/research/Type_Mapping.md` Hop 3c (the Debezium envelope, its divergences);
   `doc/research/Sources_and_Sinks_Expansion.md` §4 (`protobuf`: "registry framing (+ message
@@ -153,8 +153,8 @@ registry (M20d) and broker.
 - **D-M20e.7 — The golden loader is shared.** `tests/support/mod.rs` loads a capture's
   `log.arrow` and `log.json` for both golden tests (`change_log`, `GoldenSource`, `RawMessage`,
   `text`, `unscaled`). `debezium_golden.rs` moves onto it, with no change in what it checks.
-- **Q-M20e-1 — A drop under Protobuf (for Oleksii; the plan follows the recommendation until
-  decided).**
+- **Q-M20e-1 — A drop under Protobuf (decided (A) by Oleksii, 2026-12-24, with the plan's
+  approval).**
   - **(A, recommended)** Number fields by position, as the converter does. A drop usually
     halts the table under BACKWARD, which Debezium's own Protobuf topics would meet too.
     Simple, and byte-compatible with Debezium.
@@ -165,7 +165,7 @@ registry (M20d) and broker.
   references; the converter's `enhanced.protobuf.schema.support`, wrapper types and other
   options; a subject's compatibility level set by the sink (D-M20d.13).
 
-## Spec patches (proposed; applied in the spec commit after the plan's, once approved)
+## Spec patches (approved by Oleksii, 2026-12-24; applied in the spec commit after the plan's)
 
 - **S-M20e.1 — Configuration §9.4, the `prefix` row.** The sentence "With
   `sink.kafka.encoding: avro` the prefix also names the Avro schemas, so each of its
@@ -211,7 +211,7 @@ registry (M20d) and broker.
   position, as Confluent's converter numbers Debezium's. Under BACKWARD an add and a rename pass.
   A drop renumbers the fields after it, and when one of them takes the number of a field of
   another type the registry refuses the schema (`FIELD_SCALAR_KIND_CHANGED`, M20e) and the table
-  halts." (Under Q-M20e-1 (B) this paragraph would say a drop passes.)
+  halts."
 
 ## File map
 
