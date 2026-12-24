@@ -165,9 +165,17 @@ impl SchemaRegistry {
             }
             b = b.tls_certs_only(certs);
         }
-        if let (Some(cert), Some(key)) = (&config.tls.cert, &config.tls.key) {
-            let pem = format!("{cert}\n{key}");
-            b = b.identity(reqwest::Identity::from_pem(pem.as_bytes()).map_err(client)?);
+        match (&config.tls.cert, &config.tls.key) {
+            (Some(cert), Some(key)) => {
+                let pem = format!("{cert}\n{key}");
+                b = b.identity(reqwest::Identity::from_pem(pem.as_bytes()).map_err(client)?);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(RegistryError::Client(
+                    "tls.cert and tls.key go together".into(),
+                ));
+            }
         }
         Ok(Self {
             url: config.url.trim_end_matches('/').to_owned(),
@@ -209,16 +217,24 @@ impl SchemaRegistry {
         }
         let unreachable = |e: reqwest::Error| RegistryError::Unreachable {
             url: self.url.clone(),
-            detail: cause(&e),
+            detail: cause(e),
         };
         let answer = req.send().await.map_err(unreachable)?;
         let status = answer.status().as_u16();
+        let answer_location = answer
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let text = answer.text().await.map_err(unreachable)?;
         let message = || {
             serde_json::from_str::<ErrorBody>(&text)
                 .ok()
                 .and_then(|b| b.message)
-                .unwrap_or_else(|| text.chars().take(512).collect())
+                .unwrap_or_else(|| text.clone())
+                .chars()
+                .take(512)
+                .collect::<String>()
         };
         let id = match status {
             200..=299 => {
@@ -235,6 +251,16 @@ impl SchemaRegistry {
                     subject: subject.to_owned(),
                     status,
                     message: message(),
+                });
+            }
+            300..=399 => {
+                let location = answer_location.as_deref().unwrap_or("nowhere");
+                return Err(RegistryError::Refused {
+                    subject: subject.to_owned(),
+                    status,
+                    message: format!(
+                        "the registry answered with a redirect (to {location}); redirects aren't followed: set schema_registry.url to the registry's own address"
+                    ),
                 });
             }
             400..=499 => {
@@ -271,9 +297,11 @@ fn path_segment(subject: &str) -> String {
 }
 
 /// A request error with its sources: reqwest's own text alone hides why a connection failed.
-fn cause(e: &reqwest::Error) -> String {
+fn cause(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    // reqwest's text names the request's URL, which `Unreachable` carries on its own.
     let mut out = e.to_string();
-    let mut source = std::error::Error::source(e);
+    let mut source = std::error::Error::source(&e);
     while let Some(s) = source {
         out.push_str(": ");
         out.push_str(&s.to_string());
@@ -382,6 +410,7 @@ mod tests {
             ),
             (429, "slow down", true, "slow down"),
             (200, r#"{"version":1}"#, true, "without an id"),
+            (301, "", false, "redirect (to nowhere)"),
         ] {
             let (url, _requests) = answering(status, body);
             let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
@@ -394,17 +423,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_is_capped_at_512_characters() {
+        let body = format!(r#"{{"error_code":42201,"message":"{}"}}"#, "x".repeat(600));
+        let (url, _requests) = answering(422, &body);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r.register("s", "\"int\"").await.unwrap_err();
+        assert_eq!(e.to_string().matches('x').count(), 512, "{e}");
+    }
+
+    #[tokio::test]
     async fn a_registry_that_isnt_there_is_unreachable() {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let r =
-            SchemaRegistry::new(&RegistryConfig::new(&format!("http://127.0.0.1:{port}"))).unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
         let e = r.register("s", "\"int\"").await.unwrap_err();
         assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
         assert!(e.is_transient());
+        assert_eq!(e.to_string().matches(&url).count(), 1, "the URL once: {e}");
     }
 
     /// A CA, the server's certificate for `localhost` and a client's, all signed by it: PEMs.
@@ -476,6 +515,20 @@ mod tests {
         c.tls.ca = Some("not a certificate".into());
         assert!(matches!(
             SchemaRegistry::new(&c),
+            Err(RegistryError::Client(_))
+        ));
+        // A certificate without its key (or the key without its certificate) is the config's
+        // mistake, not a connection that fails later.
+        let mut half = RegistryConfig::new("https://localhost:1");
+        half.tls.cert = Some("cert".into());
+        assert!(matches!(
+            SchemaRegistry::new(&half),
+            Err(RegistryError::Client(m)) if m == "tls.cert and tls.key go together"
+        ));
+        half.tls.cert = None;
+        half.tls.key = Some("key".into());
+        assert!(matches!(
+            SchemaRegistry::new(&half),
             Err(RegistryError::Client(_))
         ));
     }

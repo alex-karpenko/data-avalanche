@@ -51,8 +51,8 @@ pub type Answer = Box<dyn Fn(&HttpRequest) -> (u16, String) + Send>;
 /// dropped, and nothing is handed over.
 ///
 /// # Panics
-/// When it can't bind a port, the PEM doesn't parse, or a request isn't HTTP/1.1 with a
-/// `content-length` (or none, for an empty body).
+/// When it can't bind a port or the PEM doesn't parse. A request with a bad `content-length`, or
+/// a body shorter than it, is answered `400` and dropped.
 #[must_use]
 pub fn fake_http(answer: Answer, tls: Option<ServerTls>) -> (String, mpsc::Receiver<HttpRequest>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -135,13 +135,19 @@ fn serve<S: Read + Write>(mut conn: S, answer: &Answer, tx: &mpsc::Sender<HttpRe
             if let Some((name, value)) = header.split_once(':') {
                 let (name, value) = (name.trim().to_ascii_lowercase(), value.trim().to_owned());
                 if name == "content-length" {
-                    length = value.parse().unwrap();
+                    let Ok(n) = value.parse() else {
+                        return bad_request(conn);
+                    };
+                    length = n;
                 }
                 headers.push((name, value));
             }
         }
         let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
+        if reader.read_exact(&mut body).is_err() {
+            drop(reader);
+            return bad_request(conn);
+        }
         HttpRequest {
             method,
             path,
@@ -158,4 +164,13 @@ fn serve<S: Read + Write>(mut conn: S, answer: &Answer, tx: &mpsc::Sender<HttpRe
     let _ = conn.write_all(body.as_bytes());
     let _ = conn.flush();
     tx.send(request).is_ok()
+}
+
+/// Answers `400` to a request that couldn't be read, and goes on to the next connection.
+fn bad_request<S: Write>(mut conn: S) -> bool {
+    let _ = conn.write_all(
+        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nbad request",
+    );
+    let _ = conn.flush();
+    true
 }

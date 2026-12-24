@@ -40,13 +40,14 @@ pub struct DebeziumAvro {
     /// The encode time, microseconds since the Unix epoch: the envelope's `ts_ms`, `ts_us` and
     /// `ts_ns` (D-M20b.8).
     pub now_micros: i64,
-    /// The registry's id of [`AvroSchemas::key`] (`<topic>-key`), framed into every key.
+    /// The id of the key's subject's schema ([`AvroSchemas::key`]; the subject depends on the
+    /// registry's strategy), framed into every key.
     pub key_schema_id: u32,
-    /// The registry's id of [`AvroSchemas::value`] (`<topic>-value`), framed into every value.
+    /// The id of the value's subject's schema ([`AvroSchemas::value`]), framed into every value.
     pub value_schema_id: u32,
     /// Tables share the topic: each key also carries the field Debezium's topic router adds,
-    /// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD), valued with the table's own topic (`<prefix>.<schema>.<table>`), as
-    /// in [`DebeziumJson`](crate::DebeziumJson).
+    /// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD), valued with the table's own topic
+    /// (`<prefix>.<schema>.<table>`), as in [`DebeziumJson`](crate::DebeziumJson).
     pub table_in_key: bool,
 }
 
@@ -72,8 +73,8 @@ fn writer_error(e: impl std::fmt::Display) -> CodecError {
 
 /// The log's key and value schemas, as Confluent's converter derives them from Debezium's
 /// Connect schemas; with `table_in_key` (a shared topic) the key's ends with
-/// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD). A column, or a segment of the topic, that isn't an Avro name
-/// (`[A-Za-z_][A-Za-z0-9_]*`) is refused, naming it.
+/// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD). A column, or a segment of the topic, that isn't
+/// an Avro name (`[A-Za-z_][A-Za-z0-9_]*`) is refused, naming it.
 pub fn debezium_avro_schemas(
     log: &TableChangeLog,
     source: &DebeziumSource,
