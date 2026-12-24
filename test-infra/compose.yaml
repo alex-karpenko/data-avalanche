@@ -158,6 +158,20 @@ services:
   mariadb-114: { <<: *mariadb, image: "mariadb:11.4", ports: ["53314:3306"], profiles: [matrix] }
   mariadb-1011: { <<: *mariadb, image: "mariadb:10.11", ports: ["53311:3306"], profiles: [matrix] }
 
+  # Kafka 4.4 (KRaft, one node) for the Kafka sink's tests (M20c): PLAINTEXT on 59092,
+  # SASL_PLAINTEXT on 59093, SSL with a client certificate required on 59094, SASL_SSL on 59095.
+  # SASL user and password `avalanche` (PLAIN and SCRAM-SHA-512); throwaway certificates made at
+  # every start (kafka-tls.sh). Topics are never auto-created; new ones get one partition.
+  kafka:
+    image: "apache/kafka:4.4.0"
+    entrypoint: ["bash", "/kafka-tls.sh"]
+    volumes: ["./kafka-tls.sh:/kafka-tls.sh:ro", "./.tls:/tls"]
+    tmpfs: [/tmp/kraft-logs]
+    ports: ["59092:59092", "59093:59093", "59094:59094", "59095:59095"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:59092 >/dev/null 2>&1"]
+      interval: 2s
+      retries: 60
   rustfs:
     image: "rustfs/rustfs:1.0.7"
     environment:

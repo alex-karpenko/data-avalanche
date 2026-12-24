@@ -1,0 +1,21 @@
+[package]
+name = "data-avalanche-sink-kafka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Kafka sink: a table's change events as Debezium messages in its topic, each table's append one Kafka transaction with its marker."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+base64.workspace = true
+data-avalanche-core.workspace = true
+rdkafka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

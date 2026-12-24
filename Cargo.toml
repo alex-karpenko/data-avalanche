@@ -27,6 +27,7 @@ data-avalanche-pipeline = { path = "crates/data-avalanche-pipeline" }
 data-avalanche-sink-delta = { path = "crates/data-avalanche-sink-delta" }
 data-avalanche-sink-object = { path = "crates/data-avalanche-sink-object" }
 data-avalanche-codec = { path = "crates/data-avalanche-codec" }
+data-avalanche-sink-kafka = { path = "crates/data-avalanche-sink-kafka" }
 data-avalanche-source-pg = { path = "crates/data-avalanche-source-pg" }
 data-avalanche-source-mysql = { path = "crates/data-avalanche-source-mysql" }
 data-avalanche-telemetry = { path = "crates/data-avalanche-telemetry" }
@@ -78,6 +79,9 @@ arrow-ipc = "59"
 arrow-avro = { version = "59", default-features = false }
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
 ciborium = "0.2"
+# The Kafka sink (M20c, Q-SS-2, DA-DEP-7): librdkafka, built from source by cmake and linked
+# statically with its zstd, zlib and a vendored OpenSSL (probe K1; no system library needed).
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "tokio", "zstd", "libz-static", "ssl-vendored"] }
 csv = "1"
 # The Delta sink (roadmap §2.1). The direct `deltalake-core` pin keeps the engine the sink suite, the
 # E2E and the 1.1.0 bench ran on (1.1; the delta P1–P10 probes ran on 1.0, 2026-09-26).
