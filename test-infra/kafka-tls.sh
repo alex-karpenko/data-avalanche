@@ -21,19 +21,29 @@ openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 
 openssl pkcs12 -export -in server.crt -inkey server.key -out server.p12 -passout pass:avalanche
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=avalanche" \
   -keyout client.key -out client.csr 2>/dev/null
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -out client.crt 2>/dev/null
-cp ca.crt client.crt client.key /tls/kafka/ && chmod 644 /tls/kafka/ca.crt /tls/kafka/client.crt /tls/kafka/client.key
-plain='org.apache.kafka.common.security.plain.PlainLoginModule required username="avalanche" password="avalanche" user_avalanche="avalanche";'
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 \
+  -out client.crt 2>/dev/null
+cp ca.crt client.crt client.key /tls/kafka/
+chmod 644 /tls/kafka/ca.crt /tls/kafka/client.crt /tls/kafka/client.key
+plain='org.apache.kafka.common.security.plain.PlainLoginModule required'
+plain="$plain username=\"avalanche\" password=\"avalanche\" user_avalanche=\"avalanche\";"
 scram='org.apache.kafka.common.security.scram.ScramLoginModule required;'
+listeners=INTERNAL://:19092,CONTROLLER://:9093,PLAINTEXT://:59092,SASL_PLAINTEXT://:59093
+listeners="$listeners,SSL://:59094,SASL_SSL://:59095"
+advertised=INTERNAL://localhost:19092,PLAINTEXT://localhost:59092
+advertised="$advertised,SASL_PLAINTEXT://localhost:59093,SSL://localhost:59094"
+advertised="$advertised,SASL_SSL://localhost:59095"
+protocols=INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+protocols="$protocols,SASL_PLAINTEXT:SASL_PLAINTEXT,SSL:SSL,SASL_SSL:SASL_SSL"
 cat > "$dir/server.properties" <<PROPS
 process.roles=broker,controller
 node.id=1
 controller.quorum.voters=1@localhost:9093
 controller.listener.names=CONTROLLER
 inter.broker.listener.name=INTERNAL
-listeners=INTERNAL://:19092,CONTROLLER://:9093,PLAINTEXT://:59092,SASL_PLAINTEXT://:59093,SSL://:59094,SASL_SSL://:59095
-advertised.listeners=INTERNAL://localhost:19092,PLAINTEXT://localhost:59092,SASL_PLAINTEXT://localhost:59093,SSL://localhost:59094,SASL_SSL://localhost:59095
-listener.security.protocol.map=INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,SSL:SSL,SASL_SSL:SASL_SSL
+listeners=$listeners
+advertised.listeners=$advertised
+listener.security.protocol.map=$protocols
 sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-512
 listener.name.sasl_plaintext.plain.sasl.jaas.config=$plain
 listener.name.sasl_ssl.plain.sasl.jaas.config=$plain
@@ -54,6 +64,7 @@ group.initial.rebalance.delay.ms=0
 auto.create.topics.enable=false
 num.partitions=1
 PROPS
-/opt/kafka/bin/kafka-storage.sh format --ignore-formatted -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" \
-  -c "$dir/server.properties" --add-scram 'SCRAM-SHA-512=[name=avalanche,password=avalanche]' >/dev/null
+/opt/kafka/bin/kafka-storage.sh format --ignore-formatted \
+  -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" -c "$dir/server.properties" \
+  --add-scram 'SCRAM-SHA-512=[name=avalanche,password=avalanche]' >/dev/null
 exec /opt/kafka/bin/kafka-server-start.sh "$dir/server.properties"
