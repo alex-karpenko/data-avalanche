@@ -59,7 +59,8 @@ DA-CFG-11). librdkafka is built from source and linked statically, beside rustls
 Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
 
 **Spec:**
-- `doc/specs/Configuration_Specification.md` §9.4, §9.6, §10, §13: **patched**, S-M20c.1–5.
+- `doc/specs/Configuration_Specification.md` §9.4, §9.6, §10, §13: **patched**, S-M20c.1–5, and
+  in execution S-M20c.10–12 (approved by Oleksii, 2026-12-24, from the whole-branch review).
 - `doc/specs/Data-Flow.md` Phase 0 (step 4) and Phase 4 (the contract, a Kafka realization):
   **patched**, S-M20c.6–7.
 - `doc/specs/System-Overview.md` (Scope, the sink list, the diagram): **patched**, S-M20c.8.
@@ -179,7 +180,9 @@ Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
    next append once the new owner has written. Not tested (it needs a lease race); D-M20c.5 says
    why this beats a halt on every slow transaction.
 2. **A fenced writer's `ensure_table` and `evolve`.** `evolve` answers `Fenced`; `ensure_table`
-   (no outcome type) answers `Transient`, retried until the worker stops for the lease. Pinned:
+   (no outcome type) answers `Transient` and starts the writer again at its next call: a newer
+   owner's marker epoch then fences the next `append` or `evolve` (the whole-branch review: a
+   writer that stayed fenced retried for ever while it still held the lease). Pinned:
    `a_newer_producer_fences_the_older_and_a_newer_marker_fences_a_restart`.
 3. **A table whose name Kafka can't take** (a space, a non-ASCII letter, a topic over 249
    characters, a name with `_data_avalanche_`). Debezium replaces such characters with `_`; we halt
@@ -193,12 +196,16 @@ Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
    has forgotten what it wrote, so the tables are created again in their topics and stream on from
    the pipeline's checkpoint (a table tracked before isn't snapshotted, `decide.rs`), and the
    events between that checkpoint and the last commit are written twice. The docs (M20f) say to
-   move a markers topic only with a re-seed. Pinned:
+   move a markers topic only with a re-seed. A changed `sink.prefix` moves the default markers
+   topic (and the default topics) the same way. Pinned:
    `a_table_s_topic_doesn_t_move_when_the_template_changes`; the markers case isn't tested.
 5. **Two pipelines on one cluster whose configs can't see it** (two deployments, or bootstrap
    lists with no broker in common, V-155's limit). They may share a markers topic: each reads
    only its own pipeline's records (the key's first name), so the markers stay right, but one's
-   open transaction stalls the other's start-up read (the LSO, K4). Pinned:
+   open transaction stalls the other's start-up read (the LSO, K4): the read goes on to the
+   partition's high watermark, since librdkafka's `read_committed` end of partition comes at the
+   last stable offset, before a record behind an open transaction (the whole-branch review); past
+   `CALL_TIMEOUT` the call is `Transient`. Pinned:
    `a_named_markers_topic_keeps_each_pipeline_s_markers_apart`.
 6. **A broker that answers before it knows a topic it just created** (V7: `describe_configs` empty,
    the metadata `UNKNOWN_TOPIC_OR_PART`). A missing `cleanup.policy` must never read as `delete`.
@@ -308,7 +315,8 @@ Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
   `<prefix>._data_avalanche_markers`). Rejected: one markers topic for every pipeline. Its single
   partition would hold every pipeline's transactions: one pipeline's open transaction holds the
   partition's last stable offset, so every other pipeline's start-up read (`read_committed`, to the
-  end) waits for it, up to `transaction_timeout` (K4), and a read that times out retries; the
+  high watermark: librdkafka signals the end at the last stable offset) waits for it, up to
+  `transaction_timeout` (K4), and a read that times out retries; the
   producers aren't slowed (each transaction writes its own records), but the readers are. A shared
   topic also makes one pipeline's compaction and retention the others'. So V-155 refuses two
   pipelines of one config that share a markers topic and a broker. A broker in common is a sure
@@ -424,6 +432,19 @@ Test broker: `apache/kafka:4.4.0` (KRaft) in `test-infra/compose.yaml`.
   Phase 4). Add column → Applied: later messages carry it. Drop column → **Degraded**: later
   messages lack it. Rename → **Degraded**: later messages carry the new name. Type change →
   **Unsupported → halt**."
+- **S-M20c.10 — V-150 (in execution, approved 2026-12-24).** §13: "No key the sink sets (…, group.id),
+  none of their librdkafka aliases (metadata.broker.list, request.required.acks,
+  auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification
+  among them), and no plugin.library.paths."; §9.4.5's `properties` row the same in short. Why:
+  `enable.ssl.certificate.verification: false` passed and turned TLS verification off; an alias
+  and its key in one `ClientConfig` (a map) win in no set order; a plugin loads a library.
+- **S-M20c.11 — V-151 (in execution, approved 2026-12-24).** `max_message_bytes` 1 KiB –
+  1,000,000,000 bytes, librdkafka's `message.max.bytes` range (was 1 GiB, which the producer
+  refuses at creation).
+- **S-M20c.12 — §9.4.5 (in execution, approved 2026-12-24).** The `markers_topic` row: its
+  `cleanup.policy` is `compact`; a policy with `delete` would age markers out, and is refused. The
+  `topic` row: with both `{schema}` and `{table}` in the template, two tables whose names fill it
+  to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second.
 
 ## File map
 
@@ -978,6 +999,18 @@ mirror and delivery are M20d–f's), DA-DEP-7 ✅, DA-CFG-11 ✅, a dated sectio
     write calls are `Permanent` before any connection.
   - The marker record's own size is checked against `max_message_bytes` before the transaction.
   - Topic administration and the markers read are in `src/admin.rs` and `src/markers.rs`
-    (`d6f43e8`), leaving `src/sink.rs` the protocol and the `Sink` impl. The crate has 36 lib
-    tests (the plan's 32, Task 3's fencing-codes test, the two cancel tests and the broker's size
-    refusal).
+    (`d6f43e8`), leaving `src/sink.rs` the protocol and the `Sink` impl. The crate has 37 lib
+    tests (the plan's 32, Task 3's fencing-codes test, the two cancel tests, the broker's size
+    refusal and the marker record's, `7483213`).
+- **Task 5.** As planned (`7aeccf5`); the wiring test also sets `replication_factor` (`ae19c20`).
+  The image is 290 MB (1.3.0's: 279 MB); `ldd` lists `linux-vdso`, `libgcc_s`, `libm`, `libc` and
+  the loader; the runtime image has `/etc/ssl/certs/ca-certificates.crt`.
+- **The whole-branch review (2026-12-24)** found, and fix wave 1 closes: the start-up markers read
+  stopping at the last stable offset (a stale marker of the pipeline's own behind another
+  pipeline's open transaction on a shared markers topic: now read to the high watermark); a fence
+  first seen in `ensure_table` that never cleared (the writer starts again); `properties` that
+  turned TLS verification off or set an owned key through its alias (S-M20c.10); a `compact,delete`
+  markers topic (S-M20c.12); V-151's upper bound (S-M20c.11); two tables filling a template to one
+  topic (S-M20c.12); librdkafka clients dropped on async threads; a reader test that read too
+  early; an unused `thiserror`. Left for M20f: the reader reads the markers topic afresh at every
+  call (its admin client and consumer too), twice per table page; the API caches the result.
