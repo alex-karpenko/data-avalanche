@@ -175,6 +175,7 @@ async fn tables_sharing_a_topic_register_under_their_records_names() {
     let mut registry = RegistryConfig::new(REGISTRY);
     registry.subject_strategy = SubjectStrategy::Record;
     let mut c = avro_config(&prefix, registry);
+    // The sink's own template (`{prefix}` is filled by the sink), not a `format!`.
     c.topic = "{prefix}.all".into();
     let s = bound(c);
     let other = TableRef::new("public", "other");

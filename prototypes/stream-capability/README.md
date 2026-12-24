@@ -661,8 +661,9 @@ What the capture measured (the text and wire rules are in the golden README,
   `Source` and `block` are nested in `Envelope`, and a struct inside `Value`
   (`VariableScaleDecimal`) is nested in `Value`.
 - **Nulls:** without `optional.for.nullables` a null becomes its type's default (a null array,
-  `[]`). With it, a nullable column is an `optional` field. A null array element fails the
-  converter either way.
+  `[]`). With it, a nullable column is an `optional` field, but an array is still a `repeated`
+  field, which has no presence: a NULL array stays absent and reads as `[]` (capture:
+  `repeated int32 c_int_array = 17;`). A null array element fails the converter either way.
 - **The registry** keys an id by the exact text: the same text gave the same id, and a changed
   text a new one. It took `(confluent.field_meta)` options without an import of `meta.proto`,
   and `decimal.proto`'s import without references.

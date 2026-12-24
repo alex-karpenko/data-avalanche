@@ -139,6 +139,7 @@ async fn protobuf_tables_sharing_a_topic_register_under_their_messages_names() {
     let mut registry = RegistryConfig::new(REGISTRY);
     registry.subject_strategy = SubjectStrategy::Record;
     let mut c = protobuf_config(&prefix, registry);
+    // The sink's own template (`{prefix}` is filled by the sink), not a `format!`.
     c.topic = "{prefix}.all".into();
     let s = bound(c);
     let other = TableRef::new("public", "other");
@@ -219,4 +220,46 @@ async fn a_renumbered_field_of_another_type_halts_the_table_and_writes_nothing()
     );
     assert!(s.table_state(&items()).await.unwrap().marker.is_none());
     assert!(raw(&topic).is_empty(), "nothing written");
+}
+
+#[tokio::test]
+async fn a_dropped_column_that_renumbers_a_field_halts_the_table_and_writes_nothing() {
+    require_it!();
+    let prefix = unique("protodrop");
+    let topic = format!("{prefix}.public.items");
+    let columns = |doc: bool| {
+        let mut c = vec![ColumnSchema::new("id", V::Int64, "bigint").not_null()];
+        if doc {
+            c.push(ColumnSchema::new("doc", V::Text, "text"));
+        }
+        c.push(ColumnSchema::new("n", V::Int64, "bigint"));
+        TableSchema::new(items(), c, vec!["id".into()]).unwrap()
+    };
+    let s = bound(protobuf_config(&prefix, RegistryConfig::new(REGISTRY)));
+    s.ensure_table(&TableSpec::new(&columns(true), vec![]).unwrap())
+        .await
+        .unwrap();
+    append(&s, log_of(columns(true), &[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(raw(&topic).len(), 1);
+    // `doc` (field 2, a string) goes; `n` (field 3, an int64) becomes field 2.
+    let drop = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::DropColumn("doc".into())],
+    };
+    assert!(matches!(
+        s.evolve(&items(), &drop, 1).await.unwrap(),
+        EvolveOutcome::Degraded { .. }
+    ));
+    let e = append(&s, log_of(columns(false), &[(20, &[(INS, 2, "")])]), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason }
+            if reason.contains("FIELD_SCALAR_KIND_CHANGED")
+                && reason.contains("compatibility check")),
+        "{e}"
+    );
+    assert_eq!(raw(&topic).len(), 1, "nothing new written");
 }
