@@ -142,6 +142,7 @@ fn mysql_divergences() -> Vec<Divergence> {
     vec![
         Divergence {
             field: "c_tinyint",
+            // The anchor runs on into the next field: the meta block alone isn't unique.
             theirs: "          value: \"int8\"\n        }\n      ]\n    }];\n    optional int32 c_bool",
             ours: "          value: \"int16\"\n        }\n      ]\n    }];\n    optional int32 c_bool",
             same: |theirs, ours| theirs == ours && theirs.as_i64() == Some(-128),
@@ -333,11 +334,16 @@ fn messages_match(server: &str, divergences: &[Divergence]) {
     let mut seen = std::collections::BTreeSet::new();
     for (i, (o, (tk, tv))) in ours(&g).iter().zip(&g.messages).enumerate() {
         match (&o.key, tk, &theirs_key, &ours_key) {
-            (Some(ok), Some(tk), Some(td), Some(od)) => assert_eq!(
-                decoded(ok, Some(7), od),
-                decoded(tk, None, td),
-                "{server} #{i}: the key"
-            ),
+            (Some(ok), Some(tk), Some(td), Some(od)) => {
+                assert_eq!(
+                    decoded(ok, Some(7), od),
+                    decoded(tk, None, td),
+                    "{server} #{i}: the key"
+                );
+                // A key carries no per-run field: its bytes (field order, packing, skipped
+                // defaults) are Debezium's own, past the 6 bytes of framing.
+                assert_eq!(ok[6..], tk[6..], "{server} #{i}: the key's bytes");
+            }
             (None, None, _, _) => {}
             other => panic!("{server} #{i}: keys {:?}", other.0.is_some()),
         }

@@ -223,14 +223,21 @@ fn envelope_columns(
                     return array(f, &ops.iter().collect::<Vec<_>>(), name);
                 }
                 "ts_ms" | "ts_us" | "ts_ns" => {
-                    let (_, at) = times.iter().find(|(t, _)| t == name).expect("a time field");
+                    let (_, at) = times
+                        .iter()
+                        .find(|(t, _)| t == name)
+                        .ok_or_else(|| CodecError::Shape(format!("no encode time for {name}")))?;
                     let ts = Cell::Int(*at);
                     return array(f, &vec![&ts; n], name);
                 }
-                other => unreachable!("an envelope field {other}"),
+                other => {
+                    return Err(CodecError::Shape(format!(
+                        "an unknown envelope field {other}"
+                    )));
+                }
             };
             let Kind::Struct(children) = &f.kind else {
-                unreachable!("{name} is a struct")
+                return Err(CodecError::Shape(format!("{name} isn't a struct")));
             };
             Ok(Arc::new(struct_array(children, &rows, name)?) as ArrayRef)
         })

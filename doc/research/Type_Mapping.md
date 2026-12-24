@@ -704,7 +704,17 @@ column is an `optional` field (written whenever it holds a value), a required on
 (not written at its default). Debezium's semantic names don't reach the `.proto`: a `Date` is a
 plain `int32`, a `ZonedTimestamp` a plain `string`. The message is framed `0x00`, the id, `0x00`
 (the message index), the message. An array with a null element is refused (D-M20e.2), since a
-repeated field can't hold a null and the converter fails on one. The divergences are the seven
+repeated field can't hold a null and the converter fails on one. A null array, though, is
+absent on the wire and reads as an empty one: a `repeated` field has no presence, even with
+`optional.for.nullables` (K12's capture has `repeated int32 c_int_array = 17;`, absent on both
+sides), as in Debezium's own output. Fields are numbered by position in the log's schema, so a
+dropped column renumbers the ones after it, and so does a column added before the last (MySQL and
+MariaDB order by `ORDINAL_POSITION`, so `ADD COLUMN … FIRST|AFTER x` does; PostgreSQL's always
+appends). A shifted field that lands on another type's number is refused by the registry
+(`FIELD_SCALAR_KIND_CHANGED`) and the table halts; one that lands on its own type's number passes
+silently, and a consumer with generated classes or pinned to an earlier version reads the later
+columns under the wrong names (readers that decode with the writer's schema, by id, are right).
+The divergences are the seven
 above, in their Protobuf types (the codec's `debezium-protobuf` golden README). The writer is
 ours, the text and the bytes alike (D-M20e.3); `crates/data-avalanche-codec/tests/debezium_protobuf_golden.rs`
 decodes both sides with `prost-reflect` and compares them.

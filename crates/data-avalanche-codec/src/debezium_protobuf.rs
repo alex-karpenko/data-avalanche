@@ -47,9 +47,13 @@ pub struct DebeziumProtobuf {
 /// (`<topic>.Key`, `<topic>.Envelope`), the subjects' names under the record strategies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtobufSchemas {
+    /// The key's `.proto` text; `None` for a keyless table.
     pub key: Option<String>,
+    /// The value's `.proto` text.
     pub value: String,
+    /// The key message's full name, `<topic>.Key`; `None` for a keyless table.
     pub key_name: Option<String>,
+    /// The value message's full name, `<topic>.Envelope`.
     pub value_name: String,
 }
 
@@ -65,24 +69,30 @@ pub fn debezium_protobuf_schemas(
     source: &DebeziumSource,
     table_in_key: bool,
 ) -> Result<ProtobufSchemas, CodecError> {
-    schemas(&envelope(log, source)?, table_in_key)
+    schemas(&envelope(log, source)?, table_in_key).map(|(texts, ..)| texts)
 }
 
-fn schemas(env: &Envelope<'_>, table_in_key: bool) -> Result<ProtobufSchemas, CodecError> {
+/// The schemas' texts, with the connect schemas they come from (key, if any, then value).
+fn schemas(
+    env: &Envelope<'_>,
+    table_in_key: bool,
+) -> Result<(ProtobufSchemas, Option<ConnectSchema>, ConnectSchema), CodecError> {
     let key_schema = env.key_schema(table_in_key)?;
     let key = key_schema.as_ref().map(proto_file).transpose()?;
-    let key_name = key_schema.and_then(|s| s.name);
+    let key_name = key_schema.as_ref().and_then(|s| s.name.clone());
     let value_schema = env.value_schema()?;
     let value = proto_file(&value_schema)?;
     let value_name = value_schema
         .name
+        .clone()
         .ok_or_else(|| CodecError::Shape("the value schema has no name".into()))?;
-    Ok(ProtobufSchemas {
+    let texts = ProtobufSchemas {
         key,
         value,
         key_name,
         value_name,
-    })
+    };
+    Ok((texts, key_schema, value_schema))
 }
 
 /// The log's events as Debezium's Protobuf messages, in source order, framed with the given
@@ -101,15 +111,13 @@ pub fn debezium_protobuf(
 ) -> Result<Vec<KafkaMessage>, CodecError> {
     let env = envelope(log, source)?;
     // The names are checked even when nothing is written.
-    schemas(&env, opts.table_in_key)?;
+    let (_, key_schema, value_schema) = schemas(&env, opts.table_in_key)?;
     if env.events.is_empty() {
         return Ok(Vec::new());
     }
-    let value_schema = env.value_schema()?;
     let Kind::Struct(value_fields) = &value_schema.kind else {
-        unreachable!("the value schema is a struct")
+        return Err(CodecError::Shape("the value schema isn't a struct".into()));
     };
-    let key_schema = env.key_schema(opts.table_in_key)?;
     let times = encode_times(opts.now_micros);
     // A shared topic's key ends with the table's own topic (`TABLE_KEY_FIELD`).
     let table = opts.table_in_key.then(|| Cell::Text(&env.topic));
@@ -118,7 +126,7 @@ pub fn debezium_protobuf(
         let key = match (&key_schema, e.key.as_deref()) {
             (Some(schema), Some(k)) => {
                 let Kind::Struct(fields) = &schema.kind else {
-                    unreachable!("a key schema is a struct")
+                    return Err(CodecError::Shape("the key schema isn't a struct".into()));
                 };
                 let cells: Vec<Cell<'_>> = k.iter().cloned().chain(table.clone()).collect();
                 let mut body = Vec::new();
@@ -166,7 +174,7 @@ fn envelope_message(
         let number = field_number(i);
         let image = |cells: Option<&[Cell<'_>]>| -> Result<Option<Vec<u8>>, CodecError> {
             let Kind::Struct(children) = &s.kind else {
-                unreachable!("{name} is a struct")
+                return Err(CodecError::Shape(format!("{name} isn't a struct")));
             };
             cells
                 .map(|c| {
@@ -203,10 +211,17 @@ fn envelope_message(
             "transaction" => {}
             "op" => field(out, number, s, &Cell::Text(e.op.code()), name)?,
             "ts_ms" | "ts_us" | "ts_ns" => {
-                let (_, at) = times.iter().find(|(t, _)| t == name).expect("a time field");
+                let (_, at) = times
+                    .iter()
+                    .find(|(t, _)| t == name)
+                    .ok_or_else(|| CodecError::Shape(format!("no encode time for {name}")))?;
                 field(out, number, s, &Cell::Int(*at), name)?;
             }
-            other => unreachable!("an envelope field {other}"),
+            other => {
+                return Err(CodecError::Shape(format!(
+                    "an unknown envelope field {other}"
+                )));
+            }
         }
     }
     Ok(())
@@ -907,6 +922,69 @@ mod tests {
                 digits(i128::from(u64::MAX))
             ],
             [1, 1, 8, 20]
+        );
+    }
+
+    fn plain(kind: Kind, optional: bool) -> ConnectSchema {
+        ConnectSchema {
+            kind,
+            optional,
+            name: None,
+            version: None,
+            parameters: Vec::new(),
+            default: None,
+        }
+    }
+
+    /// Field 1 of type `kind` holding `c`, as bytes.
+    fn one(kind: Kind, optional: bool, c: &Cell<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        field(&mut out, 1, &plain(kind, optional), c, "c").unwrap();
+        out
+    }
+
+    #[test]
+    fn a_decimal_message_omits_a_zero_scale_and_counts_digits() {
+        let mut out = Vec::new();
+        Wire::Decimal(12_345, 0).put(&mut out);
+        // length 6: field 1 (bytes 0x3039), field 2 = precision 5; no field 3.
+        assert_eq!(out, [6, 0x0A, 2, 0x30, 0x39, 0x10, 5]);
+        let mut out = Vec::new();
+        Wire::Decimal(12_345, 2).put(&mut out);
+        assert_eq!(out, [8, 0x0A, 2, 0x30, 0x39, 0x10, 5, 0x18, 2]);
+    }
+
+    #[test]
+    fn a_negative_decimal_scale_is_a_ten_byte_varint() {
+        // PostgreSQL 15+ `numeric(5,-2)`: the scale as a sign-extended 64-bit varint.
+        let mut out = Vec::new();
+        Wire::Decimal(5, -2).put(&mut out);
+        let mut scale = vec![0x18];
+        scale.extend([0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+        assert_eq!(out[1..], [&[0x0A, 1, 5, 0x10, 1][..], &scale].concat());
+        assert_eq!(usize::from(out[0]), out.len() - 1);
+    }
+
+    #[test]
+    fn a_fixed_width_field_without_optional_skips_only_a_zero() {
+        let f32_of = |v: f32| one(Kind::Float32, false, &Cell::F32(v));
+        let f64_of = |v: f64| one(Kind::Float64, false, &Cell::F64(v));
+        assert!(f32_of(0.0).is_empty());
+        assert!(f64_of(0.0).is_empty());
+        assert_eq!(f32_of(-0.0), [0x0D, 0, 0, 0, 0x80]);
+        assert_eq!(f64_of(-0.0), [0x09, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+        assert_eq!(
+            f32_of(f32::NAN),
+            [&[0x0D][..], &f32::NAN.to_bits().to_le_bytes()].concat()
+        );
+        assert_eq!(
+            f64_of(f64::NAN),
+            [&[0x09][..], &f64::NAN.to_bits().to_le_bytes()].concat()
+        );
+        // An optional field writes its zero.
+        assert_eq!(
+            one(Kind::Float32, true, &Cell::F32(0.0)),
+            [0x0D, 0, 0, 0, 0]
         );
     }
 }

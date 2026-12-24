@@ -42,8 +42,23 @@ one run on 2026-12-24:
 - **The wire.** Repeated scalars are packed. A negative `int32` is a 10-byte varint. A
   non-`optional` field at its default isn't written; an `optional` one is, whenever it holds a
   value.
+- **A null array reads as an empty one.** A `repeated` field has no presence, even with
+  `optional.for.nullables` (`repeated int32 c_int_array = 17;`): a NULL array is absent on both
+  sides, as in Debezium's own output.
+- **Field numbers are positions.** A dropped column shifts every later field down by one, and a
+  column added before the last (MySQL and MariaDB's `ADD COLUMN … FIRST|AFTER x`; PostgreSQL's
+  always appends) shifts them up. A shifted field that lands on another type's number is refused
+  (`FIELD_SCALAR_KIND_CHANGED`) and the table halts. One that lands on its own type's number
+  passes silently: consumers that decode with the writer's schema (by id) read right, but ones
+  with generated classes, or pinned to an earlier version, read later columns under the wrong
+  names.
 - **A decimal's `precision`** is the value's own digit count (`BigDecimal.precision()`), not the
   column's: `-98765.432` in a `numeric(12,3)` carries 8.
+
+Not verified against the capture (no such column in it): the text of `(confluent.field_meta)`
+on a `repeated` int16 (`smallint[]`) and on a `repeated confluent.type.Decimal`
+(`numeric(p,s)[]`). Only the registry's text, and so its id, could differ from Debezium's;
+decoding isn't affected.
 
 ## The divergences (D-M20b.3, as in Avro)
 

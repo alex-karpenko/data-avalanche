@@ -98,12 +98,15 @@ registry (M20d) and broker.
 
 ## Review Focus
 
-1. **A dropped column renumbers the fields after it** (Q-M20e-1). Fields are numbered by
-   position, as the converter numbers them. A drop shifts every later field down by one. When
-   one of them lands on the number of a field of another type, the registry's BACKWARD check
-   refuses the schema (`FIELD_SCALAR_KIND_CHANGED`, V4) and the table halts. When the types
-   match it passes, and consumers that decode with the writer's schema (by id) read right. A
-   consumer with compiled stubs would read the wrong field. Pinned:
+1. **A dropped column renumbers the fields after it, and so does a column added before the
+   last** (Q-M20e-1). Fields are numbered by position, as the converter numbers them, and the
+   log's schema orders them (MySQL and MariaDB by `ORDINAL_POSITION`, so `ADD COLUMN … FIRST`
+   or `AFTER x` shifts every later field up; PostgreSQL's `ADD COLUMN` always appends). A drop
+   shifts every later field down by one. When one of them lands on the number of a field of
+   another type, the registry's BACKWARD check refuses the schema (`FIELD_SCALAR_KIND_CHANGED`,
+   V4) and the table halts. When the types match it passes, and consumers that decode with the
+   writer's schema (by id) read right. A consumer with compiled stubs, or pinned to an earlier
+   version, would read the later columns under the wrong names. Pinned:
    `a_renumbered_field_of_another_type_halts_the_table_and_writes_nothing`.
 2. **Zero, empty and absent.** proto3 can't tell a non-optional field's default from its
    absence. Only the identifier is non-null (S-O), so only key fields can lose a 0 or `""`. A
@@ -125,7 +128,8 @@ registry (M20d) and broker.
 - **D-M20e.1 — Nullable columns are `optional` fields (decided by Oleksii, 2026-12-24, as
   recommended).** The converter's `optional.for.nullables=true`. Without it, a null becomes its
   type's default and is lost (K12: a null array becomes `[]`). An optional field keeps presence,
-  so a null is absent and a 0 is 0.
+  so a null is absent and a 0 is 0. An array stays the exception: a `repeated` field has no
+  presence, so a null array reads as an empty one (as in Debezium's own output).
 - **D-M20e.2 — An array with a null element halts the table (decided by Oleksii, 2026-12-24, as
   recommended).** `CodecError::Value` naming the column, so `Permanent`, `SINK_REJECTED`. A
   repeated field can't hold a null, and Debezium's converter fails on one too (K12). Dropping
