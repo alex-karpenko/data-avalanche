@@ -310,9 +310,9 @@ fn a_kafka_sink_with_brokers_and_credentials_takes_every_default() {
 #[test]
 fn a_kafka_sink_writing_avro_resolves_its_registry() {
     // JSON by default; Avro with a registry, basic credentials, the topic subject strategy.
-    let yaml = MINIMAL.replace(
-        "      type: delta\n      bucket: lake\n      delta: {}\n",
-        "      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: \"${PW}\" }\n        encoding: avro\n        schema_registry: { url: \"https://registry:8081\", user: sr, password: \"${SR}\" }\n    state: { bucket: pipeline-state }\n",
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"https://registry:8081\", user: sr, password: \"${SR}\" }",
     );
     assert!(yaml.contains("encoding: avro"), "{yaml}");
     let loaded = load_str(&yaml, &env(&[("PW", "pw"), ("SR", "sr-secret")]), &fp_key())
@@ -1484,17 +1484,19 @@ fn console_settings_resolve_with_their_secrets_hidden() {
 
 // An unset variable in the registry's url is V-063 under Avro. Under json V-156 refuses the
 // block in Phase 1, which ends the load before substitution runs, so V-156 is what is reported.
-fn registry_url_yaml(encoding: &str) -> String {
+/// MINIMAL with a Kafka sink: `encoding` is a line of its settings (`encoding: avro`, or empty)
+/// and `registry` the flow-mapping of its `schema_registry`.
+fn kafka_yaml(encoding: &str, registry: &str) -> String {
     MINIMAL.replace(
         "      type: delta\n      bucket: lake\n      delta: {}\n",
-        &format!("      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: {{ user: cdc, password: \"${{PW}}\" }}\n        {encoding}\n        schema_registry: {{ url: \"${{UNSET}}\" }}\n    state: {{ bucket: pipeline-state }}\n"),
+        &format!("      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: {{ user: cdc, password: \"${{PW}}\" }}\n        {encoding}\n        schema_registry: {registry}\n    state: {{ bucket: pipeline-state }}\n"),
     )
 }
 
 #[test]
 fn a_registry_url_s_unset_variable_is_v063_under_avro() {
     let report = load_str(
-        &registry_url_yaml("encoding: avro"),
+        &kafka_yaml("encoding: avro", "{ url: \"${UNSET}\" }"),
         &env(&[("PW", "pw")]),
         &fp_key(),
     )
@@ -1511,7 +1513,7 @@ fn a_registry_url_s_unset_variable_is_v063_under_avro() {
 #[test]
 fn a_registry_under_json_is_refused_before_its_variables_are_read() {
     let report = load_str(
-        &registry_url_yaml("encoding: json"),
+        &kafka_yaml("encoding: json", "{ url: \"${UNSET}\" }"),
         &env(&[("PW", "pw")]),
         &fp_key(),
     )
@@ -1524,9 +1526,9 @@ fn a_registry_under_json_is_refused_before_its_variables_are_read() {
 
 #[test]
 fn an_https_registry_with_an_inline_ca_resolves_it() {
-    let yaml = MINIMAL.replace(
-        "      type: delta\n      bucket: lake\n      delta: {}\n",
-        "      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: \"${PW}\" }\n        encoding: avro\n        schema_registry: { url: \"https://registry:8081\", tls: { ca: \"${CA}\" } }\n    state: { bucket: pipeline-state }\n",
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"https://registry:8081\", tls: { ca: \"${CA}\" } }",
     );
     let loaded = load_str(
         &yaml,
@@ -1542,4 +1544,30 @@ fn an_https_registry_with_an_inline_ca_resolves_it() {
     let tls = kafka.schema_registry.unwrap().tls;
     assert!(matches!(tls.ca.as_ref().unwrap().origin, Origin::Inline));
     assert!(tls.cert.is_none() && tls.key.is_none());
+}
+
+// V-157's two TLS checks are independent: a client certificate without its key under an http://
+// url is both errors, not the first only.
+#[test]
+fn a_registry_s_tls_over_http_and_a_cert_without_its_key_are_both_reported() {
+    let yaml = kafka_yaml(
+        "encoding: avro",
+        "{ url: \"http://registry:8081\", tls: { cert: /etc/registry/cert.pem } }",
+    );
+    let report = load_str(&yaml, &env(&[("PW", "pw")]), &fp_key()).unwrap_err();
+    let v157: Vec<&str> = report
+        .errors
+        .iter()
+        .filter(|d| d.rule == "V-157")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(v157.len(), 2, "{report:#?}");
+    assert!(
+        v157.iter().any(|m| m.contains("only to an https:// url")),
+        "{v157:?}"
+    );
+    assert!(
+        v157.iter().any(|m| m.contains("cert and key go together")),
+        "{v157:?}"
+    );
 }
