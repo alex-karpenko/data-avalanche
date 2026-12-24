@@ -279,6 +279,78 @@ fn pipeline(name: &str, p: &RawPipeline, cloud: Option<Cloud>, ctx: &mut Ctx) {
     }
     if let Some(s) = &p.sink {
         sink(s, &at.key("sink"), sink_kind, cloud, ctx);
+        if sink_kind == Some(SinkType::Kafka) {
+            kafka_avro(name, p, s, &at.key("sink"), ctx);
+        }
+    }
+}
+
+/// An Avro name (`[A-Za-z_][A-Za-z0-9_]*`), what every part of an Avro schema's full name is.
+fn avro_name(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// V-159 and V-160, for `sink.kafka.encoding: avro`: the prefix names the tables' Avro schemas
+/// (`<prefix>.<schema>.<table>.Envelope`), so each of its dot-separated parts is an Avro name;
+/// tables that share a topic register their schemas under the record's name, not the topic's.
+fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) {
+    let Some(k) = &s.kafka else { return };
+    if ctx.peek(&k.encoding) != Some(KafkaEncoding::Avro) {
+        return;
+    }
+    // V-159
+    let (prefix, from_id) = match s.prefix.as_ref().and_then(|l| ctx.peek_text(l)) {
+        Some(prefix) => (prefix, false),
+        None => (
+            p.id.as_ref()
+                .and_then(|l| ctx.peek_text(l))
+                .unwrap_or_else(|| name.to_owned()),
+            true,
+        ),
+    };
+    if !prefix.split('.').all(avro_name) {
+        let why = if from_id {
+            " (the pipeline's id, the default prefix: set sink.prefix)"
+        } else {
+            ""
+        };
+        ctx.error(
+            "V-159",
+            &at.key("prefix"),
+            s.prefix.as_ref().and_then(|l| l.loc()),
+            format!(
+                "with sink.kafka.encoding avro the prefix {prefix:?}{why} names the tables' Avro schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be an Avro name, a letter or '_' then letters, digits and '_'"
+            ),
+        );
+    }
+    // V-160
+    let template = k
+        .topic
+        .as_ref()
+        .and_then(|l| ctx.peek_text(l))
+        .unwrap_or_else(|| crate::resolved::KAFKA_TOPIC_DEFAULT.to_owned());
+    let shared = !(template.contains("{schema}") && template.contains("{table}"));
+    let r_at = at
+        .key("kafka")
+        .key("schema_registry")
+        .key("subject_strategy");
+    let strategy = k.schema_registry.as_ref().map(|r| &r.subject_strategy);
+    let topic_strategy = match strategy {
+        None | Some(None) => true,
+        Some(l) => ctx.peek(l) == Some(SubjectStrategy::Topic),
+    };
+    if shared && topic_strategy {
+        ctx.error(
+            "V-160",
+            &r_at,
+            strategy.and_then(|l| l.as_ref()).and_then(|l| l.loc()),
+            format!(
+                "tables share a topic (sink.kafka.topic {template:?} lacks {{schema}} or {{table}}): under subject_strategy topic (the default) every table's schemas would be versions of one subject, each table's next schema checked against another table's: use record or topic_record"
+            ),
+        );
     }
 }
 

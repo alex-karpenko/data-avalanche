@@ -308,6 +308,32 @@ fn a_kafka_sink_with_brokers_and_credentials_takes_every_default() {
 }
 
 #[test]
+fn a_kafka_sink_writing_avro_resolves_its_registry() {
+    // JSON by default; Avro with a registry, basic credentials, the topic subject strategy.
+    let yaml = MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        "      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: \"${PW}\" }\n        encoding: avro\n        schema_registry: { url: \"https://registry:8081\", user: sr, password: \"${SR}\" }\n    state: { bucket: pipeline-state }\n",
+    );
+    assert!(yaml.contains("encoding: avro"), "{yaml}");
+    let loaded = load_str(&yaml, &env(&[("PW", "pw"), ("SR", "sr-secret")]), &fp_key())
+        .unwrap_or_else(|r| panic!("{r:#?}"));
+    assert!(loaded.warnings.is_empty(), "{:#?}", loaded.warnings);
+    let kafka = loaded.config.pipelines["orders"]
+        .sink
+        .kafka
+        .clone()
+        .unwrap();
+    assert_eq!(kafka.encoding, KafkaEncoding::Avro);
+    let registry = kafka.schema_registry.unwrap();
+    assert_eq!(registry.url, "https://registry:8081");
+    assert_eq!(registry.subject_strategy, SubjectStrategy::Topic);
+    let credentials = registry.credentials.unwrap();
+    assert_eq!(credentials.user(), "sr");
+    assert_eq!(credentials.password().expose(), "sr-secret");
+    assert_eq!(registry.tls, KafkaTls::default());
+}
+
+#[test]
 fn a_mysql_server_id_and_heartbeat_resolve() {
     let mysql = |extra: &str| {
         MINIMAL

@@ -982,7 +982,52 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.schemas",
         Value("true"),
-        "Wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`.",
+        "With `encoding: json`, wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. Avro messages carry their schemas' registry ids instead.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.encoding",
+        Value("json"),
+        "The messages' format: `json` (Debezium's `JsonConverter`) or `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum), which needs `schema_registry`. A table's encoding doesn't change: another one halts the table.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.url",
+        Required,
+        "The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at its first append and again when they change; a schema the registry refuses (its compatibility check) halts the table.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.user",
+        Note("none"),
+        "Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.password",
+        Note("none"),
+        "Basic authentication's password (Confluent Cloud: the API secret). A secret.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.credentials_file",
+        Note("none"),
+        "A JSON file of `{user, password}`, instead of `user` and `password`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.tls.ca",
+        Note("the system's roots"),
+        "The CA certificates that sign the registry's certificate: a path or inline PEM. Only with an `https://` URL.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.tls.cert",
+        Note("none"),
+        "A client certificate, for a registry that asks for one: a path or inline PEM, with `key`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.tls.key",
+        Note("none"),
+        "The client certificate's private key: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schema_registry.subject_strategy",
+        Value("topic"),
+        "The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`.",
     ),
     f(
         "pipelines.*.sink.kafka.compression",
@@ -1116,6 +1161,18 @@ pipelines:
     source: { host: h, db: d, user: u, password: p, postgres: { publication: pk, slot: sk } }
     tables: { include: ["public.*"] }
     sink: { type: kafka, kafka: { brokers: ["k:9092"], sasl: { user: u, password: p } } }
+    state: { bucket: state }
+  avro:
+    id: avro
+    source: { host: h, db: d, user: u, password: p, postgres: { publication: pa, slot: sa } }
+    tables: { include: ["public.*"] }
+    sink:
+      type: kafka
+      kafka:
+        brokers: ["k:9092"]
+        sasl: { user: u, password: p }
+        encoding: avro
+        schema_registry: { url: "https://r" }
     state: { bucket: state }
 "#;
 

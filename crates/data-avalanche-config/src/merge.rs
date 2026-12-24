@@ -198,6 +198,8 @@ merge_struct!(RawKafka {
     tls,
     tombstones,
     schemas,
+    encoding,
+    schema_registry,
     compression,
     max_message_bytes,
     transaction_timeout,
@@ -214,6 +216,14 @@ merge_struct!(RawSasl {
     credentials_file
 });
 merge_struct!(RawKafkaTls { ca, cert, key });
+merge_struct!(RawSchemaRegistry {
+    url,
+    user,
+    password,
+    credentials_file,
+    tls,
+    subject_strategy
+});
 merge_struct!(RawSchemaEvolution {
     enabled,
     rescan_interval

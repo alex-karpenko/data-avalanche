@@ -488,6 +488,9 @@ pub struct Kafka {
     pub markers_topic: Option<String>,
     pub tombstones: bool,
     pub schemas: bool,
+    pub encoding: KafkaEncoding,
+    /// Set iff `encoding` is `avro` (V-156).
+    pub schema_registry: Option<SchemaRegistry>,
     pub compression: KafkaCompression,
     pub max_message_bytes: u64,
     #[serde(serialize_with = "ser_duration")]
@@ -504,6 +507,19 @@ pub struct Kafka {
 pub struct Sasl {
     pub mechanism: SaslMechanism,
     pub credentials: Credentials,
+}
+
+/// `sink.kafka.schema_registry` (§9.4.5): where an Avro sink registers its schemas, a Confluent
+/// Schema Registry's REST API (V-157).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SchemaRegistry {
+    /// `http(s)://host[:port][/path]`: no user in it, no query (V-157).
+    pub url: String,
+    /// Basic authentication; `None` = none.
+    pub credentials: Option<Credentials>,
+    /// In effect iff `url` is `https://` (V-157).
+    pub tls: KafkaTls,
+    pub subject_strategy: SubjectStrategy,
 }
 
 /// `sink.kafka.tls` (§4.4): `None` fields are absent. Without `ca` the system's roots are used.

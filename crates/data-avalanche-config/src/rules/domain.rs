@@ -1050,7 +1050,7 @@ pub(crate) fn kafka_topic_template(t: &str) -> Option<String> {
     None
 }
 
-/// V-148 (the values), V-150, V-151, V-153 and V-154.
+/// V-148 (the values), V-150, V-151, V-153, V-154 and V-157 (the registry URL's shape).
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     // V-153
     let t_at = at.key("topic");
@@ -1080,6 +1080,24 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     }
     val(ctx, &k.security_protocol, &at.key("security_protocol"));
     val(ctx, &k.compression, &at.key("compression"));
+    val(ctx, &k.encoding, &at.key("encoding"));
+    if let Some(r) = &k.schema_registry {
+        let r_at = at.key("schema_registry");
+        val(ctx, &r.subject_strategy, &r_at.key("subject_strategy"));
+        // V-157: the URL's shape (its presence is structure's)
+        if let Some(l) = &r.url
+            && let Some(url) = ctx.text(l, &r_at.key("url"))
+            && !url.trim().is_empty()
+            && (!http_url(url.trim()) || url.contains(['?', '#']) || has_userinfo(url.trim()))
+        {
+            ctx.error(
+                "V-157",
+                &r_at.key("url"),
+                l.loc(),
+                "sink.kafka.schema_registry.url must be an absolute http:// or https:// URL with no user information (user@: give user and password), query or fragment",
+            );
+        }
+    }
     if let Some(sasl) = &k.sasl {
         val(ctx, &sasl.mechanism, &at.key("sasl").key("mechanism"));
     }

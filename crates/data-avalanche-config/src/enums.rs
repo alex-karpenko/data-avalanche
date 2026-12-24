@@ -149,6 +149,17 @@ config_enum!(
     }
 );
 config_enum!(
+    /// `sink.kafka.encoding`: the messages' format (V-148); `avro` needs `schema_registry` (V-156).
+    KafkaEncoding, rule = "V-148", { Json => "json", Avro => "avro" }
+);
+config_enum!(
+    /// `sink.kafka.schema_registry.subject_strategy`: the subjects a table's schemas are
+    /// registered under, as Confluent's serializers name them (V-148).
+    SubjectStrategy, rule = "V-148", {
+        Topic => "topic", Record => "record", TopicRecord => "topic_record",
+    }
+);
+config_enum!(
     /// `changelog` runs on a sink that declares it (`SinkCapabilities::write_modes`), checked at start.
     WriteMode, rule = "V-089", { Mirror => "mirror", Changelog => "changelog" }
 );

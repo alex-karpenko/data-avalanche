@@ -3,7 +3,9 @@
 use super::{missing, pipeline_at};
 use crate::ctx::{At, Ctx, shown_value};
 use crate::diag::PARSE;
-use crate::enums::{CatalogKind, KafkaSecurity, SaslMechanism, SinkType, SourceType};
+use crate::enums::{
+    CatalogKind, KafkaEncoding, KafkaSecurity, SaslMechanism, SinkType, SourceType,
+};
 use crate::leaf::Leaf;
 use crate::path::YamlPath;
 use crate::raw::*;
@@ -129,9 +131,94 @@ fn pipeline(name: &str, p: &RawPipeline, ctx: &mut Ctx) {
     required_fields(p, &at, ctx);
 }
 
+/// V-156, V-157 and V-158: a registry iff the messages are Avro; its URL, credentials and TLS
+/// material consistent; basic credentials not sent in clear.
+fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
+    let r_at = at.key("schema_registry");
+    let avro = ctx.peek(&k.encoding) == Some(KafkaEncoding::Avro);
+    let Some(r) = &k.schema_registry else {
+        if avro {
+            ctx.error(
+                "V-156",
+                &r_at,
+                None,
+                "sink.kafka.encoding avro needs a schema_registry (its url): the messages carry their schemas' registry ids",
+            );
+        }
+        return;
+    };
+    if !avro {
+        // An unknown encoding is V-148's.
+        if k.encoding.is_none() || ctx.peek(&k.encoding) == Some(KafkaEncoding::Json) {
+            ctx.error(
+                "V-156",
+                &r_at,
+                None,
+                "sink.kafka.schema_registry applies only to encoding avro (the default is json, whose messages carry their schemas)",
+            );
+        }
+        return;
+    }
+    if missing(ctx, &r.url, &r_at.key("url")) {
+        ctx.error(
+            "V-157",
+            &r_at.key("url"),
+            None,
+            "sink.kafka.schema_registry.url is required: the registry's http:// or https:// URL",
+        );
+    }
+    let pair = r.user.is_some() || r.password.is_some();
+    match (pair, r.credentials_file.is_some()) {
+        (true, true) => ctx.error(
+            "V-157",
+            &r_at,
+            None,
+            "sink.kafka.schema_registry takes user and password, or credentials_file, not both",
+        ),
+        (true, false) if r.user.is_none() || r.password.is_none() => ctx.error(
+            "V-157",
+            &r_at,
+            None,
+            "sink.kafka.schema_registry needs both user and password",
+        ),
+        _ => {}
+    }
+    let url = r.url.as_ref().and_then(|l| ctx.peek_text(l));
+    let http = url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().starts_with("http://"));
+    if let Some(tls) = &r.tls {
+        if http {
+            ctx.error(
+                "V-157",
+                &r_at.key("tls"),
+                None,
+                "sink.kafka.schema_registry.tls applies only to an https:// url",
+            );
+        } else if tls.cert.is_some() != tls.key.is_some() {
+            ctx.error(
+                "V-157",
+                &r_at.key("tls"),
+                None,
+                "sink.kafka.schema_registry.tls.cert and key go together: a client certificate needs its key",
+            );
+        }
+    }
+    // V-158: basic authentication sends the password itself in every request.
+    if http && (pair || r.credentials_file.is_some()) {
+        ctx.warning(
+            "V-158",
+            &r_at.key("url"),
+            r.url.as_ref().and_then(|l| l.loc()),
+            "sink.kafka.schema_registry's credentials over an http:// url cross the network unencrypted: use https://",
+        );
+    }
+}
+
 /// V-144, V-149 and V-152: the brokers, the security settings each protocol needs, and PLAIN
 /// without TLS.
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
+    schema_registry(k, at, ctx);
     if k.brokers.as_ref().is_none_or(Vec::is_empty) {
         ctx.error(
             "V-144",

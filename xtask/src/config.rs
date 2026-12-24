@@ -141,6 +141,14 @@ const BLOCKS: &[(&str, &str)] = &[
         "TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.",
     ),
     (
+        "pipelines.*.sink.kafka.schema_registry",
+        "The schema registry, for `encoding: avro`.",
+    ),
+    (
+        "pipelines.*.sink.kafka.schema_registry.tls",
+        "TLS material (PEM) for an `https://` registry.",
+    ),
+    (
         "pipelines.*.state",
         "Where the pipeline keeps its state, when not beside its tables.",
     ),
