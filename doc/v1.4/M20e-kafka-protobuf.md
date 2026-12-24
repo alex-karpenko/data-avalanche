@@ -530,4 +530,19 @@ milestone no longer needs it.
 
 ## Deviations during execution
 
-(none yet)
+- **Task 1** (`c12ff83`, review fix `575209e`).
+  - The connectors set no `topic.creation.*`, though Step 3 asked for it. The probe runs on its
+    own compose broker (`kafka-44`), which creates topics itself. The plan's fact came from the
+    exploratory run on test-infra's broker, and the probe README says so now.
+  - The review moved K7's and K12's common code into `tests/k7/harness.rs`: the pipeline, the
+    crypto provider, `Failures`, `run`, the golden writers and the PostgreSQL and MySQL cleanup.
+    `probe_k7.rs` went from 857 to 678 lines and `probe_k12.rs` from 777 to 581. K7's
+    behavior and golden files are unchanged; its captures weren't rerun (that would rewrite its
+    golden files), so its harness path is compile-checked only.
+  - `drop_slots` returns an error naming the slots still there, where it returned `Ok` after
+    60 tries. `run` holds a process-wide lock, so the probes serialize without
+    `--test-threads=1`.
+  - PostgreSQL's `log.json` `source` carries `"server_id": null, "binlog_base": null`, K7's
+    shape, where Step 3 shows two fields.
+  - K12 rerun after the fix: 3 passed, the counts unchanged; the golden data differ from the
+    first run only in positions and schema ids.
