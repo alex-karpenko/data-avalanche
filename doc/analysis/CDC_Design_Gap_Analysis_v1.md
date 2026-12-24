@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -1934,6 +1934,39 @@ The whole-branch review took four fix waves.
 Open (v1): 2 (DA-SNAP-25, DA-SNAP-26), unchanged. The other 1.4.0 rows (DA-API-24) are expansion
 rows, not counted.
 
+## 104. 1.4.0 M20e merged (2026-12-24)
+
+M20e merged (#109, `doc/v1.4/M20e-kafka-protobuf.md`): Protobuf for the Kafka sink (D-M20d.1).
+Spec patches S-M20e.1–5 (the plan's) and S-M20e.6–7 (from the whole-branch review), approved and
+applied (Configuration §9.4, §9.4.5, §13; Data-Flow Phase 4; Schema_Change §7.1.4). Oleksii's
+decisions D-M20e.1–4: a nullable column is an `optional` field, an array holding a null halts the
+table, a hand-written writer (prost-reflect and protox only in the tests), a new probe. Q-M20e-1
+decided (A): fields are numbered by position, as the converter numbers them. The whole-branch
+review took one fix wave.
+- **Probe K12** (`prototypes/stream-capability/`): Debezium 3.8 through Confluent's
+  `ProtobufConverter` 8.4.1, on PostgreSQL (keyless and keyed) and MySQL. Its golden files are
+  the codec's tests: the `.proto` text the converter registers (package `<topic>`, messages `Key`
+  and `Envelope` with `Value`, `Source` and `block` nested; int8 and int16 as `int32` with a
+  `connect.type` meta; decimals as `confluent.type.Decimal`) and the message bytes, the keys'
+  byte for byte. K7's harness is shared with it.
+- **The writer.** `sink.kafka.encoding: protobuf` writes the `debezium` envelope in Confluent's
+  Protobuf framing (`0x00`, the schema id, the message index `[0]` as one `0x00`): proto3
+  implicit presence, packed repeated scalars, a decimal's precision its digit count. The schemas
+  are registered as `PROTOBUF`, through M20d's registry client (no references:
+  `confluent/type/decimal.proto` is built into the registry). The seven divergences from
+  Debezium that M20b listed hold in Protobuf too (`Type_Mapping.md` Hop 3c).
+- **Renumbering** (S-M20e.6–7, measured on the registry under BACKWARD): a drop, or MySQL's
+  `ADD COLUMN … FIRST` or `AFTER`, shifts the fields after it. An add or a rename passes; a
+  field shifted onto another type's number is refused (`FIELD_SCALAR_KIND_CHANGED`), which
+  halts the table `SINK_REJECTED` before anything is written; a shift onto the same type passes
+  silently, as it does with Debezium. A null array reads as `[]`: a repeated field has no
+  presence.
+- Found by the review and fixed: the envelope writers (Protobuf's and M20d's Avro) panicked on a
+  field the envelope lacks; they return `CodecError::Shape` now.
+
+No new gap, and no row changes status: DA-SINK-19 closed with M20b, and Protobuf is one more of
+its encodings. Open (v1): 2 (DA-SNAP-25, DA-SNAP-26), unchanged.
+
 ---
 
 ### Counts (by status)
@@ -1945,7 +1978,7 @@ rows, not counted.
 > M7a's plan (§32), 2026-10-16 for M7a's exit (§33), 2026-10-17 for M7b's plan (§34),
 > 2026-10-20 for M7b's exit (§35), 2026-10-21 for M8a's plan (§36), 2026-10-22 for M8a's exit (§37),
 > 2026-10-22 for M8b's plan (§38), 2026-10-23 for M8b's exit (§39), 2026-10-23 for M9a's plan
-> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change), and 2026-12-02 for M16d's amendment (§74, no change), and 2026-12-02 for 1.1.0's refresh (§75), and 2026-12-04 for M17a's exit and M17b's plan (§78), and 2026-12-05 for M17b's exit and M17c's plan (§79), and 2026-12-05 for M17c's exit and M17d's plan (§80), and 2026-12-13 for the sources and sinks research (§86, 9 rows beyond v1's scope), and 2026-12-14 for 1.3.0's probes K9 and O2 (§87, no change), and 2026-12-15 for M19a merged (§88: DA-SINK-20, the 1.2.0 mirror's), and 2026-12-15 for probe K11 (§89: DA-SINK-21, `main`'s changelog guard, not counted), and 2026-12-16 for 1.2.1 released and M18e forward-ported (§90: DA-SINK-20 and DA-SINK-21 ✅), and 2026-12-17 for M19b merged (§91: DA-SINK-24, 1.2.x's walk-back, open; DA-SINK-22, 23, DA-FLOW-9, 10, `main`'s changelog, not counted), and 2026-12-17 for 1.2.2 released and M18f forward-ported (§92: DA-SINK-24 ✅), and 2026-12-18 for M19c merged (§93: DA-SINK-23, DA-FLOW-9 and DA-FLOW-10 ✅, `main`'s changelog, not counted), and 2026-12-18 for M19d merged (§94: DA-SINK-19 🔄, an expansion row, not counted), and 2026-12-22 for M19e merged (§96: DA-SINK-18 ✅ and DA-CFG-11 🔄, expansion rows, not counted; DA-API-22, the table page's sink reads, open), and 2026-12-22 for M19f merged (§97: DA-API-22 ✅), and 2026-12-23 for M20a merged (§100: DA-SNAP-25, 26 open), and 2026-12-23 for M20b merged (§101, no change), and 2026-12-24 for M20c merged (§102, no change), and 2026-12-24 for M20d merged (§103: DA-CFG-12 🆕 ✅, found and fixed together).
+> (§40), 2026-10-23 for M9a's exit (§41), 2026-10-27 for M9b's plan (§42), 2026-10-28 for M9b's exit (§43), 2026-10-28 for M10's plan (§44), and 2026-10-29 for M10's exit (§45), and 2026-10-29 for M11a's plan (§46), and 2026-10-29 for M11a's whole-branch review (§47), and 2026-10-29 for M11a's exit (§48), and 2026-10-29 for M11b's plan (§49), and 2026-10-30 for M11b's pages (§50), and 2026-10-30 for M11b's exit and v0.1.0 (§51), and 2026-10-30 for M12a's plan (§52), and 2026-11-04 for M12a's gaps closed (§53), and 2026-11-04 for M12a's whole-branch review (§54), and 2026-11-04 for M12a's exit (§55), and 2026-11-06 for M12b's gaps closed (§57), and 2026-11-06 for M12b's exit (§58), and 2026-11-06 for M12d's plan (§59), and 2026-11-10 for M12d's gaps closed (§60), and 2026-11-11 for M12d's whole-branch review (§61), and 2026-11-11 for M12d's exit (§62), and 2026-11-11 for M12c's gaps closed (§63), and 2026-11-13 for M12c's acceptance runs (§64, no change), and 2026-11-13 for v1.0.0's release (§65, no change), and 2026-11-13 for the iceberg-rust recheck (§66, no change), and 2026-11-13 for 1.0.1's plan (§67, no change), and 2026-11-13 for 1.0.1's execution (§68, no change), and 2026-11-14 for v1.0.1's release (§69, no change), and 2026-11-25 for 1.1.0 M15's plan (§70), and 2026-11-26 for M16b's plan (§71), and 2026-11-26 for M16b's exit and M16c's plan (§72), and 2026-12-01 for M16c's exit and M16d's plan (§73, no change), and 2026-12-02 for M16d's amendment (§74, no change), and 2026-12-02 for 1.1.0's refresh (§75), and 2026-12-04 for M17a's exit and M17b's plan (§78), and 2026-12-05 for M17b's exit and M17c's plan (§79), and 2026-12-05 for M17c's exit and M17d's plan (§80), and 2026-12-13 for the sources and sinks research (§86, 9 rows beyond v1's scope), and 2026-12-14 for 1.3.0's probes K9 and O2 (§87, no change), and 2026-12-15 for M19a merged (§88: DA-SINK-20, the 1.2.0 mirror's), and 2026-12-15 for probe K11 (§89: DA-SINK-21, `main`'s changelog guard, not counted), and 2026-12-16 for 1.2.1 released and M18e forward-ported (§90: DA-SINK-20 and DA-SINK-21 ✅), and 2026-12-17 for M19b merged (§91: DA-SINK-24, 1.2.x's walk-back, open; DA-SINK-22, 23, DA-FLOW-9, 10, `main`'s changelog, not counted), and 2026-12-17 for 1.2.2 released and M18f forward-ported (§92: DA-SINK-24 ✅), and 2026-12-18 for M19c merged (§93: DA-SINK-23, DA-FLOW-9 and DA-FLOW-10 ✅, `main`'s changelog, not counted), and 2026-12-18 for M19d merged (§94: DA-SINK-19 🔄, an expansion row, not counted), and 2026-12-22 for M19e merged (§96: DA-SINK-18 ✅ and DA-CFG-11 🔄, expansion rows, not counted; DA-API-22, the table page's sink reads, open), and 2026-12-22 for M19f merged (§97: DA-API-22 ✅), and 2026-12-23 for M20a merged (§100: DA-SNAP-25, 26 open), and 2026-12-23 for M20b merged (§101, no change), and 2026-12-24 for M20c merged (§102, no change), and 2026-12-24 for M20d merged (§103: DA-CFG-12 🆕 ✅, found and fixed together), and 2026-12-24 for M20e merged (§104, no change).
 
 | Status | Count (v1 scope) | Notes |
 |---|---|---|
