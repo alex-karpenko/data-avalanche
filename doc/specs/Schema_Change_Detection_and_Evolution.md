@@ -307,13 +307,18 @@ Parquet).
 
 #### 7.1.4 Kafka (Debezium events)
 
-Each message carries its own schema (with `sink.kafka.schemas: true`); the table's marker record
-keeps the table's (M20c, `Data-Flow.md` Phase 4). Hence:
+Each message carries its own schema (with `sink.kafka.schemas: true`), or in Avro its schemas'
+registry ids; the table's marker record keeps the table's (M20c, `Data-Flow.md` Phase 4). Hence:
 
 - **Add column** → Applied: later messages carry it.
 - **Drop column** → **Degraded**: later messages lack it.
 - **Rename** → **Degraded**: later messages carry the new name.
 - **Type change** → **Unsupported → halt**.
+
+In Avro the table's next append registers the changed schema, and the registry's compatibility
+check decides. Under BACKWARD (the registry's default) the add (a nullable field with a `null`
+default), the drop and the rename above pass (probe K6). A schema the registry refuses halts the
+table (`SINK_REJECTED`, the registry's reason).
 
 ### 7.2 DDL classification table (the G-19 contract)
 
