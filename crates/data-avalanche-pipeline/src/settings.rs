@@ -70,6 +70,7 @@ impl Settings {
                 SinkType::Delta => SinkKind::Delta,
                 SinkType::Iceberg => SinkKind::Iceberg,
                 SinkType::ObjectStore => SinkKind::ObjectStore,
+                SinkType::Kafka => SinkKind::Kafka,
             },
             lineage: Lineage {
                 source_db: format!("{}/{}", p.source.host, p.source.db),

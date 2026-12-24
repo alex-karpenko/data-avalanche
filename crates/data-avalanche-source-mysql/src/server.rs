@@ -3,7 +3,7 @@
 //! are pure functions over what the server reported, so every refusal is unit-tested.
 
 use data_avalanche_config::ReplicationType;
-use data_avalanche_core::TableRef;
+use data_avalanche_core::{SourceEngine, SourceOrigin, TableRef};
 
 /// The binlog dialect: GTIDs, status statements, row events and types differ (S-MY10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +288,39 @@ pub fn grants_replication(grants: &[String]) -> bool {
     })
 }
 
+/// The binlog files' base name (Debezium's `source.file` is `<base>.<index:06>`):
+/// `@@log_bin_basename`'s file name when the server sets it, else the first file
+/// `SHOW BINARY LOGS` lists without its index and extension (MariaDB's InnoDB binlog leaves
+/// the setting NULL and names its files `binlog-000001.ibb`).
+pub fn binlog_base(log_bin_basename: Option<&str>, first_file: Option<&str>) -> Option<String> {
+    if let Some(name) = log_bin_basename
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|n| !n.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    let file = first_file?;
+    let stem = match file.rsplit_once('.') {
+        Some((stem, ext)) if !ext.chars().all(|c| c.is_ascii_digit()) => stem,
+        _ => file,
+    };
+    let base = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = base.strip_suffix(['.', '-']).unwrap_or(base);
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
+/// The server's origin, for a sink's envelope (Q-M20b-1).
+pub fn origin(flavour: Flavour, server_id: u64, binlog_base: Option<String>) -> SourceOrigin {
+    SourceOrigin {
+        engine: match flavour {
+            Flavour::Mysql => SourceEngine::Mysql,
+            Flavour::Mariadb => SourceEngine::Mariadb,
+        },
+        server_id: Some(server_id),
+        binlog_base,
+    }
+}
+
 /// True for a server error that refuses a statement for want of a privilege:
 /// `ER_DBACCESS_DENIED_ERROR` (1044), `ER_TABLEACCESS_DENIED_ERROR` (1142),
 /// `ER_SPECIFIC_ACCESS_DENIED_ERROR` (1227).
@@ -298,6 +331,44 @@ pub(crate) fn access_denied(code: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_binlog_base_is_the_setting_or_the_first_files_stem() {
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/mysql-bin"), Some("other.000001")).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(
+            binlog_base(None, Some("mariadb-bin.000070")).as_deref(),
+            Some("mariadb-bin")
+        );
+        assert_eq!(
+            binlog_base(None, Some("binlog-004477.ibb")).as_deref(),
+            Some("binlog")
+        );
+        assert_eq!(
+            binlog_base(Some(""), Some("binlog.000003")).as_deref(),
+            Some("binlog")
+        );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/mysql-bin"), None).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/mariadb-bin"), Some("other.000001")).as_deref(),
+            Some("mariadb-bin")
+        );
+        assert_eq!(
+            binlog_base(Some(""), Some("mysql-bin.000003")).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(
+            binlog_base(Some("/var/lib/mysql/"), Some("mysql-bin.000003")).as_deref(),
+            Some("mysql-bin")
+        );
+        assert_eq!(binlog_base(Some("/var/lib/mysql/"), None), None);
+        assert_eq!(binlog_base(None, None), None);
+    }
 
     fn settings(version: &str) -> Settings {
         Settings {

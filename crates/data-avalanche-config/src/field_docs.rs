@@ -657,22 +657,22 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.type",
         Required,
-        "The sink: `delta` (Delta Lake tables) or `object_store` (change files). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
+        "The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
     ),
     f(
         "pipelines.*.sink.write_mode",
-        Note("mirror; changelog for object_store"),
+        Note("mirror; changelog for object_store and kafka"),
         "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied.",
     ),
     f(
         "pipelines.*.sink.bucket",
         Required,
-        "The bucket (Azure: container) of the pipeline's tables.",
+        "The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics.",
     ),
     f(
         "pipelines.*.sink.prefix",
         Note("the pipeline's id"),
-        "The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`.",
+        "The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`).",
     ),
     f(
         "pipelines.*.sink.flush.seconds",
@@ -920,9 +920,114 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "Compression of a `jsonl`, `jsona`, `cbor` or `csv` file: `none`, `gzip` (`.gz`) or `zstd` (`.zst`). Parquet compresses inside the file (zstd); Avro files are written uncompressed.",
     ),
     f(
+        "pipelines.*.sink.kafka.brokers",
+        Required,
+        "The brokers the sink connects to first, each `host:port`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.topic",
+        Value("{prefix}.{schema}.{table}"),
+        "Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.markers_topic",
+        Note("<prefix>._data_avalanche_markers"),
+        "The compacted (`cleanup.policy` `compact`: a policy with `delete` would age markers out, and is refused), one-partition topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.security_protocol",
+        Value("sasl_ssl"),
+        "How the sink reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS).",
+    ),
+    f(
+        "pipelines.*.sink.kafka.sasl.mechanism",
+        Value("scram-sha-512"),
+        "The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.sasl.user",
+        Note("or credentials_file"),
+        "The SASL user.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.sasl.password",
+        Note("or credentials_file"),
+        "The SASL password. A secret: use `${VAR}`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.sasl.credentials_file",
+        Note("or user and password"),
+        "A JSON file holding `user` and `password`; replacing its contents and reloading rotates them.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.tls.ca",
+        Note("the system's roots"),
+        "The CA certificates the brokers' certificates are checked against: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.tls.cert",
+        Note("none"),
+        "The client certificate, for brokers that require one: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.tls.key",
+        Note("none"),
+        "The client certificate's private key: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.tombstones",
+        Value("true"),
+        "After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.schemas",
+        Value("true"),
+        "Wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.compression",
+        Value("zstd"),
+        "The producer's compression: `none`, `gzip`, `snappy`, `lz4` or `zstd`.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.max_message_bytes",
+        Value("1MiB"),
+        "The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.transaction_timeout",
+        Value("60s"),
+        "How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.create_topics",
+        Value("true"),
+        "Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.partitions",
+        Note("the broker's num.partitions"),
+        "The partition count of the topics the sink creates (the markers topic always has one partition).",
+    ),
+    f(
+        "pipelines.*.sink.kafka.replication_factor",
+        Note("the broker's default.replication.factor"),
+        "The replication factor of the topics the sink creates (the markers topic included).",
+    ),
+    f(
+        "pipelines.*.sink.kafka.topic_config.*",
+        Required,
+        "A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's.",
+    ),
+    f(
+        "pipelines.*.sink.kafka.properties.*",
+        Required,
+        "A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
+    ),
+    f(
         "pipelines.*.state.bucket",
         Note("sink.bucket"),
-        "The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`.",
+        "The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket.",
     ),
     f(
         "pipelines.*.state.prefix",
@@ -1006,6 +1111,12 @@ pipelines:
     source: { host: h, db: d, user: u, password: p, postgres: { publication: pf, slot: sf } }
     tables: { include: ["public.*"] }
     sink: { type: object_store, bucket: lake, object_store: {} }
+  events:
+    id: events
+    source: { host: h, db: d, user: u, password: p, postgres: { publication: pk, slot: sk } }
+    tables: { include: ["public.*"] }
+    sink: { type: kafka, kafka: { brokers: ["k:9092"], sasl: { user: u, password: p } } }
+    state: { bucket: state }
 "#;
 
     fn at<'a>(root: &'a Json, path: &str) -> Option<&'a Json> {

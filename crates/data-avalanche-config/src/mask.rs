@@ -53,6 +53,8 @@ const SECRET_KEYS: &[(&str, Pem)] = &[
     ("globals.console.prometheus.headers.*", Pem::No),
     ("pipelines.*.source.password", Pem::No),
     ("pipelines.*.source.ssl_key", Pem::Inline),
+    ("pipelines.*.sink.kafka.sasl.password", Pem::No),
+    ("pipelines.*.sink.kafka.tls.key", Pem::Inline),
     ("pipelines.*.sink.iceberg.catalog.hive.password", Pem::No),
     ("pipelines.*.sink.iceberg.catalog.rest.token", Pem::No),
     (
@@ -1210,6 +1212,17 @@ pipelines:
         assert!(!out.contains("MIIEvQ"), "{out}");
         assert!(!out.contains("Bag Attributes"), "{out}");
         assert_eq!(out.matches(MASK).count(), 1, "{out}");
+    }
+
+    /// A Kafka sink's SASL password and inline TLS key are masked in the written config.
+    #[test]
+    fn a_kafka_sinks_password_and_key_are_masked() {
+        let text = "config_version: 1\npipelines:\n  p:\n    sink:\n      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: KAFKASECRET }\n        tls:\n          key: |\n            -----BEGIN PRIVATE KEY-----\n            KAFKAKEYBODY\n            -----END PRIVATE KEY-----\n";
+        let out = mask_secrets(text, &key()).unwrap();
+        assert!(!out.contains("KAFKASECRET"), "{out}");
+        assert!(!out.contains("KAFKAKEYBODY"), "{out}");
+        assert!(out.contains(MASK), "{out}");
+        assert!(out.contains("user: cdc"), "{out}");
     }
 
     /// The list follows the model: every key it names exists, and every key named like a

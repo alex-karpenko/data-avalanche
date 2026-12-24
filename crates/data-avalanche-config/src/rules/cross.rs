@@ -1,5 +1,7 @@
 //! §13.4 cross-field and conditional rules.
 
+use std::collections::BTreeSet;
+
 use data_avalanche_core::LogicalType;
 
 use super::{missing, pipeline_at};
@@ -9,6 +11,7 @@ use crate::enums::*;
 use crate::leaf::Leaf;
 use crate::path::YamlPath;
 use crate::raw::*;
+use crate::resolved::KAFKA_MARKERS_SUFFIX;
 use crate::units::format_duration;
 
 /// `delta.*` table properties a pipeline may pass through (V-093; decided at M1 planning,
@@ -31,7 +34,7 @@ pub(crate) const DELTA_PROPERTY_ALLOW_LIST: [&str; 7] = [
 pub(crate) fn sink_maps(sink: SinkType, t: &LogicalType) -> bool {
     match (sink, t) {
         (_, LogicalType::List(inner)) => sink_maps(sink, inner),
-        (SinkType::Delta | SinkType::Iceberg | SinkType::ObjectStore, _) => true,
+        (SinkType::Delta | SinkType::Iceberg | SinkType::ObjectStore | SinkType::Kafka, _) => true,
     }
 }
 
@@ -41,7 +44,7 @@ pub(crate) fn sink_partitions(sink: SinkType, t: Transform) -> bool {
     match sink {
         SinkType::Iceberg => true,
         SinkType::Delta => t == Transform::Identity,
-        SinkType::ObjectStore => false,
+        SinkType::ObjectStore | SinkType::Kafka => false,
     }
 }
 
@@ -60,6 +63,70 @@ pub(crate) fn check(raw: &RawConfig, merged: &[(String, RawPipeline)], ctx: &mut
     globals(g, ctx);
     for (name, p) in merged {
         pipeline(name, p, cloud, ctx);
+    }
+    kafka_markers(merged, ctx);
+}
+
+/// A broker as V-155 compares it: the host lowercased (host names ignore case), without a
+/// trailing dot.
+fn broker_key(b: &str) -> String {
+    let (host, port) = b.rsplit_once(':').unwrap_or((b, ""));
+    format!("{}:{port}", host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// V-155: two Kafka pipelines on one cluster never share a markers topic. A broker in common
+/// is the sign of one cluster, whatever the lists' order. Two lists with none in common may
+/// still be one cluster's (they are only where the clients bootstrap from), which a config
+/// can't tell: the docs say so. A shared markers topic slows every pipeline's start-up read
+/// (each waits for another's open transaction, up to its `transaction_timeout`, probe K4), and
+/// makes one pipeline's compaction the others'.
+fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
+    let mut seen: Vec<(&str, String, BTreeSet<String>)> = Vec::new();
+    for (name, p) in merged {
+        let Some(sink) = &p.sink else { continue };
+        let Some(k) = &sink.kafka else { continue };
+        if ctx.peek(&sink.kind) != Some(SinkType::Kafka) {
+            continue;
+        }
+        let id =
+            p.id.as_ref()
+                .and_then(|l| ctx.peek_text(l))
+                .unwrap_or_else(|| name.clone());
+        let prefix = sink
+            .prefix
+            .as_ref()
+            .and_then(|l| ctx.peek_text(l))
+            .unwrap_or(id);
+        let topic = k
+            .markers_topic
+            .as_ref()
+            .and_then(|l| ctx.peek_text(l))
+            .unwrap_or_else(|| format!("{prefix}.{KAFKA_MARKERS_SUFFIX}"));
+        let brokers: BTreeSet<String> = k
+            .brokers
+            .iter()
+            .flatten()
+            .filter_map(|b| ctx.peek_text(b))
+            .map(|b| broker_key(&b))
+            .collect();
+        let shared = seen.iter().find_map(|(other, t, b)| {
+            (*t == topic)
+                .then(|| b.intersection(&brokers).next())
+                .flatten()
+                .map(|broker| (*other, broker.clone()))
+        });
+        if let Some((other, broker)) = shared {
+            ctx.error(
+                "V-155",
+                &pipeline_at(name).key("sink").key("kafka").key("markers_topic"),
+                None,
+                format!(
+                    "pipelines {other:?} and {name:?} share the markers topic {topic:?} on one cluster (both list broker {broker}): give each its own (sink.kafka.markers_topic, or another sink.prefix)"
+                ),
+            );
+        } else {
+            seen.push((name.as_str(), topic, brokers));
+        }
     }
 }
 

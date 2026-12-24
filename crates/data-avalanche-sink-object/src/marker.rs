@@ -4,11 +4,10 @@
 //! document's version.
 
 use std::io::Cursor;
-use std::sync::Arc;
 
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::SchemaRef;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use data_avalanche_core::{CommitMarker, SnapshotStep, SourcePosition, TxnPin};
@@ -207,13 +206,6 @@ fn schema_text(schema: &SchemaRef) -> Result<String, String> {
         .into_inner()
         .map_err(|e| format!("the schema can't be written: {e}"))?;
     Ok(STANDARD.encode(raw))
-}
-
-/// The schema `schema` with `fields` added at its end.
-pub(crate) fn with_fields(schema: &Schema, fields: Vec<arrow_schema::Field>) -> SchemaRef {
-    let mut all: Vec<_> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-    all.extend(fields);
-    Arc::new(Schema::new_with_metadata(all, schema.metadata().clone()))
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! MariaDB doesn't (its default), and a MariaDB user without SLAVE MONITOR can't read whether the
 //! server replicates, which warns.
 
-use data_avalanche_core::SourceError;
+use data_avalanche_core::{SourceEngine, SourceError};
 use data_avalanche_source_mysql::Flavour;
 use data_avalanche_testkit::require_it;
 use mysql_async::prelude::Queryable;
@@ -21,6 +21,17 @@ async fn the_test_server_passes_preflight() {
     assert_eq!(p.server_version, c.server_version().await.unwrap());
     assert_eq!(p.warnings, Vec::<String>::new());
     assert_eq!(c.innodb_binlog().await.unwrap(), target().innodb_binlog);
+    // The Debezium `source` block's server facts (M20c): test-infra's servers run with
+    // `--server-id=1`; MariaDB's InnoDB binlog has no `log_bin_basename`, its files `binlog-N.ibb`.
+    let origin = p.origin.expect("the MySQL source reports its origin");
+    let (engine, base) = match (target().flavour, target().innodb_binlog) {
+        (Flavour::Mysql, _) => (SourceEngine::Mysql, "mysql-bin"),
+        (Flavour::Mariadb, false) => (SourceEngine::Mariadb, "mariadb-bin"),
+        (Flavour::Mariadb, true) => (SourceEngine::Mariadb, "binlog"),
+    };
+    assert_eq!(origin.engine, engine);
+    assert_eq!(origin.server_id, Some(1));
+    assert_eq!(origin.binlog_base.as_deref(), Some(base));
     cleanup(&n).await;
 }
 

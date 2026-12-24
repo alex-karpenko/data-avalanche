@@ -14,8 +14,9 @@ export interface SourceAt {
 
 /** Where a pipeline writes: its config's `sink`. */
 export interface SinkAt {
-  type: 'delta' | 'iceberg' | 'object_store';
-  bucket: string;
+  type: 'delta' | 'iceberg' | 'object_store' | 'kafka';
+  /** `null` for Kafka, which writes topics (from 1.4.0). */
+  bucket: string | null;
   prefix: string;
 }
 

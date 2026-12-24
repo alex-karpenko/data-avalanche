@@ -129,6 +129,18 @@ const BLOCKS: &[(&str, &str)] = &[
         "Change files in the bucket (`type: object_store`): every change appended, under `<prefix>/<schema>/<table>/dt=<day>/`.",
     ),
     (
+        "pipelines.*.sink.kafka",
+        "Kafka topics (`type: kafka`): every change as a Debezium message in `<prefix>.<schema>.<table>`, each table's append one Kafka transaction. Consumers read with `isolation.level=read_committed`; the pipeline's state needs `state.bucket`.",
+    ),
+    (
+        "pipelines.*.sink.kafka.sasl",
+        "SASL authentication, for `security_protocol` `sasl_plaintext` or `sasl_ssl`.",
+    ),
+    (
+        "pipelines.*.sink.kafka.tls",
+        "TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.",
+    ),
+    (
         "pipelines.*.state",
         "Where the pipeline keeps its state, when not beside its tables.",
     ),

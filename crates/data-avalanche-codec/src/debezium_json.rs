@@ -12,8 +12,8 @@ use data_avalanche_core::TableChangeLog;
 use crate::CodecError;
 use crate::cell::Cell;
 use crate::debezium::{
-    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Scalar, encode_times,
-    envelope, push_event, twos_complement, uuid_text, zoned_text,
+    ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Scalar, TABLE_KEY_FIELD,
+    encode_times, envelope, push_event, twos_complement, uuid_text, zoned_text,
 };
 use crate::json::{Obj, non_finite, string};
 
@@ -25,6 +25,11 @@ pub struct DebeziumJson {
     pub schemas: bool,
     /// A tombstone (the key, a null value) after each delete of a keyed table (D-M20b.7).
     pub tombstones: bool,
+    /// The table's topic shares a topic with other tables': the key gets the field Debezium's
+    /// topic router adds, [`TABLE_KEY_FIELD`], valued with the table's own topic
+    /// ([`debezium_topic`](crate::debezium_topic)), so two tables' keys never collide (D-M20c.15).
+    /// The schemas keep the table's names (`<topic>.Key`), unlike the router's.
+    pub table_in_key: bool,
     /// The encode time, microseconds since the Unix epoch: the envelope's `ts_ms`, `ts_us` and
     /// `ts_ns` (D-M20b.8).
     pub now_micros: i64,
@@ -42,13 +47,14 @@ pub fn debezium_json(
     opts: &DebeziumJson,
 ) -> Result<Vec<KafkaMessage>, CodecError> {
     let env = envelope(log, source)?;
-    let key_schema = env.key_schema()?.map(|s| schema_text(&s));
+    let key_schema = env.key_schema(opts.table_in_key)?.map(|s| schema_text(&s));
     let value_schema = schema_text(&env.value_schema()?);
+    let table = opts.table_in_key.then_some(env.topic.as_str());
     let mut messages = Vec::with_capacity(env.events.len());
     for e in &env.events {
         let key = match (&e.key, &key_schema) {
             (Some(cells), Some(schema)) => Some(wrap(opts.schemas, schema, |out| {
-                image(out, &env.key_columns, cells)
+                fields(out, &env.key_columns, cells, table)
             })?),
             _ => None,
         };
@@ -163,11 +169,22 @@ fn payload(
     Ok(())
 }
 
-/// A key or an image: the columns' values by name.
+/// An image: the columns' values by name.
 fn image(
     out: &mut Vec<u8>,
     columns: &[&arrow_schema::Field],
     cells: &[Cell<'_>],
+) -> Result<(), CodecError> {
+    fields(out, columns, cells, None)
+}
+
+/// The columns' values by name, then `table` as [`TABLE_KEY_FIELD`] when it's given (a shared
+/// topic's key).
+fn fields(
+    out: &mut Vec<u8>,
+    columns: &[&arrow_schema::Field],
+    cells: &[Cell<'_>],
+    table: Option<&str>,
 ) -> Result<(), CodecError> {
     if columns.len() != cells.len() {
         return Err(CodecError::Shape(format!(
@@ -179,6 +196,9 @@ fn image(
     let mut o = Obj::new(out);
     for (f, c) in columns.iter().zip(cells) {
         value(o.key(f.name()), c, f.name())?;
+    }
+    if let Some(table) = table {
+        string(o.key(TABLE_KEY_FIELD), table);
     }
     o.end();
     Ok(())
@@ -335,6 +355,7 @@ pub(crate) mod tests {
         DebeziumJson {
             schemas,
             tombstones,
+            table_in_key: false,
             now_micros: 1_000_000_001,
         }
     }
@@ -371,6 +392,59 @@ pub(crate) mod tests {
             .map(|p| p.unwrap()["op"].clone())
             .collect();
         assert_eq!(ops, [json!("c"), json!("u"), json!("d")]);
+    }
+
+    #[test]
+    fn a_shared_topic_s_key_names_the_table_as_debezium_s_router_does() {
+        let l = log(
+            table(&["id"]),
+            vec![
+                event(O::Insert, None, Some(full(1))),
+                event(O::Delete, Some(full(1)), None),
+            ],
+            true,
+        );
+        let mut o = opts(true, true);
+        o.table_in_key = true;
+        let m = debezium_json(&l, &pg(), &o).unwrap();
+        assert_eq!(m.len(), 4, "a create, a delete, its tombstone, a truncate");
+        let key = parse(&m[0].key).unwrap();
+        assert_eq!(
+            key["payload"],
+            json!({"id": 1, "__dbz__physicalTableIdentifier": "srv.public.t"})
+        );
+        let fields = key["schema"]["fields"].as_array().unwrap();
+        assert_eq!(
+            fields.last().unwrap(),
+            &json!({"type": "string", "optional": false, "field": "__dbz__physicalTableIdentifier"}),
+            "the router's field: a required string, after the key's columns"
+        );
+        assert_eq!(
+            key["schema"]["name"], "srv.public.t.Key",
+            "the table's own name"
+        );
+        assert_eq!(m[2].key, m[1].key, "the tombstone has the same key");
+        assert_eq!(m[2].value, None);
+        assert_eq!(m[3].key, None, "a truncate has no key");
+        let off = debezium_json(&l, &pg(), &opts(true, true)).unwrap();
+        assert_eq!(parse(&off[0].key).unwrap()["payload"], json!({"id": 1}));
+    }
+
+    #[test]
+    fn a_key_column_named_as_the_router_s_field_is_refused_in_a_shared_topic() {
+        const ROUTER: &str = "__dbz__physicalTableIdentifier";
+        let schema = TableSchema::new(
+            TableRef::new("public", "t"),
+            vec![ColumnSchema::new(ROUTER, V::Text, "text").not_null()],
+            vec![ROUTER.to_string()],
+        )
+        .unwrap();
+        let row = Row(vec![(ROUTER.into(), C::Text("a".into()))]);
+        let l = log(schema, vec![event(O::Insert, None, Some(row))], false);
+        let mut o = opts(true, true);
+        o.table_in_key = true;
+        let e = debezium_json(&l, &pg(), &o).unwrap_err().to_string();
+        assert!(e.contains("__dbz__physicalTableIdentifier"), "{e}");
     }
 
     #[test]

@@ -21,6 +21,7 @@ on `PATH`; it fetches DuckDB itself.
 | mariadb-123 | mariadb:12.3 (`gtid_strict_mode=1`) | 53323 | root / avalanche | default |
 | mariadb-123-innodb | mariadb:12.3 (InnoDB binlog, 64 KiB files, `gtid_strict_mode=1`); start it: `docker compose -f test-infra/compose.yaml up -d --wait mariadb-123-innodb` | 53324 | root / avalanche | default |
 | mariadb-118, mariadb-114, mariadb-1011 | mariadb:11.8, 11.4, 10.11 | 53318, 53314, 53311 | root / avalanche | matrix |
+| kafka (the Kafka sink's broker, KRaft) | apache/kafka:4.4.0 | 59092 (PLAINTEXT), 59093 (SASL_PLAINTEXT), 59094 (SSL, client certificate required), 59095 (SASL_SSL) | SASL `avalanche` / `avalanche` (PLAIN, SCRAM-SHA-512) | default |
 | rustfs (S3) | rustfs/rustfs:1.0.7 | 59000 | avalanche / avalanche-secret | default |
 | azurite (Azure Blob) | mcr.microsoft.com/azure-storage/azurite:3.37.0 | 10000 | Azurite's public dev account | default |
 | jaeger (OTLP/HTTP collector, query API) | jaegertracing/jaeger:2.23.0 | 54318 (OTLP), 56686 (query) | — | default |
@@ -34,6 +35,10 @@ connection (an image pull, a crate download) can take one before its container b
 run `test-infra/reserve-ports.sh` after checkout: it reserves every port `compose.yaml` publishes
 (`net.ipv4.ip_local_reserved_ports`, with `sudo`), so the kernel never gives them out as ephemeral
 ports, and names any already taken. On a Linux machine of your own, run it once after a restart.
+
+`kafka` writes its throwaway CA and client pair to `test-infra/.tls/kafka/` at each start (its
+server certificate names `localhost`); topics are never auto-created, and a new one has one
+partition.
 
 `mysql-tls` writes its throwaway CA and client pair to `test-infra/.tls/mysql/` at each start; its
 server certificate names `localhost` only, so a `verify-full` connection to `127.0.0.1` fails by

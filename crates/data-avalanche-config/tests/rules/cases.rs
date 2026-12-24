@@ -112,12 +112,26 @@ pub fn pg_object() -> Value {
     )
 }
 
+/// PostgreSQL → Kafka: no bucket, the state in its own bucket (V-145, V-146).
+pub fn pg_kafka() -> Value {
+    pg_delta()
+        .set(
+            "/pipelines/p/sink",
+            json!({ "type": "kafka", "kafka": {
+                "brokers": ["kafka-1:9092", "kafka-2:9092"],
+                "sasl": { "user": "cdc", "password": "${PW}" },
+            } }),
+        )
+        .set("/pipelines/p/state", json!({ "bucket": "state" }))
+}
+
 pub fn bases() -> Vec<(&'static str, Value)> {
     vec![
         ("pg_delta", pg_delta()),
         ("mysql_delta", mysql_delta()),
         ("pg_iceberg", pg_iceberg()),
         ("pg_object", pg_object()),
+        ("pg_kafka", pg_kafka()),
     ]
 }
 

@@ -13,14 +13,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow_schema::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use data_avalanche_codec::encode_days;
 use data_avalanche_core::{
-    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
-    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, TableChangeLog, TableChangeSet,
-    TableFacts, TableRef, TableSpec, WriteMode, added_column_field,
+    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
+    SinkCapabilities, SinkError, SinkKind, SinkTableState, TableChangeLog, TableChangeSet,
+    TableFacts, TableRef, TableSpec, WriteMode, appended_schema, check_log_columns,
 };
 use data_avalanche_storage::{
     COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore,
@@ -32,7 +31,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use crate::ObjectSinkConfig;
 use crate::layout::{data_key, marker_key, table_dir};
-use crate::marker::{MarkerDoc, Pending, with_fields};
+use crate::marker::{MarkerDoc, Pending};
 
 /// How many times an append retries a lost compare-and-swap before it reports `Transient`.
 pub const APPEND_ATTEMPTS: usize = 5;
@@ -553,105 +552,10 @@ impl ObjectSink {
     }
 }
 
-/// The log's key and columns against the table's (as the reference sink checks): the identifier
-/// it was created with, and every source column in the recorded schema with the same type.
+/// The log's key and columns against the table's (as the reference sink checks).
 fn check_columns(doc: &MarkerDoc, log: &TableChangeLog) -> Result<(), SinkError> {
-    if log.identifier != doc.identifier {
-        return Err(permanent(format!(
-            "table {}: the log is keyed by {:?}, the table by {:?}",
-            log.table, log.identifier, doc.identifier
-        )));
-    }
     let schema = doc.table_schema().map_err(permanent)?;
-    for f in log.schema.fields() {
-        match schema.field_with_name(f.name()) {
-            Ok(t) if t.data_type() == f.data_type() => {}
-            Ok(t) => {
-                return Err(permanent(format!(
-                    "table {}: column {:?} is {} in the table but {} in the log",
-                    log.table,
-                    f.name(),
-                    t.data_type(),
-                    f.data_type()
-                )));
-            }
-            Err(_) => {
-                return Err(permanent(format!(
-                    "table {}: column {:?} isn't in the table (evolve first)",
-                    log.table,
-                    f.name()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The recorded schema with `delta` applied (D-M19e.5), and the warnings of what it degraded;
-/// `Err` holds the refusal.
-fn evolved(
-    schema: &Schema,
-    delta: &SchemaDelta,
-) -> Result<(Option<SchemaRef>, Vec<String>), EvolveOutcome> {
-    let mut added: Vec<Field> = Vec::new();
-    let mut warnings = Vec::new();
-    let has = |name: &str, added: &[Field]| {
-        schema
-            .field_with_name(name)
-            .ok()
-            .cloned()
-            .or_else(|| added.iter().find(|f| f.name() == name).cloned())
-    };
-    for change in &delta.changes {
-        match change {
-            SchemaChange::AddColumn(column) => {
-                let field = added_column_field(column);
-                match has(&column.name, &added) {
-                    Some(existing) if existing.data_type() != field.data_type() => {
-                        return Err(EvolveOutcome::Unsupported {
-                            reason: format!(
-                                "column {:?} exists as {}, the source added it as {}",
-                                column.name,
-                                existing.data_type(),
-                                field.data_type()
-                            ),
-                        });
-                    }
-                    Some(_) => {}
-                    None => added.push(field),
-                }
-            }
-            SchemaChange::DropColumn(name) => {
-                warnings.push(format!(
-                    "column {name:?} dropped: later files don't carry it, earlier ones keep it"
-                ));
-            }
-            SchemaChange::RenameColumn { from, to, .. } => {
-                let old = has(from, &added).ok_or_else(|| EvolveOutcome::Unsupported {
-                    reason: format!("renamed column {from:?} isn't in the table"),
-                })?;
-                if has(to, &added).is_none() {
-                    let mut new = old.clone().with_name(to).with_nullable(true);
-                    new.set_metadata(old.metadata().clone());
-                    added.push(new);
-                }
-                warnings.push(format!(
-                    "column {from:?} renamed to {to:?}: later files carry {to:?}, earlier ones {from:?}"
-                ));
-            }
-            SchemaChange::SetNotNull(_)
-            | SchemaChange::DropNotNull(_)
-            | SchemaChange::EnumValuesAppended(_)
-            | SchemaChange::NoTargetEffect(_) => {}
-            other => {
-                return Err(EvolveOutcome::Unsupported {
-                    reason: format!("{other:?} isn't supported by the object-store sink"),
-                });
-            }
-        }
-    }
-    let schema = (!added.is_empty()).then(|| with_fields(schema, added));
-    Ok((schema, warnings))
+    check_log_columns(&doc.identifier, &schema, log)
 }
 
 #[async_trait]
@@ -765,7 +669,8 @@ impl Sink for ObjectSink {
                 });
             }
             let schema = doc.table_schema().map_err(permanent)?;
-            let (schema, warnings) = match evolved(&schema, delta) {
+            let (schema, warnings) = match appended_schema(&schema, delta, "files", "object-store")
+            {
                 Ok(r) => r,
                 Err(refusal) => return Ok(refusal),
             };

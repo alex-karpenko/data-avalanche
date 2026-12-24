@@ -14,9 +14,9 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
-    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourcePosition, TableChangeLog,
-    TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin, UNCHANGED_MASK_PREFIX,
-    WriteMode, added_column_field,
+    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourceOrigin, SourcePosition,
+    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin,
+    UNCHANGED_MASK_PREFIX, WriteMode, added_column_field,
 };
 use tokio::sync::watch;
 
@@ -212,6 +212,8 @@ pub struct MemorySink {
     faults: Arc<Mutex<Vec<Fault>>>,
     /// While set, commits wait before they start.
     held: Arc<watch::Sender<bool>>,
+    /// What `bind_source` was told last, and how many tables the sink held then.
+    bound: Arc<Mutex<Option<(SourceOrigin, usize)>>>,
 }
 
 impl Default for MemorySink {
@@ -240,6 +242,7 @@ impl MemorySink {
             tables: Arc::default(),
             faults: Arc::default(),
             held: Arc::new(watch::Sender::new(false)),
+            bound: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -360,6 +363,11 @@ impl MemorySink {
         self.tables().get(table).map_or(0, |t| t.skipped)
     }
 
+    /// What [`Sink::bind_source`] was told last, and how many tables the sink held then.
+    pub fn bound(&self) -> Option<(SourceOrigin, usize)> {
+        self.bound.lock().unwrap().clone()
+    }
+
     /// The number of commits that wrote the table (skipped and fenced ones don't count).
     pub fn version(&self, table: &TableRef) -> Option<u64> {
         self.tables().get(table).map(|t| t.version)
@@ -409,6 +417,11 @@ impl Sink for MemorySink {
 
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {
         Ok(self.tables().keys().cloned().collect())
+    }
+
+    fn bind_source(&self, origin: &SourceOrigin) {
+        let held = self.tables().len();
+        *self.bound.lock().unwrap() = Some((origin.clone(), held));
     }
 
     async fn ensure_table(&self, spec: &TableSpec) -> Result<(), SinkError> {

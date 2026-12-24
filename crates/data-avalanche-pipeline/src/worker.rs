@@ -576,6 +576,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let sink = Arc::clone(&core.sink);
     let tuning = core.tuning.clone();
     let preflight = retry(&tuning, || source.preflight()).await?;
+    // Before any write: a sink whose output names the source (Kafka's Debezium envelope).
+    if let Some(origin) = &preflight.origin {
+        sink.bind_source(origin);
+    }
     let resolved = retry(&tuning, || source.resolve_tables()).await?;
     let mut warnings = preflight.warnings;
     warnings.extend(resolved.warnings);
@@ -1638,6 +1642,29 @@ mod tests {
         assert_eq!(w.source.reads(&t("b")), 0);
         assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
         assert!(st.warnings[0].contains("public.b") && st.warnings[0].contains("lost"));
+    }
+
+    /// The sink learns the source's origin from the preflight before it creates a table (the
+    /// Kafka sink's Debezium `source` block needs it at its first append).
+    #[tokio::test]
+    async fn the_sink_is_told_the_sources_origin_before_it_writes() {
+        let w = World::new(&["a"]);
+        let origin = data_avalanche_core::SourceOrigin {
+            engine: data_avalanche_core::SourceEngine::Mysql,
+            server_id: Some(7),
+            binlog_base: Some("mysql-bin".into()),
+        };
+        w.source.set_origin(Some(origin.clone()));
+        w.source.load(&t("a"), rows(1..=2));
+        run(&w, &mode("mode: initial"), async |status| {
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "s")));
+            streamed(&status, &w).await;
+        })
+        .await
+        .0
+        .unwrap();
+        assert_eq!(w.sink.bound(), Some((origin, 0)), "bound before any table");
+        assert_eq!(w.ids("a"), [1, 2, 9]);
     }
 
     /// A failover to a replica behind the lake (DA-SRC-20): the new server's LSNs sit below the

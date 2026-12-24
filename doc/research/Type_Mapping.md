@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-23
+updated: 2026-12-24
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19]
@@ -806,7 +806,9 @@ each fact's source named:
   topic (`cleanup.policy=compact`): Kafka's documented rule, **not measured** by K1–K7. Our
   truncates are kept by default (D-M20b.6) where Debezium skips them, so a pipeline whose topics
   are compacted would have a truncate refused, and with it, inferred, the flush's transaction.
-  M20c decides how: refuse compaction for such tables, skip or reroute truncates, or document it.
+  M20c decided (D-M20c.6): a keyless table whose topic is compacted is refused (`Permanent`, the
+  message names `cleanup.policy`); a truncate on a compacted topic is skipped (no message, logged),
+  and on a delete topic it is a message with a null key.
 - **Avro names.** In Avro, every part of a record name and every column must be an Avro name
   (`[A-Za-z_][A-Za-z0-9_]*`), or `debezium_avro_schemas` (and `debezium_avro`) refuse the log
   with `CodecError::Writer` (the code; a unit test covers a column). The record names carry the
@@ -814,6 +816,19 @@ each fact's source named:
   V-055 lets a pipeline id contain `-` or start with a digit (`^[a-z0-9][a-z0-9_-]{0,62}$`), so a
   topic prefix defaulted to the pipeline id would be refused in Avro for an id like `orders-pg`
   (inferred from the code). M20c/M20d choose the default and its check.
+- **MariaDB's InnoDB-based binlog.** With it the source's `@@log_bin_basename` is NULL, so the
+  sink's base is the stem of the first file `SHOW BINARY LOGS` lists (`binlog-004477.ibb` gives
+  `binlog`), and Debezium's `source.file` is then `binlog.NNNNNN`, not the server's own file name
+  (D-M20c.8; the file names are those the source reports, the `source.file` form is the envelope's
+  own).
+- **A shared topic's key.** When `sink.kafka.topic` lacks `{schema}` or `{table}`, tables share a
+  topic and their keys could collide, so the key gains a last, required string field
+  `__dbz__physicalTableIdentifier`, valued with the table's `<prefix>.<schema>.<table>`, as
+  Debezium 3.8.0.Final's topic router (`ByLogicalTableRouter`, `key.enforce.uniqueness`) writes it:
+  its class files were checked, and the value and the field's position come from its
+  documentation, not from a run of the router. The key's schema names stay per table
+  (`<topic>.Key`); the router's would be the shared topic's. A key column of that name is refused
+  (D-M20c.15; `CodecError::Shape`).
 - **`DebeziumSource.version`.** The probe and the unit tests claim `"3.8.0.Final"`, the Debezium
   release the envelope is checked against (K7's golden files; the golden comparison takes the
   captured `source.version`, D-M20b.9). That is the version to claim until the envelope is

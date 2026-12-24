@@ -2,14 +2,259 @@
 
 use serde_json::{Value, json};
 
-use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_object};
+use crate::cases::{
+    Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_kafka, pg_object,
+};
 
 fn catalog(value: Value) -> Value {
     pg_iceberg().set("/pipelines/p/sink/iceberg/catalog", value)
 }
 
+fn kafka(key: &str, value: Value) -> Value {
+    pg_kafka().set(&format!("/pipelines/p/sink/kafka/{key}"), value)
+}
+
 pub fn cases() -> Vec<Case> {
     vec![
+        // the Kafka sink (§9.4.5)
+        case("V-144", Error, "no brokers", || kafka("brokers", json!([]))),
+        case("V-144", Silent, "two brokers", pg_kafka),
+        case("V-145", Error, "kafka with co-located state", || {
+            pg_kafka().set("/pipelines/p/state", json!({}))
+        }),
+        case("V-145", Silent, "kafka with state.bucket", pg_kafka),
+        case("V-146", Error, "kafka with a bucket", || {
+            pg_kafka().set("/pipelines/p/sink/bucket", json!("lake"))
+        }),
+        case("V-146", Silent, "kafka without a bucket", pg_kafka),
+        case("V-147", Error, "a slash in the topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("shop/orders"))
+        }),
+        case("V-147", Error, "a space in the topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a b"))
+        }),
+        case("V-147", Error, "a 201-character topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a".repeat(201)))
+        }),
+        case("V-147", Silent, "a 200-character topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a".repeat(200)))
+        }),
+        case("V-147", Silent, "a dotted topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("prod.shop"))
+        }),
+        case("V-148", Error, "compression brotli", || {
+            kafka("compression", json!("brotli"))
+        }),
+        case("V-148", Error, "protocol tls", || {
+            kafka("security_protocol", json!("tls"))
+        }),
+        case("V-148", Error, "mechanism gssapi", || {
+            pg_kafka().set("/pipelines/p/sink/kafka/sasl/mechanism", json!("gssapi"))
+        }),
+        case("V-148", Error, "protocol sasl", || {
+            kafka("security_protocol", json!("sasl"))
+        }),
+        case("V-148", Silent, "compression lz4", || {
+            kafka("compression", json!("lz4"))
+        }),
+        case("V-149", Error, "the default sasl_ssl without sasl", || {
+            pg_kafka().del("/pipelines/p/sink/kafka/sasl")
+        }),
+        case("V-149", Error, "sasl with plaintext", || {
+            kafka("security_protocol", json!("plaintext"))
+        }),
+        case("V-149", Silent, "plaintext without sasl", || {
+            kafka("security_protocol", json!("plaintext")).del("/pipelines/p/sink/kafka/sasl")
+        }),
+        case("V-149", Error, "tls with plaintext", || {
+            kafka("security_protocol", json!("plaintext"))
+                .del("/pipelines/p/sink/kafka/sasl")
+                .set(
+                    "/pipelines/p/sink/kafka/tls",
+                    json!({ "ca": "/etc/kafka/ca.pem" }),
+                )
+        }),
+        case("V-149", Error, "a user pair and a credentials file", || {
+            pg_kafka().set(
+                "/pipelines/p/sink/kafka/sasl/credentials_file",
+                json!("/etc/kafka/creds"),
+            )
+        }),
+        case("V-149", Error, "tls with sasl_plaintext", || {
+            kafka("security_protocol", json!("sasl_plaintext")).set(
+                "/pipelines/p/sink/kafka/tls",
+                json!({ "ca": "/etc/kafka/ca.pem" }),
+            )
+        }),
+        case("V-149", Error, "a cert without its key", || {
+            kafka("security_protocol", json!("ssl"))
+                .del("/pipelines/p/sink/kafka/sasl")
+                .set("/pipelines/p/sink/kafka/tls", json!({ "cert": "/c.pem" }))
+        }),
+        case("V-149", Error, "sasl without a password", || {
+            kafka("security_protocol", json!("sasl_plaintext")).set(
+                "/pipelines/p/sink/kafka/sasl",
+                json!({ "mechanism": "scram-sha-512", "user": "cdc" }),
+            )
+        }),
+        case("V-149", Silent, "sasl_plaintext with scram", || {
+            kafka("security_protocol", json!("sasl_plaintext")).set(
+                "/pipelines/p/sink/kafka/sasl",
+                json!({ "mechanism": "scram-sha-512", "user": "cdc", "password": "${PW}" }),
+            )
+        }),
+        case("V-152", Warning, "plain over sasl_plaintext", || {
+            kafka("security_protocol", json!("sasl_plaintext"))
+                .set("/pipelines/p/sink/kafka/sasl/mechanism", json!("plain"))
+        }),
+        case("V-152", Silent, "plain over sasl_ssl", || {
+            kafka(
+                "sasl",
+                json!({ "mechanism": "plain", "user": "cdc", "password": "${PW}" }),
+            )
+        }),
+        case(
+            "V-152",
+            Silent,
+            "the default scram over sasl_plaintext",
+            || kafka("security_protocol", json!("sasl_plaintext")),
+        ),
+        case("V-153", Error, "an unknown placeholder", || {
+            kafka("topic", json!("{prefix}.{db}.{table}"))
+        }),
+        case("V-153", Error, "an unclosed placeholder", || {
+            kafka("topic", json!("{prefix}.{table"))
+        }),
+        case("V-153", Error, "a slash", || {
+            kafka("topic", json!("cdc/{table}"))
+        }),
+        case("V-153", Error, "the reserved name", || {
+            kafka("topic", json!("{prefix}._data_avalanche_x"))
+        }),
+        case("V-153", Silent, "one topic for every table", || {
+            kafka("topic", json!("cdc.events"))
+        }),
+        case("V-153", Silent, "a topic per schema", || {
+            kafka("topic", json!("{prefix}.{schema}"))
+        }),
+        case(
+            "V-154",
+            Error,
+            "a markers topic without the reserved name",
+            || kafka("markers_topic", json!("cdc.markers")),
+        ),
+        case("V-154", Silent, "a markers topic of its own", || {
+            kafka("markers_topic", json!("cdc._data_avalanche_markers.orders"))
+        }),
+        case("V-155", Error, "two pipelines on one markers topic", || {
+            let mut b = pg_kafka();
+            let p = b["pipelines"]["p"].clone();
+            b = b.set("/pipelines/q", p).set("/pipelines/q/id", json!("q"));
+            b.set("/pipelines/q/sink/prefix", json!("p"))
+                .set("/pipelines/q/source/postgres/slot", json!("q_slot"))
+                .set("/pipelines/q/source/postgres/publication", json!("q_pub"))
+        }),
+        case(
+            "V-155",
+            Error,
+            "one markers topic, the brokers in another order",
+            || two_kafka_pipelines(json!(["k1:9092", "k2:9092"]), json!(["k2:9092", "k1:9092"])),
+        ),
+        case(
+            "V-155",
+            Error,
+            "one markers topic, one broker in common",
+            || two_kafka_pipelines(json!(["k1:9092", "k2:9092"]), json!(["k3:9092", "k2:9092"])),
+        ),
+        case(
+            "V-155",
+            Error,
+            "one markers topic, a broker's host in capitals",
+            || two_kafka_pipelines(json!(["k1:9092"]), json!(["K1:9092"])),
+        ),
+        case(
+            "V-155",
+            Silent,
+            "one markers topic, no broker in common",
+            || two_kafka_pipelines(json!(["k1:9092"]), json!(["k2:9092"])),
+        ),
+        case("V-155", Silent, "one host, another port", || {
+            two_kafka_pipelines(json!(["k1:9092"]), json!(["k1:9093"]))
+        }),
+        case("V-155", Silent, "two pipelines, two markers topics", || {
+            let mut b = pg_kafka();
+            let p = b["pipelines"]["p"].clone();
+            b = b.set("/pipelines/q", p).set("/pipelines/q/id", json!("q"));
+            b.set("/pipelines/q/source/postgres/slot", json!("q_slot"))
+                .set("/pipelines/q/source/postgres/publication", json!("q_pub"))
+        }),
+        case("V-150", Error, "transactional.id in properties", || {
+            kafka("properties", json!({ "transactional.id": "other" }))
+        }),
+        case("V-150", Error, "acks in properties", || {
+            kafka("properties", json!({ "acks": "1" }))
+        }),
+        case("V-150", Error, "an ssl key in properties", || {
+            kafka(
+                "properties",
+                json!({ "ssl.endpoint.identification.algorithm": "none" }),
+            )
+        }),
+        case("V-150", Error, "TLS verification off in properties", || {
+            kafka(
+                "properties",
+                json!({ "enable.ssl.certificate.verification": "false" }),
+            )
+        }),
+        case(
+            "V-150",
+            Error,
+            "bootstrap.servers's alias in properties",
+            || kafka("properties", json!({ "metadata.broker.list": "x:1" })),
+        ),
+        case("V-150", Error, "acks's alias in properties", || {
+            kafka("properties", json!({ "request.required.acks": "1" }))
+        }),
+        case(
+            "V-150",
+            Error,
+            "enable.auto.commit's alias in properties",
+            || kafka("properties", json!({ "auto.commit.enable": "true" })),
+        ),
+        case("V-150", Error, "a plugin in properties", || {
+            kafka("properties", json!({ "plugin.library.paths": "x" }))
+        }),
+        case("V-150", Silent, "client.id in properties", || {
+            kafka("properties", json!({ "client.id": "cdc" }))
+        }),
+        case("V-150", Silent, "linger.ms in properties", || {
+            kafka("properties", json!({ "linger.ms": "5" }))
+        }),
+        case("V-151", Error, "a 512-byte message limit", || {
+            kafka("max_message_bytes", json!(512))
+        }),
+        case(
+            "V-151",
+            Silent,
+            "librdkafka's largest message limit",
+            || kafka("max_message_bytes", json!(1_000_000_000)),
+        ),
+        case("V-151", Error, "a message limit over librdkafka's", || {
+            kafka("max_message_bytes", json!(1_000_000_001))
+        }),
+        case("V-151", Error, "a 20-minute transaction", || {
+            kafka("transaction_timeout", json!("20m"))
+        }),
+        case("V-151", Error, "an hour-long transaction", || {
+            kafka("transaction_timeout", json!("1h"))
+        }),
+        case("V-151", Error, "zero partitions", || {
+            kafka("partitions", json!(0))
+        }),
+        case("V-151", Silent, "a 4MiB limit and 3 partitions", || {
+            kafka("max_message_bytes", json!("4MiB"))
+                .set("/pipelines/p/sink/kafka/partitions", json!(3))
+        }),
         // enumerations
         case("V-015", Error, "cloud gcp", || {
             pg_delta().set("/globals/cloud", json!("gcp"))
@@ -802,4 +1047,17 @@ pub fn cases() -> Vec<Case> {
                 .set("/pipelines/p/sink/iceberg/catalog/rest/token", json!("t"))
         }),
     ]
+}
+
+/// Pipelines `p` and `q` on one markers topic (`q` takes `p`'s prefix), `p` on `p_brokers` and
+/// `q` on `q_brokers`.
+fn two_kafka_pipelines(p_brokers: Value, q_brokers: Value) -> Value {
+    let mut b = pg_kafka();
+    let p = b["pipelines"]["p"].clone();
+    b = b.set("/pipelines/q", p).set("/pipelines/q/id", json!("q"));
+    b.set("/pipelines/q/sink/prefix", json!("p"))
+        .set("/pipelines/q/source/postgres/slot", json!("q_slot"))
+        .set("/pipelines/q/source/postgres/publication", json!("q_pub"))
+        .set("/pipelines/p/sink/kafka/brokers", p_brokers)
+        .set("/pipelines/q/sink/kafka/brokers", q_brokers)
 }

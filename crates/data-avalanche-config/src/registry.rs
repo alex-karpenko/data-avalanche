@@ -194,7 +194,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.bucket"#,
-        r#"Resolvable."#,
+        r#"Resolvable; not for sink.type kafka (V-146)."#,
     ),
     rule(
         "V-013",
@@ -722,15 +722,15 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.type"#,
-        r#"∈ {iceberg, delta, object_store} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value …"#,
+        r#"∈ {iceberg, delta, object_store, kafka} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value …"#,
     ),
     rule(
         "V-084",
         Error,
         L::Pipeline,
         Config,
-        r#"sink.{iceberg,delta,object_store}"#,
-        r#"After merge, the block matching sink.type is present when that sink has required fields: iceberg must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden."#,
+        r#"sink.{iceberg,delta,object_store,kafka}"#,
+        r#"After merge, the block matching sink.type is present when that sink has required fields: iceberg and kafka must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden."#,
     ),
     rule(
         "V-085",
@@ -1196,6 +1196,102 @@ pub const RULES: &[RuleMeta] = &[
         r#"sink.object_store.compression"#,
         r#"∈ {none, gzip, zstd}; gzip or zstd only with encoding jsonl, jsona, cbor or csv (parquet compresses inside the file, avro is written uncompressed)."#,
     ),
+    rule(
+        "V-144",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.brokers"#,
+        r#"At least one host:port."#,
+    ),
+    rule(
+        "V-145",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"state.bucket with sink.type kafka"#,
+        r#"Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under."#,
+    ),
+    rule(
+        "V-146",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.bucket with sink.type kafka"#,
+        r#"Not allowed: the sink writes topics."#,
+    ),
+    rule(
+        "V-147",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.prefix with sink.type kafka"#,
+        r#"1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default <prefix>.<schema>.<table>) and starts the default markers topic's."#,
+    ),
+    rule(
+        "V-148",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.security_protocol, sasl.mechanism, compression"#,
+        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}."#,
+    ),
+    rule(
+        "V-149",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.sasl, sink.kafka.tls"#,
+        r#"sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together."#,
+    ),
+    rule(
+        "V-150",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.properties"#,
+        r#"No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id), none of their librdkafka aliases (metadata.broker.list, request.required.acks, auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification among them), and no plugin.library.paths."#,
+    ),
+    rule(
+        "V-151",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.max_message_bytes, transaction_timeout, partitions, replication_factor"#,
+        r#"max_message_bytes 1KiB – 1000000000 bytes (librdkafka's message.max.bytes range); transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set."#,
+    ),
+    rule(
+        "V-152",
+        Warning,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.sasl.mechanism plain with security_protocol sasl_plaintext"#,
+        r#"Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted."#,
+    ),
+    rule(
+        "V-153",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.topic"#,
+        r#"A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics)."#,
+    ),
+    rule(
+        "V-154",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.markers_topic"#,
+        r#"1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_"."#,
+    ),
+    rule(
+        "V-155",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.markers_topic across pipelines"#,
+        r#"Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1209,7 +1305,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 137);
+        assert_eq!(RULES.len(), 149);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

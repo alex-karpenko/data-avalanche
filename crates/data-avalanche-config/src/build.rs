@@ -1122,13 +1122,20 @@ fn partition_field(f: &RawPartitionField, at: &At, ctx: &mut Ctx) -> Option<Part
 
 fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx) -> Option<Sink> {
     let kind = req(ctx, &s.kind, at, "type");
-    // An object-store sink appends only, so its write mode defaults to changelog (§9.4).
+    // The object-store and Kafka sinks append, so their write mode defaults to changelog (§9.4).
     let default_mode = match ctx.peek(&s.kind) {
-        Some(SinkType::ObjectStore) => WriteMode::Changelog,
+        Some(SinkType::ObjectStore | SinkType::Kafka) => WriteMode::Changelog,
         _ => WriteMode::Mirror,
     };
     let write_mode = or(ctx, &s.write_mode, at, "write_mode", default_mode);
-    let bucket = req(ctx, &s.bucket, at, "bucket");
+    // A Kafka sink has no bucket (V-146 refuses one).
+    let bucket = match ctx.peek(&s.kind) {
+        Some(SinkType::Kafka) => {
+            touch(ctx, &s.bucket, at, "bucket");
+            Some(None)
+        }
+        _ => req(ctx, &s.bucket, at, "bucket").map(Some),
+    };
     let prefix = opt(ctx, &s.prefix, at, "prefix");
     let f = s.flush.clone().unwrap_or_default();
     let f_at = at.key("flush");
@@ -1194,11 +1201,13 @@ fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx)
         &at.key("object_store"),
         ctx,
     );
+    let kafka = s.kafka.as_ref().map(|k| kafka(k, &at.key("kafka"), ctx));
     let kind = kind?;
-    let (iceberg, delta, object_store) = match kind {
-        SinkType::Iceberg => (Some(iceberg??), None, None),
-        SinkType::Delta => (None, Some(delta?), None),
-        SinkType::ObjectStore => (None, None, Some(object_store?)),
+    let (iceberg, delta, object_store, kafka) = match kind {
+        SinkType::Iceberg => (Some(iceberg??), None, None, None),
+        SinkType::Delta => (None, Some(delta?), None, None),
+        SinkType::ObjectStore => (None, None, Some(object_store?), None),
+        SinkType::Kafka => (None, None, None, Some(kafka??)),
     };
     Some(Sink {
         kind,
@@ -1219,6 +1228,152 @@ fn sink(s: &RawSink, at: &At, id: Option<&str>, db: Option<&str>, ctx: &mut Ctx)
         iceberg,
         delta,
         object_store,
+        kafka,
+    })
+}
+
+/// `sink.kafka` (§9.4.5). The SASL block and the TLS material are in effect only for the
+/// protocols that use them; a present leaf elsewhere still gets `${VAR}` substituted (V-063).
+fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) -> Option<Kafka> {
+    let client = kafka_client(
+        KafkaClientLeaves {
+            brokers: &k.brokers,
+            security_protocol: &k.security_protocol,
+            sasl: &k.sasl,
+            tls: &k.tls,
+            properties: &k.properties,
+        },
+        at,
+        ctx,
+    );
+    let topic = or(ctx, &k.topic, at, "topic", KAFKA_TOPIC_DEFAULT.to_owned());
+    let markers_topic = opt(ctx, &k.markers_topic, at, "markers_topic");
+    let tombstones = or(ctx, &k.tombstones, at, "tombstones", true);
+    let schemas = or(ctx, &k.schemas, at, "schemas", true);
+    let compression = or(
+        ctx,
+        &k.compression,
+        at,
+        "compression",
+        KafkaCompression::Zstd,
+    );
+    let max_message_bytes = or(
+        ctx,
+        &k.max_message_bytes,
+        at,
+        "max_message_bytes",
+        ByteSize(ByteSize::MIB),
+    );
+    let transaction_timeout = or(
+        ctx,
+        &k.transaction_timeout,
+        at,
+        "transaction_timeout",
+        Duration::from_secs(60),
+    );
+    let create_topics = or(ctx, &k.create_topics, at, "create_topics", true);
+    let partitions = opt(ctx, &k.partitions, at, "partitions");
+    let replication_factor = opt(ctx, &k.replication_factor, at, "replication_factor");
+    let topic_config = map(ctx, &k.topic_config, at, "topic_config");
+    Some(Kafka {
+        client: client?,
+        topic: topic?,
+        markers_topic: markers_topic?,
+        tombstones: tombstones?,
+        schemas: schemas?,
+        compression: compression?,
+        max_message_bytes: max_message_bytes?.bytes(),
+        transaction_timeout: transaction_timeout?,
+        create_topics: create_topics?,
+        partitions: partitions?,
+        replication_factor: replication_factor?,
+        topic_config: topic_config?,
+    })
+}
+
+/// A Kafka client's leaves, wherever its block is (the sink's; from 1.5 the source's).
+struct KafkaClientLeaves<'a> {
+    brokers: &'a Option<Vec<Leaf<HostPort>>>,
+    security_protocol: &'a L<KafkaSecurity>,
+    sasl: &'a Option<RawSasl>,
+    tls: &'a Option<RawKafkaTls>,
+    properties: &'a Option<BTreeMap<String, Leaf<String>>>,
+}
+
+/// The client's settings: SASL only for `sasl_*` (its mechanism defaulting to `scram-sha-512`),
+/// the TLS material only for `ssl` and `sasl_ssl`; `security_protocol` defaults to `sasl_ssl`.
+fn kafka_client(k: KafkaClientLeaves<'_>, at: &At, ctx: &mut Ctx) -> Option<KafkaClient> {
+    let brokers = list(ctx, k.brokers, at, "brokers");
+    let protocol = or(
+        ctx,
+        k.security_protocol,
+        at,
+        "security_protocol",
+        KafkaSecurity::SaslSsl,
+    );
+    let (uses_sasl, uses_tls) = match protocol {
+        Some(KafkaSecurity::Plaintext) | None => (false, false),
+        Some(KafkaSecurity::Ssl) => (false, true),
+        Some(KafkaSecurity::SaslPlaintext) => (true, false),
+        Some(KafkaSecurity::SaslSsl) => (true, true),
+    };
+    let raw_sasl = k.sasl.clone().unwrap_or_default();
+    let sasl_at = at.key("sasl");
+    let sasl = if uses_sasl {
+        let mechanism = or(
+            ctx,
+            &raw_sasl.mechanism,
+            &sasl_at,
+            "mechanism",
+            SaslMechanism::ScramSha512,
+        );
+        let credentials = credentials(
+            ctx,
+            &raw_sasl.user,
+            &raw_sasl.password,
+            &raw_sasl.credentials_file,
+            &sasl_at,
+        );
+        Some(Some(Sasl {
+            mechanism: mechanism?,
+            credentials: credentials?,
+        }))
+    } else {
+        touch(ctx, &raw_sasl.mechanism, &sasl_at, "mechanism");
+        touch(ctx, &raw_sasl.user, &sasl_at, "user");
+        touch(ctx, &raw_sasl.password, &sasl_at, "password");
+        touch(
+            ctx,
+            &raw_sasl.credentials_file,
+            &sasl_at,
+            "credentials_file",
+        );
+        Some(None)
+    };
+    let raw_tls = k.tls.clone().unwrap_or_default();
+    let tls_at = at.key("tls");
+    let tls = if uses_tls {
+        let ca = pem(ctx, &raw_tls.ca, &tls_at, "ca", PemKind::Certificates);
+        let cert = pem(ctx, &raw_tls.cert, &tls_at, "cert", PemKind::Certificates);
+        let key = pem(ctx, &raw_tls.key, &tls_at, "key", PemKind::PrivateKey);
+        Some(KafkaTls {
+            ca: ca?,
+            cert: cert?,
+            key: key?,
+        })
+    } else {
+        touch(ctx, &raw_tls.ca, &tls_at, "ca");
+        touch(ctx, &raw_tls.cert, &tls_at, "cert");
+        touch(ctx, &raw_tls.key, &tls_at, "key");
+        Some(KafkaTls::default())
+    };
+    let properties = map(ctx, k.properties, at, "properties");
+    Some(KafkaClient {
+        brokers: brokers?,
+        security_protocol: protocol?,
+        sasl: sasl?,
+        tls: tls?,
+        properties: properties?,
     })
 }
 

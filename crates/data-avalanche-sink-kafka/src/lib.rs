@@ -1,0 +1,24 @@
+//! The Kafka sink (`sink.type: kafka`, DA-SINK-17): a table's change events as Debezium messages
+//! in its topic.
+//!
+//! One transactional producer per pipeline. Each table's append is one Kafka transaction, which
+//! carries the table's marker record in the pipeline's compacted markers topic; consumers read
+//! with `isolation.level=read_committed`. [`KafkaClient`] is shared with the 1.5 source.
+
+mod admin;
+mod client;
+mod config;
+mod error;
+mod markers;
+mod record;
+mod sink;
+#[cfg(test)]
+mod tests;
+
+pub use client::{
+    KafkaClient, RESERVED, Sasl, SaslMechanism, Security, TOPIC_NAME_MAX, Tls, topic_name_error,
+};
+pub use config::{Compression, DEBEZIUM_VERSION, KafkaSinkConfig, MARKERS_SUFFIX, TOPIC_DEFAULT};
+pub use error::Errors;
+pub use record::{MARKER_VERSION, MarkerRecord, PinDoc, StepDoc, marker_key, parse_marker_key};
+pub use sink::KafkaSink;

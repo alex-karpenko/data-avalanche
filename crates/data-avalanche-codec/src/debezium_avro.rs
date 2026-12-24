@@ -73,7 +73,10 @@ pub fn debezium_avro_schemas(
 }
 
 fn schemas(env: &Envelope<'_>) -> Result<AvroSchemas, CodecError> {
-    let key = env.key_schema()?.map(|s| schema_text(&s)).transpose()?;
+    let key = env
+        .key_schema(false)?
+        .map(|s| schema_text(&s))
+        .transpose()?;
     let value = schema_text(&env.value_schema()?)?;
     Ok(AvroSchemas { key, value })
 }
@@ -100,7 +103,7 @@ pub fn debezium_avro(
         opts.value_schema_id,
         envelope_columns(&env, &value_schema, opts.now_micros)?,
     )?;
-    let mut keys = match (env.key_schema()?, &texts.key) {
+    let mut keys = match (env.key_schema(false)?, &texts.key) {
         (Some(schema), Some(text)) => {
             let Kind::Struct(fields) = &schema.kind else {
                 unreachable!("a key schema is a struct")

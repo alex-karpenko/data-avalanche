@@ -18,7 +18,7 @@ mod json;
 mod parquet_file;
 mod row;
 
-pub use debezium::{Connector, DebeziumSource, KafkaMessage, debezium_topic};
+pub use debezium::{Connector, DebeziumSource, KafkaMessage, TABLE_KEY_FIELD, debezium_topic};
 pub use debezium_avro::{AvroSchemas, DebeziumAvro, debezium_avro, debezium_avro_schemas};
 pub use debezium_json::{DebeziumJson, debezium_json};
 pub use encoding::{Encoding, UnknownEncoding};

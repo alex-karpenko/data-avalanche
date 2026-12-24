@@ -350,10 +350,10 @@ The table format and where the tables are written.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `type` | `iceberg` \| `delta` \| `object_store` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables) or `object_store` (change files). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
-| `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
-| `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) | The bucket (Azure: container) of the pipeline's tables. |
-| `prefix` | string | the pipeline's id | pipeline restart |  | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. |
+| `type` | `iceberg` \| `delta` \| `object_store` \| `kafka` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
+| `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store and kafka | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
+| `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) [V-146](/data-avalanche/reference/validation-rules/#v-146) | The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics. |
+| `prefix` | string | the pipeline's id | pipeline restart | [V-147](/data-avalanche/reference/validation-rules/#v-147) | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |
 | `max_transaction_buffer_bytes` | byte size | `1GiB` | applied | [V-110](/data-avalanche/reference/validation-rules/#v-110) | The most one transaction may buffer. Without slicing, reaching it halts the pipeline rather than run the node out of memory. |
 | `buffer_capacity_rows` | integer | `200000` | applied | [V-111](/data-avalanche/reference/validation-rules/#v-111) | The capacity of the pipeline's internal queues: when the sink can't keep up, reading stops once they fill. |
@@ -412,13 +412,57 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 | `encoding` | `parquet` \| `jsonl` \| `jsona` \| `cbor` \| `avro` \| `csv` | `parquet` | pipeline restart | [V-142](/data-avalanche/reference/validation-rules/#v-142) | The file format of the change files: `parquet`, `jsonl`, `jsona`, `cbor`, `avro` or `csv`. |
 | `compression` | `none` \| `gzip` \| `zstd` | `none` | pipeline restart | [V-143](/data-avalanche/reference/validation-rules/#v-143) | Compression of a `jsonl`, `jsona`, `cbor` or `csv` file: `none`, `gzip` (`.gz`) or `zstd` (`.zst`). Parquet compresses inside the file (zstd); Avro files are written uncompressed. |
 
+## `pipelines.<name>.sink.kafka`
+
+Kafka topics (`type: kafka`): every change as a Debezium message in `<prefix>.<schema>.<table>`, each table's append one Kafka transaction. Consumers read with `isolation.level=read_committed`; the pipeline's state needs `state.bucket`.
+
+Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v-084).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `brokers` | list of host:port | — | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the sink connects to first, each `host:port`. |
+| `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-153](/data-avalanche/reference/validation-rules/#v-153) | Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. |
+| `markers_topic` | string | &lt;prefix&gt;._data_avalanche_markers | pipeline restart | [V-154](/data-avalanche/reference/validation-rules/#v-154) [V-155](/data-avalanche/reference/validation-rules/#v-155) | The compacted (`cleanup.policy` `compact`: a policy with `delete` would age markers out, and is refused), one-partition topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see. |
+| `security_protocol` | `plaintext` \| `ssl` \| `sasl_plaintext` \| `sasl_ssl` | `sasl_ssl` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the sink reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS). |
+| `tombstones` | boolean | `true` | pipeline restart |  | After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key. |
+| `schemas` | boolean | `true` | pipeline restart |  | Wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. |
+| `compression` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` | `zstd` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The producer's compression: `none`, `gzip`, `snappy`, `lz4` or `zstd`. |
+| `max_message_bytes` | byte size | `1MiB` | pipeline restart |  | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range. |
+| `transaction_timeout` | duration | `60s` | pipeline restart |  | How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. |
+| `create_topics` | boolean | `true` | pipeline restart |  | Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table. |
+| `partitions` | integer | the broker's num.partitions | pipeline restart |  | The partition count of the topics the sink creates (the markers topic always has one partition). |
+| `replication_factor` | integer | the broker's default.replication.factor | pipeline restart |  | The replication factor of the topics the sink creates (the markers topic included). |
+| `topic_config.<key>` | map of string | — | pipeline restart |  | A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's. |
+| `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused. |
+
+## `pipelines.<name>.sink.kafka.sasl`
+
+SASL authentication, for `security_protocol` `sasl_plaintext` or `sasl_ssl`.
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `mechanism` | `plain` \| `scram-sha-256` \| `scram-sha-512` | `scram-sha-512` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-152](/data-avalanche/reference/validation-rules/#v-152) | The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`. |
+| `user` | string | or credentials_file | pipeline restart |  | The SASL user. |
+| `password` | string | or credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
+| `credentials_file` | string | or user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
+
+## `pipelines.<name>.sink.kafka.tls`
+
+TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
+| `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
+| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+
 ## `pipelines.<name>.state`
 
 Where the pipeline keeps its state, when not beside its tables.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `bucket` | string | sink.bucket | pipeline restart |  | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. |
+| `bucket` | string | sink.bucket | pipeline restart | [V-145](/data-avalanche/reference/validation-rules/#v-145) | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The state's prefix when `state.bucket` is set; `defaults.state.prefix` is its parent. |
 
 ## `pipelines.<name>.schema_evolution`

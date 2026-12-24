@@ -1,0 +1,159 @@
+//! The sink's topic administration: whether a topic exists, creating one and waiting until it
+//! shows, its `cleanup.policy`, and the markers topic's own checks.
+
+use std::time::{Duration, Instant};
+
+use data_avalanche_core::SinkError;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+
+use crate::error::{Class, Errors, classify};
+use crate::sink::{CALL_TIMEOUT, KafkaSink, OffRuntime, blocking, permanent, transient};
+
+/// How long the sink waits before it asks again for a topic just created.
+const VISIBLE_WAIT: Duration = Duration::from_millis(100);
+
+impl KafkaSink {
+    /// An admin client, dropped on the blocking pool (its drop joins its thread).
+    pub(crate) fn admin(&self) -> Result<OffRuntime<AdminClient<Errors>>, SinkError> {
+        self.config
+            .client()
+            .create_with_context(self.errors.clone())
+            .map(OffRuntime::new)
+            .map_err(|e| permanent(self.errors.reason("the Kafka admin client's settings", &e)))
+    }
+
+    pub(crate) fn admin_options() -> AdminOptions {
+        AdminOptions::new()
+            .request_timeout(Some(CALL_TIMEOUT))
+            .operation_timeout(Some(CALL_TIMEOUT))
+    }
+
+    /// Whether `topic` exists (the metadata, no auto-creation).
+    pub(crate) async fn exists(&self, topic: &str) -> Result<bool, SinkError> {
+        let admin = self.admin()?;
+        let name = topic.to_owned();
+        let md = blocking(move || admin.inner().fetch_metadata(Some(&name), CALL_TIMEOUT))
+            .await?
+            .map_err(|e| transient(self.errors.reason(&format!("the metadata of {topic}"), &e)))?;
+        Ok(md
+            .topics()
+            .iter()
+            .any(|t| t.name() == topic && t.error().is_none()))
+    }
+
+    /// Creates `topic` (another's creation first is fine), then waits until the metadata shows
+    /// it: just after a create, a broker can still answer that it doesn't know the topic, and
+    /// describe its config as empty (measured, V7).
+    pub(crate) async fn create(&self, topic: NewTopic<'_>) -> Result<(), SinkError> {
+        let name = topic.name.to_owned();
+        let results = self
+            .admin()?
+            .create_topics(&[topic], &Self::admin_options())
+            .await
+            .map_err(|e| transient(self.errors.reason(&format!("creating {name}"), &e)))?;
+        for r in results {
+            match r {
+                Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+                Err((_, code)) => {
+                    use RDKafkaErrorCode as C;
+                    let e = KafkaError::AdminOp(code);
+                    let reason = self.errors.reason(&format!("creating topic {name}"), &e);
+                    // A broker's refusal of the topic's settings won't change on a retry.
+                    let refused = matches!(
+                        code,
+                        C::PolicyViolation
+                            | C::InvalidConfig
+                            | C::InvalidReplicationFactor
+                            | C::InvalidPartitions
+                    );
+                    return Err(if refused || classify(&e) == Class::Permanent {
+                        permanent(reason)
+                    } else {
+                        transient(reason)
+                    });
+                }
+            }
+        }
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        while !self.exists(&name).await? {
+            if Instant::now() >= deadline {
+                return Err(transient(format!(
+                    "topic {name} was created but isn't in the metadata after {CALL_TIMEOUT:?}"
+                )));
+            }
+            tokio::time::sleep(VISIBLE_WAIT).await;
+        }
+        Ok(())
+    }
+
+    /// The topic's `cleanup.policy`. Every topic has one (the broker's default at least): an
+    /// answer without it is a broker that doesn't know the topic yet, so it is asked again.
+    pub(crate) async fn cleanup_policy(&self, topic: &str) -> Result<String, SinkError> {
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        loop {
+            let results = self
+                .admin()?
+                .describe_configs(&[ResourceSpecifier::Topic(topic)], &Self::admin_options())
+                .await
+                .map_err(|e| {
+                    transient(self.errors.reason(&format!("the config of {topic}"), &e))
+                })?;
+            let resource = results
+                .into_iter()
+                .next()
+                .ok_or_else(|| transient(format!("the config of {topic}: no answer")))?
+                .map_err(|code| {
+                    transient(self.errors.reason(
+                        &format!("the config of {topic}"),
+                        &KafkaError::AdminOp(code),
+                    ))
+                })?;
+            if let Some(policy) = resource.get("cleanup.policy").and_then(|e| e.value.clone()) {
+                return Ok(policy);
+            }
+            if Instant::now() >= deadline {
+                return Err(transient(format!(
+                    "the config of {topic}: no cleanup.policy after {CALL_TIMEOUT:?}"
+                )));
+            }
+            tokio::time::sleep(VISIBLE_WAIT).await;
+        }
+    }
+
+    /// The markers topic: created compacted with one partition, or checked to be compacted and
+    /// not deleting too (a table's marker must outlive any retention).
+    pub(crate) async fn ensure_markers_topic(&self) -> Result<(), SinkError> {
+        let topic = self.config.markers_topic();
+        if !self.exists(&topic).await? {
+            if !self.config.create_topics {
+                return Err(permanent(format!(
+                    "the markers topic {topic} doesn't exist and sink.kafka.create_topics is false: create it with one partition and cleanup.policy=compact"
+                )));
+            }
+            let rf = self.config.replication_factor.map_or(-1, |r| r as i32);
+            self.create(
+                NewTopic::new(&topic, 1, TopicReplication::Fixed(rf))
+                    .set("cleanup.policy", "compact"),
+            )
+            .await?;
+        }
+        let policy = self.cleanup_policy(&topic).await?;
+        if !is_compact(&policy) || deletes(&policy) {
+            return Err(permanent(format!(
+                "the markers topic {topic} has cleanup.policy={policy}: it must be compact, without delete, or a table's marker would age out with the topic's retention"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a `cleanup.policy` value includes `compact`.
+pub(crate) fn is_compact(policy: &str) -> bool {
+    policy.split(',').any(|p| p.trim() == "compact")
+}
+
+/// Whether a `cleanup.policy` value includes `delete`: records age out with the retention.
+fn deletes(policy: &str) -> bool {
+    policy.split(',').any(|p| p.trim() == "delete")
+}
