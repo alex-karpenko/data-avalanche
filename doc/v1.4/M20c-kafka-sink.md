@@ -37,7 +37,9 @@ DA-CFG-11). librdkafka is built from source and linked statically, beside rustls
   `init_transactions` (which fences every older producer of the pipeline and aborts its open
   transaction, about 0.6 s, K2), checks or creates the markers topic, then reads it to its end with
   `read_committed` into a cache. The pipeline writes one table at a time (`writer.rs`), so the
-  cache is the truth while the producer lives.
+  cache is the truth while the producer lives, provided no call is cut off mid-way: every call
+  takes the writer out of the cache while it runs, so a cancelled one leaves none (Deviations,
+  Task 4).
 - **Any failure after `begin_transaction`** that isn't a fence or a refusal **drops the producer.**
   The next call starts again, and its fresh read of the markers says whether the failed commit
   landed: a lost commit answer becomes `SkippedCovered`, not a duplicate.
@@ -945,4 +947,37 @@ mirror and delivery are M20d–f's), DA-DEP-7 ✅, DA-CFG-11 ✅, a dated sectio
 
 ## Deviations during execution
 
-None yet.
+- **Task 2.** The replay's patch lacked some of the task's own test cases (the masked-secrets test;
+  V-147's `"a b"` and 201 characters, V-148's `tls` and `gssapi`, V-149's pair with a
+  `credentials_file` and `tls` over `sasl_plaintext`, V-150's `acks`, V-151's `20m`), and five
+  `sink.kafka` field docs said less than §9.4.5. The review found them; `33127ac` adds them.
+- **Task 3.**
+  - The broker was started with `docker compose -f test-infra/compose.yaml up -d --wait --no-deps
+    kafka`, not `test-infra/up.sh`: a worktree's `test-infra/` shares the compose project with
+    the main checkout, so a full `up` could recreate the running servers. `up.sh` itself is
+    unchanged (it starts every default service, `kafka` now among them).
+  - The workspace's `data-avalanche-sink-kafka` dependency entry moved to Task 5: until the binary
+    uses it, cargo warns on every command (`unused workspace dependency`). The crate's own
+    dependencies are the task's; Task 4 added the sink's.
+  - `RDKafkaError` has no public constructor, so `KafkaError::Transaction`'s unwrap is tested
+    through `classify_code`; Task 4's broker tests exercise real transaction errors.
+- **Task 4.**
+  - **A cancelled call left a stale cache (found by the review, fixed in `8a20aef`).** The
+    pipeline aborts a session's writer task when the session fails, then opens another over the
+    same sink. Cut off while `commit_transaction` ran, an append's commit still landed, but the
+    cache kept the old marker and the replay committed the events again: a duplicate. Every call
+    now takes the writer out of the state while it runs and puts it back only after a commit, so a
+    dropped call leaves the writer `Idle`; the next call's `init_transactions` and markers read say
+    what landed. Two broker tests pin it (cancelled after the commit landed → `SkippedCovered`;
+    before → written once), both failing on `19ee0a4`.
+  - **A `Permanent` failure drops the producer too** (measured: after the broker's
+    `MessageSizeTooLarge`, the same producer purged the next transaction's first message). The next
+    call starts a producer again; the table still halts.
+  - A fenced writer stays fenced without an epoch; `evolve` and `append` report `owner_epoch + 1`,
+    and `ensure_table` (no epoch, no fenced answer in the trait) answers `Transient`. A reader's
+    write calls are `Permanent` before any connection.
+  - The marker record's own size is checked against `max_message_bytes` before the transaction.
+  - Topic administration and the markers read are in `src/admin.rs` and `src/markers.rs`
+    (`d6f43e8`), leaving `src/sink.rs` the protocol and the `Sink` impl. The crate has 36 lib
+    tests (the plan's 32, Task 3's fencing-codes test, the two cancel tests and the broker's size
+    refusal).
