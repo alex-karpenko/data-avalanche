@@ -68,10 +68,10 @@ Token verification for `auth: oauth2`, and the web console's sign-in client.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `issuer` | string | — | applied |  | The `iss` a token must carry (`auth: oauth2`). |
+| `issuer` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The `iss` a token must carry (`auth: oauth2`). |
 | `audience` | string | — | applied |  | The `aud` a token must carry, when set. |
-| `jwks_url` | string | — | applied |  | Where the API fetches the signing keys; optional when `discovery_url` is set. |
-| `discovery_url` | string | — | applied |  | The issuer's OpenID discovery document, which names its keys. |
+| `jwks_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the signing keys; optional when `discovery_url` is set. |
+| `discovery_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The issuer's OpenID discovery document, which names its keys. |
 | `roles_claim` | string | `roles` | applied |  | The claim, a dotted JSON path, that holds the caller's roles. |
 | `client_id` | string | — | applied |  | The web console's client at the identity provider, for its sign-in (authorization code with PKCE). Token verification doesn't use it. Needed for the console under `oauth2` (V-136). |
 | `client_secret` | string | — | applied | [V-133](/data-avalanche/reference/validation-rules/#v-133) | The console client's secret, only for a client the provider registered as confidential. A secret; needs `client_id` (V-133). |
