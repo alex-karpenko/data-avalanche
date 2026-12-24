@@ -429,6 +429,7 @@ pipelines:
         max_message_bytes: 2MiB
         transaction_timeout: 30s
         partitions: 6
+        replication_factor: 3
         topic_config: { retention.ms: "86400000" }
         properties: { client.id: cdc }
     state: { bucket: state }
@@ -466,7 +467,7 @@ pipelines:
         assert_eq!(k.max_message_bytes, 2 << 20);
         assert_eq!(k.transaction_timeout, Duration::from_secs(30));
         assert!(k.create_topics);
-        assert_eq!((k.partitions, k.replication_factor), (Some(6), None));
+        assert_eq!((k.partitions, k.replication_factor), (Some(6), Some(3)));
         assert_eq!(k.topic_config["retention.ms"], "86400000");
         assert_eq!(k.client.properties["client.id"], "cdc");
         let factory = Factory::new(&c.globals).unwrap();
