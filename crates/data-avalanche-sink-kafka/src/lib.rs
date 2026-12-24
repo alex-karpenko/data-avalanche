@@ -9,6 +9,9 @@ mod client;
 mod config;
 mod error;
 mod record;
+mod sink;
+#[cfg(test)]
+mod tests;
 
 pub use client::{
     KafkaClient, RESERVED, Sasl, SaslMechanism, Security, TOPIC_NAME_MAX, Tls, topic_name_error,
@@ -16,3 +19,4 @@ pub use client::{
 pub use config::{Compression, DEBEZIUM_VERSION, KafkaSinkConfig, MARKERS_SUFFIX, TOPIC_DEFAULT};
 pub use error::Errors;
 pub use record::{MARKER_VERSION, MarkerRecord, PinDoc, StepDoc, marker_key, parse_marker_key};
+pub use sink::KafkaSink;

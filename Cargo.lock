@@ -1997,13 +1997,21 @@ dependencies = [
 name = "data-avalanche-sink-kafka"
 version = "1.3.0"
 dependencies = [
+ "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "async-trait",
  "base64 0.23.1",
+ "data-avalanche-codec",
  "data-avalanche-core",
+ "data-avalanche-pipeline",
+ "data-avalanche-testkit",
+ "proptest",
  "rdkafka",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

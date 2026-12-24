@@ -964,6 +964,7 @@ fn json_matches(server: &str, divergences: &[Divergence]) {
         &DebeziumJson {
             schemas: true,
             tombstones: true,
+            table_in_key: false,
             now_micros: 0,
         },
     )

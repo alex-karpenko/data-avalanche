@@ -73,6 +73,11 @@ pub fn debezium_topic(table: &TableRef, source: &DebeziumSource) -> String {
     format!("{}.{}.{}", source.name, table.schema, table.name)
 }
 
+/// The key field that names an event's table when tables share a topic: the one Debezium's
+/// topic router (`ByLogicalTableRouter`, `key.enforce.uniqueness`) adds, valued with the table's
+/// own topic.
+pub const TABLE_KEY_FIELD: &str = "__dbz__physicalTableIdentifier";
+
 /// One Kafka message: its key and value bytes. `key: None` is a null key (a keyless table, a
 /// truncate); `value: None` is a tombstone.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -648,16 +653,34 @@ fn at(source: &DebeziumSource, seq: &str, txn: Option<&LogTxn>) -> Result<At, Co
 }
 
 impl Envelope<'_> {
-    /// The key's schema, `<topic>.Key`; `None` for a keyless table.
-    pub fn key_schema(&self) -> Result<Option<ConnectSchema>, CodecError> {
+    /// The key's schema, `<topic>.Key`; `None` for a keyless table. With `table_in_key` (a
+    /// shared topic), [`TABLE_KEY_FIELD`] follows the key's columns, a required string, as
+    /// Debezium's topic router adds it.
+    ///
+    /// # Errors
+    /// [`CodecError::Shape`] when a key column is named [`TABLE_KEY_FIELD`] in a shared topic.
+    pub fn key_schema(&self, table_in_key: bool) -> Result<Option<ConnectSchema>, CodecError> {
         if self.key_columns.is_empty() {
             return Ok(None);
         }
-        let fields = self
+        let mut fields = self
             .key_columns
             .iter()
             .map(|f| Ok((f.name().clone(), connect_schema(f, false, f.name())?)))
-            .collect::<Result<_, CodecError>>()?;
+            .collect::<Result<Vec<_>, CodecError>>()?;
+        if table_in_key {
+            if fields.iter().any(|(name, _)| name == TABLE_KEY_FIELD) {
+                return Err(CodecError::Shape(format!(
+                    "table {}.{}: a key column is named {TABLE_KEY_FIELD}, the field a shared \
+                     topic's key names its table with",
+                    self.schema, self.table
+                )));
+            }
+            fields.push((
+                TABLE_KEY_FIELD.to_string(),
+                ConnectSchema::of(Kind::String, false),
+            ));
+        }
         Ok(Some(ConnectSchema::structure(
             fields,
             false,

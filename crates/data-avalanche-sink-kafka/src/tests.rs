@@ -1,0 +1,866 @@
+//! The sink's checks that need no broker, then the append protocol against the test broker
+//! (`DATA_AVALANCHE_IT`, test-infra's `kafka`): one transaction per append, the guard, the
+//! fence, a crash before the commit, a lost commit answer, compacted topics, tombstones, the
+//! size limit, evolve, the reader, and the four security protocols.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use data_avalanche_core::position::Lsn;
+use data_avalanche_core::{
+    CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
+    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkError,
+    SourceEngine, SourceOrigin, SourcePosition, SourceSeq, TableChangeLog, TableChangeSet,
+    TableRef, TableSchema, TableSpec,
+};
+use data_avalanche_pipeline::{Lineage, TableLog};
+use data_avalanche_testkit::require_it;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::client::DefaultClientContext;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::KafkaError;
+use rdkafka::message::Message;
+use rdkafka::{Offset, TopicPartitionList};
+use serde_json::Value;
+
+use crate::sink::BeforeCommit;
+use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
+
+const BROKER: &str = "localhost:59092";
+
+fn items() -> TableRef {
+    TableRef::new("public", "items")
+}
+
+fn schema(note: bool, keyed: bool) -> TableSchema {
+    schema_of(items(), note, keyed)
+}
+
+fn schema_of(table: TableRef, note: bool, keyed: bool) -> TableSchema {
+    let mut columns = vec![
+        ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+        ColumnSchema::new("doc", V::Text, "text"),
+    ];
+    if note {
+        columns.push(ColumnSchema::new("note", V::Text, "text"));
+    }
+    let key = if keyed { vec!["id".into()] } else { vec![] };
+    TableSchema::new(table, columns, key).unwrap()
+}
+
+fn spec(keyed: bool) -> TableSpec {
+    TableSpec::new(&schema(false, keyed), vec![]).unwrap()
+}
+
+/// A run's own names: each test's topics and transactional id are its own.
+fn unique(name: &str) -> String {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("t{name}{n}")
+}
+
+/// A sink of pipeline `prefix` (each test its own transactional id: the tests run at once), on
+/// the test broker's PLAINTEXT listener (the default is SASL over TLS).
+fn config(prefix: &str) -> KafkaSinkConfig {
+    let mut c = KafkaSinkConfig::new(prefix, prefix, vec![BROKER.into()]);
+    c.client.security = Security::Plaintext;
+    c
+}
+
+fn bound(config: KafkaSinkConfig) -> KafkaSink {
+    let s = KafkaSink::new(config);
+    s.bind_source(&SourceOrigin {
+        engine: SourceEngine::Postgres,
+        server_id: None,
+        binlog_base: None,
+    });
+    s
+}
+
+/// One change of `items`: `(op, id, doc)`; `None` is a truncate (its id and doc ignored).
+type Change<'a> = (Option<Op>, i64, &'a str);
+
+const INS: Option<Op> = Some(Op::Insert);
+const UPD: Option<Op> = Some(Op::Update);
+const DEL: Option<Op> = Some(Op::Delete);
+const TRUNC: Option<Op> = None;
+
+/// One transaction per `(commit, changes)`, its identity 5 below its commit.
+fn log_of(schema: TableSchema, txns: &[(u64, &[Change<'_>])]) -> TableChangeLog {
+    let keyed = !schema.identifier().is_empty();
+    let note = schema.column("note").is_some();
+    let table = schema.table().clone();
+    let mut tl = TableLog::new(schema);
+    let mut seq = 0;
+    for (commit, changes) in txns {
+        let txn = SourcePosition::Pg(Lsn(commit - 5));
+        for (op, id, doc) in *changes {
+            seq += 1;
+            let mut cells = vec![
+                ("id".into(), C::Int64(*id)),
+                ("doc".into(), C::Text((*doc).into())),
+            ];
+            if note {
+                cells.push(("note".into(), C::Text("n".into())));
+            }
+            let image = Row(cells);
+            let Some(op) = *op else {
+                tl.truncate(SourceSeq::Pg(Lsn(commit * 10 + seq)), 1_700_000_000_000_000);
+                continue;
+            };
+            let (before, after) = match op {
+                Op::Delete if keyed => (Some(Row(vec![("id".into(), C::Int64(*id))])), None),
+                Op::Delete => (Some(image), None),
+                _ => (None, Some(image)),
+            };
+            tl.apply(&CdcEvent {
+                op,
+                table: table.clone(),
+                before,
+                after,
+                source_pos: txn.clone(),
+                change_seq: SourceSeq::Pg(Lsn(commit * 10 + seq)),
+                xid: *commit,
+                commit_ts_micros: 1_700_000_000_000_000,
+            })
+            .unwrap();
+        }
+        tl.commit_txn(&txn, &SourcePosition::Pg(Lsn(*commit)), true);
+    }
+    let end = txns.last().map_or(1, |t| t.0);
+    tl.flush(
+        &Lineage {
+            source_db: "db".into(),
+            pipeline: "p".into(),
+        },
+        PositionRange {
+            start: SourcePosition::Pg(Lsn(1)),
+            end: SourcePosition::Pg(Lsn(end)),
+            last_change: SourcePosition::Pg(Lsn(end)),
+        },
+        None,
+    )
+}
+
+fn log(txns: &[(u64, &[Change<'_>])]) -> TableChangeLog {
+    log_of(schema(false, true), txns)
+}
+
+fn marker(epoch: u64, log: &TableChangeLog) -> CommitMarker {
+    marker_of("p", epoch, log)
+}
+
+fn marker_of(pipeline: &str, epoch: u64, log: &TableChangeLog) -> CommitMarker {
+    CommitMarker {
+        owner_epoch: epoch,
+        committed_position: log.position.end.clone(),
+        pipeline_id: pipeline.into(),
+        pin: log.pin(),
+        snapshot: log.step.clone(),
+    }
+}
+
+async fn append(s: &KafkaSink, l: TableChangeLog, epoch: u64) -> Result<CommitOutcome, SinkError> {
+    let m = marker_of(&s.config().pipeline_id, epoch, &l);
+    s.append(l, m).await
+}
+
+/// A topic's committed messages, partition 0, from the start to the end.
+fn messages(config: &ClientConfig, topic: &str) -> Vec<(Option<Value>, Option<Value>)> {
+    let mut c = config.clone();
+    c.set("group.id", "tests")
+        .set("enable.auto.commit", "false")
+        .set("isolation.level", "read_committed")
+        .set("enable.partition.eof", "true");
+    let consumer: BaseConsumer = c.create().unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, 0, Offset::Beginning)
+        .unwrap();
+    consumer.assign(&tpl).unwrap();
+    let json = |b: Option<&[u8]>| b.map(|b| serde_json::from_slice::<Value>(b).unwrap());
+    let mut out = vec![];
+    loop {
+        match consumer.poll(Duration::from_secs(20)) {
+            None => panic!("{topic}: no end in 20 s"),
+            Some(Err(KafkaError::PartitionEOF(_))) => return out,
+            Some(Err(e)) => panic!("{topic}: {e}"),
+            Some(Ok(m)) => out.push((json(m.key()), json(m.payload()))),
+        }
+    }
+}
+
+fn plain() -> ClientConfig {
+    let mut c = ClientConfig::new();
+    c.set("bootstrap.servers", BROKER);
+    c
+}
+
+/// Each message as `op id` (`-` for a tombstone, `t` for a truncate), in order.
+fn ops(prefix: &str) -> Vec<String> {
+    messages(&plain(), &format!("{prefix}.public.items"))
+        .into_iter()
+        .map(|(key, value)| match value {
+            None => format!("- {}", key.unwrap()["payload"]["id"]),
+            Some(v) => {
+                let p = &v["payload"];
+                let op = p["op"].as_str().unwrap().to_owned();
+                let id = if op == "d" {
+                    &p["before"]["id"]
+                } else {
+                    &p["after"]["id"]
+                };
+                format!("{op} {id}")
+            }
+        })
+        .collect()
+}
+
+async fn create_topic(name: &str, config: &[(&str, &str)]) {
+    let admin: AdminClient<DefaultClientContext> = plain().create().unwrap();
+    let mut t = NewTopic::new(name, 1, TopicReplication::Fixed(1));
+    for (k, v) in config {
+        t = t.set(k, v);
+    }
+    let r = admin
+        .create_topics(&[t], &AdminOptions::new())
+        .await
+        .unwrap();
+    r[0].as_ref().unwrap();
+}
+
+// --- No broker ---
+
+#[test]
+fn a_topic_name_is_the_prefix_schema_and_table_when_kafka_allows_it() {
+    let s = KafkaSink::new(config("shop"));
+    assert_eq!(s.topic(&items()).unwrap(), "shop.public.items");
+    let codec = data_avalanche_codec::debezium_topic(
+        &items(),
+        &data_avalanche_codec::DebeziumSource {
+            connector: data_avalanche_codec::Connector::Postgresql,
+            name: "shop".into(),
+            version: crate::DEBEZIUM_VERSION.into(),
+            server_id: None,
+            binlog_base: None,
+        },
+    );
+    assert_eq!(s.topic(&items()).unwrap(), codec, "the codec's topic");
+    let e = s.topic(&TableRef::new("public", "a b")).unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("' '")),
+        "{e}"
+    );
+    let long = "x".repeat(240);
+    let e = s.topic(&TableRef::new("public", &long)).unwrap_err();
+    assert!(e.to_string().contains("249"), "{e}");
+    let e = s
+        .topic(&TableRef::new("public", "_data_avalanche_markers"))
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("only a markers topic")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn a_callers_bug_is_refused_before_any_connection() {
+    // No broker answers here: each refusal comes first.
+    let s = KafkaSink::new(KafkaSinkConfig::new("p", "x", vec!["localhost:1".into()]));
+    let l = log(&[(10, &[(INS, 1, "a")])]);
+    let mut m = marker(1, &l);
+    m.committed_position = SourcePosition::Pg(Lsn(99));
+    assert!(matches!(
+        s.append(l.clone(), m).await,
+        Err(SinkError::Permanent { .. })
+    ));
+    let mut m = marker(1, &l);
+    m.pipeline_id = "other".into();
+    assert!(matches!(
+        s.append(l, m).await,
+        Err(SinkError::Permanent { .. })
+    ));
+    let l = log(&[(10, &[(INS, 1, "a")])]);
+    let cs = TableChangeSet {
+        table: items(),
+        schema: data_avalanche_core::upsert_schema(&schema(false, true)),
+        identifier: vec!["id".into()],
+        truncate: false,
+        upserts: vec![],
+        deletes: vec![],
+        position: l.position.clone(),
+        split: None,
+        snapshot: false,
+        reposition: false,
+    };
+    let e = s.commit(cs, marker(1, &l)).await.unwrap_err();
+    assert!(e.to_string().contains("appends only"), "{e}");
+    let partitioned = TableSpec {
+        partition_by: vec![data_avalanche_core::PartitionField {
+            column: "id".into(),
+            transform: data_avalanche_core::PartitionTransform::Identity,
+        }],
+        ..spec(true)
+    };
+    let e = s.ensure_table(&partitioned).await.unwrap_err();
+    assert!(e.to_string().contains("by the key only"), "{e}");
+}
+
+// --- The test broker ---
+
+#[tokio::test]
+async fn an_append_is_its_events_and_its_marker_in_one_transaction() {
+    require_it!();
+    let prefix = unique("append");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    s.ensure_table(&spec(true)).await.unwrap();
+    let state = s.table_state(&items()).await.unwrap();
+    assert!(state.exists && state.marker.is_none());
+    assert_eq!(state.identifier, vec!["id".to_owned()]);
+    let l = log(&[
+        (10, &[(INS, 1, "a"), (INS, 2, "b")]),
+        (20, &[(UPD, 1, "c")]),
+    ]);
+    assert!(matches!(
+        append(&s, l.clone(), 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(ops(&prefix), ["c 1", "c 2", "u 1"]);
+    let (key, value) = &messages(&plain(), &format!("{prefix}.public.items"))[0];
+    assert_eq!(
+        key.as_ref().unwrap()["payload"],
+        serde_json::json!({"id": 1})
+    );
+    let v = &value.as_ref().unwrap()["payload"];
+    assert_eq!(v["source"]["connector"], "postgresql");
+    assert_eq!(v["source"]["name"], prefix.as_str());
+    assert_eq!(v["source"]["version"], "3.8.0.Final");
+    // A replay is skipped; a restart reads the marker back.
+    assert!(matches!(
+        append(&s, l.clone(), 1).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    ));
+    let again = bound(config(&prefix));
+    let m = again.table_state(&items()).await.unwrap().marker.unwrap();
+    assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(20)));
+    assert_eq!(m.owner_epoch, 1);
+    assert!(matches!(
+        append(&again, l, 1).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    ));
+    let more = log(&[(30, &[(DEL, 2, "")])]);
+    assert!(matches!(
+        append(&again, more, 1).await.unwrap(),
+        CommitOutcome::Committed { version: 2, .. }
+    ));
+    assert_eq!(
+        ops(&prefix),
+        ["c 1", "c 2", "u 1", "d 2", "- 2"],
+        "the delete's tombstone"
+    );
+    assert_eq!(again.held_tables().await.unwrap(), vec![items()]);
+    let facts = again.facts(&items()).await.unwrap().unwrap();
+    assert_eq!(
+        facts.location.as_deref(),
+        Some(format!("{prefix}.public.items").as_str())
+    );
+    assert_eq!(facts.version, 2);
+}
+
+#[tokio::test]
+async fn a_crash_before_the_commit_leaves_nothing_and_the_retry_writes_once() {
+    require_it!();
+    let prefix = unique("crash");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let l = log(&[(10, &[(INS, 1, "a"), (INS, 2, "b")])]);
+    *s.before_commit.lock().unwrap() = BeforeCommit::Crash;
+    let e = append(&s, l.clone(), 1).await.unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    *s.before_commit.lock().unwrap() = BeforeCommit::Continue;
+    // The retry starts a new producer: its init ends the dead one's transaction.
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(ops(&prefix), ["c 1", "c 2"]);
+}
+
+#[tokio::test]
+async fn a_lost_commit_answer_is_found_in_the_markers() {
+    require_it!();
+    let prefix = unique("lost");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let l = log(&[(10, &[(INS, 1, "a")])]);
+    *s.before_commit.lock().unwrap() = BeforeCommit::LoseAnswer;
+    assert!(append(&s, l.clone(), 1).await.unwrap_err().is_transient());
+    *s.before_commit.lock().unwrap() = BeforeCommit::Continue;
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    ));
+    assert_eq!(ops(&prefix), ["c 1"]);
+}
+
+#[tokio::test]
+async fn a_newer_producer_fences_the_older_and_a_newer_marker_fences_a_restart() {
+    require_it!();
+    let prefix = unique("fence");
+    let old = bound(config(&prefix));
+    old.ensure_table(&spec(true)).await.unwrap();
+    append(&old, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap();
+    // The new owner starts: its init fences the old producer.
+    let new = bound(config(&prefix));
+    assert!(new.table_state(&items()).await.unwrap().exists);
+    let late = append(&old, log(&[(20, &[(INS, 2, "b")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(late, CommitOutcome::Fenced { current_epoch: 2 });
+    let after = append(&old, log(&[(30, &[(INS, 3, "c")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        CommitOutcome::Fenced { current_epoch: 2 },
+        "it stays fenced"
+    );
+    append(&new, log(&[(20, &[(INS, 2, "b")])]), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        ops(&prefix),
+        ["c 1", "c 2"],
+        "the zombie's message never shows"
+    );
+    // An old owner restarted (a new producer, its epoch 1): the marker's epoch 2 fences it.
+    let restarted = bound(config(&prefix));
+    let r = append(&restarted, log(&[(40, &[(INS, 4, "d")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(r, CommitOutcome::Fenced { current_epoch: 2 });
+    let delta = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::AddColumn(ColumnSchema::new(
+            "note",
+            V::Text,
+            "text",
+        ))],
+    };
+    assert_eq!(
+        restarted.evolve(&items(), &delta, 1).await.unwrap(),
+        EvolveOutcome::Fenced { current_epoch: 2 }
+    );
+}
+
+#[tokio::test]
+async fn tables_in_one_topic_have_keys_that_name_them() {
+    require_it!();
+    let prefix = unique("shared");
+    let mut c = config(&prefix);
+    c.topic = "{prefix}.all".into();
+    let s = bound(c);
+    let other = TableRef::new("public", "other");
+    s.ensure_table(&spec(true)).await.unwrap();
+    s.ensure_table(&TableSpec::new(&schema_of(other.clone(), false, true), vec![]).unwrap())
+        .await
+        .unwrap();
+    append(&s, log(&[(10, &[(INS, 1, "a"), (DEL, 1, "")])]), 1)
+        .await
+        .unwrap();
+    let l = log_of(
+        schema_of(other.clone(), false, true),
+        &[(20, &[(INS, 1, "b")])],
+    );
+    append(&s, l, 1).await.unwrap();
+    let got = messages(&plain(), &format!("{prefix}.all"));
+    let keys: Vec<Value> = got
+        .iter()
+        .map(|(k, _)| k.as_ref().unwrap()["payload"].clone())
+        .collect();
+    let id = |table: &str| serde_json::json!({"id": 1, "__dbz__physicalTableIdentifier": format!("{prefix}.public.{table}")});
+    assert_eq!(
+        keys,
+        [id("items"), id("items"), id("items"), id("other")],
+        "a create, a delete, its tombstone; the other table's create"
+    );
+    assert!(got[2].1.is_none(), "the tombstone");
+    let value = got[3].1.as_ref().unwrap();
+    assert_eq!(value["payload"]["source"]["table"], "other");
+    assert_eq!(
+        value["schema"]["name"],
+        format!("{prefix}.public.other.Envelope"),
+        "each table's own schema names"
+    );
+    let markers = s.table_state(&other).await.unwrap().marker.unwrap();
+    assert_eq!(markers.committed_position, SourcePosition::Pg(Lsn(20)));
+    assert_eq!(
+        s.facts(&other).await.unwrap().unwrap().location.as_deref(),
+        Some(format!("{prefix}.all").as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_named_markers_topic_keeps_each_pipeline_s_markers_apart() {
+    require_it!();
+    let markers = format!("{}._data_avalanche_markers", unique("named"));
+    let (a, b) = (unique("a"), unique("b"));
+    let sink = |pipeline: &str| {
+        let mut c = config(pipeline);
+        c.markers_topic = Some(markers.clone());
+        bound(c)
+    };
+    let (sa, sb) = (sink(&a), sink(&b));
+    sa.ensure_table(&spec(true)).await.unwrap();
+    append(&sa, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        sb.held_tables().await.unwrap(),
+        vec![],
+        "a's markers aren't b's"
+    );
+    sb.ensure_table(&spec(true)).await.unwrap();
+    assert!(sb.table_state(&items()).await.unwrap().marker.is_none());
+    let keys: Vec<Value> = messages(&plain(), &markers)
+        .into_iter()
+        .map(|(k, _)| k.unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            serde_json::json!([a, "public", "items"]),
+            serde_json::json!([a, "public", "items"]),
+            serde_json::json!([b, "public", "items"])
+        ]
+    );
+    let admin: AdminClient<DefaultClientContext> = plain().create().unwrap();
+    let default = format!("{a}._data_avalanche_markers");
+    let metadata = admin
+        .inner()
+        .fetch_metadata(Some(&default), Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        metadata.topics().iter().all(|t| t.error().is_some()),
+        "no default markers topic"
+    );
+    let restarted = sink(&a);
+    let m = restarted
+        .table_state(&items())
+        .await
+        .unwrap()
+        .marker
+        .unwrap();
+    assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(10)));
+}
+
+#[tokio::test]
+async fn a_table_s_topic_doesn_t_move_when_the_template_changes() {
+    require_it!();
+    let prefix = unique("moved");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let mut c = config(&prefix);
+    c.topic = "{prefix}.{table}".into();
+    let moved = bound(c);
+    let e = moved.ensure_table(&spec(true)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("doesn't change")),
+        "{e}"
+    );
+    let e = append(&moved, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SinkError::Permanent { .. }), "{e}");
+}
+
+#[tokio::test]
+async fn a_compacted_topic_refuses_a_keyless_table_and_skips_a_truncate() {
+    require_it!();
+    let prefix = unique("compact");
+    create_topic(
+        &format!("{prefix}.public.items"),
+        &[("cleanup.policy", "compact")],
+    )
+    .await;
+    let s = bound(config(&prefix));
+    let e = s.ensure_table(&spec(false)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("cleanup.policy")),
+        "{e}"
+    );
+    s.ensure_table(&spec(true)).await.unwrap();
+    let l = log(&[(10, &[(INS, 1, "a"), (TRUNC, 0, ""), (INS, 2, "b")])]);
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::Committed { .. }
+    ));
+    assert_eq!(ops(&prefix), ["c 1", "c 2"], "no truncate");
+    let m = s.table_state(&items()).await.unwrap().marker.unwrap();
+    assert_eq!(m.committed_position, SourcePosition::Pg(Lsn(10)));
+}
+
+#[tokio::test]
+async fn a_keyless_table_on_a_delete_topic_has_null_keys_and_a_truncate_message() {
+    require_it!();
+    let prefix = unique("keyless");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(false)).await.unwrap();
+    let l = log_of(
+        schema(false, false),
+        &[(10, &[(INS, 1, "a"), (DEL, 1, "a"), (TRUNC, 0, "")])],
+    );
+    append(&s, l, 1).await.unwrap();
+    let got = messages(&plain(), &format!("{prefix}.public.items"));
+    let shape: Vec<(bool, String)> = got
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.is_some(),
+                v.as_ref().unwrap()["payload"]["op"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (false, "c".into()),
+            (false, "d".into()),
+            (false, "t".into())
+        ],
+        "no tombstone"
+    );
+}
+
+#[tokio::test]
+async fn tombstones_can_be_turned_off() {
+    require_it!();
+    let prefix = unique("notomb");
+    let mut c = config(&prefix);
+    c.tombstones = false;
+    let s = bound(c);
+    s.ensure_table(&spec(true)).await.unwrap();
+    append(&s, log(&[(10, &[(INS, 1, "a"), (DEL, 1, "")])]), 1)
+        .await
+        .unwrap();
+    assert_eq!(ops(&prefix), ["c 1", "d 1"]);
+}
+
+#[tokio::test]
+async fn an_oversized_message_halts_the_table_and_writes_nothing() {
+    require_it!();
+    let prefix = unique("size");
+    let mut c = config(&prefix);
+    c.max_message_bytes = 4096;
+    let s = bound(c);
+    s.ensure_table(&spec(true)).await.unwrap();
+    let big = "x".repeat(8192);
+    let e = append(&s, log(&[(10, &[(INS, 1, &big)])]), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("max_message_bytes")),
+        "{e}"
+    );
+    assert!(s.table_state(&items()).await.unwrap().marker.is_none());
+    // The sink goes on: a small one commits.
+    append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    assert_eq!(ops(&prefix), ["c 1"]);
+}
+
+#[tokio::test]
+async fn evolve_adds_a_column_and_a_drop_is_degraded() {
+    require_it!();
+    let prefix = unique("evolve");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let add = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::AddColumn(ColumnSchema::new(
+            "note",
+            V::Text,
+            "text",
+        ))],
+    };
+    assert_eq!(
+        s.evolve(&items(), &add, 1).await.unwrap(),
+        EvolveOutcome::Applied
+    );
+    let restarted = bound(config(&prefix));
+    let schema = restarted
+        .table_state(&items())
+        .await
+        .unwrap()
+        .schema
+        .unwrap();
+    assert!(
+        schema.field_with_name("note").is_ok(),
+        "the marker keeps the added column"
+    );
+    let l = log_of(schema_with_note(), &[(10, &[(INS, 1, "a")])]);
+    append(&restarted, l, 1).await.unwrap();
+    let drop = SchemaDelta {
+        table: items(),
+        changes: vec![SchemaChange::DropColumn("note".into())],
+    };
+    assert!(matches!(
+        restarted.evolve(&items(), &drop, 1).await.unwrap(),
+        EvolveOutcome::Degraded { warning } if warning.contains("later messages")
+    ));
+}
+
+fn schema_with_note() -> TableSchema {
+    schema(true, true)
+}
+
+#[tokio::test]
+async fn create_topics_off_refuses_a_missing_topic() {
+    require_it!();
+    let prefix = unique("nocreate");
+    let mut c = config(&prefix);
+    c.create_topics = false;
+    let e = bound(c.clone())
+        .ensure_table(&spec(true))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("markers topic"), "{e}");
+    create_topic(&c.markers_topic(), &[("cleanup.policy", "compact")]).await;
+    let e = bound(c.clone())
+        .ensure_table(&spec(true))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("create_topics is false")),
+        "{e}"
+    );
+    create_topic(&format!("{prefix}.public.items"), &[]).await;
+    bound(c).ensure_table(&spec(true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_markers_topic_that_isnt_compacted_is_refused() {
+    require_it!();
+    let prefix = unique("delmarkers");
+    let c = config(&prefix);
+    create_topic(&c.markers_topic(), &[("cleanup.policy", "delete")]).await;
+    let e = bound(c).ensure_table(&spec(true)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("must be compact")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn the_reader_never_fences_the_writer() {
+    require_it!();
+    let prefix = unique("reader");
+    let w = bound(config(&prefix));
+    let r = KafkaSink::reader(config(&prefix));
+    assert!(
+        r.held_tables().await.unwrap().is_empty(),
+        "no markers topic yet"
+    );
+    w.ensure_table(&spec(true)).await.unwrap();
+    append(&w, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    assert_eq!(r.facts(&items()).await.unwrap().unwrap().version, 1);
+    assert_eq!(r.held_tables().await.unwrap(), vec![items()]);
+    assert!(matches!(
+        append(&w, log(&[(20, &[(INS, 2, "b")])]), 1).await.unwrap(),
+        CommitOutcome::Committed { version: 2, .. }
+    ));
+    assert_eq!(
+        r.facts(&items()).await.unwrap().unwrap().version,
+        2,
+        "read afresh"
+    );
+}
+
+fn tls_file(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-infra/.tls/kafka")
+        .join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{name} from test-infra/.tls/kafka (is kafka up?): {e}"))
+}
+
+#[tokio::test]
+async fn each_security_protocol_commits() {
+    require_it!();
+    let sasl = |mechanism| Sasl {
+        mechanism,
+        user: "avalanche".into(),
+        password: "avalanche".into(),
+    };
+    let cases: [(&str, u16, Security, Option<Sasl>, bool); 4] = [
+        (
+            "saslplain",
+            59093,
+            Security::SaslPlaintext,
+            Some(sasl(SaslMechanism::Plain)),
+            false,
+        ),
+        (
+            "scram",
+            59093,
+            Security::SaslPlaintext,
+            Some(sasl(SaslMechanism::ScramSha512)),
+            false,
+        ),
+        ("mtls", 59094, Security::Ssl, None, true),
+        (
+            "saslssl",
+            59095,
+            Security::SaslSsl,
+            Some(sasl(SaslMechanism::ScramSha512)),
+            false,
+        ),
+    ];
+    for (name, port, security, sasl, client_cert) in cases {
+        let prefix = unique(name);
+        let mut c = KafkaSinkConfig::new(&prefix, &prefix, vec![format!("localhost:{port}")]);
+        c.client.security = security;
+        c.client.sasl = sasl;
+        if matches!(security, Security::Ssl | Security::SaslSsl) {
+            c.client.tls.ca = Some(tls_file("ca.crt"));
+            if client_cert {
+                c.client.tls.cert = Some(tls_file("client.crt"));
+                c.client.tls.key = Some(tls_file("client.key"));
+            }
+        }
+        let s = bound(c);
+        s.ensure_table(&spec(true))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        append(&s, log(&[(10, &[(INS, 1, "a")])]), 1)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_named_in_the_reason() {
+    require_it!();
+    let prefix = unique("badpw");
+    let mut c = KafkaSinkConfig::new(&prefix, &prefix, vec!["localhost:59093".into()]);
+    c.client.security = Security::SaslPlaintext;
+    c.client.sasl = Some(Sasl {
+        mechanism: SaslMechanism::ScramSha512,
+        user: "avalanche".into(),
+        password: "wrong".into(),
+    });
+    let e = bound(c).ensure_table(&spec(true)).await.unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    assert!(e.to_string().contains("uthentication"), "{e}");
+    assert!(
+        !e.to_string().contains("wrong"),
+        "no password in the reason: {e}"
+    );
+}

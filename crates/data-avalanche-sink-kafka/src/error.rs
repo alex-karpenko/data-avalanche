@@ -17,7 +17,6 @@ pub struct Errors(Arc<Mutex<Option<String>>>);
 
 impl Errors {
     /// `what` failed with `e`, and the client's last error, if it had one.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
     pub(crate) fn reason(&self, what: &str, e: &KafkaError) -> String {
         match self.0.lock().expect("not poisoned").as_deref() {
             Some(last) => format!("{what}: {e} (the client's last error: {last})"),
@@ -26,7 +25,6 @@ impl Errors {
     }
 
     /// Forgets the last error, so the next reason is the next failure's.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
     pub(crate) fn clear(&self) {
         *self.0.lock().expect("not poisoned") = None;
     }
@@ -63,7 +61,6 @@ impl ConsumerContext for Errors {}
 
 /// What the sink does after a failed call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
 pub(crate) enum Class {
     /// A newer producer with our transactional id has fenced ours (K2): `CommitOutcome::Fenced`.
     /// A transaction that outlived `transaction_timeout` ends the same way (K4); the caller
@@ -78,7 +75,6 @@ pub(crate) enum Class {
 }
 
 /// The error's code, wherever librdkafka put it.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
 fn code(e: &KafkaError) -> Option<RDKafkaErrorCode> {
     match e {
         KafkaError::Transaction(t) => Some(t.code()),
@@ -86,13 +82,11 @@ fn code(e: &KafkaError) -> Option<RDKafkaErrorCode> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
 pub(crate) fn classify(e: &KafkaError) -> Class {
     classify_code(code(e))
 }
 
 /// [`classify`] by the code alone (a producer's fatal error has no `KafkaError`).
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 4's sink calls it"))]
 pub(crate) fn classify_code(code: Option<RDKafkaErrorCode>) -> Class {
     use RDKafkaErrorCode as C;
     match code {
