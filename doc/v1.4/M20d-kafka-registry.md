@@ -603,3 +603,9 @@ listener.
     - The generated configuration page links V-157 from no key row: the generator's `named_paths` reads only a rule's leading key, so a comma-listed field text (V-157's, as V-151's) matches none. The generator is unchanged.
     - V-063 can't be tested on a registry block under `encoding: json`: V-156 refuses the block in Phase 1, before substitution. It is tested under Avro, and V-156 under json.
   - The workspace tests: 2,186 passed.
+- **Task 2** (`a51f538`, review fixes `02ec4d9`, `4bc34dd`).
+  - A 3xx answer is `Refused`, not `Failed` as the brief's "the rest is `Failed`" had it. Redirects aren't followed, so a retry can't succeed. The error names the redirect's target, without userinfo (`shown_location`), and says to set `schema_registry.url` to the registry's own address.
+  - The client refuses half a client pair (`tls.cert` without `tls.key`, or the reverse) as `Client`. The config's load refuses it first (V-157), so this is a second line.
+  - The registry's `message` is capped at 512 characters, whether it comes from the JSON body or the text. `Unreachable`'s detail drops reqwest's copy of the URL (`without_url`).
+  - `fake_http` answers a malformed request with 400 instead of panicking, and gives each connection a 10 s read timeout.
+  - The workspace tests: 2,196 passed.
