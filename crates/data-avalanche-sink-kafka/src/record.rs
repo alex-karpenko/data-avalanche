@@ -36,7 +36,7 @@ pub struct MarkerRecord {
     pub topic: String,
     /// The key the table was created with; empty for a keyless table.
     pub identifier: Vec<String>,
-    /// The messages' encoding the table was created with (`json`, `avro`): it doesn't change.
+    /// The messages' encoding the table was created with (`json`, `avro`, `protobuf`): it doesn't change.
     pub encoding: String,
     /// The table's Hop 2 schema (its `upsert_schema` and every column `evolve` added), as an
     /// Arrow IPC schema message, base64.

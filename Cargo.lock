@@ -2011,6 +2011,8 @@ dependencies = [
  "data-avalanche-pipeline",
  "data-avalanche-testkit",
  "proptest",
+ "prost-reflect",
+ "protox",
  "rcgen",
  "rdkafka",
  "reqwest 0.13.5",

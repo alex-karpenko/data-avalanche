@@ -1,8 +1,8 @@
-//! The schema registry an Avro sink registers its schemas with (M20d): Confluent Schema
-//! Registry's REST API (`POST /subjects/<subject>/versions`), which Karapace and Apicurio's
-//! compatibility API speak too. Registering is idempotent: the same schema under the same subject
-//! answers the id it was given first, so each (subject, schema) pair is asked once per process
-//! and its id kept. The registry's compatibility check decides whether a new schema is taken: a
+//! The schema registry an Avro or Protobuf sink registers its schemas with (M20d, M20e):
+//! Confluent Schema Registry's REST API (`POST /subjects/<subject>/versions`), which Karapace and
+//! Apicurio's compatibility API speak too. Registering is idempotent: the same schema under the
+//! same subject answers the id it was given first, so each (subject, type, schema) is asked once
+//! per process and its id kept. The registry's compatibility check decides whether a new schema is taken: a
 //! refusal names the rule and the field (probe K6).
 
 use std::collections::HashMap;
@@ -37,6 +37,15 @@ impl SubjectStrategy {
             Self::TopicRecord => format!("{topic}-{record}"),
         }
     }
+}
+
+/// A schema's type, the registry's `schemaType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaType {
+    /// The registry's default: a registration leaves `schemaType` out.
+    Avro,
+    /// `PROTOBUF`: a `.proto` file's text.
+    Protobuf,
 }
 
 /// Basic authentication's user and password.
@@ -129,7 +138,7 @@ pub struct SchemaRegistry {
     http: reqwest::Client,
     auth: Option<BasicAuth>,
     strategy: SubjectStrategy,
-    ids: Mutex<HashMap<(String, String), u32>>,
+    ids: Mutex<HashMap<(String, SchemaType, String), u32>>,
 }
 
 impl fmt::Debug for SchemaRegistry {
@@ -207,17 +216,28 @@ impl SchemaRegistry {
         self.strategy
     }
 
-    /// The id of Avro `schema` under `subject`: the one kept, else registered (the registry
-    /// checks it against the subject's earlier versions first).
+    /// The id of `schema` (of type `kind`) under `subject`: the one kept, else registered (the
+    /// registry checks it against the subject's earlier versions first).
     ///
     /// # Errors
     /// [`RegistryError`]: unreachable or failing (transient), or refused (permanent).
-    pub async fn register(&self, subject: &str, schema: &str) -> Result<u32, RegistryError> {
-        let key = (subject.to_owned(), schema.to_owned());
+    pub async fn register(
+        &self,
+        subject: &str,
+        kind: SchemaType,
+        schema: &str,
+    ) -> Result<u32, RegistryError> {
+        let key = (subject.to_owned(), kind, schema.to_owned());
         if let Some(id) = self.ids.lock().expect("not poisoned").get(&key) {
             return Ok(*id);
         }
-        let body = serde_json::json!({ "schema": schema }).to_string();
+        let body = match kind {
+            SchemaType::Avro => serde_json::json!({ "schema": schema }),
+            SchemaType::Protobuf => {
+                serde_json::json!({ "schemaType": "PROTOBUF", "schema": schema })
+            }
+        }
+        .to_string();
         let mut req = self
             .http
             .post(format!(
@@ -392,8 +412,16 @@ mod tests {
     async fn a_schema_is_registered_once_and_its_id_kept() {
         let (url, requests) = answering(200, r#"{"id":5,"version":1}"#);
         let r = SchemaRegistry::new(&RegistryConfig::new(&format!("{url}/"))).unwrap();
-        assert_eq!(r.register("shop.public.t-value", "\"long\"").await, Ok(5));
-        assert_eq!(r.register("shop.public.t-value", "\"long\"").await, Ok(5));
+        assert_eq!(
+            r.register("shop.public.t-value", SchemaType::Avro, "\"long\"")
+                .await,
+            Ok(5)
+        );
+        assert_eq!(
+            r.register("shop.public.t-value", SchemaType::Avro, "\"long\"")
+                .await,
+            Ok(5)
+        );
         let req = requests.try_recv().unwrap();
         assert!(requests.try_recv().is_err(), "asked once");
         assert_eq!(req.method, "POST");
@@ -408,6 +436,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_protobuf_schema_names_its_type_and_is_kept_apart() {
+        let (url, requests) = answering(200, r#"{"id":9}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let text = "syntax = \"proto3\";\npackage p;\n\nmessage Key {\n  int32 id = 1;\n}\n";
+        assert_eq!(r.register("p-key", SchemaType::Protobuf, text).await, Ok(9));
+        assert_eq!(r.register("p-key", SchemaType::Protobuf, text).await, Ok(9));
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests.try_recv().unwrap().body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "schemaType": "PROTOBUF", "schema": text })
+        );
+        assert!(requests.try_recv().is_err(), "asked once");
+        // The same text as another type is another schema: asked again.
+        assert_eq!(r.register("p-key", SchemaType::Avro, text).await, Ok(9));
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests.try_recv().unwrap().body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "schema": text }),
+            "AVRO, the default"
+        );
+    }
+
+    #[tokio::test]
     async fn basic_authentication_goes_with_every_request() {
         let (url, requests) = answering(200, r#"{"id":1}"#);
         let mut c = RegistryConfig::new(&url);
@@ -416,7 +469,7 @@ mod tests {
             password: "sr-secret".into(),
         });
         let r = SchemaRegistry::new(&c).unwrap();
-        r.register("s", "\"int\"").await.unwrap();
+        r.register("s", SchemaType::Avro, "\"int\"").await.unwrap();
         let want = format!("Basic {}", STANDARD.encode("sr:sr-secret"));
         assert_eq!(
             requests.try_recv().unwrap().header("authorization"),
@@ -454,7 +507,10 @@ mod tests {
         ] {
             let (url, _requests) = answering(status, body);
             let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
-            let e = r.register("s", "\"int\"").await.unwrap_err();
+            let e = r
+                .register("s", SchemaType::Avro, "\"int\"")
+                .await
+                .unwrap_err();
             assert_eq!(e.is_transient(), transient, "{status}: {e}");
             assert!(e.to_string().contains(said), "{status}: {e}");
             // Nothing kept: the next call asks again.
@@ -503,7 +559,10 @@ mod tests {
         let body = format!(r#"{{"error_code":42201,"message":"{}"}}"#, "x".repeat(600));
         let (url, _requests) = answering(422, &body);
         let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
-        let e = r.register("s", "\"int\"").await.unwrap_err();
+        let e = r
+            .register("s", SchemaType::Avro, "\"int\"")
+            .await
+            .unwrap_err();
         assert_eq!(e.to_string().matches('x').count(), 512, "{e}");
     }
 
@@ -516,7 +575,10 @@ mod tests {
             .port();
         let url = format!("http://127.0.0.1:{port}");
         let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
-        let e = r.register("s", "\"int\"").await.unwrap_err();
+        let e = r
+            .register("s", SchemaType::Avro, "\"int\"")
+            .await
+            .unwrap_err();
         assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
         assert!(e.is_transient());
         assert_eq!(e.to_string().matches(&url).count(), 1, "the URL once: {e}");
@@ -566,14 +628,14 @@ mod tests {
             key: Some(pki.client.1.clone()),
         };
         let r = SchemaRegistry::new(&c).unwrap();
-        assert_eq!(r.register("s", "\"int\"").await, Ok(3));
+        assert_eq!(r.register("s", SchemaType::Avro, "\"int\"").await, Ok(3));
         assert!(requests.try_recv().is_ok());
         // Without the client certificate the server refuses the handshake.
         c.tls.cert = None;
         c.tls.key = None;
         let e = SchemaRegistry::new(&c)
             .unwrap()
-            .register("s", "\"int\"")
+            .register("s", SchemaType::Avro, "\"int\"")
             .await
             .unwrap_err();
         assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");
@@ -582,7 +644,7 @@ mod tests {
         c.tls = Tls::default();
         let e = SchemaRegistry::new(&c)
             .unwrap()
-            .register("s", "\"int\"")
+            .register("s", SchemaType::Avro, "\"int\"")
             .await
             .unwrap_err();
         assert!(matches!(e, RegistryError::Unreachable { .. }), "{e}");

@@ -12,19 +12,19 @@ use data_avalanche_codec::TABLE_KEY_FIELD;
 use super::*;
 use crate::{MessageEncoding, RegistryConfig, SubjectStrategy};
 
-const REGISTRY: &str = "http://localhost:58081";
+pub(super) const REGISTRY: &str = "http://localhost:58081";
 
-fn avro_config(prefix: &str, registry: RegistryConfig) -> KafkaSinkConfig {
+pub(super) fn avro_config(prefix: &str, registry: RegistryConfig) -> KafkaSinkConfig {
     let mut c = config(prefix);
     c.encoding = MessageEncoding::Avro(registry);
     c
 }
 
 /// A message's key and value, as bytes.
-type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
+pub(super) type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// A topic's committed messages, partition 0, as bytes.
-fn raw(topic: &str) -> Vec<Raw> {
+pub(super) fn raw(topic: &str) -> Vec<Raw> {
     let mut c = plain();
     c.set("group.id", "tests")
         .set("enable.auto.commit", "false")
@@ -47,7 +47,7 @@ fn raw(topic: &str) -> Vec<Raw> {
 }
 
 /// The framed schema id of a key or a value.
-fn id_of(bytes: &[u8]) -> u32 {
+pub(super) fn id_of(bytes: &[u8]) -> u32 {
     assert_eq!(bytes[0], 0, "the magic byte");
     u32::from_be_bytes(bytes[1..5].try_into().unwrap())
 }
@@ -65,7 +65,7 @@ fn zigzag_varint(n: i64) -> Vec<u8> {
 }
 
 /// A registry GET's answer, as JSON.
-async fn get(path: &str) -> Value {
+pub(super) async fn get(path: &str) -> Value {
     let text = reqwest::get(format!("{REGISTRY}{path}"))
         .await
         .unwrap()

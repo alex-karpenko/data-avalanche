@@ -29,6 +29,7 @@ use crate::sink::BeforeCommit;
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 mod avro;
+mod protobuf;
 
 const BROKER: &str = "localhost:59092";
 
