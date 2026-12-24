@@ -387,6 +387,9 @@ authorization code with PKCE, the code exchanged by the server. Token verificati
 them. All four are R. `idp_name` names the provider on the sign-in page ("Continue with Company SSO");
 without it, the page shows the issuer's host name. `client_secret` is a secret (§4: fingerprinted, never shown); a client the
 provider registered as public has none. `client_secret` and `scopes` need `client_id` (V-133).
+Without `discovery_url`, the console's sign-in reads the provider's endpoints from
+`<issuer>/.well-known/openid-configuration`. A key URL, a `discovery_url` or that `issuer`
+that isn't `https` warns (V-125).
 
 `roles_claim` tells the verifier **where** to read roles; `role_mapping` (§6.3) maps them to the
 local roles; **what** each role may call is the endpoint → minimum-role matrix in
@@ -1474,7 +1477,7 @@ errors.
 | V-029 | `sink.iceberg.catalog.rest.auth = sigv4` | Requires `globals.cloud = aws`. | error | pipeline |
 | V-030 | `source.ssl_mode = allow` | Invalid for MySQL. | error | pipeline |
 | V-124 | `source.ssl_mode = verify-ca`, when `source.type = mysql` | The host name is checked too, as with `verify-full` (DA-SRC-22). | warning | pipeline |
-| V-125 | `globals.api.jwt.jwks_url`, `globals.api.oauth2.jwks_url`, `discovery_url` | Not `https`: the issuer's keys could be swapped on the way (DA-API-16). | warning | config |
+| V-125 | `globals.api.jwt.jwks_url` / `globals.api.oauth2.{jwks_url,discovery_url}` / `globals.api.oauth2.issuer` when the console signs in without `discovery_url` | Not `https`: the issuer's keys could be swapped on the way, or the provider's endpoints the console signs in through (DA-API-16). | warning | config |
 | V-126 | `globals.tracing.headers` | Each name an HTTP token; each value visible ASCII, spaces and tabs (DA-OBS-7). | error | config |
 | V-073 | `globals.cluster.lease_renewal_interval` | Must be ≤ `lease_duration / 3` (the holder must get ≥2 renew attempts inside the renewal safety deadline). **Hard error** — promoted from the previously-advisory guidance (Clustering doc §18.2/§19.6, D-8). | error | config |
 | V-033 | `tables.snapshots.overrides` keys | Must be full `schema.table`; globs forbidden. | error | pipeline |
@@ -1870,6 +1873,10 @@ Every deviation, so nothing is silent:
 35. **M20a planning (2026-12-23, S-M20a.1–3)** — a changelog pipeline tracks a table without an
     identifier, keyless, and never snapshots it (§9.4 `write_mode`); on PostgreSQL it needs
     REPLICA IDENTITY FULL or USING INDEX (§11.2); the glob-found PK-less skip is mirror mode's (§2).
+36. **V-125 widened (2026-12-24, CodeQL triage)** — §6.3.1: with the console signing in under
+    `oauth2` and no `discovery_url`, the provider's endpoints are read from
+    `<issuer>/.well-known/openid-configuration`; an `issuer` that isn't `https` warns too
+    (**V-125**): the endpoints could be swapped, and the sign-in's code and client secret taken.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
