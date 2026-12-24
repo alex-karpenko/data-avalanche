@@ -118,8 +118,8 @@ Built as seven plans, each on its own branch with its own PR, then the release r
      the registry calls hold the writer's state lock while they run (up to 30 s each, as the
      Kafka calls do), so the API's table reads wait behind a registry that doesn't answer;
      the generated configuration page links a rule whose field text lists keys from its leading
-     key only (V-065's `source`, V-125's `oauth2.jwks_url` aren't linked): `xtask/src/rules.rs`'s
-     `named_paths`.
+     key only (V-065's `source` isn't linked; V-125's text was rewritten with `/` in #110, gap
+     §105): `xtask/src/rules.rs`'s `named_paths`.
 8. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
    - the dependency refresh, the holds re-checked (RustFS 1.0.7 among them, §99);
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
