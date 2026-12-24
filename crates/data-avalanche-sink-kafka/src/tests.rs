@@ -965,6 +965,53 @@ async fn a_markers_topic_that_isnt_compacted_is_refused() {
 }
 
 #[tokio::test]
+async fn a_markers_topic_that_also_deletes_is_refused() {
+    require_it!();
+    let prefix = unique("compactdelete");
+    let c = config(&prefix);
+    create_topic(&c.markers_topic(), &[("cleanup.policy", "compact,delete")]).await;
+    let e = bound(c).ensure_table(&spec(true)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason }
+            if reason.contains("cleanup.policy=compact,delete") && reason.contains("age out")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn two_tables_never_fill_the_template_to_one_topic() {
+    require_it!();
+    let prefix = unique("collide");
+    let mut c = config(&prefix);
+    c.topic = "{prefix}.{schema}_{table}".into();
+    let s = bound(c);
+    let first = TableRef::new("sales", "order_items");
+    let second = TableRef::new("sales_order", "items");
+    let spec_of =
+        |t: &TableRef| TableSpec::new(&schema_of(t.clone(), false, true), vec![]).unwrap();
+    s.ensure_table(&spec_of(&first)).await.unwrap();
+    let topic = format!("{prefix}.sales_order_items");
+    let e = s.ensure_table(&spec_of(&second)).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason }
+            if reason.contains("sales.order_items") && reason.contains(&topic)),
+        "{e}"
+    );
+    assert!(!s.table_state(&second).await.unwrap().exists, "no marker");
+    // The first table is untouched.
+    s.ensure_table(&spec_of(&first)).await.unwrap();
+    let l = log_of(
+        schema_of(first.clone(), false, true),
+        &[(10, &[(INS, 1, "a")])],
+    );
+    assert!(matches!(
+        append(&s, l, 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(messages(&plain(), &topic).len(), 1);
+}
+
+#[tokio::test]
 async fn the_reader_never_fences_the_writer() {
     require_it!();
     let prefix = unique("reader");
@@ -982,11 +1029,20 @@ async fn the_reader_never_fences_the_writer() {
         append(&w, log(&[(20, &[(INS, 2, "b")])]), 1).await.unwrap(),
         CommitOutcome::Committed { version: 2, .. }
     ));
-    assert_eq!(
-        r.facts(&items()).await.unwrap().unwrap().version,
-        2,
-        "read afresh"
-    );
+    // Read afresh: the transaction's markers land after the commit's answer, so the read is
+    // asked again for a while.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let version = r.facts(&items()).await.unwrap().unwrap().version;
+        if version == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still version {version} after 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // It doesn't write either: a producer would fence the writer.
     let e = r.ensure_table(&spec(true)).await.unwrap_err();
     assert!(

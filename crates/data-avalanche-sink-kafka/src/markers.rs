@@ -12,7 +12,7 @@ use rdkafka::{Offset, TopicPartitionList};
 
 use crate::error::Errors;
 use crate::record::{MarkerRecord, parse_marker_key};
-use crate::sink::{KafkaSink, blocking, permanent, transient};
+use crate::sink::{KafkaSink, OffRuntime, blocking, permanent, transient};
 
 /// How long the read waits before it asks again for the partition's watermarks.
 const WATERMARK_WAIT: Duration = Duration::from_millis(100);
@@ -31,7 +31,6 @@ impl KafkaSink {
         let errors = self.errors.clone();
         let pipeline = self.config.pipeline_id.clone();
         let deadline = Instant::now() + self.markers_timeout();
-        // The clients are dropped on the blocking pool too: a drop waits for librdkafka.
         blocking(move || {
             let (low, high) = watermarks(&watcher, &topic, &errors, deadline)?;
             drop(watcher);
@@ -40,11 +39,15 @@ impl KafkaSink {
         .await?
     }
 
-    fn markers_consumer(&self, isolation: &str) -> Result<BaseConsumer<Errors>, SinkError> {
+    fn markers_consumer(
+        &self,
+        isolation: &str,
+    ) -> Result<OffRuntime<BaseConsumer<Errors>>, SinkError> {
         self.config
             .consumer()
             .set("isolation.level", isolation)
             .create_with_context(self.errors.clone())
+            .map(OffRuntime::new)
             .map_err(|e| permanent(self.errors.reason("the Kafka consumer's settings", &e)))
     }
 }

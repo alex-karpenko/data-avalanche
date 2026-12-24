@@ -58,6 +58,34 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| transient(format!("a Kafka call didn't finish: {e}")))
 }
 
+/// A librdkafka client dropped on tokio's blocking pool: a producer's drop purges its queue,
+/// flushes for up to 500 ms and joins its threads, an admin client's joins its own. Outside a
+/// runtime it drops where it is.
+pub(crate) struct OffRuntime<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> OffRuntime<T> {
+    pub(crate) fn new(client: T) -> Self {
+        Self(Some(client))
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for OffRuntime<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("taken only by the drop")
+    }
+}
+
+impl<T: Send + 'static> Drop for OffRuntime<T> {
+    fn drop(&mut self) {
+        let Some(client) = self.0.take() else { return };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Not awaited: the drop goes on while the caller does.
+            drop(runtime.spawn_blocking(move || drop(client)));
+        }
+    }
+}
+
 /// What the sink knows of a table's topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TopicFacts {
@@ -67,7 +95,7 @@ struct TopicFacts {
 
 /// The live producer and what it has read.
 struct Writer {
-    producer: FutureProducer<Errors>,
+    producer: OffRuntime<FutureProducer<Errors>>,
     markers: BTreeMap<TableRef, MarkerRecord>,
     topics: BTreeMap<String, TopicFacts>,
 }
@@ -214,6 +242,7 @@ impl KafkaSink {
             .producer()
             .create_with_context(self.errors.clone())
             .map_err(|e| permanent(self.errors.reason("the Kafka producer's settings", &e)))?;
+        let producer = OffRuntime::new(producer);
         let p = producer.clone();
         blocking(move || p.init_transactions(CALL_TIMEOUT))
             .await?
@@ -332,10 +361,9 @@ impl KafkaSink {
         let State::Live(mut w) = std::mem::replace(state, State::Idle) else {
             unreachable!("a transaction runs on a live writer")
         };
-        let producer = w.producer.clone();
         let began = Instant::now();
         let outcome = self
-            .transact_on(&producer, topic, messages, &key, &value)
+            .transact_on(&w.producer, topic, messages, &key, &value)
             .await;
         let (what, e) = match outcome {
             Ok(()) => {
@@ -350,7 +378,7 @@ impl KafkaSink {
         let reason = self.errors.reason(&format!("table {table}: {what}"), &e);
         // A fenced producer fails what it still has queued as `PurgeQueue`: its fatal error,
         // not the call's, says it was fenced (measured, V8).
-        let fatal = producer.client().fatal_error();
+        let fatal = w.producer.client().fatal_error();
         let class = match &fatal {
             Some((code, _)) => classify_code(Some(*code)),
             None => classify(&e),
@@ -369,7 +397,7 @@ impl KafkaSink {
                 // dropped too: its next transaction's first message was purged (measured, the
                 // broker's own size limit), and the next call's init starts clean.
                 if fatal.is_none() {
-                    abort(&producer).await;
+                    abort(&w.producer).await;
                 }
                 Err(permanent(reason))
             }
@@ -596,6 +624,15 @@ impl Sink for KafkaSink {
         };
         if let Some(r) = w.markers.get(table) {
             return self.check_record(table, r);
+        }
+        // With `{schema}` and `{table}` in the template, a topic is one table's: two names can
+        // still fill it alike (`{schema}_{table}`: `a.b_c` and `a_b.c`).
+        if !self.config.shares_topics()
+            && let Some((other, _)) = w.markers.iter().find(|(_, r)| r.topic == topic)
+        {
+            return Err(permanent(format!(
+                "table {table}: its topic {topic} is table {other}'s already: sink.kafka.topic fills both tables' names to one topic (use a separator their names don't have)"
+            )));
         }
         if !self.exists(&topic).await? {
             if !self.config.create_topics {

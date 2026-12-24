@@ -8,16 +8,18 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, Top
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 
 use crate::error::{Class, Errors, classify};
-use crate::sink::{CALL_TIMEOUT, KafkaSink, blocking, permanent, transient};
+use crate::sink::{CALL_TIMEOUT, KafkaSink, OffRuntime, blocking, permanent, transient};
 
 /// How long the sink waits before it asks again for a topic just created.
 const VISIBLE_WAIT: Duration = Duration::from_millis(100);
 
 impl KafkaSink {
-    pub(crate) fn admin(&self) -> Result<AdminClient<Errors>, SinkError> {
+    /// An admin client, dropped on the blocking pool (its drop joins its thread).
+    pub(crate) fn admin(&self) -> Result<OffRuntime<AdminClient<Errors>>, SinkError> {
         self.config
             .client()
             .create_with_context(self.errors.clone())
+            .map(OffRuntime::new)
             .map_err(|e| permanent(self.errors.reason("the Kafka admin client's settings", &e)))
     }
 
@@ -119,8 +121,8 @@ impl KafkaSink {
         }
     }
 
-    /// The markers topic: created compacted with one partition, or checked to be compacted (a
-    /// table's marker must outlive any retention).
+    /// The markers topic: created compacted with one partition, or checked to be compacted and
+    /// not deleting too (a table's marker must outlive any retention).
     pub(crate) async fn ensure_markers_topic(&self) -> Result<(), SinkError> {
         let topic = self.config.markers_topic();
         if !self.exists(&topic).await? {
@@ -137,9 +139,9 @@ impl KafkaSink {
             .await?;
         }
         let policy = self.cleanup_policy(&topic).await?;
-        if !is_compact(&policy) {
+        if !is_compact(&policy) || deletes(&policy) {
             return Err(permanent(format!(
-                "the markers topic {topic} has cleanup.policy={policy}: it must be compact, or a table's marker would expire with the topic's retention"
+                "the markers topic {topic} has cleanup.policy={policy}: it must be compact, without delete, or a table's marker would age out with the topic's retention"
             )));
         }
         Ok(())
@@ -149,4 +151,9 @@ impl KafkaSink {
 /// Whether a `cleanup.policy` value includes `compact`.
 pub(crate) fn is_compact(policy: &str) -> bool {
     policy.split(',').any(|p| p.trim() == "compact")
+}
+
+/// Whether a `cleanup.policy` value includes `delete`: records age out with the retention.
+fn deletes(policy: &str) -> bool {
+    policy.split(',').any(|p| p.trim() == "delete")
 }
