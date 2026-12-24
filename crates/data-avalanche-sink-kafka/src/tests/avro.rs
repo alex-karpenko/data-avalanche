@@ -331,7 +331,7 @@ async fn a_registry_client_that_cant_be_built_halts_the_table() {
 #[tokio::test]
 async fn a_registry_s_server_error_is_retried() {
     require_it!();
-    let (url, _requests) = data_avalanche_testkit::fake_http(
+    let (url, requests) = data_avalanche_testkit::fake_http(
         Box::new(|_| {
             (
                 500,
@@ -350,6 +350,8 @@ async fn a_registry_s_server_error_is_retried() {
         matches!(&e, SinkError::Transient { reason } if reason.contains("store unavailable")),
         "{e}"
     );
+    let request = requests.try_recv().expect("the registry got the POST");
+    assert!(request.path.starts_with("/subjects/"), "{}", request.path);
     assert!(s.table_state(&items()).await.unwrap().marker.is_none());
     assert!(raw(&format!("{prefix}.public.items")).is_empty());
 }

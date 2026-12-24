@@ -177,8 +177,24 @@ impl SchemaRegistry {
                 ));
             }
         }
+        let url = config.url.trim_end_matches('/');
+        match reqwest::Url::parse(url) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.has_host() => {}
+            Ok(_) => {
+                return Err(RegistryError::Client(format!(
+                    "schema_registry.url {:?} isn't an http:// or https:// URL",
+                    shown_location(url)
+                )));
+            }
+            Err(e) => {
+                return Err(RegistryError::Client(format!(
+                    "schema_registry.url {:?} isn't a URL: {e}",
+                    shown_location(url)
+                )));
+            }
+        }
         Ok(Self {
-            url: config.url.trim_end_matches('/').to_owned(),
+            url: url.to_owned(),
             http: b.build().map_err(client)?,
             auth: config.auth.clone(),
             strategy: config.subject_strategy,
@@ -298,16 +314,25 @@ fn path_segment(subject: &str) -> String {
     out
 }
 
-/// A redirect's `Location` for an error text, without any credentials it carries.
+/// A redirect's `Location` for an error text: its scheme, host, port and path only. Userinfo, a
+/// query and a fragment can carry credentials or tokens, so none of them is shown; an address
+/// that still holds an `@` is replaced by a fixed text.
 fn shown_location(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(mut url) => {
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.to_string()
-        }
-        Err(_) if raw.contains('@') => "an address with credentials in it".to_owned(),
-        Err(_) => raw.to_owned(),
+    const CREDENTIALS: &str = "an address with credentials in it";
+    let shown = match reqwest::Url::parse(raw) {
+        Ok(url) => match url.host_str() {
+            Some(host) => {
+                let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+                format!("{}://{host}{port}{}", url.scheme(), url.path())
+            }
+            None => format!("{}:{}", url.scheme(), url.path()),
+        },
+        Err(_) => raw.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    };
+    if shown.contains('@') {
+        CREDENTIALS.to_owned()
+    } else {
+        shown
     }
 }
 
@@ -445,6 +470,32 @@ mod tests {
         );
         assert_eq!(shown_location("/subjects/x"), "/subjects/x");
         assert_eq!(shown_location("a@b"), "an address with credentials in it");
+        assert_eq!(
+            shown_location("https://reg.example/x?token=s#f"),
+            "https://reg.example/x"
+        );
+        assert_eq!(
+            shown_location("https://reg.example:8443/x"),
+            "https://reg.example:8443/x"
+        );
+        assert_eq!(
+            shown_location("mailto:u@x"),
+            "an address with credentials in it"
+        );
+        assert_eq!(shown_location("/subjects/x?code=1"), "/subjects/x");
+    }
+
+    #[test]
+    fn a_url_that_does_not_parse_is_a_client_error() {
+        for url in [
+            "https://registry:99999",
+            "ftp://registry",
+            "registry:8081",
+            "",
+        ] {
+            let e = SchemaRegistry::new(&RegistryConfig::new(url)).err();
+            assert!(matches!(e, Some(RegistryError::Client(_))), "{url}: {e:?}");
+        }
     }
 
     #[tokio::test]
