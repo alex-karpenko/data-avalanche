@@ -550,3 +550,45 @@ milestone no longer needs it.
     shape, where Step 3 shows two fields.
   - K12 rerun after the fix: 3 passed, the counts unchanged; the golden data differ from the
     first run only in positions and schema ids.
+- **Task 2** (`2e03bbc`). Applied from the replay. The tests' RED was shown by removing the
+  module's export, since the writer was copied in whole. The review was clean (six minors, fixed
+  in the final wave).
+- **Task 3** (`54e34fa`). `KafkaEncoding::Protobuf` broke the binary's exhaustive match in
+  `wiring.rs`. A stopgap arm refused Protobuf ("isn't wired yet") until Task 4 replaced it, so
+  every commit builds. The review was clean.
+- **Task 4** (`24a3c77`).
+  - `src/tests/protobuf.rs` has its own id-only `latest(subject) -> u32`, where the Interfaces
+    named avro.rs's. Avro's helper parses the schema text as JSON, which a `.proto` isn't. Avro's
+    stays private.
+  - The wiring's error names the encoding with `KafkaEncoding::as_str()`.
+  - Step 5, Confluent's console consumer on the first broker test's topic: 5 messages. They are
+    `{"id":"1"}` with the `c`, `u` and `d` envelopes, its tombstone (`null`), and `{"id":"2"}`
+    with the create after the added column (`"note":"n"`). "Processed a total of 5 messages".
+  - The workspace tests: 2,236 passed. The broker run: 62 passed and 1 failed,
+    `each_security_protocol_commits`. That one is environmental: this worktree isn't the checkout
+    that created the broker, so its TLS files aren't here.
+- **The whole-branch review** (one fix wave: `9396e3a`, `bc83b94`, `6b69d4f`).
+  - **Two facts the docs lacked.** A column added before the last renumbers the fields after it,
+    as a drop does. That is MySQL's `ADD COLUMN … FIRST` or `AFTER`, since the fields follow
+    `ORDINAL_POSITION`. And a null array reads as an empty one, since a repeated field has no
+    presence, in Debezium's output too.
+    - The field docs, Hop 3c, the golden and probe READMEs, Review Focus 1 and D-M20e.1 now say
+      both.
+    - The spec's wording is proposed as S-M20e.6 (Schema_Change §7.1.4) and S-M20e.7
+      (Configuration §9.4.5), for approval.
+  - **The golden test** now compares the keys' bytes with Debezium's. New unit tests pin a
+    `Decimal`'s bytes (a zero scale omitted, the digit count), a negative scale's 10-byte
+    varint, and fixed-width fields without `optional` (0.0 skipped, -0.0 and NaN written).
+  - **A broker test** drives a real drop that renumbers a field onto another type: `(id, doc, n)`,
+    `evolve(DropColumn("doc"))` → Degraded, then the next append → `Permanent`,
+    `FIELD_SCALAR_KIND_CHANGED`, nothing written.
+  - **No panics.** The envelope writers (Protobuf's and M20d's Avro) return `CodecError::Shape`
+    where they panicked on a field the envelope doesn't have. `debezium_protobuf` builds its
+    Connect schemas once.
+  - **Renames.** The config's `kafka_avro` and `avro_name` (cross.rs) are now `kafka_registered`
+    and `schema_name`. Task 3's text keeps the old names.
+  - Dropped as process notes or by design, per the review's triage: two branches on the encoding
+    in `messages()` (the ids sit between them), the registry body's `match` on the type, and
+    `drop_slots`' LIKE pattern from constants.
+  - The gates after the wave: green; the workspace tests 2,240 passed. The broker run: 63 passed,
+    the same environmental failure.
