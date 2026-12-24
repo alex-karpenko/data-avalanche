@@ -20,25 +20,25 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
-use data_avalanche_config::{FingerprintKey, Pipeline, load_str};
-use data_avalanche_core::{LINEAGE_COLUMNS, SourcePosition, TableChangeLog};
+use data_avalanche_core::TableChangeLog;
 use data_avalanche_pipeline::Lineage;
 use mysql_async::prelude::Queryable;
 use serde_json::{Value, json};
 use stream_capability::k7::{
     Connect, Message, delete_subjects, delete_topics, read_topic, subject_schema, subjects, topics,
 };
-use tokio_postgres::{Client, NoTls};
 
+#[path = "k7/harness.rs"]
+mod harness;
 #[path = "k7/ours.rs"]
 mod ours;
 
+use harness::{
+    Failures, MYSQL_URL, binlog_dumps, drop_slots, install_crypto_provider, merged, named, pg,
+    pg_leftovers, pipeline, slots_active, write_framed, write_log, write_schemas,
+};
 use ours::{read_ours, start_ours};
 
-const PG_DSN: &str = "host=127.0.0.1 port=55419 user=avalanche password=avalanche dbname=avalanche";
-const MYSQL_URL: &str = "mysql://root:avalanche@127.0.0.1:53397/avalanche";
 /// The replica ids of Debezium's MySQL connector and of ours: distinct from K7's and from the
 /// ids test-infra's tests derive.
 const DEBEZIUM_SERVER_ID: u32 = 184_081;
@@ -51,21 +51,6 @@ fn golden_dir(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn pipeline(yaml: &str) -> Pipeline {
-    let loaded = load_str(yaml, &BTreeMap::new(), &FingerprintKey::from_bytes([1; 32]))
-        .unwrap_or_else(|r| panic!("k12 pipeline: {r:?}"));
-    loaded
-        .config
-        .pipelines
-        .into_values()
-        .next()
-        .expect("one pipeline")
-}
-
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 /// Confluent's Protobuf converter on key and value, nullable columns as proto3 `optional`.
 fn converters() -> Value {
     json!({
@@ -76,14 +61,6 @@ fn converters() -> Value {
         "value.converter.schema.registry.url": "http://schema-registry:8081",
         "value.converter.optional.for.nullables": "true",
     })
-}
-
-fn merged(mut a: Value, b: Value) -> Value {
-    let (Some(a_map), Value::Object(b)) = (a.as_object_mut(), b) else {
-        unreachable!("objects")
-    };
-    a_map.extend(b);
-    a
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -99,67 +76,13 @@ struct Capture {
 
 fn write_golden(dir: &str, c: &Capture, source: &Value) -> Result<()> {
     let d = golden_dir(dir);
-    std::fs::create_dir_all(&d)?;
-    let log = &c.log;
-    let first = log
-        .events
-        .first()
-        .ok_or_else(|| anyhow!("{dir}: no events"))?;
-    let mut w = arrow_ipc::writer::FileWriter::try_new(
-        std::fs::File::create(d.join("log.arrow"))?,
-        &first.schema(),
-    )?;
-    for b in &log.events {
-        w.write(b)?;
-    }
-    w.finish()?;
-    let required: Vec<&str> = log
-        .schema
-        .fields()
-        .iter()
-        .filter(|f| !f.is_nullable() && !LINEAGE_COLUMNS.contains(&f.name().as_str()))
-        .map(|f| f.name().as_str())
-        .collect();
-    let meta = json!({
-        "table": { "schema": log.table.schema, "name": log.table.name },
-        "identifier": log.identifier,
-        "required": required,
-        "position": {
-            "start": log.position.start.to_tagged(),
-            "end": log.position.end.to_tagged(),
-            "last_change": log.position.last_change.to_tagged(),
-        },
-        "txns": log.txns.iter().map(|t| json!({
-            "txn": t.txn.to_tagged(),
-            "commit": t.commit.as_ref().map(SourcePosition::to_tagged),
-            "first_event": t.first_event,
-            "events": t.events,
-        })).collect::<Vec<_>>(),
-        "source": source,
-    });
-    std::fs::write(
-        d.join("log.json"),
-        serde_json::to_string_pretty(&meta)? + "\n",
-    )?;
-    // protobuf.jsonl: the framed bytes (0x00, the schema id, the message indexes, the message),
-    // base64; a tombstone's value is null.
-    let b64 = |b: &Option<Vec<u8>>| b.as_ref().map(|b| B64.encode(b));
-    let mut lines = String::new();
-    for (k, v) in &c.messages {
-        lines += &serde_json::to_string(&json!({ "key": b64(k), "value": b64(v) }))?;
-        lines.push('\n');
-    }
-    std::fs::write(d.join("protobuf.jsonl"), lines)?;
-    let entry = |(id, schema): &(u32, String)| json!({ "id": id, "schema": schema });
-    let (key, value) = &c.schemas;
-    let schemas = json!({ "key": key.as_ref().map(entry), "value": entry(value) });
-    std::fs::write(
-        d.join("protobuf-schemas.json"),
-        serde_json::to_string_pretty(&schemas)? + "\n",
-    )?;
+    write_log(&d, &c.log, source)?;
+    // protobuf.jsonl: the framed bytes (0x00, the schema id, the message indexes, the message).
+    write_framed(&d.join("protobuf.jsonl"), &c.messages)?;
+    write_schemas(&d.join("protobuf-schemas.json"), &c.schemas)?;
     println!(
         "{dir}: {} events, {} Protobuf messages ({} tombstones) -> {}",
-        log.events.iter().map(|b| b.num_rows()).sum::<usize>(),
+        c.log.events.iter().map(|b| b.num_rows()).sum::<usize>(),
         c.messages.len(),
         c.messages.iter().filter(|(_, v)| v.is_none()).count(),
         d.display()
@@ -168,7 +91,8 @@ fn write_golden(dir: &str, c: &Capture, source: &Value) -> Result<()> {
 }
 
 /// Debezium's messages of one table, read once the topic holds `expected`, and its subjects.
-/// Every message is framed with the subject's latest id and the message index `[0]` (one `0x00`
+/// Every message is framed with the subject's latest id (a capture never changes a schema, so
+/// the subject has one version) and the message index `[0]` (one `0x00`
 /// byte: `Key` and `Envelope` are their files' first messages).
 async fn debezium(log: TableChangeLog, topic: &str, expected: i64) -> Result<Capture> {
     let messages = read_topic(topic, expected, T).await?;
@@ -288,12 +212,6 @@ pipelines:
     sink: { type: delta, bucket: lake, write_mode: changelog, delta: {} }
 "#;
 
-async fn pg() -> Result<Client> {
-    let (client, conn) = tokio_postgres::connect(PG_DSN, NoTls).await?;
-    tokio::spawn(conn);
-    Ok(client)
-}
-
 fn pg_connector(name: &str, tables: &str) -> Value {
     merged(
         json!({
@@ -316,44 +234,6 @@ fn pg_connector(name: &str, tables: &str) -> Value {
     )
 }
 
-/// Slots, publications and schemas named `k12%`.
-async fn pg_leftovers(c: &Client) -> Result<Vec<String>> {
-    let mut left = Vec::new();
-    for r in c
-        .query(
-            "SELECT 'slot ' || slot_name FROM pg_replication_slots WHERE slot_name LIKE 'k12%' \
-             UNION ALL SELECT 'publication ' || pubname FROM pg_publication WHERE pubname LIKE 'k12%' \
-             UNION ALL SELECT 'schema ' || nspname FROM pg_namespace WHERE nspname LIKE 'k12%'",
-            &[],
-        )
-        .await?
-    {
-        left.push(r.get(0));
-    }
-    Ok(left)
-}
-
-/// Waits until the slots named `names` exist and are read.
-async fn slots_active(admin: &Client, names: &[&str]) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + T;
-    loop {
-        let n: i64 = admin
-            .query_one(
-                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = ANY($1) AND active",
-                &[&names],
-            )
-            .await?
-            .get(0);
-        if n == names.len() as i64 {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() > deadline {
-            bail!("Debezium's slots {names:?} aren't active after {T:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
 async fn capture_pg() -> Result<()> {
     let admin = pg().await?;
     admin.batch_execute(PG_FIXTURE).await?;
@@ -365,7 +245,7 @@ async fn capture_pg() -> Result<()> {
         )
         .await?;
     connect.wait_running("k12-pgp", T).await?;
-    slots_active(&admin, &["k12_pgp"]).await?;
+    slots_active(&admin, &["k12_pgp"], T).await?;
 
     install_crypto_provider();
     let p = pipeline(PG_PIPELINE);
@@ -418,7 +298,7 @@ async fn null_element_pg() -> Result<String> {
         .start("k12-pgn", pg_connector("k12-pgn", "k12_pg.nulls"))
         .await?;
     connect.wait_running("k12-pgn", T).await?;
-    slots_active(&admin, &["k12_pgn"]).await?;
+    slots_active(&admin, &["k12_pgn"], T).await?;
     admin
         .batch_execute("INSERT INTO k12_pg.nulls VALUES (1, '{1,NULL}')")
         .await?;
@@ -430,12 +310,13 @@ async fn null_element_pg() -> Result<String> {
             if !trace.contains("NullPointerException") {
                 bail!("the task failed otherwise: {trace}");
             }
-            let written = topics("k12pgn.k12_pg.nulls")?;
-            if !written.is_empty()
-                && !read_topic("k12pgn.k12_pg.nulls", 0, Duration::from_secs(5))
+            // Nothing may have reached a data topic: it doesn't exist, or it is empty.
+            let topic = "k12pgn.k12_pg.nulls";
+            let nothing_written = topics(topic)?.is_empty()
+                || read_topic(topic, 0, Duration::from_secs(5))
                     .await?
-                    .is_empty()
-            {
+                    .is_empty();
+            if !nothing_written {
                 bail!("the topic holds a message");
             }
             let at = trace.find("Caused by").unwrap_or(0);
@@ -466,7 +347,7 @@ async fn cleanup_pg() -> Result<()> {
 async fn drop_pg_objects() -> Result<()> {
     let admin = pg().await?;
     let mut failed = Failures::default();
-    failed.note("the slots", drop_slots(&admin).await);
+    failed.note("the slots", drop_slots(&admin, "k12").await);
     match admin
         .query(
             "SELECT pubname FROM pg_publication WHERE pubname LIKE 'k12%'",
@@ -493,34 +374,6 @@ async fn drop_pg_objects() -> Result<()> {
         .await;
     failed.note("the schema k12_pg", schema.map_err(Into::into));
     failed.result()
-}
-
-/// A walsender still holding a slot (ours dropped without close, or Debezium's stopping) is
-/// ended; then the inactive slots are dropped, until none is left (30 s at most).
-async fn drop_slots(admin: &Client) -> Result<()> {
-    for _ in 0..60 {
-        admin
-            .batch_execute(
-                "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots \
-                 WHERE slot_name LIKE 'k12%' AND active_pid IS NOT NULL;
-                 SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
-                 WHERE slot_name LIKE 'k12%' AND NOT active;",
-            )
-            .await
-            .ok();
-        let n: i64 = admin
-            .query_one(
-                "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'k12%'",
-                &[],
-            )
-            .await?
-            .get(0);
-        if n == 0 {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -609,13 +462,6 @@ fn mysql_connector() -> Value {
     )
 }
 
-async fn binlog_dumps(c: &mut mysql_async::Conn) -> Result<Vec<u64>> {
-    Ok(
-        c.query("SELECT id FROM performance_schema.processlist WHERE command LIKE 'Binlog Dump%'")
-            .await?,
-    )
-}
-
 async fn capture_mysql() -> Result<()> {
     let mut admin = mysql_async::Conn::from_url(MYSQL_URL).await?;
     admin.query_drop(MYSQL_FIXTURE).await?;
@@ -683,50 +529,21 @@ async fn cleanup_mysql() -> Result<()> {
     failed.result()
 }
 
-/// The errors of steps that all run: each printed when it happens, all of them in the result.
-#[derive(Default)]
-struct Failures(Vec<String>);
-
-impl Failures {
-    fn note(&mut self, what: &str, r: Result<()>) {
-        if let Err(e) = r {
-            println!("{what}: {e:#}");
-            self.0.push(format!("{what}: {e:#}"));
-        }
-    }
-
-    fn result(self) -> Result<()> {
-        match self.0.is_empty() {
-            true => Ok(()),
-            false => bail!("{}", self.0.join("; ")),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The tests
 
 /// What a K12 run left behind: `k12-` connectors, `k12` topics and subjects, PostgreSQL's `k12%`
-/// slots, publications and schemas, and MySQL's `k12%` databases. Topic deletion is
-/// asynchronous, so the check waits up to 30 s for them to go.
+/// slots, publications and schemas, and MySQL's `k12%` databases.
 async fn leftovers() -> Result<Vec<String>> {
-    let mut left = Vec::new();
-    for _ in 0..60 {
-        left = pg_leftovers(&pg().await?).await?;
-        let named = |what: &str, names: Vec<String>| -> Vec<String> {
-            names.into_iter().map(|n| format!("{what} {n}")).collect()
-        };
-        left.extend(named("connector", Connect::new().named("k12-").await?));
-        left.extend(named("topic", topics("k12")?));
-        left.extend(named("subject", subjects("k12").await?));
-        let mut my = mysql_async::Conn::from_url(MYSQL_URL).await?;
-        let dbs: Vec<String> = my.query("SHOW DATABASES LIKE 'k12%'").await?;
-        left.extend(named("database", dbs));
-        if left.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let mut left = pg_leftovers(&pg().await?, "k12").await?;
+    left.extend(named("connector", Connect::new().named("k12-").await?));
+    left.extend(named("topic", topics("k12")?));
+    left.extend(named("subject", subjects("k12").await?));
+    let mut my = mysql_async::Conn::from_url(MYSQL_URL).await?;
+    left.extend(named(
+        "database",
+        my.query("SHOW DATABASES LIKE 'k12%'").await?,
+    ));
     Ok(left)
 }
 
@@ -736,27 +553,14 @@ where
     R: Send + 'static,
     K: Future<Output = Result<()>>,
 {
-    let mut failed = Failures::default();
-    let result = match tokio::spawn(body).await {
-        Ok(r) => r,
-        Err(e) => Err(anyhow!("the probe panicked: {e}")),
-    };
-    let (value, result) = match result {
-        Ok(v) => (Some(v), Ok(())),
-        Err(e) => (None, Err(e)),
-    };
-    failed.note("the probe", result);
-    failed.note("the cleanup", cleanup.await);
-    let left = leftovers().await.and_then(|left| match left.is_empty() {
-        true => Ok(()),
-        false => Err(anyhow!("K12 left behind: {left:?}")),
-    });
-    failed.note("the leftover check", left);
-    failed.result()?;
-    println!(
-        "cleanup: no k12% slot, publication, schema, database, connector, topic or subject left"
-    );
-    Ok(value.expect("a value when the probe passed"))
+    harness::run(
+        "K12",
+        "k12% slot, publication, schema, database, connector, topic or subject",
+        body,
+        cleanup,
+        leftovers,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

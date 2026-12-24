@@ -666,8 +666,8 @@ What the capture measured (the text and wire rules are in the golden README,
 - **The registry** keys an id by the exact text: the same text gave the same id, and a changed
   text a new one. It took `(confluent.field_meta)` options without an import of `meta.proto`,
   and `decimal.proto`'s import without references.
-- **test-infra's broker doesn't create topics on its own:** the connectors set
-  `topic.creation.default.replication.factor` and `partitions` (1).
+- **The probe's broker creates the topics itself** (`kafka-44`, topic auto-creation): the
+  connectors set no `topic.creation.*`.
 - **Cleanup runs on failure too:** the connectors, slots, publications, the `k12_*` schemas and
   database, and the `k12` topics and subjects. Every run ended "no k12% … left".
 
