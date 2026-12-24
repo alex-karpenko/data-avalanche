@@ -46,6 +46,18 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
     out.markers_topic = c.markers_topic.clone();
     out.tombstones = c.tombstones;
     out.schemas = c.schemas;
+    out.encoding = match (c.encoding, &c.schema_registry) {
+        (data_avalanche_config::KafkaEncoding::Json, _) => k::MessageEncoding::Json,
+        (data_avalanche_config::KafkaEncoding::Avro, Some(r)) => {
+            k::MessageEncoding::Avro(registry_config(r))
+        }
+        (data_avalanche_config::KafkaEncoding::Avro, None) => {
+            return Err(format!(
+                "pipeline {}: sink.kafka.encoding avro without a schema_registry",
+                p.name
+            ));
+        }
+    };
     out.compression = match c.compression {
         KafkaCompression::None => k::Compression::None,
         KafkaCompression::Gzip => k::Compression::Gzip,
@@ -60,6 +72,34 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
     out.replication_factor = c.replication_factor;
     out.topic_config = c.topic_config.clone();
     Ok(out)
+}
+
+/// The Kafka sink's registry (`sink.kafka.schema_registry`).
+#[cfg(feature = "kafka")]
+fn registry_config(
+    r: &data_avalanche_config::SchemaRegistry,
+) -> data_avalanche_sink_kafka::RegistryConfig {
+    use data_avalanche_config::SubjectStrategy;
+    use data_avalanche_sink_kafka as k;
+    let pem =
+        |p: &Option<data_avalanche_config::Pem>| p.as_ref().map(|p| p.text.expose().to_owned());
+    k::RegistryConfig {
+        url: r.url.clone(),
+        auth: r.credentials.as_ref().map(|c| k::BasicAuth {
+            user: c.user().to_owned(),
+            password: c.password().expose().to_owned(),
+        }),
+        tls: k::Tls {
+            ca: pem(&r.tls.ca),
+            cert: pem(&r.tls.cert),
+            key: pem(&r.tls.key),
+        },
+        subject_strategy: match r.subject_strategy {
+            SubjectStrategy::Topic => k::SubjectStrategy::Topic,
+            SubjectStrategy::Record => k::SubjectStrategy::Record,
+            SubjectStrategy::TopicRecord => k::SubjectStrategy::TopicRecord,
+        },
+    }
 }
 
 /// A Kafka client's settings (the config's `KafkaClient`): the sink's now, the 1.5 source's too.
@@ -473,6 +513,68 @@ pipelines:
         let factory = Factory::new(&c.globals).unwrap();
         assert_eq!(factory.build(p).unwrap().sink.kind(), SinkKind::Kafka);
         assert_eq!(factory.reader(p).unwrap().kind(), SinkKind::Kafka);
+    }
+
+    /// An Avro `kafka` pipeline's registry reaches the Kafka sink; JSON is the default.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn an_avro_kafka_sink_takes_its_registry() {
+        use data_avalanche_sink_kafka as k;
+        let yaml = |encoding: &str| {
+            format!(
+                r#"
+config_version: 1
+globals: {{ state: {{ bucket: app-state }} }}
+pipelines:
+  events:
+    id: events
+    source:
+      host: db.example.com
+      db: shop
+      user: cdc
+      password: pw
+      postgres: {{ publication: p, slot: s }}
+    tables:
+      include: [public.orders]
+    sink:
+      type: kafka
+      kafka:
+        brokers: ["k1:9092"]
+        security_protocol: plaintext
+        {encoding}
+    state: {{ bucket: state }}
+"#
+            )
+        };
+        let load = |text: String| {
+            data_avalanche_config::load_str(
+                &text,
+                &std::collections::BTreeMap::new(),
+                &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+            )
+            .unwrap_or_else(|r| panic!("{r:?}"))
+            .config
+        };
+        let c = load(yaml(""));
+        assert_eq!(
+            kafka_config(&c.pipelines["events"]).unwrap().encoding,
+            k::MessageEncoding::Json
+        );
+        let c = load(yaml(
+            "encoding: avro\n        schema_registry: { url: \"https://sr:8081\", user: sr, password: srpw, subject_strategy: topic_record }",
+        ));
+        let p = &c.pipelines["events"];
+        let k::MessageEncoding::Avro(r) = kafka_config(p).unwrap().encoding else {
+            panic!("avro");
+        };
+        assert_eq!(r.url, "https://sr:8081");
+        let auth = r.auth.unwrap();
+        assert_eq!((auth.user.as_str(), auth.password.as_str()), ("sr", "srpw"));
+        assert_eq!(r.tls, k::Tls::default());
+        assert_eq!(r.subject_strategy, k::SubjectStrategy::TopicRecord);
+        let factory = Factory::new(&c.globals).unwrap();
+        factory.build(p).unwrap();
+        factory.reader(p).unwrap();
     }
 
     /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit

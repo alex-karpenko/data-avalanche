@@ -27,6 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 arrow-array.workspace = true
+arrow-avro.workspace = true
 data-avalanche-pipeline.workspace = true
 data-avalanche-testkit.workspace = true
 proptest.workspace = true

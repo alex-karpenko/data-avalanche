@@ -15,7 +15,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use data_avalanche_codec::{Connector, DebeziumJson, DebeziumSource, KafkaMessage, debezium_json};
+use data_avalanche_codec::{
+    Connector, DebeziumAvro, DebeziumJson, DebeziumSource, KafkaMessage, debezium_avro,
+    debezium_avro_schemas, debezium_json,
+};
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
     SinkCapabilities, SinkError, SinkKind, SinkTableState, SourceEngine, SourceOrigin,
@@ -27,9 +30,10 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 
 use crate::admin::is_compact;
-use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig};
+use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
+use crate::registry::{RegistryError, SchemaRegistry};
 
 /// How long the start's `init_transactions`, an admin call or a read of the markers may take.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +124,9 @@ pub struct KafkaSink {
     /// fence the writer, and reads the markers afresh each call.
     writes: bool,
     source: Mutex<Option<DebeziumSource>>,
+    /// The writer's registry client, with [`MessageEncoding::Avro`]; built with the sink, so a
+    /// config it can't build (a PEM) halts each table at its first append.
+    registry: Result<Option<SchemaRegistry>, RegistryError>,
     state: tokio::sync::Mutex<State>,
     /// Tests: what happens just before an append's commit.
     #[cfg(test)]
@@ -164,8 +171,13 @@ impl KafkaSink {
     }
 
     fn build(config: KafkaSinkConfig, writes: bool) -> Self {
+        let registry = match &config.encoding {
+            MessageEncoding::Avro(r) if writes => SchemaRegistry::new(r).map(Some),
+            _ => Ok(None),
+        };
         Self {
             config,
+            registry,
             capabilities: SinkCapabilities {
                 write_modes: [WriteMode::Changelog].into(),
                 schema_ops: [SchemaOp::AddColumn].into(),
@@ -328,7 +340,76 @@ impl KafkaSink {
                 r.topic
             )));
         }
+        let encoding = self.config.encoding.name();
+        if r.encoding != encoding {
+            return Err(permanent(format!(
+                "table {table}: its messages in topic {} are {}, and sink.kafka.encoding is \
+                 {encoding}: a table's encoding doesn't change, since its consumers read one \
+                 format (set sink.kafka.encoding back, or write to another sink.prefix or topic)",
+                r.topic, r.encoding
+            )));
+        }
         Ok(())
+    }
+
+    /// The log's events as Debezium messages in the sink's encoding. In Avro, the key's and the
+    /// value's schemas are registered first (once per schema and subject); a schema the registry
+    /// refuses halts the table, one it can't reach now is retried.
+    async fn messages(
+        &self,
+        log: &TableChangeLog,
+        topic: &str,
+    ) -> Result<Vec<KafkaMessage>, SinkError> {
+        let table = &log.table;
+        let source = self.debezium_source(table)?;
+        let codec = |e: data_avalanche_codec::CodecError| permanent(format!("table {table}: {e}"));
+        let shared = self.config.shares_topics();
+        match &self.config.encoding {
+            MessageEncoding::Json => debezium_json(
+                log,
+                &source,
+                &DebeziumJson {
+                    schemas: self.config.schemas,
+                    tombstones: self.config.tombstones,
+                    table_in_key: shared,
+                    now_micros: now_micros(),
+                },
+            )
+            .map_err(codec),
+            MessageEncoding::Avro(_) => {
+                let registry = match &self.registry {
+                    Ok(Some(r)) => r,
+                    Ok(None) => unreachable!("an Avro writer has a registry"),
+                    Err(e) => return Err(permanent(format!("table {table}: {e}"))),
+                };
+                let schemas = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
+                let strategy = registry.strategy();
+                let key_schema_id = match (&schemas.key, &schemas.key_name) {
+                    (Some(text), Some(name)) => registry
+                        .register(&strategy.subject(topic, name, true), text)
+                        .await
+                        .map_err(|e| registry_error(table, &e))?,
+                    _ => 0,
+                };
+                let value_subject = strategy.subject(topic, &schemas.value_name, false);
+                let value_schema_id = registry
+                    .register(&value_subject, &schemas.value)
+                    .await
+                    .map_err(|e| registry_error(table, &e))?;
+                debezium_avro(
+                    log,
+                    &source,
+                    &DebeziumAvro {
+                        tombstones: self.config.tombstones,
+                        now_micros: now_micros(),
+                        key_schema_id,
+                        value_schema_id,
+                        table_in_key: shared,
+                    },
+                )
+                .map_err(codec)
+            }
+        }
     }
 
     /// One transaction: `messages` to `topic` (none for a reposition or an evolve), then the
@@ -530,6 +611,24 @@ async fn abort(producer: &FutureProducer<Errors>) {
     }
 }
 
+/// A registry failure as the table's: a refusal halts it (a 409 is the subject's compatibility
+/// check, K6), an outage is retried.
+fn registry_error(table: &TableRef, e: &RegistryError) -> SinkError {
+    let hint = match e {
+        RegistryError::Refused { status: 409, .. } => {
+            ". The registry's compatibility check refused the table's new schema: make the \
+             change compatible, or set the subject's compatibility level"
+        }
+        _ => "",
+    };
+    let reason = format!("table {table}: {e}{hint}");
+    if e.is_transient() {
+        transient(reason)
+    } else {
+        permanent(reason)
+    }
+}
+
 fn fenced_ensure(table: &TableRef) -> SinkError {
     transient(format!("table {table}: fenced by a newer owner"))
 }
@@ -662,6 +761,7 @@ impl Sink for KafkaSink {
         let record = MarkerRecord::new(
             &self.config.pipeline_id,
             &topic,
+            self.config.encoding.name(),
             &spec.schema,
             &spec.identifier,
         )
@@ -813,18 +913,7 @@ impl Sink for KafkaSink {
         let mut messages = if log.events.is_empty() {
             vec![]
         } else {
-            let source = self.debezium_source(&table)?;
-            debezium_json(
-                &log,
-                &source,
-                &DebeziumJson {
-                    schemas: self.config.schemas,
-                    tombstones: self.config.tombstones,
-                    table_in_key: self.config.shares_topics(),
-                    now_micros: now_micros(),
-                },
-            )
-            .map_err(|e| permanent(format!("table {table}: {e}")))?
+            self.messages(&log, &topic).await?
         };
         if facts.compacted {
             // A keyed table's only message without a key is a truncate's (Q-M20c-3).

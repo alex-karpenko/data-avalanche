@@ -1,7 +1,7 @@
 //! A table's marker record (D-M20c.3): the value of its key in the markers topic, written in the
 //! same Kafka transaction as the table's events. It holds the pipeline's marker (Data-Flow
 //! Phase 4: the position, the pin, the snapshot step, the owner epoch), the append sequence, and
-//! the table's topic, key and schema.
+//! the table's topic, key, encoding and schema.
 
 use std::io::Cursor;
 
@@ -36,6 +36,8 @@ pub struct MarkerRecord {
     pub topic: String,
     /// The key the table was created with; empty for a keyless table.
     pub identifier: Vec<String>,
+    /// The messages' encoding the table was created with (`json`, `avro`): it doesn't change.
+    pub encoding: String,
     /// The table's Hop 2 schema (its `upsert_schema` and every column `evolve` added), as an
     /// Arrow IPC schema message, base64.
     pub schema: String,
@@ -78,6 +80,7 @@ impl MarkerRecord {
     pub fn new(
         pipeline: &str,
         topic: &str,
+        encoding: &str,
         schema: &SchemaRef,
         identifier: &[String],
     ) -> Result<Self, String> {
@@ -91,6 +94,7 @@ impl MarkerRecord {
             snapshot: None,
             topic: topic.to_owned(),
             identifier: identifier.to_vec(),
+            encoding: encoding.to_owned(),
             schema: schema_text(schema)?,
         })
     }
@@ -234,8 +238,8 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_with_its_marker_and_schema() {
-        let mut r =
-            MarkerRecord::new("p", "shop.public.orders", &schema(), &["id".into()]).unwrap();
+        let mut r = MarkerRecord::new("p", "shop.public.orders", "json", &schema(), &["id".into()])
+            .unwrap();
         assert_eq!(r.marker().unwrap(), None);
         let marker = CommitMarker {
             owner_epoch: 3,
@@ -277,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_record_is_an_error() {
-        let good = MarkerRecord::new("p", "t", &schema(), &[]).unwrap();
+        let good = MarkerRecord::new("p", "t", "json", &schema(), &[]).unwrap();
         let mut other = good.clone();
         other.version = 2;
         assert!(
