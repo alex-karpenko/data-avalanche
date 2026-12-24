@@ -379,7 +379,11 @@ impl KafkaSink {
             MessageEncoding::Avro(_) => {
                 let registry = match &self.registry {
                     Ok(Some(r)) => r,
-                    Ok(None) => unreachable!("an Avro writer has a registry"),
+                    Ok(None) => {
+                        return Err(permanent(format!(
+                            "table {table}: the Avro writer has no schema registry client"
+                        )));
+                    }
                     Err(e) => return Err(permanent(format!("table {table}: {e}"))),
                 };
                 let schemas = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
@@ -389,7 +393,12 @@ impl KafkaSink {
                         .register(&strategy.subject(topic, name, true), text)
                         .await
                         .map_err(|e| registry_error(table, &e))?,
-                    _ => 0,
+                    (None, _) => 0,
+                    (Some(_), None) => {
+                        return Err(permanent(format!(
+                            "table {table}: the key's Avro schema has no name"
+                        )));
+                    }
                 };
                 let value_subject = strategy.subject(topic, &schemas.value_name, false);
                 let value_schema_id = registry

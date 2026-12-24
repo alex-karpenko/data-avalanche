@@ -74,6 +74,12 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
     Ok(out)
 }
 
+/// A PEM's text, for a client's settings.
+#[cfg(feature = "kafka")]
+fn pem(p: &Option<data_avalanche_config::Pem>) -> Option<String> {
+    p.as_ref().map(|p| p.text.expose().to_owned())
+}
+
 /// The Kafka sink's registry (`sink.kafka.schema_registry`).
 #[cfg(feature = "kafka")]
 fn registry_config(
@@ -81,8 +87,6 @@ fn registry_config(
 ) -> data_avalanche_sink_kafka::RegistryConfig {
     use data_avalanche_config::SubjectStrategy;
     use data_avalanche_sink_kafka as k;
-    let pem =
-        |p: &Option<data_avalanche_config::Pem>| p.as_ref().map(|p| p.text.expose().to_owned());
     k::RegistryConfig {
         url: r.url.clone(),
         auth: r.credentials.as_ref().map(|c| k::BasicAuth {
@@ -109,8 +113,6 @@ pub fn kafka_client(
 ) -> data_avalanche_sink_kafka::KafkaClient {
     use data_avalanche_config::{KafkaSecurity, SaslMechanism};
     use data_avalanche_sink_kafka as k;
-    let pem =
-        |p: &Option<data_avalanche_config::Pem>| p.as_ref().map(|p| p.text.expose().to_owned());
     k::KafkaClient {
         brokers: c.brokers.iter().map(ToString::to_string).collect(),
         security: match c.security_protocol {

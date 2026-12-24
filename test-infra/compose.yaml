@@ -175,7 +175,7 @@ services:
       start_period: 20s
       interval: 2s
       retries: 60
-  # Confluent Schema Registry 8.4.1 for the Kafka sink's Avro (M20d), as probe K6 measured it:
+  # Confluent Schema Registry 8.4.1 for the Kafka sink's Avro (M20d, D-M20d.11), as probe K6 measured it:
   # plain HTTP without authentication on 58081, its schemas in the broker's `_schemas` topic
   # (through the broker's DOCKER listener). Basic authentication and TLS are tested against a
   # fake registry in the sink's own tests.

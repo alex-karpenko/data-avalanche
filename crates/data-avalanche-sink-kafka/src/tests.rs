@@ -26,9 +26,9 @@ use rdkafka::{Offset, TopicPartitionList};
 use serde_json::Value;
 
 use crate::sink::BeforeCommit;
+use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 mod avro;
-use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 const BROKER: &str = "localhost:59092";
 

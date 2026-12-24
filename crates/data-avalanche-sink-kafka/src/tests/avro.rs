@@ -52,6 +52,18 @@ fn id_of(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[1..5].try_into().unwrap())
 }
 
+/// An Avro long: zigzag, then a base-128 varint.
+fn zigzag_varint(n: i64) -> Vec<u8> {
+    let mut z = u64::from_ne_bytes(((n << 1) ^ (n >> 63)).to_ne_bytes());
+    let mut out = vec![];
+    while z >= 0x80 {
+        out.push(u8::try_from(z & 0x7f).unwrap() | 0x80);
+        z >>= 7;
+    }
+    out.push(u8::try_from(z).unwrap());
+    out
+}
+
 /// A registry GET's answer, as JSON.
 async fn get(path: &str) -> Value {
     let text = reqwest::get(format!("{REGISTRY}{path}"))
@@ -182,10 +194,12 @@ async fn tables_sharing_a_topic_register_under_their_records_names() {
         assert_eq!(id_of(got[i].0.as_deref().unwrap()), key_id, "{table}");
         assert_eq!(id_of(got[i].1.as_deref().unwrap()), value_id, "{table}");
         assert_eq!(key_schema["fields"][1]["name"], TABLE_KEY_FIELD, "{table}");
-        // The key's datum: `id` 1 (zigzag 2), then the table's own topic as an Avro string.
+        // The key's datum: `id` 1, then the table's own topic as an Avro string (its length).
         let key = got[i].0.as_deref().unwrap();
-        assert_eq!(&key[5..7], &[2, u8::try_from(record.len() * 2).unwrap()]);
-        assert_eq!(&key[7..], record.as_bytes());
+        let mut want = zigzag_varint(1);
+        want.extend(zigzag_varint(i64::try_from(record.len()).unwrap()));
+        want.extend(record.as_bytes());
+        assert_eq!(&key[5..], want.as_slice());
     }
 }
 
@@ -263,7 +277,10 @@ async fn a_table_s_encoding_doesn_t_change() {
     let e = append(&avro, log(&[(10, &[(INS, 1, "a")])]), 1)
         .await
         .unwrap_err();
-    assert!(matches!(&e, SinkError::Permanent { .. }), "{e}");
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("encoding doesn't change")),
+        "{e}"
+    );
 }
 
 #[tokio::test]
@@ -290,4 +307,49 @@ async fn a_keyless_avro_table_registers_its_value_schema_alone() {
     assert_eq!(key["error_code"], 40401, "no key subject: {key}");
     let values: Vec<Option<Vec<u8>>> = got.iter().map(|(_, v)| v.clone()).collect();
     assert_eq!(avro_ops(&values).await, ["c", "t"]);
+}
+
+#[tokio::test]
+async fn a_registry_client_that_cant_be_built_halts_the_table() {
+    require_it!();
+    let prefix = unique("avrobadca");
+    let mut registry = RegistryConfig::new("https://localhost:1");
+    registry.tls.ca = Some("not a certificate".into());
+    let s = bound(avro_config(&prefix, registry));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let e = append(&s, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("tls.ca")),
+        "{e}"
+    );
+    assert!(s.table_state(&items()).await.unwrap().marker.is_none());
+    assert!(raw(&format!("{prefix}.public.items")).is_empty());
+}
+
+#[tokio::test]
+async fn a_registry_s_server_error_is_retried() {
+    require_it!();
+    let (url, _requests) = data_avalanche_testkit::fake_http(
+        Box::new(|_| {
+            (
+                500,
+                r#"{"error_code":50001,"message":"store unavailable"}"#.into(),
+            )
+        }),
+        None,
+    );
+    let prefix = unique("avro500");
+    let s = bound(avro_config(&prefix, RegistryConfig::new(&url)));
+    s.ensure_table(&spec(true)).await.unwrap();
+    let e = append(&s, log(&[(10, &[(INS, 1, "a")])]), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Transient { reason } if reason.contains("store unavailable")),
+        "{e}"
+    );
+    assert!(s.table_state(&items()).await.unwrap().marker.is_none());
+    assert!(raw(&format!("{prefix}.public.items")).is_empty());
 }
