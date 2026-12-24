@@ -32,7 +32,7 @@ pub(crate) fn named_paths(field: &str) -> Vec<String> {
         let lead = lead
             .strip_prefix("pipeline.")
             .unwrap_or(&lead)
-            .trim_end_matches('.');
+            .trim_end_matches(['.', ',']);
         let expanded = match (lead.find('{'), lead.find('}')) {
             (Some(open), Some(close)) if open < close => lead[open + 1..close]
                 .split(',')
@@ -145,5 +145,16 @@ mod tests {
             [RuleTarget::Key("globals.api.auth".into())]
         );
         assert_eq!(target("V-063"), [RuleTarget::Elsewhere]);
+        // A field text that lists keys after its first (`a.b, c, d`) links its leading key.
+        assert_eq!(
+            target("V-157"),
+            [RuleTarget::Key(
+                "pipelines.*.sink.kafka.schema_registry.url".into()
+            )]
+        );
+        assert_eq!(
+            target("V-159"),
+            [RuleTarget::Key("pipelines.*.sink.prefix".into())]
+        );
     }
 }
