@@ -1250,7 +1250,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.kafka.properties"#,
-        r#"No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id) and no sasl.* or ssl.* key."#,
+        r#"No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id), none of their librdkafka aliases (metadata.broker.list, request.required.acks, auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification among them), and no plugin.library.paths."#,
     ),
     rule(
         "V-151",
@@ -1258,7 +1258,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.kafka.max_message_bytes, transaction_timeout, partitions, replication_factor"#,
-        r#"max_message_bytes 1KiB – 1GiB; transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set."#,
+        r#"max_message_bytes 1KiB – 1000000000 bytes (librdkafka's message.max.bytes range); transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set."#,
     ),
     rule(
         "V-152",

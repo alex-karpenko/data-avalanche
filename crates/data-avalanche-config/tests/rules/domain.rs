@@ -200,11 +200,47 @@ pub fn cases() -> Vec<Case> {
                 json!({ "ssl.endpoint.identification.algorithm": "none" }),
             )
         }),
+        case("V-150", Error, "TLS verification off in properties", || {
+            kafka(
+                "properties",
+                json!({ "enable.ssl.certificate.verification": "false" }),
+            )
+        }),
+        case(
+            "V-150",
+            Error,
+            "bootstrap.servers's alias in properties",
+            || kafka("properties", json!({ "metadata.broker.list": "x:1" })),
+        ),
+        case("V-150", Error, "acks's alias in properties", || {
+            kafka("properties", json!({ "request.required.acks": "1" }))
+        }),
+        case(
+            "V-150",
+            Error,
+            "enable.auto.commit's alias in properties",
+            || kafka("properties", json!({ "auto.commit.enable": "true" })),
+        ),
+        case("V-150", Error, "a plugin in properties", || {
+            kafka("properties", json!({ "plugin.library.paths": "x" }))
+        }),
         case("V-150", Silent, "client.id in properties", || {
             kafka("properties", json!({ "client.id": "cdc" }))
         }),
+        case("V-150", Silent, "linger.ms in properties", || {
+            kafka("properties", json!({ "linger.ms": "5" }))
+        }),
         case("V-151", Error, "a 512-byte message limit", || {
             kafka("max_message_bytes", json!(512))
+        }),
+        case(
+            "V-151",
+            Silent,
+            "librdkafka's largest message limit",
+            || kafka("max_message_bytes", json!(1_000_000_000)),
+        ),
+        case("V-151", Error, "a message limit over librdkafka's", || {
+            kafka("max_message_bytes", json!(1_000_000_001))
         }),
         case("V-151", Error, "a 20-minute transaction", || {
             kafka("transaction_timeout", json!("20m"))

@@ -427,13 +427,13 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 | `tombstones` | boolean | `true` | pipeline restart |  | After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key. |
 | `schemas` | boolean | `true` | pipeline restart |  | Wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. |
 | `compression` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` | `zstd` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The producer's compression: `none`, `gzip`, `snappy`, `lz4` or `zstd`. |
-| `max_message_bytes` | byte size | `1MiB` | pipeline restart |  | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. |
+| `max_message_bytes` | byte size | `1MiB` | pipeline restart |  | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range. |
 | `transaction_timeout` | duration | `60s` | pipeline restart |  | How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. |
 | `create_topics` | boolean | `true` | pipeline restart |  | Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table. |
 | `partitions` | integer | the broker's num.partitions | pipeline restart |  | The partition count of the topics the sink creates (the markers topic always has one partition). |
 | `replication_factor` | integer | the broker's default.replication.factor | pipeline restart |  | The replication factor of the topics the sink creates (the markers topic included). |
 | `topic_config.<key>` | map of string | — | pipeline restart |  | A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's. |
-| `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …); the ones the sink sets, and any `sasl.` or `ssl.` key, are refused. |
+| `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused. |
 
 ## `pipelines.<name>.sink.kafka.sasl`
 

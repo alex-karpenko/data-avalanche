@@ -962,8 +962,10 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
 pub(crate) const KAFKA_PREFIX_MAX: usize = 200;
 
 /// The librdkafka properties the Kafka sink sets itself, which `sink.kafka.properties` can't
-/// (V-150): its delivery guarantee, its security and its encoding rest on them. Any `sasl.` or
-/// `ssl.` key is refused too.
+/// (V-150): its delivery guarantee, its security and its encoding rest on them. Their aliases
+/// are refused too (an alias and its key in one client config win in no set order), and so are
+/// `plugin.library.paths` (a plugin loads a library) and every key with `sasl` or `ssl` in its
+/// name ([`kafka_owned_property`]).
 pub(crate) const KAFKA_OWNED_PROPERTIES: &[&str] = &[
     "bootstrap.servers",
     "transactional.id",
@@ -979,7 +981,22 @@ pub(crate) const KAFKA_OWNED_PROPERTIES: &[&str] = &[
     "enable.auto.commit",
     "enable.partition.eof",
     "group.id",
+    // librdkafka's aliases of the above
+    "metadata.broker.list",
+    "request.required.acks",
+    "auto.commit.enable",
+    "plugin.library.paths",
 ];
+
+/// The largest `sink.kafka.max_message_bytes` (V-151): librdkafka's `message.max.bytes`
+/// maximum, above which the producer isn't created.
+pub(crate) const KAFKA_MESSAGE_MAX: u64 = 1_000_000_000;
+
+/// V-150: a librdkafka property `sink.kafka.properties` can't set. librdkafka's property names
+/// are case-sensitive, so the key is compared as it is.
+pub(crate) fn kafka_owned_property(key: &str) -> bool {
+    KAFKA_OWNED_PROPERTIES.contains(&key) || key.contains("sasl") || key.contains("ssl")
+}
 
 fn kafka_prefix(p: &str) -> bool {
     (1..=KAFKA_PREFIX_MAX).contains(&p.len()) && kafka_name_chars(p)
@@ -1068,13 +1085,13 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     // V-151
     let bytes_at = at.key("max_message_bytes");
     if let Some((v, loc)) = val(ctx, &k.max_message_bytes, &bytes_at)
-        && !(ByteSize::KIB..=ByteSize::GIB).contains(&v.bytes())
+        && !(ByteSize::KIB..=KAFKA_MESSAGE_MAX).contains(&v.bytes())
     {
         ctx.error(
             "V-151",
             &bytes_at,
             loc,
-            "sink.kafka.max_message_bytes must be between 1KiB and 1GiB",
+            "sink.kafka.max_message_bytes must be between 1KiB and 1000000000 bytes (librdkafka's message.max.bytes range)",
         );
     }
     let timeout_at = at.key("transaction_timeout");
@@ -1106,15 +1123,12 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     );
     // V-150
     for key in k.properties.iter().flat_map(BTreeMap::keys) {
-        if KAFKA_OWNED_PROPERTIES.contains(&key.as_str())
-            || key.starts_with("sasl.")
-            || key.starts_with("ssl.")
-        {
+        if kafka_owned_property(key) {
             ctx.error(
                 "V-150",
                 &at.key("properties").key(key.as_str()),
                 None,
-                format!("sink.kafka.properties can't set {key:?}: the sink sets it (or it's a security setting, which sink.kafka.security_protocol, sasl and tls give)"),
+                format!("sink.kafka.properties can't set {key:?}: the sink sets it or its alias, or it's a security setting (sink.kafka.security_protocol, sasl and tls give those) or a plugin"),
             );
         }
     }

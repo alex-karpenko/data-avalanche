@@ -992,7 +992,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.max_message_bytes",
         Value("1MiB"),
-        "The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too.",
+        "The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range.",
     ),
     f(
         "pipelines.*.sink.kafka.transaction_timeout",
@@ -1022,7 +1022,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.properties.*",
         Required,
-        "A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …); the ones the sink sets, and any `sasl.` or `ssl.` key, are refused.",
+        "A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
     ),
     f(
         "pipelines.*.state.bucket",
