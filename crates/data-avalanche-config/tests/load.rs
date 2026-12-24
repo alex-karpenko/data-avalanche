@@ -1482,8 +1482,6 @@ fn console_settings_resolve_with_their_secrets_hidden() {
     );
 }
 
-// An unset variable in the registry's url is V-063 under Avro. Under json V-156 refuses the
-// block in Phase 1, which ends the load before substitution runs, so V-156 is what is reported.
 /// MINIMAL with a Kafka sink: `encoding` is a line of its settings (`encoding: avro`, or empty)
 /// and `registry` the flow-mapping of its `schema_registry`.
 fn kafka_yaml(encoding: &str, registry: &str) -> String {
@@ -1493,6 +1491,8 @@ fn kafka_yaml(encoding: &str, registry: &str) -> String {
     )
 }
 
+// An unset variable in the registry's url is V-063 under Avro. Under json V-156 refuses the
+// block in Phase 1, which ends the load before substitution runs, so V-156 is what is reported.
 #[test]
 fn a_registry_url_s_unset_variable_is_v063_under_avro() {
     let report = load_str(
@@ -1570,4 +1570,52 @@ fn a_registry_s_tls_over_http_and_a_cert_without_its_key_are_both_reported() {
         v157.iter().any(|m| m.contains("cert and key go together")),
         "{v157:?}"
     );
+}
+
+/// An Avro Kafka pipeline with the given `id` line and, when `prefix` isn't empty, a `sink.prefix`.
+fn avro_yaml(id: &str, prefix: &str) -> String {
+    let mut y = kafka_yaml("encoding: avro", "{ url: \"https://registry:8081\" }")
+        .replace("    id: orders\n", &format!("    id: {id}\n"));
+    if !prefix.is_empty() {
+        y = y.replace(
+            "      type: kafka\n",
+            &format!("      type: kafka\n      prefix: {prefix}\n"),
+        );
+    }
+    y
+}
+
+fn v159(yaml: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    let mut all = vec![("PW", "pw")];
+    all.extend_from_slice(vars);
+    match load_str(yaml, &env(&all), &fp_key()) {
+        Ok(_) => Vec::new(),
+        Err(r) => r
+            .errors
+            .iter()
+            .filter(|d| d.rule == "V-159")
+            .map(|d| d.message.clone())
+            .collect(),
+    }
+}
+
+// A prefix set to a `${VAR}` isn't known in the structural pass: V-159 waits for the pass that
+// resolves it and judges the resolved prefix, never the id it would have defaulted to.
+#[test]
+fn v159_judges_a_templated_prefix_once_resolved() {
+    let yaml = avro_yaml("shop-eu", "\"${P}\"");
+    assert!(v159(&yaml, &[("P", "shop_eu")]).is_empty());
+    let errs = v159(&yaml, &[("P", "shop-eu")]);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"shop-eu\"") && !errs[0].contains("the pipeline's id"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v159_waits_for_a_templated_id_without_a_prefix() {
+    let yaml = avro_yaml("\"${ID}\"", "").replace("  orders:\n", "  shop-eu:\n");
+    assert!(v159(&yaml, &[("ID", "shop_eu")]).is_empty());
+    assert_eq!(v159(&yaml, &[("ID", "shop-eu")]).len(), 1);
 }

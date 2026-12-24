@@ -301,17 +301,18 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
     if ctx.peek(&k.encoding) != Some(KafkaEncoding::Avro) {
         return;
     }
-    // V-159
-    let (prefix, from_id) = match s.prefix.as_ref().and_then(|l| ctx.peek_text(l)) {
-        Some(prefix) => (prefix, false),
-        None => (
-            p.id.as_ref()
-                .and_then(|l| ctx.peek_text(l))
-                .unwrap_or_else(|| name.to_owned()),
-            true,
-        ),
+    // V-159: a prefix or id still a `${VAR}` (the structural pass) isn't judged; the resolving
+    // pass is. An explicit prefix that isn't known yet never falls back to the id.
+    let known = match &s.prefix {
+        Some(l) => ctx.peek_text(l).map(|t| (t, false)),
+        None => match &p.id {
+            Some(l) => ctx.peek_text(l).map(|t| (t, true)),
+            None => Some((name.to_owned(), true)),
+        },
     };
-    if !prefix.split('.').all(avro_name) {
+    if let Some((prefix, from_id)) = known
+        && !prefix.split('.').all(avro_name)
+    {
         let why = if from_id {
             " (the pipeline's id, the default prefix: set sink.prefix)"
         } else {
