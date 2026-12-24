@@ -26,16 +26,19 @@ nothing is tagged until the last one merges.
 | [`M20a-keyless-tables.md`](M20a-keyless-tables.md) | Tables without a primary key in changelog mode (DA-SINK-15): logged from the stream on, never copied (D-M20a.1, Oleksii, 2026-12-23); PostgreSQL needs `REPLICA IDENTITY FULL` | **Merged** 2026-12-23 (#100; gap §100: DA-SINK-15 ✅, DA-SNAP-24 found and fixed, DA-SNAP-25 and 26 open): 3 tasks, reviewed one by one, then the whole branch. Spec patches S-M20a.1–6 approved and applied. Two came from the final review: S-M20a.5 lets a job clear a keyless table's halt without a copy, and S-M20a.6 adds `dumps.json`, so that a table switched from a dump mode is copied again or warned. Q-M20a-1 decided as recommended (keyless tables tracked automatically). The final review took four fix waves, which also cover the gap warning and a keyless table's reposition after a source change (plan, Deviations) |
 | [`M20b-kafka-probes.md`](M20b-kafka-probes.md) | Probes K1–K7 and the `debezium` envelope (DA-SINK-17, DA-SINK-19) | **Merged** 2026-12-23 (#103; gap §101: DA-SINK-19 ✅, DA-SINK-17 advanced): 7 tasks; no spec patch; Q-M20b-1 decided (B): the `source` block's MySQL server id and binlog name are per-source settings, PostgreSQL's `txId` null. **Tasks 1–7 done** (2026-12-23): K1–K7 measured (transactions and fencing on Kafka 4.4.0, 3.9.2 and Redpanda; markers, timeout, size and compression; registry compatibility and Avro framing; Debezium 3.8's JSON and Avro captured as golden files, and its JDBC sink rebuilding tables from our topic), and the `debezium` envelope built in JSON and Avro, with the divergences listed in `Type_Mapping.md`'s Hop 3c asserted by name (D-M20b.3 amended). The results are in `Sources_and_Sinks_Expansion.md` §11.2 and `Type_Mapping.md`'s Hop 3c. **Whole-branch review done** (2026-12-23, one fix wave: `debezium_topic` public, probe K7's cleanup runs every step, M20c's and M20d's facts recorded). |
 | [`M20c-kafka-sink.md`](M20c-kafka-sink.md) | The Kafka sink: the producer, transactions, markers and topics; `sink.type: kafka` without a bucket (DA-SINK-17, DA-DEP-7, DA-CFG-11) | **Merged** 2026-12-24 (#105; gap §102: DA-SINK-17, DA-DEP-7 and DA-CFG-11 ✅): 5 tasks, reviewed one by one, then the whole branch (three fix waves, the third from the PR's first CI run: the test broker runs as root on Linux). Spec patches S-M20c.1–9 and, from the final review, S-M20c.10–12 (V-150 refuses librdkafka's aliases and TLS-weakening keys, V-151's bound is librdkafka's, a markers topic that deletes and two tables filling one topic are refused). Found in review and fixed: a cancelled append left a stale cache and its replay wrote twice; the start-up markers read stopped at the last stable offset; a fence first seen in `ensure_table` never cleared (plan, Deviations). **Plan approved** 2026-12-24 (written 2026-12-23): 5 tasks, replayed in a scratch worktree; spec patches S-M20c.1–9 proposed; Q-M20c-1–4 decided (one transaction per table append, tombstones on, a keyless table refused on a compacted topic, TLS and SASL with a TLS test broker). Kafka joins test-infra here, not in M20f (D-M20c.12). **Revised** 2026-12-24 with Oleksii's five decisions (D-M20c.14–18): SASL over TLS with SCRAM-SHA-512 by default; a topic template, tables sharing a topic with Debezium's router key field; one markers topic per pipeline, named or by default, shared by no two pipelines on one cluster (V-155); a table's topic never moves; the client's settings shaped for the 1.5 Kafka source. V-152–V-155 added |
-| `M20d-kafka-registry.md` | The schema registry, Avro and Protobuf | Planned |
-| `M20e-kafka-upsert.md` | Mirror upsert topics | Planned |
-| `M20f-kafka-delivery.md` | The compose, E2E, docs and image; the console's text per sink (DA-API-24) | Planned |
+| [`M20d-kafka-registry.md`](M20d-kafka-registry.md) | The schema registry and Avro for the Kafka sink: `sink.kafka.encoding: avro`, the `schema_registry` block, V-156–V-160 | **Plan written** 2026-12-24: 3 tasks, replayed in a scratch worktree (V1–V8: Confluent Schema Registry 8.4.1 in test-infra, Confluent's own console consumer reads the sink's topic); spec patches S-M20d.1–5 proposed. Q-M20d-1–4 decided by Oleksii as recommended: Protobuf is its own milestone (M20e), no batch messages in 1.4.0, basic authentication and TLS, a table keeps its encoding |
+| `M20e-kafka-protobuf.md` | Protobuf for the Kafka sink: a probe of Confluent's `ProtobufConverter` on Debezium, the encoder, the registry's framing (D-M20d.1) | Planned |
+| `M20f-kafka-upsert.md` | Mirror upsert topics | Planned |
+| `M20g-kafka-delivery.md` | The compose, E2E, docs and image; the console's text per sink (DA-API-24) | Planned |
 | `v1.4.0-release.md` | The `1.4.0` release by `doc/v1.0/README.md`'s checklist | Planned |
 
-The file names are working names; each plan settles its own.
+The file names are working names; each plan settles its own. M20d split Protobuf off as M20e
+(D-M20d.1), so mirror upsert topics became M20f and delivery M20g; the merged M20c plan and the
+tracker's §102 still call them M20e and M20f.
 
 ## For 1.4.0
 
-Built as six plans, each on its own branch with its own PR, then the release record:
+Built as seven plans, each on its own branch with its own PR, then the release record:
 
 1. **M20a, tables without a primary key in changelog mode** (DA-SINK-15, deferred from M19a by
    Q-M19a-1, Oleksii, 2026-12-14). Every append sink gains them, so they come first. More than
@@ -80,15 +83,18 @@ Built as six plans, each on its own branch with its own PR, then the release rec
        both) would be refused;
      - the topic is the codec's `debezium_topic`; `DebeziumSource.version` claims
        `"3.8.0.Final"`, the release the envelope is checked against (a recommendation).
-4. **M20d, the schema registry, Avro and Protobuf.** Confluent framing, subject strategies,
+4. **M20d, the schema registry and Avro.** Confluent framing, subject strategies,
    compatibility failures halting the table. From M20b: the subjects are `debezium_topic`'s
    `<topic>-key` and `<topic>-value`; Avro needs the topic prefix, schema, table and columns to
    be Avro names (`debezium_avro_schemas` refuses others; Hop 3c); K6's BACKWARD answers.
-   Parquet is refused on Kafka; JSON lines and JSON arrays as batch messages are an opt-in
-   (Q-SS-5).
-5. **M20e, mirror upsert topics.** `write_mode: mirror` on Kafka: the key is the primary key, the
+   Parquet is refused on Kafka; JSON lines and JSON arrays as batch messages stay out of 1.4.0
+   (D-M20d.2; Q-SS-5 allowed them as an opt-in).
+5. **M20e, Protobuf** (D-M20d.1). `sink.kafka.encoding: protobuf`: a probe of what Debezium writes
+   through Confluent's `ProtobufConverter` (golden files, as K7 did for Avro), the encoder, the
+   registry's framing with message indexes, and the `schema_registry` block M20d built.
+6. **M20f, mirror upsert topics.** `write_mode: mirror` on Kafka: the key is the primary key, the
    value the row, a delete a tombstone.
-6. **M20f, delivery** (DA-API-24).
+7. **M20g, delivery** (DA-API-24).
    - E2E for the sink on PostgreSQL and MySQL, the CI legs (Kafka joined `test-infra/compose.yaml`
      in M20c, D-M20c.12).
    - The docs: the sink's page, "consumers read `read_committed`", the Debezium compatibility table.
@@ -102,11 +108,14 @@ Built as six plans, each on its own branch with its own PR, then the release rec
        pipelines on one cluster whose `brokers` share no broker can't be refused by V-155: give
        them their own markers topics, since a shared one slows each one's start-up read;
      - a reader (the API's table page) reads the markers topic afresh at every call, twice per
-       table page (the API caches the result): one shared read is M20f's;
+       table page (the API caches the result): one shared read is M20g's;
      - a shared topic (a template without `{schema}` or `{table}`) needs a record-name subject
        strategy in M20d's registry, and the Avro writer has no `__dbz__physicalTableIdentifier`
-       yet (D-M20c.15); mirror (M20e) is refused at start by the capability check (D-M20c.9).
-7. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
+       yet (D-M20c.15; both done in M20d); mirror (M20f) is refused at start by the capability
+       check (D-M20c.9).
+   - From M20d: the docs say to restart the pipelines after moving or replacing a schema
+     registry (its ids are kept per process), and the subject strategies on the sink's page.
+8. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
    - the dependency refresh, the holds re-checked (RustFS 1.0.7 among them, §99);
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
    - the verification, the bump and the tag.
