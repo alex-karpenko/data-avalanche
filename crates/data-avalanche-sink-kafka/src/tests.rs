@@ -749,6 +749,50 @@ async fn an_oversized_message_halts_the_table_and_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_marker_record_over_the_limit_halts_the_table_and_writes_nothing() {
+    require_it!();
+    let prefix = unique("widemarker");
+    let mut c = config(&prefix);
+    c.max_message_bytes = 4096;
+    let markers_topic = c.markers_topic();
+    // The table's topic exists, so its own limit isn't what refuses.
+    create_topic(&format!("{prefix}.public.items"), &[]).await;
+    let s = bound(c);
+    let mut columns = vec![ColumnSchema::new("id", V::Int64, "bigint").not_null()];
+    columns.extend((0..200).map(|i| {
+        ColumnSchema::new(
+            &format!("column_{i:03}_{}", "w".repeat(30)),
+            V::Text,
+            "text",
+        )
+    }));
+    let wide = TableSchema::new(items(), columns, vec!["id".into()]).unwrap();
+    let e = s
+        .ensure_table(&TableSpec::new(&wide, vec![]).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason }
+            if reason.contains("marker record")
+                && reason.contains("max_message_bytes")
+                && reason.contains(&markers_topic)),
+        "{e}"
+    );
+    assert!(!s.table_state(&items()).await.unwrap().exists, "no marker");
+    assert!(
+        messages(&plain(), &format!("{prefix}.public.items")).is_empty(),
+        "nothing in the table's topic"
+    );
+    // The sink goes on: a narrow table commits.
+    s.ensure_table(&spec(true)).await.unwrap();
+    assert!(matches!(
+        append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(ops(&prefix), ["c 1"]);
+}
+
+#[tokio::test]
 async fn evolve_adds_a_column_and_a_drop_is_degraded() {
     require_it!();
     let prefix = unique("evolve");
