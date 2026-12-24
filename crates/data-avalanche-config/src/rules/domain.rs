@@ -1063,7 +1063,17 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-153",
             &t_at,
             l.loc(),
-            format!("sink.kafka.topic {}: {why}", shown(l, &t)),
+            format!(
+                "sink.kafka.topic {}: {}",
+                shown(l, &t),
+                // a templated topic's reason would quote part of the resolved text
+                if is_templated(l) {
+                    "it isn't a valid topic template (see sink.kafka.topic: its placeholders and the characters a topic allows)"
+                        .to_owned()
+                } else {
+                    why
+                }
+            ),
         );
     }
     // V-154

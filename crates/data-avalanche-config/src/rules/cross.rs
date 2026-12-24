@@ -100,26 +100,25 @@ fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
         if ctx.peek(&sink.kind) != Some(SinkType::Kafka) {
             continue;
         }
-        // (the text, the text a message shows for it)
-        let id =
-            p.id.as_ref()
-                .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
-                .unwrap_or_else(|| (name.clone(), name.clone()));
-        let prefix = sink
-            .prefix
-            .as_ref()
-            .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
-            .unwrap_or(id);
-        let (topic, topic_shown) = match k
-            .markers_topic
-            .as_ref()
-            .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
-        {
-            Some(t) => t,
-            None => (
+        // (the text, the text a message shows for it). A markers topic, prefix or id that is
+        // set but not known yet (a `${VAR}` in the structural pass) leaves the pipeline out of
+        // the comparison: it is judged in the pass that resolves it, never on a default.
+        let known = |l: &Leaf<String>| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t)));
+        let (topic, topic_shown) = if let Some(l) = &k.markers_topic {
+            let Some(t) = known(l) else { continue };
+            t
+        } else {
+            let prefix = match (&sink.prefix, &p.id) {
+                (Some(l), _) | (None, Some(l)) => {
+                    let Some(t) = known(l) else { continue };
+                    t
+                }
+                (None, None) => (name.clone(), name.clone()),
+            };
+            (
                 format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.0),
                 format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.1),
-            ),
+            )
         };
         let mut brokers: BTreeMap<String, String> = BTreeMap::new();
         for l in k.brokers.iter().flatten() {

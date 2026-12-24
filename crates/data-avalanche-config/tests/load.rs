@@ -1689,7 +1689,7 @@ fn v153_and_v154_hide_a_templated_topic() {
 }
 
 #[test]
-fn v149_and_v143_hide_a_templated_enum() {
+fn v149_hides_a_templated_protocol() {
     let yaml = kafka_yaml("", "")
         .replace("        schema_registry: \n", "")
         .replace(
@@ -1699,7 +1699,7 @@ fn v149_and_v143_hide_a_templated_enum() {
     let (_, errs) = diags(&yaml, &[("SP", "plaintext")], "V-149");
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(
-        errs[0].contains("${SP}") && !errs[0].contains("not plaintext"),
+        errs[0].contains("\"${SP}\" (resolved value hidden)") && !errs[0].contains("not plaintext"),
         "{errs:?}"
     );
 }
@@ -1755,4 +1755,46 @@ fn v143_hides_a_templated_encoding() {
         errs[0].contains("${E}") && !errs[0].contains("parquet"),
         "{errs:?}"
     );
+}
+
+#[test]
+fn v153_hides_the_reason_s_placeholder_for_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n",
+    );
+    let m = assert_hidden(
+        &yaml,
+        &[("T", "{secretname}")],
+        "V-153",
+        "${T}",
+        "secretname",
+    );
+    assert!(
+        m.contains("it isn't a valid topic template (see sink.kafka.topic: its placeholders and the characters a topic allows)"),
+        "{m}"
+    );
+    let literal = yaml.replace("\"${T}\"", "\"{secretname}\"");
+    let (_, errs) = diags(&literal, &[], "V-153");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("{secretname} isn't a placeholder"),
+        "{errs:?}"
+    );
+}
+
+// A pipeline whose prefix isn't known yet (a `${VAR}` in the structural pass) never collides on
+// the id it would have defaulted to: V-155 judges it once resolved.
+#[test]
+fn v155_waits_for_a_templated_prefix_then_judges_it() {
+    let yaml = two_kafka_yaml("\"${P}\"", "\"k:9092\"")
+        .replacen("      prefix: \"${P}\"\n", "      prefix: a\n", 2)
+        .rsplit_once("      prefix: a\n")
+        .map(|(h, t)| format!("{h}      prefix: \"${{P}}\"\n{t}"))
+        .unwrap();
+    let (ok, errs) = diags(&yaml, &[("P", "c")], "V-155");
+    assert!(ok && errs.is_empty(), "{errs:?}");
+    let (_, errs) = diags(&yaml, &[("P", "a")], "V-155");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("${P}."), "{errs:?}");
 }
