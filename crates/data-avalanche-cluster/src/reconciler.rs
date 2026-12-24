@@ -309,6 +309,8 @@ impl ClusterReconciler {
 /// removal is done: an `id` changed, delete then recreate (config §9.1). The same PostgreSQL
 /// slot or publication on the same server, the same sink location, or the same state location.
 pub(crate) fn shares(removed: &Pipeline, added: &Pipeline) -> bool {
+    // Two Kafka sinks (bucket `None`) with one prefix count as one place even on different
+    // clusters: conservative, it only makes a delete-then-recreate wait.
     let sink = removed.sink.bucket == added.sink.bucket
         && join(&[&removed.sink.prefix]) == join(&[&added.sink.prefix]);
     same_slot(removed, added) || sink || state_location(removed) == state_location(added)

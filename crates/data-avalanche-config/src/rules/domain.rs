@@ -982,9 +982,7 @@ pub(crate) const KAFKA_OWNED_PROPERTIES: &[&str] = &[
 ];
 
 fn kafka_prefix(p: &str) -> bool {
-    (1..=KAFKA_PREFIX_MAX).contains(&p.len())
-        && p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    (1..=KAFKA_PREFIX_MAX).contains(&p.len()) && kafka_name_chars(p)
 }
 
 /// The part of a Kafka topic name the sink reserves for its markers topics (`_data_avalanche_`):

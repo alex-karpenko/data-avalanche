@@ -30,11 +30,26 @@ pub fn cases() -> Vec<Case> {
         case("V-147", Error, "a slash in the topic prefix", || {
             pg_kafka().set("/pipelines/p/sink/prefix", json!("shop/orders"))
         }),
+        case("V-147", Error, "a space in the topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a b"))
+        }),
+        case("V-147", Error, "a 201-character topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a".repeat(201)))
+        }),
+        case("V-147", Silent, "a 200-character topic prefix", || {
+            pg_kafka().set("/pipelines/p/sink/prefix", json!("a".repeat(200)))
+        }),
         case("V-147", Silent, "a dotted topic prefix", || {
             pg_kafka().set("/pipelines/p/sink/prefix", json!("prod.shop"))
         }),
         case("V-148", Error, "compression brotli", || {
             kafka("compression", json!("brotli"))
+        }),
+        case("V-148", Error, "protocol tls", || {
+            kafka("security_protocol", json!("tls"))
+        }),
+        case("V-148", Error, "mechanism gssapi", || {
+            pg_kafka().set("/pipelines/p/sink/kafka/sasl/mechanism", json!("gssapi"))
         }),
         case("V-148", Error, "protocol sasl", || {
             kafka("security_protocol", json!("sasl"))
@@ -58,6 +73,18 @@ pub fn cases() -> Vec<Case> {
                     "/pipelines/p/sink/kafka/tls",
                     json!({ "ca": "/etc/kafka/ca.pem" }),
                 )
+        }),
+        case("V-149", Error, "a user pair and a credentials file", || {
+            pg_kafka().set(
+                "/pipelines/p/sink/kafka/sasl/credentials_file",
+                json!("/etc/kafka/creds"),
+            )
+        }),
+        case("V-149", Error, "tls with sasl_plaintext", || {
+            kafka("security_protocol", json!("sasl_plaintext")).set(
+                "/pipelines/p/sink/kafka/tls",
+                json!({ "ca": "/etc/kafka/ca.pem" }),
+            )
         }),
         case("V-149", Error, "a cert without its key", || {
             kafka("security_protocol", json!("ssl"))
@@ -164,6 +191,9 @@ pub fn cases() -> Vec<Case> {
         case("V-150", Error, "transactional.id in properties", || {
             kafka("properties", json!({ "transactional.id": "other" }))
         }),
+        case("V-150", Error, "acks in properties", || {
+            kafka("properties", json!({ "acks": "1" }))
+        }),
         case("V-150", Error, "an ssl key in properties", || {
             kafka(
                 "properties",
@@ -175,6 +205,9 @@ pub fn cases() -> Vec<Case> {
         }),
         case("V-151", Error, "a 512-byte message limit", || {
             kafka("max_message_bytes", json!(512))
+        }),
+        case("V-151", Error, "a 20-minute transaction", || {
+            kafka("transaction_timeout", json!("20m"))
         }),
         case("V-151", Error, "an hour-long transaction", || {
             kafka("transaction_timeout", json!("1h"))

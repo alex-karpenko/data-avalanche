@@ -67,9 +67,6 @@ pub(crate) fn check(raw: &RawConfig, merged: &[(String, RawPipeline)], ctx: &mut
     kafka_markers(merged, ctx);
 }
 
-/// V-155: two Kafka pipelines on a common broker never share a markers topic. A starting
-/// pipeline reads its markers to the partition's last stable offset, which another pipeline's
-/// open transaction holds back: it would read a stale marker of its own (probe K4).
 /// A broker as V-155 compares it: the host lowercased (host names ignore case), without a
 /// trailing dot.
 fn broker_key(b: &str) -> String {
@@ -80,7 +77,9 @@ fn broker_key(b: &str) -> String {
 /// V-155: two Kafka pipelines on one cluster never share a markers topic. A broker in common
 /// is the sign of one cluster, whatever the lists' order. Two lists with none in common may
 /// still be one cluster's (they are only where the clients bootstrap from), which a config
-/// can't tell: the docs say so.
+/// can't tell: the docs say so. A starting pipeline reads its markers to the partition's last
+/// stable offset, which another pipeline's open transaction holds back: it would read a stale
+/// marker of its own (probe K4).
 fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
     let mut seen: Vec<(&str, String, BTreeSet<String>)> = Vec::new();
     for (name, p) in merged {

@@ -927,12 +927,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.topic",
         Value("{prefix}.{schema}.{table}"),
-        "Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it).",
+        "Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it).",
     ),
     f(
         "pipelines.*.sink.kafka.markers_topic",
         Note("<prefix>._data_avalanche_markers"),
-        "The compacted topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see.",
+        "The compacted, one-partition topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see.",
     ),
     f(
         "pipelines.*.sink.kafka.security_protocol",
@@ -997,27 +997,27 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.transaction_timeout",
         Value("60s"),
-        "How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`.",
+        "How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions.",
     ),
     f(
         "pipelines.*.sink.kafka.create_topics",
         Value("true"),
-        "Create a table's topic, and the markers topic, when they don't exist. With `false` a missing topic halts its table.",
+        "Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table.",
     ),
     f(
         "pipelines.*.sink.kafka.partitions",
         Note("the broker's num.partitions"),
-        "The partition count of a topic the sink creates.",
+        "The partition count of the topics the sink creates (the markers topic always has one partition).",
     ),
     f(
         "pipelines.*.sink.kafka.replication_factor",
         Note("the broker's default.replication.factor"),
-        "The replication factor of a topic the sink creates.",
+        "The replication factor of the topics the sink creates (the markers topic included).",
     ),
     f(
         "pipelines.*.sink.kafka.topic_config.*",
         Required,
-        "A topic setting for the topics the sink creates (`retention.ms`, `cleanup.policy`, …).",
+        "A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's.",
     ),
     f(
         "pipelines.*.sink.kafka.properties.*",
