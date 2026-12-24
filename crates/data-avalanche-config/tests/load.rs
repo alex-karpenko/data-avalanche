@@ -1585,37 +1585,174 @@ fn avro_yaml(id: &str, prefix: &str) -> String {
     y
 }
 
-fn v159(yaml: &str, vars: &[(&str, &str)]) -> Vec<String> {
+/// The messages of rule `rule` from loading `yaml` with `vars` (and `PW`); the load's own result
+/// is returned beside them, so a "no diagnostic" case can assert the load succeeded.
+fn diags(yaml: &str, vars: &[(&str, &str)], rule: &str) -> (bool, Vec<String>) {
     let mut all = vec![("PW", "pw")];
     all.extend_from_slice(vars);
     match load_str(yaml, &env(&all), &fp_key()) {
-        Ok(_) => Vec::new(),
-        Err(r) => r
-            .errors
-            .iter()
-            .filter(|d| d.rule == "V-159")
-            .map(|d| d.message.clone())
-            .collect(),
+        Ok(_) => (true, Vec::new()),
+        Err(r) => (
+            false,
+            r.errors
+                .iter()
+                .filter(|d| d.rule == rule)
+                .map(|d| d.message.clone())
+                .collect(),
+        ),
     }
 }
 
+/// Exactly one `rule` message, naming the templated leaf's `${VAR}` text and never `secret`.
+fn assert_hidden(
+    yaml: &str,
+    vars: &[(&str, &str)],
+    rule: &str,
+    shown: &str,
+    secret: &str,
+) -> String {
+    let (_, errs) = diags(yaml, vars, rule);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains(&format!("\"{shown}\" (resolved value hidden)")),
+        "{errs:?}"
+    );
+    assert!(!errs[0].contains(secret), "{errs:?}");
+    errs.into_iter().next().unwrap()
+}
+
 // A prefix set to a `${VAR}` isn't known in the structural pass: V-159 waits for the pass that
-// resolves it and judges the resolved prefix, never the id it would have defaulted to.
+// resolves it and judges the resolved prefix, never the id it would have defaulted to; the
+// message shows the prefix's `${VAR}` text, never the resolved value (spec §11.1).
 #[test]
 fn v159_judges_a_templated_prefix_once_resolved() {
     let yaml = avro_yaml("shop-eu", "\"${P}\"");
-    assert!(v159(&yaml, &[("P", "shop_eu")]).is_empty());
-    let errs = v159(&yaml, &[("P", "shop-eu")]);
-    assert_eq!(errs.len(), 1, "{errs:?}");
-    assert!(
-        errs[0].contains("\"shop-eu\"") && !errs[0].contains("the pipeline's id"),
-        "{errs:?}"
-    );
+    let (ok, errs) = diags(&yaml, &[("P", "shop_eu")], "V-159");
+    assert!(ok && errs.is_empty());
+    let m = assert_hidden(&yaml, &[("P", "shop-eu")], "V-159", "${P}", "shop-eu");
+    assert!(!m.contains("the pipeline's id"), "{m}");
 }
 
 #[test]
 fn v159_waits_for_a_templated_id_without_a_prefix() {
     let yaml = avro_yaml("\"${ID}\"", "").replace("  orders:\n", "  shop-eu:\n");
-    assert!(v159(&yaml, &[("ID", "shop_eu")]).is_empty());
-    assert_eq!(v159(&yaml, &[("ID", "shop-eu")]).len(), 1);
+    let (ok, errs) = diags(&yaml, &[("ID", "shop_eu")], "V-159");
+    assert!(ok && errs.is_empty());
+    let m = assert_hidden(&yaml, &[("ID", "shop-eu")], "V-159", "${ID}", "shop-eu");
+    assert!(
+        m.contains("(the pipeline's id, the default prefix: set sink.prefix)"),
+        "{m}"
+    );
+}
+
+#[test]
+fn v159_shows_a_literal_prefix_quoted() {
+    let yaml = avro_yaml("orders", "shop-eu");
+    let (_, errs) = diags(&yaml, &[], "V-159");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"shop-eu\"") && !errs[0].contains("hidden"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v160_hides_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n",
+    );
+    assert_hidden(
+        &yaml,
+        &[("T", "{prefix}.all")],
+        "V-160",
+        "${T}",
+        "{prefix}.all",
+    );
+}
+
+#[test]
+fn v147_hides_a_templated_prefix() {
+    let yaml = avro_yaml("orders", "\"${P}\"");
+    assert_hidden(&yaml, &[("P", "a b")], "V-147", "${P}", "a b");
+}
+
+#[test]
+fn v153_and_v154_hide_a_templated_topic() {
+    let yaml = avro_yaml("orders", "").replace(
+        "        brokers: [\"k:9092\"]\n",
+        "        brokers: [\"k:9092\"]\n        topic: \"${T}\"\n        markers_topic: \"${M}\"\n",
+    );
+    let vars = [("T", "bad topic!"), ("M", "bad markers!")];
+    assert_hidden(&yaml, &vars, "V-153", "${T}", "bad topic!");
+    assert_hidden(&yaml, &vars, "V-154", "${M}", "bad markers!");
+}
+
+#[test]
+fn v149_and_v143_hide_a_templated_enum() {
+    let yaml = kafka_yaml("", "")
+        .replace("        schema_registry: \n", "")
+        .replace(
+            "        brokers: [\"k:9092\"]\n",
+            "        brokers: [\"k:9092\"]\n        security_protocol: \"${SP}\"\n",
+        );
+    let (_, errs) = diags(&yaml, &[("SP", "plaintext")], "V-149");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("${SP}") && !errs[0].contains("not plaintext"),
+        "{errs:?}"
+    );
+}
+
+/// Two Kafka pipelines on a shared markers topic and broker, each leaf given as written.
+fn two_kafka_yaml(prefix: &str, broker: &str) -> String {
+    let p = |id: &str, slot: &str, pre: &str| {
+        format!(
+            "  {id}:\n    id: {id}\n    source:\n      host: db.example.com\n      db: shop\n      user: cdc\n      password: ${{PW}}\n      postgres: {{ publication: {slot}_pub, slot: {slot}_slot }}\n    tables:\n      include: [public.orders]\n    sink:\n      type: kafka\n      prefix: {pre}\n      kafka:\n        brokers: [{broker}]\n        security_protocol: plaintext\n    state: {{ bucket: pipeline-state }}\n"
+        )
+    };
+    format!(
+        "config_version: 1\nglobals:\n  state: {{ bucket: app-state }}\npipelines:\n{}{}",
+        p("a", "a", prefix),
+        p("b", "b", prefix)
+    )
+}
+
+#[test]
+fn v155_hides_a_templated_prefix_and_broker() {
+    let yaml = two_kafka_yaml("\"${P}\"", "\"${B}\"");
+    let (_, errs) = diags(
+        &yaml,
+        &[("P", "shopeu"), ("B", "broker-secret:9092")],
+        "V-155",
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("${P}") && errs[0].contains("${B}"),
+        "{errs:?}"
+    );
+    assert!(
+        !errs[0].contains("shopeu") && !errs[0].contains("broker-secret"),
+        "{errs:?}"
+    );
+    let (_, errs) = diags(&two_kafka_yaml("shop", "\"k:9092\""), &[], "V-155");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("\"shop.") && errs[0].contains("k:9092"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn v143_hides_a_templated_encoding() {
+    let yaml = MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        "      type: object_store\n      bucket: lake\n      write_mode: changelog\n      object_store: { encoding: \"${E}\", compression: gzip }\n",
+    );
+    let (_, errs) = diags(&yaml, &[("E", "parquet")], "V-143");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("${E}") && !errs[0].contains("parquet"),
+        "{errs:?}"
+    );
 }

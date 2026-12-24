@@ -1,7 +1,7 @@
 //! §13.1 structure and mutual exclusion, §13.2 requiredness.
 
 use super::{missing, pipeline_at};
-use crate::ctx::{At, Ctx, shown_value};
+use crate::ctx::{At, Ctx, is_templated, shown_value};
 use crate::diag::PARSE;
 use crate::enums::{
     CatalogKind, KafkaEncoding, KafkaSecurity, SaslMechanism, SinkType, SourceType,
@@ -241,7 +241,11 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
         KafkaSecurity::SaslPlaintext => (true, false),
         KafkaSecurity::SaslSsl => (true, true),
     };
-    let name = protocol.as_str();
+    // A templated protocol shows as its `${VAR}` text, never the value it resolved to (§11.1).
+    let name = match &k.security_protocol {
+        Some(l) if is_templated(l) => format!("{:?} (resolved value hidden)", l.text()),
+        _ => protocol.as_str().to_owned(),
+    };
     match (&k.sasl, uses_sasl) {
         (None, true) => ctx.error(
             "V-149",

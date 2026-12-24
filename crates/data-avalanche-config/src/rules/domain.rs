@@ -476,12 +476,13 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx, cross_field: bool) {
         && let Some(prefix) = ctx.text(l, &at.key("prefix"))
         && !kafka_prefix(&prefix)
     {
+        let shown_prefix = shown(l, &prefix);
         ctx.error(
             "V-147",
             &at.key("prefix"),
             l.loc(),
             format!(
-                "a kafka sink's prefix starts its topics' names: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-', got {prefix:?}"
+                "a kafka sink's prefix starts its topics' names: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-', got {shown_prefix}"
             ),
         );
     }
@@ -1062,7 +1063,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-153",
             &t_at,
             l.loc(),
-            format!("sink.kafka.topic {t:?}: {why}"),
+            format!("sink.kafka.topic {}: {why}", shown(l, &t)),
         );
     }
     // V-154
@@ -1075,7 +1076,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-154",
             &m_at,
             l.loc(),
-            format!("sink.kafka.markers_topic {m:?}: a topic name of 1 to 249 of a-z, A-Z, 0-9, '.', '_' and '-' that contains {KAFKA_RESERVED:?} (reserved for markers topics)"),
+            format!("sink.kafka.markers_topic {}: a topic name of 1 to 249 of a-z, A-Z, 0-9, '.', '_' and '-' that contains {KAFKA_RESERVED:?} (reserved for markers topics)", shown(l, &m)),
         );
     }
     val(ctx, &k.security_protocol, &at.key("security_protocol"));

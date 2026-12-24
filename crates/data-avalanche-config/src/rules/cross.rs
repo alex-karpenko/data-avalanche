@@ -1,6 +1,6 @@
 //! §13.4 cross-field and conditional rules.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use data_avalanche_core::LogicalType;
 
@@ -67,6 +67,16 @@ pub(crate) fn check(raw: &RawConfig, merged: &[(String, RawPipeline)], ctx: &mut
     kafka_markers(merged, ctx);
 }
 
+/// A leaf's resolved `text` as a part of a message that composes several: itself when the leaf
+/// is literal, else its written `${VAR}` text, never the resolved value.
+fn shown_part<T>(leaf: &Leaf<T>, text: &str) -> String {
+    if is_templated(leaf) {
+        leaf.text().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// A broker as V-155 compares it: the host lowercased (host names ignore case), without a
 /// trailing dot.
 fn broker_key(b: &str) -> String {
@@ -81,39 +91,49 @@ fn broker_key(b: &str) -> String {
 /// (each waits for another's open transaction, up to its `transaction_timeout`, probe K4), and
 /// makes one pipeline's compaction the others'.
 fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
-    let mut seen: Vec<(&str, String, BTreeSet<String>)> = Vec::new();
+    // Each pipeline's markers topic and brokers, with the text a message may show for each: a
+    // templated leaf appears as its `${VAR}` text, never its resolved value (§11.1).
+    let mut seen: Vec<(&str, String, String, BTreeMap<String, String>)> = Vec::new();
     for (name, p) in merged {
         let Some(sink) = &p.sink else { continue };
         let Some(k) = &sink.kafka else { continue };
         if ctx.peek(&sink.kind) != Some(SinkType::Kafka) {
             continue;
         }
+        // (the text, the text a message shows for it)
         let id =
             p.id.as_ref()
-                .and_then(|l| ctx.peek_text(l))
-                .unwrap_or_else(|| name.clone());
+                .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
+                .unwrap_or_else(|| (name.clone(), name.clone()));
         let prefix = sink
             .prefix
             .as_ref()
-            .and_then(|l| ctx.peek_text(l))
+            .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
             .unwrap_or(id);
-        let topic = k
+        let (topic, topic_shown) = match k
             .markers_topic
             .as_ref()
-            .and_then(|l| ctx.peek_text(l))
-            .unwrap_or_else(|| format!("{prefix}.{KAFKA_MARKERS_SUFFIX}"));
-        let brokers: BTreeSet<String> = k
-            .brokers
-            .iter()
-            .flatten()
-            .filter_map(|b| ctx.peek_text(b))
-            .map(|b| broker_key(&b))
-            .collect();
-        let shared = seen.iter().find_map(|(other, t, b)| {
+            .and_then(|l| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t))))
+        {
+            Some(t) => t,
+            None => (
+                format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.0),
+                format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.1),
+            ),
+        };
+        let mut brokers: BTreeMap<String, String> = BTreeMap::new();
+        for l in k.brokers.iter().flatten() {
+            if let Some(t) = ctx.peek_text(l) {
+                brokers
+                    .entry(broker_key(&t))
+                    .or_insert_with(|| shown_part(l, &t));
+            }
+        }
+        let shared = seen.iter().find_map(|(other, t, _, b)| {
             (*t == topic)
-                .then(|| b.intersection(&brokers).next())
+                .then(|| brokers.keys().find(|key| b.contains_key(*key)))
                 .flatten()
-                .map(|broker| (*other, broker.clone()))
+                .map(|key| (*other, brokers[key].clone()))
         });
         if let Some((other, broker)) = shared {
             ctx.error(
@@ -121,11 +141,11 @@ fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
                 &pipeline_at(name).key("sink").key("kafka").key("markers_topic"),
                 None,
                 format!(
-                    "pipelines {other:?} and {name:?} share the markers topic {topic:?} on one cluster (both list broker {broker}): give each its own (sink.kafka.markers_topic, or another sink.prefix)"
+                    "pipelines {other:?} and {name:?} share the markers topic {topic_shown:?} on one cluster (both list broker {broker}): give each its own (sink.kafka.markers_topic, or another sink.prefix)"
                 ),
             );
         } else {
-            seen.push((name.as_str(), topic, brokers));
+            seen.push((name.as_str(), topic, topic_shown, brokers));
         }
     }
 }
@@ -310,9 +330,15 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
             None => Some((name.to_owned(), true)),
         },
     };
+    // The leaf judged: the message names its written text, never a resolved value (§11.1).
+    let judged = s.prefix.as_ref().or(p.id.as_ref());
     if let Some((prefix, from_id)) = known
         && !prefix.split('.').all(avro_name)
     {
+        let shown_prefix = match judged {
+            Some(l) => shown(l, &prefix),
+            None => format!("{prefix:?}"),
+        };
         let why = if from_id {
             " (the pipeline's id, the default prefix: set sink.prefix)"
         } else {
@@ -321,12 +347,9 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
         ctx.error(
             "V-159",
             &at.key("prefix"),
-            s.prefix
-                .as_ref()
-                .or(p.id.as_ref())
-                .and_then(|l| l.loc()),
+            judged.and_then(|l| l.loc()),
             format!(
-                "with sink.kafka.encoding avro the prefix {prefix:?}{why} names the tables' Avro schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be an Avro name, a letter or '_' then letters, digits and '_'"
+                "with sink.kafka.encoding avro the prefix {shown_prefix}{why} names the tables' Avro schemas (<prefix>.<schema>.<table>.Envelope): each of its dot-separated parts must be an Avro name, a letter or '_' then letters, digits and '_'"
             ),
         );
     }
@@ -336,6 +359,10 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
         .as_ref()
         .and_then(|l| ctx.peek_text(l))
         .unwrap_or_else(|| crate::resolved::KAFKA_TOPIC_DEFAULT.to_owned());
+    let shown_template = match &k.topic {
+        Some(l) => shown(l, &template),
+        None => format!("{template:?}"),
+    };
     let shared = !(template.contains("{schema}") && template.contains("{table}"));
     let r_at = at
         .key("kafka")
@@ -352,7 +379,7 @@ fn kafka_avro(name: &str, p: &RawPipeline, s: &RawSink, at: &At, ctx: &mut Ctx) 
             &r_at,
             strategy.and_then(|l| l.as_ref()).and_then(|l| l.loc()),
             format!(
-                "tables share a topic (sink.kafka.topic {template:?} lacks {{schema}} or {{table}}): under subject_strategy topic (the default) every table's schemas would be versions of one subject, each table's next schema checked against another table's: use record or topic_record"
+                "tables share a topic (sink.kafka.topic {shown_template} lacks {{schema}} or {{table}}): under subject_strategy topic (the default) every table's schemas would be versions of one subject, each table's next schema checked against another table's: use record or topic_record"
             ),
         );
     }
@@ -552,7 +579,11 @@ fn sink(s: &RawSink, at: &At, kind: Option<SinkType>, cloud: Option<Cloud>, ctx:
                 l.loc(),
                 format!(
                     "compression applies to jsonl, jsona, cbor and csv; {} files are written as the format compresses them",
-                    encoding.as_str()
+                    match &o.encoding {
+                        Some(e) if is_templated(e) =>
+                            format!("{:?} (resolved value hidden)", e.text()),
+                        _ => encoding.as_str().to_owned(),
+                    }
                 ),
             );
         }
