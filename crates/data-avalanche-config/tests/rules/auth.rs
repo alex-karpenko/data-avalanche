@@ -245,6 +245,34 @@ pub fn cases() -> Vec<Case> {
                 .set("/globals/console", json!({"enabled": true, "session_key": "0123456789abcdef0123456789abcdef", "public_url": "https://cdc.example.com"}))
             },
         ),
+        case(
+            "V-125",
+            Warning,
+            "the console discovers the provider at an http issuer",
+            || {
+                pg_delta()
+                .set("/globals/api", json!({"auth": "oauth2", "oauth2": {"issuer": "http://idp", "jwks_url": "https://idp/certs", "client_id": "c"}}))
+                .set("/globals/console", json!({"enabled": true, "session_key": "0123456789abcdef0123456789abcdef", "public_url": "https://cdc.example.com"}))
+            },
+        ),
+        case(
+            "V-125",
+            Silent,
+            "the console discovers the provider at an https discovery_url",
+            || {
+                pg_delta()
+                .set("/globals/api", json!({"auth": "oauth2", "oauth2": {"issuer": "http://idp", "discovery_url": "https://idp/.well-known/openid-configuration", "client_id": "c"}}))
+                .set("/globals/console", json!({"enabled": true, "session_key": "0123456789abcdef0123456789abcdef", "public_url": "https://cdc.example.com"}))
+            },
+        ),
+        case(
+            "V-125",
+            Silent,
+            "an http issuer without the console",
+            || {
+                pg_delta().set("/globals/api", json!({"auth": "oauth2", "oauth2": {"issuer": "http://idp", "jwks_url": "https://idp/certs"}}))
+            },
+        ),
         case("V-136", Silent, "the console under oauth2", || {
             pg_delta()
                 .set("/globals/api", json!({"auth": "oauth2", "oauth2": {"issuer": "https://idp", "jwks_url": "https://idp/certs", "client_id": "c", "idp_name": "Company SSO"}}))

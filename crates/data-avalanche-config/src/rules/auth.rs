@@ -224,9 +224,13 @@ fn rest(r: &RawRest, at: &At, cloud: Option<Cloud>, ctx: &mut Ctx) {
     }
 }
 
-/// V-125: a key URL that isn't `https` lets anyone on the way swap the issuer's keys. The URL
-/// isn't echoed: it may come from a variable.
-fn plain_key_url(ctx: &mut Ctx, at: &At, leaf: &L) {
+/// V-125 on a key URL.
+const PLAIN_KEYS: &str =
+    "the issuer's keys are fetched without TLS: anyone on the way can swap them; use an https URL";
+
+/// V-125: a URL that isn't `https` lets anyone on the way swap what is read from it: the
+/// issuer's keys, or the provider's endpoints. The URL isn't echoed: it may come from a variable.
+fn plain_key_url(ctx: &mut Ctx, at: &At, leaf: &L, why: &str) {
     let Some(l) = leaf else {
         return;
     };
@@ -238,12 +242,7 @@ fn plain_key_url(ctx: &mut Ctx, at: &At, leaf: &L) {
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
     if !text.is_empty() && !https {
-        ctx.warning(
-            "V-125",
-            at,
-            l.loc(),
-            "the issuer's keys are fetched without TLS: anyone on the way can swap them; use an https URL",
-        );
+        ctx.warning("V-125", at, l.loc(), why);
     }
 }
 
@@ -287,15 +286,20 @@ fn management_api(a: &RawApi, at: &At, ctx: &mut Ctx) {
                 &j.jwks_url,
                 "api auth jwt",
             );
-            plain_key_url(ctx, &at.key("jwt").key("jwks_url"), &j.jwks_url);
+            plain_key_url(ctx, &at.key("jwt").key("jwks_url"), &j.jwks_url, PLAIN_KEYS);
         }
         // V-051
         Some(ApiAuth::Oauth2) => {
             let o = a.oauth2.clone().unwrap_or_default();
             let o_at = at.key("oauth2");
             require(ctx, "V-051", &o_at, "issuer", &o.issuer, "api auth oauth2");
-            plain_key_url(ctx, &o_at.key("jwks_url"), &o.jwks_url);
-            plain_key_url(ctx, &o_at.key("discovery_url"), &o.discovery_url);
+            plain_key_url(ctx, &o_at.key("jwks_url"), &o.jwks_url, PLAIN_KEYS);
+            plain_key_url(
+                ctx,
+                &o_at.key("discovery_url"),
+                &o.discovery_url,
+                PLAIN_KEYS,
+            );
             if missing(ctx, &o.jwks_url, &o_at.key("jwks_url"))
                 && missing(ctx, &o.discovery_url, &o_at.key("discovery_url"))
             {
@@ -423,6 +427,19 @@ fn console(g: &RawGlobals, ctx: &mut Ctx) {
                 c.enabled.as_ref().and_then(|l| l.loc()),
                 "the console with api auth oauth2 needs oauth2.client_id",
             );
+        }
+        // V-125: without discovery_url, the sign-in reads the provider's endpoints from
+        // `<issuer>/.well-known/openid-configuration`.
+        if let Some(o) = &a.oauth2 {
+            let o_at = api_at.key("oauth2");
+            if missing(ctx, &o.discovery_url, &o_at.key("discovery_url")) {
+                plain_key_url(
+                    ctx,
+                    &o_at.key("issuer"),
+                    &o.issuer,
+                    "the console reads the provider's endpoints from the issuer without TLS: anyone on the way can swap them and take the sign-in's code and client secret; use an https issuer or discovery_url",
+                );
+            }
         }
     }
 }

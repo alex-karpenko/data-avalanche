@@ -1049,8 +1049,8 @@ pub const RULES: &[RuleMeta] = &[
         Warning,
         L::Config,
         Config,
-        r#"globals.api.jwt.jwks_url, globals.api.oauth2.jwks_url and discovery_url"#,
-        r#"Not https: the issuer's keys could be swapped on the way (DA-API-16)."#,
+        r#"globals.api.jwt.jwks_url / globals.api.oauth2.{jwks_url,discovery_url} / globals.api.oauth2.issuer when the console signs in without discovery_url"#,
+        r#"Not https: the issuer's keys could be swapped on the way, or the provider's endpoints the console signs in through (DA-API-16)."#,
     ),
     rule(
         "V-126",
