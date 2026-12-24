@@ -1,0 +1,49 @@
+{
+  "table": {
+    "schema": "k12_pg",
+    "name": "types"
+  },
+  "identifier": [
+    "id"
+  ],
+  "required": [
+    "id"
+  ],
+  "position": {
+    "start": "pg:1/33B41278",
+    "end": "pg:1/33B57EF0",
+    "last_change": "pg:1/33B417D0"
+  },
+  "txns": [
+    {
+      "txn": "pg:1/33B41438",
+      "commit": "pg:1/33B41468",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33B414F0",
+      "commit": "pg:1/33B41520",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33B41728",
+      "commit": "pg:1/33B41758",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33B417A0",
+      "commit": "pg:1/33B417D0",
+      "first_event": 0,
+      "events": 1
+    }
+  ],
+  "source": {
+    "connector": "postgresql",
+    "name": "k12pgp",
+    "server_id": null,
+    "binlog_base": null
+  }
+}

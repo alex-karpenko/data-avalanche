@@ -35,6 +35,7 @@ o1 = ["dep:object_store", "dep:tokio", "dep:futures", "dep:bytes"]
 kafka = ["dep:rdkafka", "dep:tokio", "dep:anyhow"]
 k6 = ["kafka", "dep:reqwest", "dep:serde_json", "dep:arrow-avro", "dep:arrow-array", "dep:arrow-schema"]
 k7 = ["k6", "dep:data-avalanche-core", "dep:data-avalanche-config", "dep:data-avalanche-source-pg", "dep:data-avalanche-source-mysql", "dep:data-avalanche-pipeline", "dep:arrow-ipc", "dep:tokio-postgres", "dep:mysql_async", "dep:base64", "dep:rustls", "dep:data-avalanche-codec"]
+k12 = ["k7"]
 o3 = ["dep:data-avalanche-codec", "dep:data-avalanche-core", "dep:data-avalanche-pipeline", "dep:serde_json", "dep:uuid"]
 
 [dependencies.arrow-array]

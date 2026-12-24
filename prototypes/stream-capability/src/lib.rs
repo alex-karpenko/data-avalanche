@@ -200,7 +200,7 @@ pub mod k7 {
     use serde_json::{Value, json};
 
     pub const CONNECT: &str = "http://localhost:58083";
-    pub const REGISTRY: &str = "http://localhost:58081";
+    pub const REGISTRY: &str = "http://localhost:58181";
     /// Kafka 4.4 from the host; Connect and the registry reach it as `kafka-44:19092`.
     pub const BROKER: &str = "localhost:59244";
 

@@ -23,7 +23,7 @@ use rdkafka::producer::{FutureRecord, Producer};
 use serde_json::{Value, json};
 use stream_capability::kafka::{Topics, producer, uuid_like};
 
-const REGISTRY: &str = "http://localhost:58081";
+const REGISTRY: &str = "http://localhost:58181";
 const REGISTRY_CONTAINER: &str = "stream-capability-schema-registry-1";
 const KAFKA_44_HOST: &str = "localhost:59244";
 const T: Duration = Duration::from_secs(30);

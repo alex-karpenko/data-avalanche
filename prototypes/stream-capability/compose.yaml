@@ -71,7 +71,7 @@ services:
     image: confluentinc/cp-schema-registry:8.4.1
     depends_on:
       kafka-44: { condition: service_healthy }
-    ports: ["58081:8081"]
+    ports: ["58181:8081"]
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
@@ -94,6 +94,7 @@ services:
       OFFSET_STORAGE_TOPIC: sc_offsets
       STATUS_STORAGE_TOPIC: sc_status
       AVRO_CONVERTER: "8.4.1"
+      PROTOBUF_CONVERTER: "8.4.1"
     entrypoint: ["sh", "-c"]
     command:
       - |
@@ -101,6 +102,12 @@ services:
         if [ ! -d "$$d" ]; then
           curl -fsSL -o /tmp/avro.zip "https://hub-downloads.confluent.io/api/plugins/confluentinc/kafka-connect-avro-converter/versions/$${AVRO_CONVERTER}/confluentinc-kafka-connect-avro-converter-$${AVRO_CONVERTER}.zip" &&
           unzip -q /tmp/avro.zip -d /tmp && mkdir -p "$$d" && cp /tmp/confluentinc-kafka-connect-avro-converter-*/lib/*.jar "$$d"/
+        fi
+        # K12: Confluent's Protobuf converter, beside the Avro one.
+        d=/kafka/connect/confluent-protobuf-converter
+        if [ ! -d "$$d" ]; then
+          curl -fsSL -o /tmp/protobuf.zip "https://hub-downloads.confluent.io/api/plugins/confluentinc/kafka-connect-protobuf-converter/versions/$${PROTOBUF_CONVERTER}/confluentinc-kafka-connect-protobuf-converter-$${PROTOBUF_CONVERTER}.zip" &&
+          unzip -q /tmp/protobuf.zip -d /tmp && mkdir -p "$$d" && cp /tmp/confluentinc-kafka-connect-protobuf-converter-*/lib/*.jar "$$d"/
         fi
         exec /docker-entrypoint.sh start
     healthcheck:

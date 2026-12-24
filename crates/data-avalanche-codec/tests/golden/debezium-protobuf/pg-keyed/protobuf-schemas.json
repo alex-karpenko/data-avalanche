@@ -1,0 +1,10 @@
+{
+  "key": {
+    "id": 17,
+    "schema": "syntax = \"proto3\";\npackage k12pgp.k12_pg.keyed;\n\nmessage Key {\n  int32 id = 1;\n}\n"
+  },
+  "value": {
+    "id": 18,
+    "schema": "syntax = \"proto3\";\npackage k12pgp.k12_pg.keyed;\n\nmessage Envelope {\n  optional Value before = 1;\n  optional Value after = 2;\n  Source source = 3;\n  optional block transaction = 4;\n  string op = 5;\n  optional int64 ts_ms = 6;\n  optional int64 ts_us = 7;\n  optional int64 ts_ns = 8;\n\n  message Value {\n    int32 id = 1;\n    optional string v = 2;\n    optional string t = 3;\n    int32 n = 4;\n    repeated int32 a = 5;\n    repeated string ta = 6;\n    repeated int64 b = 7;\n    optional bytes y = 8;\n    optional string j = 9;\n  }\n  message Source {\n    string version = 1;\n    string connector = 2;\n    string name = 3;\n    int64 ts_ms = 4;\n    optional string snapshot = 5;\n    string db = 6;\n    optional string sequence = 7;\n    optional int64 ts_us = 8;\n    optional int64 ts_ns = 9;\n    string schema = 10;\n    string table = 11;\n    optional int64 txId = 12;\n    optional int64 lsn = 13;\n    optional int64 xmin = 14;\n    optional string origin = 15;\n    optional int64 origin_lsn = 16;\n  }\n  message block {\n    string id = 1;\n    int64 total_order = 2;\n    int64 data_collection_order = 3;\n  }\n}\n"
+  }
+}
