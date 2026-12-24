@@ -16,6 +16,10 @@ pub enum CodecError {
     /// `server_id` or `binlog_base` is missing, or the log's positions are another dialect's.
     #[error("the debezium source: {0}")]
     Source(String),
+    /// The Protobuf envelope refuses the table's shape: a name that isn't a Protobuf
+    /// identifier, an array of arrays.
+    #[error("protobuf: {0}")]
+    Protobuf(String),
     /// An event batch doesn't start with the log's schema.
     #[error("the log's events don't fit its schema: {0}")]
     Shape(String),

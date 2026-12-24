@@ -6,9 +6,10 @@
 //! JSON envelope against Debezium's messages, field by field, and the Avro envelope against
 //! Debezium's Avro: the schemas as the registry holds them, and each datum decoded.
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -17,32 +18,16 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_avro::reader::ReaderBuilder;
 use arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaStore};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::DataType;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use data_avalanche_codec::{
     Connector, DebeziumAvro, DebeziumJson, DebeziumSource, debezium_avro, debezium_avro_schemas,
     debezium_json,
 };
-use data_avalanche_core::{
-    BEFORE_IMAGE_COLUMN, LINEAGE_COLUMNS, LogTxn, PositionRange, SourcePosition, TableChangeLog,
-    TableRef, log_schema,
-};
+use data_avalanche_core::{BEFORE_IMAGE_COLUMN, TableChangeLog};
 use serde_json::{Value, json};
-
-/// Debezium's `source` facts the log doesn't carry, as the JSON capture reported them: the
-/// connector, its name (the JSON connector's topic prefix; the Avro capture's ends in `a` where
-/// this ends in `j`), MySQL's `server_id` and the binlog file's base name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoldenSource {
-    pub connector: String,
-    pub name: String,
-    pub server_id: Option<u64>,
-    pub binlog_base: Option<String>,
-}
-
-/// A Kafka message's key and value as bytes; `None` is a null (a tombstone's value).
-pub type RawMessage = (Option<Vec<u8>>, Option<Vec<u8>>);
+use support::{GoldenSource, RawMessage, change_log, text, unscaled};
 
 /// One table's capture.
 #[derive(Debug)]
@@ -78,97 +63,9 @@ fn lines(server: &str, file: &str) -> Vec<Value> {
         .collect()
 }
 
-fn position(v: &Value) -> SourcePosition {
-    SourcePosition::parse_tagged(v.as_str().expect("a tagged position")).expect("a position")
-}
-
-fn text(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_string)
-}
-
-/// The log's upsert schema, from its events' schema: the fields before the before-image, the
-/// source columns not `required` made nullable again ([`log_schema`] makes them all nullable).
-fn upsert_schema(events: &Schema, required: &[String]) -> SchemaRef {
-    let fields: Vec<Field> = events
-        .fields()
-        .iter()
-        .take_while(|f| f.name() != BEFORE_IMAGE_COLUMN)
-        .map(|f| {
-            let f = f.as_ref().clone();
-            match LINEAGE_COLUMNS.contains(&f.name().as_str()) {
-                true => f,
-                false => {
-                    let nullable = !required.contains(f.name());
-                    f.with_nullable(nullable)
-                }
-            }
-        })
-        .collect();
-    let upsert = Arc::new(Schema::new(fields));
-    let rebuilt = log_schema(&upsert);
-    assert_eq!(
-        rebuilt.fields()[..],
-        events.fields()[..rebuilt.fields().len()],
-        "the events' schema is the log schema of the rebuilt upsert schema"
-    );
-    upsert
-}
-
 /// The golden capture of `server` (`pg`, `pg-keyed` or `mysql`).
 pub fn golden(server: &str) -> Golden {
-    let meta: Value = serde_json::from_str(&read(server, "log.json")).expect("log.json");
-    let file = std::fs::File::open(dir(server).join("log.arrow")).expect("log.arrow");
-    let reader = arrow_ipc::reader::FileReader::try_new(file, None).expect("an Arrow IPC file");
-    let events: Vec<RecordBatch> = reader
-        .collect::<Result<_, _>>()
-        .expect("log.arrow's batches");
-    let strings = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .expect("an array")
-            .iter()
-            .map(|s| text(s).expect("a string"))
-            .collect()
-    };
-    let required = strings(&meta["required"]);
-    let schema = upsert_schema(events[0].schema_ref(), &required);
-    let txns = meta["txns"]
-        .as_array()
-        .expect("txns")
-        .iter()
-        .map(|t| LogTxn {
-            txn: position(&t["txn"]),
-            commit: (!t["commit"].is_null()).then(|| position(&t["commit"])),
-            first_event: t["first_event"].as_u64().expect("first_event"),
-            events: t["events"].as_u64().expect("events"),
-        })
-        .collect();
-    let p = &meta["position"];
-    let log = TableChangeLog {
-        table: TableRef::new(
-            text(&meta["table"]["schema"]).expect("table.schema"),
-            text(&meta["table"]["name"]).expect("table.name"),
-        ),
-        schema,
-        identifier: strings(&meta["identifier"]),
-        events,
-        txns,
-        position: PositionRange {
-            start: position(&p["start"]),
-            end: position(&p["end"]),
-            last_change: position(&p["last_change"]),
-        },
-        split: None,
-        snapshot: false,
-        reposition: false,
-        step: None,
-    };
-    let s = &meta["source"];
-    let source = GoldenSource {
-        connector: text(&s["connector"]).expect("source.connector"),
-        name: text(&s["name"]).expect("source.name"),
-        server_id: s["server_id"].as_u64(),
-        binlog_base: text(&s["binlog_base"]),
-    };
+    let (log, source) = change_log(&dir(server));
     let some = |v: &Value| (!v.is_null()).then(|| v.clone());
     let json_lines = lines(server, "json.jsonl");
     let json = json_lines
@@ -563,19 +460,6 @@ struct Divergence {
     /// `None` where the two are the same field (`jsonb`: only the text differs).
     avro: Option<(Value, Value)>,
     same: fn(&Value, &Value) -> bool,
-}
-
-/// A two's complement big-endian integer, base64 (Connect's `Decimal`, Debezium's
-/// `VariableScaleDecimal` value).
-fn unscaled(b64: &Value) -> i128 {
-    let bytes = B64
-        .decode(b64.as_str().expect("base64 text"))
-        .expect("base64");
-    assert!(!bytes.is_empty() && bytes.len() <= 16, "fits an i128");
-    let fill = if bytes[0] & 0x80 != 0 { 0xFF } else { 0 };
-    let mut be = [fill; 16];
-    be[16 - bytes.len()..].copy_from_slice(&bytes);
-    i128::from_be_bytes(be)
 }
 
 fn decimal_schema(field: &str, precision: u8, scale: i8) -> Value {

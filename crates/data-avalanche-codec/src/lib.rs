@@ -3,7 +3,9 @@
 //! before-image struct and the names of the unchanged columns, as a Delta changelog table holds
 //! them), in one of the file [`Encoding`]s a sink writes; and in the **`debezium` envelope**
 //! (D-M20b.3), Debezium 3.8's change events as Kafka messages, in JSON ([`debezium_json`]) or
-//! in Avro in Confluent's wire format ([`debezium_avro`], its schemas [`debezium_avro_schemas`]).
+//! in Avro in Confluent's wire format ([`debezium_avro`], its schemas [`debezium_avro_schemas`]),
+//! or in Protobuf in the same framing ([`debezium_protobuf`], its `.proto` files
+//! [`debezium_protobuf_schemas`]).
 
 mod avro;
 mod cbor;
@@ -12,6 +14,7 @@ mod csv_file;
 mod debezium;
 mod debezium_avro;
 mod debezium_json;
+mod debezium_protobuf;
 mod encoding;
 mod error;
 mod json;
@@ -21,6 +24,9 @@ mod row;
 pub use debezium::{Connector, DebeziumSource, KafkaMessage, TABLE_KEY_FIELD, debezium_topic};
 pub use debezium_avro::{AvroSchemas, DebeziumAvro, debezium_avro, debezium_avro_schemas};
 pub use debezium_json::{DebeziumJson, debezium_json};
+pub use debezium_protobuf::{
+    DebeziumProtobuf, ProtobufSchemas, debezium_protobuf, debezium_protobuf_schemas,
+};
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;
 pub use row::{row_batches, row_schema};
