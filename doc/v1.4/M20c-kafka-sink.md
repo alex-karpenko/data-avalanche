@@ -977,6 +977,8 @@ mirror and delivery are M20d–f's), DA-DEP-7 ✅, DA-CFG-11 ✅, a dated sectio
     kafka`, not `test-infra/up.sh`: a worktree's `test-infra/` shares the compose project with
     the main checkout, so a full `up` could recreate the running servers. `up.sh` itself is
     unchanged (it starts every default service, `kafka` now among them).
+  - The broker runs as root (`user: "0:0"`): on Linux the image's `appuser` can't write the
+    bind-mounted `.tls`, which Docker Desktop allowed (the PR's first CI run, fix wave 3).
   - The workspace's `data-avalanche-sink-kafka` dependency entry moved to Task 5: until the binary
     uses it, cargo warns on every command (`unused workspace dependency`). The crate's own
     dependencies are the task's; Task 4 added the sink's.

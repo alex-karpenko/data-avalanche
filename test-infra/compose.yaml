@@ -164,6 +164,8 @@ services:
   # every start (kafka-tls.sh). Topics are never auto-created; new ones get one partition.
   kafka:
     image: "apache/kafka:4.4.0"
+    # Root: it writes the throwaway CA and client pair into the bind-mounted .tls, which the image's non-root user can't on Linux (the other TLS services' entrypoints run as root too).
+    user: "0:0"
     entrypoint: ["bash", "/kafka-tls.sh"]
     volumes: ["./kafka-tls.sh:/kafka-tls.sh:ro", "./.tls:/tls"]
     tmpfs: [/tmp/kraft-logs]
