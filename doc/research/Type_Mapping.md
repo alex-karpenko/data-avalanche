@@ -1,7 +1,7 @@
 ---
 updated: 2026-12-24
 domain: Data Types
-tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc]
+tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19]
 sources: []
 ---
@@ -679,23 +679,45 @@ READMEs list the captured values.
 `connect.version`) and its name (`name`, Avro `connect.name`). An optional column is a JSON schema
 `"optional": true` and an Avro union `["null", T]` with default `null`.
 
-| Logical type (Arrow) | Connect type and semantic name | JSON value | Avro |
-|---|---|---|---|
-| `bool` | `boolean` | `true` / `false` | `boolean` |
-| `int16` | `int16` | number | `int`, with `connect.type: int16` |
-| `int32` | `int32` | number | `int` |
-| `int64` | `int64` | number | `long` |
-| `float32` / `float64` | `float32` / `float64` | shortest round-trip number; NaN, `Infinity`, `-Infinity` are the strings `"NaN"`, `"Infinity"`, `"-Infinity"` | `float` / `double` (the three non-finite values native) |
-| `decimal(p,s)`, and `uint64` (`decimal(20,0)`) | `bytes`, `org.apache.kafka.connect.data.Decimal`, parameters `scale` and `connect.decimal.precision` | base64 of the unscaled value's two's complement | `bytes` with `logicalType: decimal`, `scale`, `precision`, and the `connect.*` properties |
-| `string` | `string` | string | `string` |
-| `json` | `string`, `io.debezium.data.Json` | the JSON's text, as our log has it (compact) | `string`, `connect.name` |
-| `binary` | `bytes` | standard base64 | `bytes` |
-| `uuid` | `string`, `io.debezium.data.Uuid` | hyphenated lowercase text | `string`, `connect.name` |
-| `date` | `int32`, `io.debezium.time.Date` | days since 1970-01-01 | `int`, `connect.name` |
-| `time` | `int64`, `io.debezium.time.MicroTime` | microseconds, the raw `i64` (MySQL's `-123:45:06.789012` is -445506789012) | `long`, `connect.name` |
-| `timestamp_ntz` | `int64`, `io.debezium.time.MicroTimestamp` | microseconds since the epoch | `long`, `connect.name` |
-| `timestamp_tz` | `string`, `io.debezium.time.ZonedTimestamp` | ISO text in UTC with `Z` and six fraction digits | `string`, `connect.name` |
-| `list<T>` | `array` of `T` | array | `array`, items `["null", T]` when the element is nullable |
+| Logical type (Arrow) | Connect type and semantic name | JSON value | Avro | Protobuf (M20e) |
+|---|---|---|---|---|
+| `bool` | `boolean` | `true` / `false` | `boolean` | `bool` |
+| `int16` | `int16` | number | `int`, with `connect.type: int16` | `int32`, with `connect.type: int16` |
+| `int32` | `int32` | number | `int` | `int32` |
+| `int64` | `int64` | number | `long` | `int64` |
+| `float32` / `float64` | `float32` / `float64` | shortest round-trip number; NaN, `Infinity`, `-Infinity` are the strings `"NaN"`, `"Infinity"`, `"-Infinity"` | `float` / `double` (the three non-finite values native) | `float` / `double` (non-finite native) |
+| `decimal(p,s)`, and `uint64` (`decimal(20,0)`) | `bytes`, `org.apache.kafka.connect.data.Decimal`, parameters `scale` and `connect.decimal.precision` | base64 of the unscaled value's two's complement | `bytes` with `logicalType: decimal`, `scale`, `precision`, and the `connect.*` properties | `confluent.type.Decimal` (`value` the unscaled bytes, `precision` the value's digit count, `scale`), with `precision` and `scale` in `field_meta` |
+| `string` | `string` | string | `string` | `string` |
+| `json` | `string`, `io.debezium.data.Json` | the JSON's text, as our log has it (compact) | `string`, `connect.name` | `string` |
+| `binary` | `bytes` | standard base64 | `bytes` | `bytes` |
+| `uuid` | `string`, `io.debezium.data.Uuid` | hyphenated lowercase text | `string`, `connect.name` | `string` |
+| `date` | `int32`, `io.debezium.time.Date` | days since 1970-01-01 | `int`, `connect.name` | `int32` |
+| `time` | `int64`, `io.debezium.time.MicroTime` | microseconds, the raw `i64` (MySQL's `-123:45:06.789012` is -445506789012) | `long`, `connect.name` | `int64` |
+| `timestamp_ntz` | `int64`, `io.debezium.time.MicroTimestamp` | microseconds since the epoch | `long`, `connect.name` | `int64` |
+| `timestamp_tz` | `string`, `io.debezium.time.ZonedTimestamp` | ISO text in UTC with `Z` and six fraction digits | `string`, `connect.name` | `string` |
+| `list<T>` | `array` of `T` | array | `array`, items `["null", T]` when the element is nullable | `repeated T` (scalars packed); a null element is refused |
+
+**In Protobuf (M20e, probe K12).** The `.proto` file is the one Confluent's
+`ProtobufConverter` 8.4.1 derives with `optional.for.nullables=true`: package `<topic>`, message
+`Key` or `Envelope`, `Value`, `Source` and `block` nested, fields numbered from 1. An optional
+column is an `optional` field (written whenever it holds a value), a required one a plain field
+(not written at its default). Debezium's semantic names don't reach the `.proto`: a `Date` is a
+plain `int32`, a `ZonedTimestamp` a plain `string`. The message is framed `0x00`, the id, `0x00`
+(the message index), the message. An array with a null element is refused (D-M20e.2), since a
+repeated field can't hold a null and the converter fails on one. A null array, though, is
+absent on the wire and reads as an empty one: a `repeated` field has no presence, even with
+`optional.for.nullables` (K12's capture has `repeated int32 c_int_array = 17;`, absent on both
+sides), as in Debezium's own output. Fields are numbered by position in the log's schema, so a
+dropped column renumbers the ones after it, and so does a column added before the last (MySQL and
+MariaDB order by `ORDINAL_POSITION`, so `ADD COLUMN … FIRST|AFTER x` does; PostgreSQL's always
+appends). A shifted field that lands on another type's number is refused by the registry
+(`FIELD_SCALAR_KIND_CHANGED`) and the table halts; one that lands on its own type's number passes
+silently, and a consumer with generated classes or pinned to an earlier version reads the later
+columns under the wrong names (readers that decode with the writer's schema, by id, are right).
+The divergences are the seven
+above, in their Protobuf types (the codec's `debezium-protobuf` golden README). The writer is
+ours, the text and the bytes alike (D-M20e.3); `crates/data-avalanche-codec/tests/debezium_protobuf_golden.rs`
+decodes both sides with `prost-reflect` and compares them.
 
 The key is `<topic>.Key` (the identifier's columns, required); the value is `<topic>.Envelope`
 version 2 (`before`, `after`, `source`, `transaction`, `op`, `ts_ms`, `ts_us`, `ts_ns`, in

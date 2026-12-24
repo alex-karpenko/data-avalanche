@@ -672,7 +672,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.prefix",
         Note("the pipeline's id"),
-        "The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). With `sink.kafka.encoding: avro` the prefix also names the Avro schemas, so each of its dot-separated parts is an Avro name: a letter or `_`, then letters, digits and `_`.",
+        "The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). With `sink.kafka.encoding` `avro` or `protobuf` the prefix also names the schemas (an Avro record's namespace, a Protobuf package), so each of its dot-separated parts is a name: a letter or `_`, then letters, digits and `_`.",
     ),
     f(
         "pipelines.*.sink.flush.seconds",
@@ -927,7 +927,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.topic",
         Value("{prefix}.{schema}.{table}"),
-        "Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. With `encoding: avro` such shared-topic tables need `schema_registry.subject_strategy` `record` or `topic_record`.",
+        "Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. With `encoding` `avro` or `protobuf` such shared-topic tables need `schema_registry.subject_strategy` `record` or `topic_record`.",
     ),
     f(
         "pipelines.*.sink.kafka.markers_topic",
@@ -982,12 +982,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.schemas",
         Value("true"),
-        "With `encoding: json`, wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. Avro messages carry their schemas' registry ids instead.",
+        "With `encoding: json`, wrap each key and value with its Connect schema, as Kafka Connect's `JsonConverter` does with `schemas.enable`. Avro and Protobuf messages carry their schemas' registry ids instead.",
     ),
     f(
         "pipelines.*.sink.kafka.encoding",
         Value("json"),
-        "The messages' format: `json` (Debezium's `JsonConverter`) or `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum), which needs `schema_registry`. A table's encoding doesn't change: another one halts the table.",
+        "The messages' format: `json` (Debezium's `JsonConverter`), `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum) or `protobuf` (Confluent's `ProtobufConverter` with `optional.for.nullables`: `0x00`, the schema's id, the message index `0`, then the message; a nullable column is an `optional` field, an array a `repeated` one, and a null array reads as an empty one, and an array holding a null halts the table, as a repeated field has no presence and can't hold a null; fields are numbered by position, so a dropped column or one added before the last can halt the table); `avro` and `protobuf` need `schema_registry`. A table's encoding doesn't change: another one halts the table.",
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.url",

@@ -22,7 +22,9 @@ test-infra's PostgreSQL 19 and MySQL 9.7):
 - **K6:** the schema registry's BACKWARD answers for a table's column changes, and `arrow-avro`'s
   Confluent-framed rows read by the registry's own tools;
 - **K7:** the `debezium` envelope against real Debezium output (the codec's golden files), and
-  Debezium's JDBC sink rebuilding a table from our topic.
+  Debezium's JDBC sink rebuilding a table from our topic;
+- **K12** (M20e): Debezium through Confluent's `ProtobufConverter`, the `.proto` text and the
+  wire format the Protobuf envelope must match (the codec's `debezium-protobuf` golden files).
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -238,7 +240,7 @@ touch `test-infra/`.
 
 ```sh
 docker compose -f compose.yaml up -d --wait     # kafka-44 :59244, kafka-39 :59239, redpanda :59226,
-                                                # schema-registry :58081, connect :58083
+                                                # schema-registry :58181, connect :58083
 cargo test --features kafka --test probe_k1_k2 -- --nocapture --test-threads=1   # cmake on PATH (rdkafka)
 ```
 
@@ -630,3 +632,51 @@ built as Arrow arrays of the Avro types: `int` from `Int32` (a Connect `int16` t
 `Decimal128`, and the zoned timestamp and the uuid as text. The codec's golden tests decode each
 datum with our schema and Debezium's with the registry's, and compare them
 (`avro_matches_debezium`).
+
+## K12 (2026-12-24, `compose.yaml`'s Debezium Connect 3.8.0.Final with Confluent's `kafka-connect-protobuf-converter` 8.4.1, its registry 8.4.1; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+The probe's registry moved from 58081 to 58181: test-infra's own registry (M20d) holds 58081.
+The capture is K7's workloads on `k12_*` tables, through one connector per server (`k12-pgp`,
+`k12-myp`). Each uses the `ProtobufConverter` for key and value with
+`optional.for.nullables=true`. K7's shared code moved to `tests/k7/ours.rs` (`start_ours`,
+`read_ours`, which now takes a timeout). `tests/k7/sink.rs` builds again: M20c and M20d added
+`table_in_key`, and it lacked it.
+
+```sh
+docker compose -f compose.yaml up -d --wait
+cargo test --features k12 --test probe_k12 -- --nocapture --test-threads=1
+```
+
+| Test | What | Result |
+|---|---|---|
+| `k12_capture_postgresql` | `pg` and `pg-keyed`: Debezium's messages, the registry's `.proto` files and our log, written to the codec's golden dirs | ✅ pg 4 events, 5 messages (1 tombstone); pg-keyed 4 events, 7 messages (2 tombstones) |
+| `k12_capture_mysql` | `mysql`, the same | ✅ 5 events, 8 messages (2 tombstones) |
+| `k12_a_null_array_element_fails_the_converter` | `k12_pg.nulls`, an `int[]` holding `{1,NULL,3}` | ✅ the connector's task `FAILED` with a `NullPointerException` |
+
+What the capture measured (the text and wire rules are in the golden README,
+`crates/data-avalanche-codec/tests/golden/debezium-protobuf/README.md`):
+- **The framing:** `0x00`, the 4-byte big-endian id, then the message indexes. `Key` and
+  `Envelope` are their files' first messages, so `[0]` is one `0x00`. Then the message.
+- **The names:** the package is the topic and the top messages `Key` and `Envelope`. `Value`,
+  `Source` and `block` are nested in `Envelope`, and a struct inside `Value`
+  (`VariableScaleDecimal`) is nested in `Value`.
+- **Nulls:** without `optional.for.nullables` a null becomes its type's default (a null array,
+  `[]`). With it, a nullable column is an `optional` field, but an array is still a `repeated`
+  field, which has no presence: a NULL array stays absent and reads as `[]` (capture:
+  `repeated int32 c_int_array = 17;`). A null array element fails the converter either way.
+- **The registry** keys an id by the exact text: the same text gave the same id, and a changed
+  text a new one. It took `(confluent.field_meta)` options without an import of `meta.proto`,
+  and `decimal.proto`'s import without references.
+- **The probe's broker creates the topics itself** (`kafka-44`, topic auto-creation): the
+  connectors set no `topic.creation.*`.
+- **Cleanup runs on failure too:** the connectors, slots, publications, the `k12_*` schemas and
+  database, and the `k12` topics and subjects. Every run ended "no k12% … left".
+
+### K12: what it means for M20e
+
+- The writer is hand-written (D-M20e.3). It writes the text the converter would derive and the
+  message bytes, and the golden tests decode both sides with `prost-reflect`. Those tests
+  compare the text byte for byte, apart from the named divergences.
+- A decimal's `precision` field is the value's digit count, not the column's.
+- An array with a null element halts the table (D-M20e.2), where Debezium's connector fails.
+

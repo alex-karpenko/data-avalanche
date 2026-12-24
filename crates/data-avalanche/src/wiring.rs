@@ -51,10 +51,18 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
         (data_avalanche_config::KafkaEncoding::Avro, Some(r)) => {
             k::MessageEncoding::Avro(registry_config(r))
         }
-        (data_avalanche_config::KafkaEncoding::Avro, None) => {
+        (data_avalanche_config::KafkaEncoding::Protobuf, Some(r)) => {
+            k::MessageEncoding::Protobuf(registry_config(r))
+        }
+        (
+            encoding @ (data_avalanche_config::KafkaEncoding::Avro
+            | data_avalanche_config::KafkaEncoding::Protobuf),
+            None,
+        ) => {
             return Err(format!(
-                "pipeline {}: sink.kafka.encoding avro without a schema_registry",
-                p.name
+                "pipeline {}: sink.kafka.encoding {} without a schema_registry",
+                p.name,
+                encoding.as_str()
             ));
         }
     };
@@ -520,7 +528,7 @@ pipelines:
     /// An Avro `kafka` pipeline's registry reaches the Kafka sink; JSON is the default.
     #[cfg(feature = "kafka")]
     #[test]
-    fn an_avro_kafka_sink_takes_its_registry() {
+    fn an_avro_or_protobuf_kafka_sink_takes_its_registry() {
         use data_avalanche_sink_kafka as k;
         let yaml = |encoding: &str| {
             format!(
@@ -577,6 +585,15 @@ pipelines:
         let factory = Factory::new(&c.globals).unwrap();
         factory.build(p).unwrap();
         factory.reader(p).unwrap();
+        let c = load(yaml(
+            "encoding: protobuf\n        schema_registry: { url: \"https://sr:8081\" }",
+        ));
+        let p = &c.pipelines["events"];
+        let k::MessageEncoding::Protobuf(r) = kafka_config(p).unwrap().encoding else {
+            panic!("protobuf");
+        };
+        assert_eq!(r, k::RegistryConfig::new("https://sr:8081"));
+        Factory::new(&c.globals).unwrap().build(p).unwrap();
     }
 
     /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit

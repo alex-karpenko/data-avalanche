@@ -77,6 +77,9 @@ arrow-ipc = "59"
 # The serialization crate (M19d, DA-SINK-19): Parquet and Avro files on the workspace's arrow line
 # (probe O2), CBOR through ciborium, CSV through the csv crate arrow-csv already uses.
 arrow-avro = { version = "59", default-features = false }
+# Protobuf in tests only (M20e, D-M20e.3): decode the sink's messages and Debezium's.
+prost-reflect = { version = "0.16.5", features = ["serde"] }
+protox = "0.10.0"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
 ciborium = "0.2"
 # The Kafka sink (M20c, Q-SS-2, DA-DEP-7): librdkafka, built from source by cmake and linked

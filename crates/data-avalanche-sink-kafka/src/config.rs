@@ -44,7 +44,7 @@ impl Compression {
     }
 }
 
-/// `sink.kafka.encoding`: the messages' format (M20d).
+/// `sink.kafka.encoding`: the messages' format (M20d, M20e).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum MessageEncoding {
     /// Debezium's `JsonConverter`; `schemas` says whether each message carries its schema.
@@ -52,14 +52,26 @@ pub enum MessageEncoding {
     Json,
     /// Confluent's `AvroConverter`: each key and value framed with its schema's registry id.
     Avro(RegistryConfig),
+    /// Confluent's `ProtobufConverter` (`optional.for.nullables`): each key and value framed
+    /// with its schema's registry id and the message index `[0]`.
+    Protobuf(RegistryConfig),
 }
 
 impl MessageEncoding {
-    /// The name a table's marker record keeps: `json` or `avro`.
+    /// The name a table's marker record keeps: `json`, `avro` or `protobuf`.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Json => "json",
             Self::Avro(_) => "avro",
+            Self::Protobuf(_) => "protobuf",
+        }
+    }
+
+    /// The registry the messages' schemas are registered with: `None` for JSON.
+    pub fn registry(&self) -> Option<&RegistryConfig> {
+        match self {
+            Self::Json => None,
+            Self::Avro(r) | Self::Protobuf(r) => Some(r),
         }
     }
 }

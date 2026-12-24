@@ -284,10 +284,11 @@ async fn our_messages(
                 schemas: true,
                 tombstones: run.tombstones,
                 now_micros,
+                table_in_key: false,
             },
         )?,
         _ => {
-            let schemas = debezium_avro_schemas(log, source)?;
+            let schemas = debezium_avro_schemas(log, source, false)?;
             let key = schemas
                 .key
                 .as_deref()
@@ -304,6 +305,7 @@ async fn our_messages(
                     now_micros,
                     key_schema_id,
                     value_schema_id,
+                    table_in_key: false,
                 },
             )?
         }
@@ -723,7 +725,7 @@ pub(super) async fn sink_pg() -> Result<Vec<(SinkRun, Outcome)>> {
         source_db: format!("{}/{}", p.source.host, p.source.db),
         pipeline: p.name.clone(),
     };
-    let mut logs = read_ours(&mut s, &tables, &from, &lineage, workload.len()).await?;
+    let mut logs = read_ours(&mut s, &tables, &from, &lineage, workload.len(), T).await?;
     s.close().await?;
     let log = logs.pop().ok_or_else(|| anyhow!("no types log"))?;
     let columns: Vec<String> = pg_columns(&admin, "k7_pg", "types")
@@ -763,7 +765,7 @@ pub(super) async fn sink_mysql() -> Result<Vec<(SinkRun, Outcome)>> {
         source_db: format!("{}/{}", p.source.host, p.source.db),
         pipeline: p.name.clone(),
     };
-    let mut logs = read_ours(&mut s, &tables, &from, &lineage, workload.len()).await?;
+    let mut logs = read_ours(&mut s, &tables, &from, &lineage, workload.len(), T).await?;
     s.close().await?;
     let log = logs.pop().ok_or_else(|| anyhow!("no types log"))?;
     let expected = mysql_rows(&mut admin).await?;

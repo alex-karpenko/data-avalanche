@@ -25,6 +25,7 @@ pub use config::{
 pub use error::Errors;
 pub use record::{MARKER_VERSION, MarkerRecord, PinDoc, StepDoc, marker_key, parse_marker_key};
 pub use registry::{
-    BasicAuth, REGISTRY_TIMEOUT, RegistryConfig, RegistryError, SchemaRegistry, SubjectStrategy,
+    BasicAuth, REGISTRY_TIMEOUT, RegistryConfig, RegistryError, SchemaRegistry, SchemaType,
+    SubjectStrategy,
 };
 pub use sink::KafkaSink;

@@ -27,5 +27,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true
+prost-reflect.workspace = true
+protox.workspace = true
 bytes.workspace = true
 data-avalanche-pipeline.workspace = true

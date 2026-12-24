@@ -29,6 +29,7 @@ use crate::sink::BeforeCommit;
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 mod avro;
+mod protobuf;
 
 const BROKER: &str = "localhost:59092";
 
@@ -95,6 +96,8 @@ const TRUNC: Option<Op> = None;
 fn log_of(schema: TableSchema, txns: &[(u64, &[Change<'_>])]) -> TableChangeLog {
     let keyed = !schema.identifier().is_empty();
     let note = schema.column("note").is_some();
+    let (schema_has_doc, schema_has_n) =
+        (schema.column("doc").is_some(), schema.column("n").is_some());
     let table = schema.table().clone();
     let mut tl = TableLog::new(schema);
     let mut seq = 0;
@@ -102,10 +105,14 @@ fn log_of(schema: TableSchema, txns: &[(u64, &[Change<'_>])]) -> TableChangeLog 
         let txn = SourcePosition::Pg(Lsn(commit - 5));
         for (op, id, doc) in *changes {
             seq += 1;
-            let mut cells = vec![
-                ("id".into(), C::Int64(*id)),
-                ("doc".into(), C::Text((*doc).into())),
-            ];
+            let mut cells = vec![("id".into(), C::Int64(*id))];
+            // Only the columns the schema has: a table with a `doc` dropped, or an `n` added.
+            if schema_has_doc {
+                cells.push(("doc".into(), C::Text((*doc).into())));
+            }
+            if schema_has_n {
+                cells.push(("n".into(), C::Int64(*id)));
+            }
             if note {
                 cells.push(("note".into(), C::Text("n".into())));
             }

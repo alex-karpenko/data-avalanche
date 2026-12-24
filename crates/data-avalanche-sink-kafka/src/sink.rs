@@ -16,8 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use data_avalanche_codec::{
-    Connector, DebeziumAvro, DebeziumJson, DebeziumSource, KafkaMessage, debezium_avro,
-    debezium_avro_schemas, debezium_json,
+    Connector, DebeziumAvro, DebeziumJson, DebeziumProtobuf, DebeziumSource, KafkaMessage,
+    debezium_avro, debezium_avro_schemas, debezium_json, debezium_protobuf,
+    debezium_protobuf_schemas,
 };
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
@@ -33,7 +34,7 @@ use crate::admin::is_compact;
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
-use crate::registry::{RegistryError, SchemaRegistry};
+use crate::registry::{RegistryError, SchemaRegistry, SchemaType};
 
 /// How long the start's `init_transactions`, an admin call or a read of the markers may take.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,7 +125,8 @@ pub struct KafkaSink {
     /// fence the writer, and reads the markers afresh each call.
     writes: bool,
     source: Mutex<Option<DebeziumSource>>,
-    /// The writer's registry client, with [`MessageEncoding::Avro`]; built with the sink, so a
+    /// The writer's registry client, with [`MessageEncoding::Avro`] and
+    /// [`MessageEncoding::Protobuf`]; built with the sink, so a
     /// config it can't build (a PEM) halts each table at its first append.
     registry: Result<Option<SchemaRegistry>, RegistryError>,
     state: tokio::sync::Mutex<State>,
@@ -172,7 +174,7 @@ impl KafkaSink {
 
     fn build(config: KafkaSinkConfig, writes: bool) -> Self {
         let registry = match &config.encoding {
-            MessageEncoding::Avro(r) if writes => SchemaRegistry::new(r).map(Some),
+            e if writes => e.registry().map(SchemaRegistry::new).transpose(),
             _ => Ok(None),
         };
         Self {
@@ -352,9 +354,9 @@ impl KafkaSink {
         Ok(())
     }
 
-    /// The log's events as Debezium messages in the sink's encoding. In Avro, the key's and the
-    /// value's schemas are registered first (once per schema and subject); a schema the registry
-    /// refuses halts the table, one it can't reach now is retried.
+    /// The log's events as Debezium messages in the sink's encoding. In Avro and Protobuf, the
+    /// key's and the value's schemas are registered first (once per schema and subject); a
+    /// schema the registry refuses halts the table, one it can't reach now is retried.
     async fn messages(
         &self,
         log: &TableChangeLog,
@@ -376,46 +378,74 @@ impl KafkaSink {
                 },
             )
             .map_err(codec),
-            MessageEncoding::Avro(_) => {
+            MessageEncoding::Avro(_) | MessageEncoding::Protobuf(_) => {
                 let registry = match &self.registry {
                     Ok(Some(r)) => r,
                     Ok(None) => {
                         return Err(permanent(format!(
-                            "table {table}: the Avro writer has no schema registry client"
+                            "table {table}: the {} writer has no schema registry client",
+                            self.config.encoding.name()
                         )));
                     }
                     Err(e) => return Err(permanent(format!("table {table}: {e}"))),
                 };
-                let schemas = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
+                let protobuf = matches!(self.config.encoding, MessageEncoding::Protobuf(_));
+                let (kind, schemas) = if protobuf {
+                    let s = debezium_protobuf_schemas(log, &source, shared).map_err(codec)?;
+                    (
+                        SchemaType::Protobuf,
+                        (s.key, s.key_name, s.value, s.value_name),
+                    )
+                } else {
+                    let s = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
+                    (SchemaType::Avro, (s.key, s.key_name, s.value, s.value_name))
+                };
+                let (key, key_name, value, value_name) = schemas;
                 let strategy = registry.strategy();
-                let key_schema_id = match (&schemas.key, &schemas.key_name) {
+                let key_schema_id = match (&key, &key_name) {
                     (Some(text), Some(name)) => registry
-                        .register(&strategy.subject(topic, name, true), text)
+                        .register(&strategy.subject(topic, name, true), kind, text)
                         .await
                         .map_err(|e| registry_error(table, &e))?,
                     (None, _) => 0,
                     (Some(_), None) => {
                         return Err(permanent(format!(
-                            "table {table}: the key's Avro schema has no name"
+                            "table {table}: the key's schema has no name"
                         )));
                     }
                 };
-                let value_subject = strategy.subject(topic, &schemas.value_name, false);
+                let value_subject = strategy.subject(topic, &value_name, false);
                 let value_schema_id = registry
-                    .register(&value_subject, &schemas.value)
+                    .register(&value_subject, kind, &value)
                     .await
                     .map_err(|e| registry_error(table, &e))?;
-                debezium_avro(
-                    log,
-                    &source,
-                    &DebeziumAvro {
-                        tombstones: self.config.tombstones,
-                        now_micros: now_micros(),
-                        key_schema_id,
-                        value_schema_id,
-                        table_in_key: shared,
-                    },
-                )
+                let now_micros = now_micros();
+                let tombstones = self.config.tombstones;
+                if protobuf {
+                    debezium_protobuf(
+                        log,
+                        &source,
+                        &DebeziumProtobuf {
+                            tombstones,
+                            now_micros,
+                            key_schema_id,
+                            value_schema_id,
+                            table_in_key: shared,
+                        },
+                    )
+                } else {
+                    debezium_avro(
+                        log,
+                        &source,
+                        &DebeziumAvro {
+                            tombstones,
+                            now_micros,
+                            key_schema_id,
+                            value_schema_id,
+                            table_in_key: shared,
+                        },
+                    )
+                }
                 .map_err(codec)
             }
         }
