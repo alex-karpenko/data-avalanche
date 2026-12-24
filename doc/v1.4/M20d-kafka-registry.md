@@ -614,3 +614,11 @@ listener.
   - The review added two broker tests: `a_registry_client_that_cant_be_built_halts_the_table` (D-M20d.10's `Client` route) and `a_registry_s_server_error_is_retried` (a 5xx is `Transient`, through `fake_http`). Both assert no marker and no message.
   - The wiring's PEM reading is one private fn, shared by the broker's TLS and the registry's.
   - The workspace tests: 2,205 passed. The broker run (`DATA_AVALANCHE_IT=1`): 57 lib tests and the property.
+- **The whole-branch review** (four fix waves; `4a3aedf`, `3ba0d5a`, `715441a`, `e6fccdd`, `04a09d3`, `6d5004b`).
+  - V-159 waits for a templated `sink.prefix` or `id`: an explicit prefix not yet known never falls back to the id, so a `${VAR}` prefix is judged once resolved, not refused in the structural pass.
+  - Diagnostics show a templated value as its `${VAR}` text (Configuration §11.1), in V-159 and V-160 and, found by an audit of V-142–V-160, in V-143, V-147, V-149, V-153, V-154 and V-155. V-147 and V-153–V-155 came with M20c. V-153 gives a fixed reason for a templated topic, since its detailed reason quoted the resolved text.
+  - V-155 (M20c's) leaves out a pipeline whose prefix, markers topic or prefix-less id isn't known yet in the structural pass, as V-159 does. It used to refuse a valid templated config there.
+  - The registry client refuses a URL that doesn't parse, or a scheme other than http and https, as `Client` (the table halts) instead of retrying it. A redirect's target is shown as its scheme, host, port and path only.
+  - The rules page links a rule whose field text lists keys (`a, b, …`) from its leading key: V-065, V-125, V-149, V-151, V-157 and V-159 gained links. A field text's other keys still aren't linked (a generator limit, for the gap tracker).
+  - Kept as they are: the registry calls hold the writer's state lock, as the Kafka calls already do (for M20g's docs); V-155's message can show the other pipeline's literal topic, which equals the hidden value (config text, and a collision means they're equal).
+  - The workspace tests: 2,217 passed. The broker run (`DATA_AVALANCHE_IT=1`): 58 lib tests and the property. The docs site: 33 pages.
