@@ -321,9 +321,12 @@ default), the drop and the rename above pass (probe K6). A schema the registry r
 table (`SINK_REJECTED`, the registry's reason).
 
 In Protobuf the fields are numbered by position, as Confluent's converter numbers Debezium's.
-Under BACKWARD an add and a rename pass. A drop renumbers the fields after it, and when one of
-them takes the number of a field of another type the registry refuses the schema
-(`FIELD_SCALAR_KIND_CHANGED`, M20e) and the table halts.
+Under BACKWARD a column added at the end and a rename pass. A drop, or a column added before
+the last (MySQL's `ADD COLUMN … FIRST` or `AFTER`), renumbers the fields after it. A field that
+takes the number of a field of another type makes the registry refuse the schema
+(`FIELD_SCALAR_KIND_CHANGED`, M20e), and the table halts. One that takes a number of its own
+type passes, and only consumers that decode with the writer's schema (by its id) read it
+right.
 
 ### 7.2 DDL classification table (the G-19 contract)
 
