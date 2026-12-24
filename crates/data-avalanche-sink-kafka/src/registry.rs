@@ -254,7 +254,9 @@ impl SchemaRegistry {
                 });
             }
             300..=399 => {
-                let location = answer_location.as_deref().unwrap_or("nowhere");
+                let location = answer_location
+                    .as_deref()
+                    .map_or_else(|| "nowhere".to_owned(), shown_location);
                 return Err(RegistryError::Refused {
                     subject: subject.to_owned(),
                     status,
@@ -294,6 +296,19 @@ fn path_segment(subject: &str) -> String {
         }
     }
     out
+}
+
+/// A redirect's `Location` for an error text, without any credentials it carries.
+fn shown_location(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        Err(_) if raw.contains('@') => "an address with credentials in it".to_owned(),
+        Err(_) => raw.to_owned(),
+    }
 }
 
 /// A request error with its sources: reqwest's own text alone hides why a connection failed.
@@ -420,6 +435,16 @@ mod tests {
             // Nothing kept: the next call asks again.
             assert!(r.ids.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_location_is_shown_without_credentials() {
+        assert_eq!(
+            shown_location("https://u:p@reg.example/x"),
+            "https://reg.example/x"
+        );
+        assert_eq!(shown_location("/subjects/x"), "/subjects/x");
+        assert_eq!(shown_location("a@b"), "an address with credentials in it");
     }
 
     #[tokio::test]

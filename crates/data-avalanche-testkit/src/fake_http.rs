@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
@@ -61,7 +62,7 @@ pub fn fake_http(answer: Answer, tls: Option<ServerTls>) -> (String, mpsc::Recei
     let Some(tls) = tls else {
         std::thread::spawn(move || {
             for conn in listener.incoming() {
-                if !serve(conn.unwrap(), &answer, &tx) {
+                if !serve(stream(conn.unwrap()), &answer, &tx) {
                     return;
                 }
             }
@@ -72,7 +73,7 @@ pub fn fake_http(answer: Answer, tls: Option<ServerTls>) -> (String, mpsc::Recei
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let tls = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
-            let mut stream = rustls::StreamOwned::new(tls, conn.unwrap());
+            let mut stream = rustls::StreamOwned::new(tls, stream(conn.unwrap()));
             // The handshake runs first: a client that refuses it, or that the server refuses,
             // ends here.
             if stream.conn.complete_io(&mut stream.sock).is_err() {
@@ -84,6 +85,14 @@ pub fn fake_http(answer: Answer, tls: Option<ServerTls>) -> (String, mpsc::Recei
         }
     });
     (format!("https://localhost:{port}"), rx)
+}
+
+/// A stalled client mustn't hold the server's thread for ever: a read gives up after this.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn stream(conn: std::net::TcpStream) -> std::net::TcpStream {
+    conn.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    conn
 }
 
 fn server_config(tls: &ServerTls) -> rustls::ServerConfig {
@@ -173,4 +182,27 @@ fn bad_request<S: Write>(mut conn: S) -> bool {
     );
     let _ = conn.flush();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(url: &str, request: &str) -> String {
+        let mut conn = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        conn.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        conn.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_bad_request_is_answered_400_and_the_server_goes_on() {
+        let (url, requests) = fake_http(Box::new(|_| (200, "{}".into())), None);
+        let bad = exchange(&url, "POST /x HTTP/1.1\r\ncontent-length: abc\r\n\r\n");
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        let good = exchange(&url, "GET /y HTTP/1.1\r\n\r\n");
+        assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+        assert_eq!(requests.recv().unwrap().path, "/y");
+    }
 }
