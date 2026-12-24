@@ -189,6 +189,31 @@ merge_struct!(RawObjectStore {
     encoding,
     compression
 });
+merge_struct!(RawKafka {
+    brokers,
+    topic,
+    markers_topic,
+    security_protocol,
+    sasl,
+    tls,
+    tombstones,
+    schemas,
+    compression,
+    max_message_bytes,
+    transaction_timeout,
+    create_topics,
+    partitions,
+    replication_factor,
+    topic_config,
+    properties
+});
+merge_struct!(RawSasl {
+    mechanism,
+    user,
+    password,
+    credentials_file
+});
+merge_struct!(RawKafkaTls { ca, cert, key });
 merge_struct!(RawSchemaEvolution {
     enabled,
     rescan_interval
@@ -243,23 +268,32 @@ impl Merge for Option<RawSink> {
     fn merge(base: Self, over: Self, ctx: &Ctx) -> Self {
         let (b, o) = both(base, over)?;
         let kind = Merge::merge(b.kind, o.kind, ctx);
-        let (iceberg, delta, object_store) = match ctx.peek(&kind) {
+        let (iceberg, delta, object_store, kafka) = match ctx.peek(&kind) {
             Some(SinkType::Iceberg) => (
                 Merge::merge(b.iceberg, o.iceberg, ctx),
                 o.delta,
                 o.object_store,
+                o.kafka,
             ),
             Some(SinkType::Delta) => (
                 o.iceberg,
                 Merge::merge(b.delta, o.delta, ctx),
                 o.object_store,
+                o.kafka,
             ),
             Some(SinkType::ObjectStore) => (
                 o.iceberg,
                 o.delta,
                 Merge::merge(b.object_store, o.object_store, ctx),
+                o.kafka,
             ),
-            None => (o.iceberg, o.delta, o.object_store),
+            Some(SinkType::Kafka) => (
+                o.iceberg,
+                o.delta,
+                o.object_store,
+                Merge::merge(b.kafka, o.kafka, ctx),
+            ),
+            None => (o.iceberg, o.delta, o.object_store, o.kafka),
         };
         Some(RawSink {
             kind,
@@ -282,6 +316,7 @@ impl Merge for Option<RawSink> {
             iceberg,
             delta,
             object_store,
+            kafka,
         })
     }
 }

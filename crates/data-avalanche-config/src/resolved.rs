@@ -430,7 +430,8 @@ pub struct Sink {
     #[serde(rename = "type")]
     pub kind: SinkType,
     pub write_mode: WriteMode,
-    pub bucket: String,
+    /// `None` iff `type = kafka`: a Kafka sink writes topics, not a bucket (V-146).
+    pub bucket: Option<String>,
     /// Defaults to the pipeline `id`.
     pub prefix: String,
     pub flush: Flush,
@@ -445,6 +446,72 @@ pub struct Sink {
     pub delta: Option<Delta>,
     /// Set iff `type = object_store`.
     pub object_store: Option<ObjectStore>,
+    /// Set iff `type = kafka`.
+    pub kafka: Option<Kafka>,
+}
+
+impl Sink {
+    /// The bucket of a store-backed sink; `""` for a Kafka sink, which has none (V-146) and whose
+    /// state is never co-located (V-145).
+    pub fn store_bucket(&self) -> &str {
+        self.bucket.as_deref().unwrap_or_default()
+    }
+}
+
+/// How a Kafka client reaches its brokers: the keys the Kafka sink's block and (from 1.5) the Kafka
+/// source's share, at the top of their block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KafkaClient {
+    pub brokers: Vec<HostPort>,
+    pub security_protocol: KafkaSecurity,
+    /// Set iff `security_protocol` is `sasl_plaintext` or `sasl_ssl`.
+    pub sasl: Option<Sasl>,
+    /// In effect iff `security_protocol` is `ssl` or `sasl_ssl`.
+    pub tls: KafkaTls,
+    pub properties: BTreeMap<String, String>,
+}
+
+/// The markers topic's default name after the sink's prefix: `<prefix>._data_avalanche_markers`.
+pub const KAFKA_MARKERS_SUFFIX: &str = "_data_avalanche_markers";
+
+/// The default `sink.kafka.topic`: one topic per table, Debezium's names.
+pub const KAFKA_TOPIC_DEFAULT: &str = "{prefix}.{schema}.{table}";
+
+/// `sink.kafka` (§9.4.5): the client, and what the sink produces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kafka {
+    #[serde(flatten)]
+    pub client: KafkaClient,
+    /// The table topics' template: `{prefix}`, `{schema}` and `{table}` replaced (V-153).
+    pub topic: String,
+    /// `None` = `<prefix>._data_avalanche_markers`.
+    pub markers_topic: Option<String>,
+    pub tombstones: bool,
+    pub schemas: bool,
+    pub compression: KafkaCompression,
+    pub max_message_bytes: u64,
+    #[serde(serialize_with = "ser_duration")]
+    pub transaction_timeout: Duration,
+    pub create_topics: bool,
+    /// `None` = the broker's `num.partitions`.
+    pub partitions: Option<u32>,
+    /// `None` = the broker's `default.replication.factor`.
+    pub replication_factor: Option<u32>,
+    pub topic_config: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sasl {
+    pub mechanism: SaslMechanism,
+    pub credentials: Credentials,
+}
+
+/// `sink.kafka.tls` (§4.4): `None` fields are absent. Without `ca` the system's roots are used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct KafkaTls {
+    pub ca: Option<Pem>,
+    pub cert: Option<Pem>,
+    pub key: Option<Pem>,
 }
 
 /// `sink.object_store` (§9.4.4): every field has a default.

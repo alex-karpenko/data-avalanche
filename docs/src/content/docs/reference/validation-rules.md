@@ -23,7 +23,7 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-009"></span>V-009 | error | `source.db` | Resolvable. |
 | <span id="v-010"></span>V-010 | error | `source credentials` | Resolvable: either user+password, or credentials_file (exactly one — V-065). |
 | <span id="v-011"></span>V-011 | error | `source.postgres.{publication,slot}` | Present when type=postgres. |
-| <span id="v-012"></span>V-012 | error | `sink.bucket` | Resolvable. |
+| <span id="v-012"></span>V-012 | error | `sink.bucket` | Resolvable; not for sink.type kafka (V-146). |
 | <span id="v-013"></span>V-013 | error | `sink.iceberg.catalog` | When sink.type = iceberg: a catalog block resolvable (pipeline or defaults). |
 | <span id="v-014"></span>V-014 | error | `config_version` | Present and supported by this binary. |
 | <span id="v-015"></span>V-015 | error | `globals.cloud` | ∈ {aws, google, azure}. |
@@ -89,8 +89,8 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-080"></span>V-080 | error | `source.toast_strategy` | ∈ {carry_forward, re_query} (PostgreSQL only; ignored for MySQL). research/Type_Mapping.md. |
 | <span id="v-081"></span>V-081 | error | `source.mysql.tinyint1_detection` | ∈ {information_schema, none}. |
 | <span id="v-082"></span>V-082 | error | `tables.numeric_overflow_action` | ∈ {string, error}. |
-| <span id="v-083"></span>V-083 | error | `sink.type` | ∈ {iceberg, delta, object_store} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value … |
-| <span id="v-084"></span>V-084 | error | `sink.{iceberg,delta,object_store}` | After merge, the block matching sink.type is present when that sink has required fields: iceberg must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden. |
+| <span id="v-083"></span>V-083 | error | `sink.type` | ∈ {iceberg, delta, object_store, kafka} and compiled into this binary (Cargo feature sink-iceberg / sink-delta). v1: iceberg is a known value … |
+| <span id="v-084"></span>V-084 | error | `sink.{iceberg,delta,object_store,kafka}` | After merge, the block matching sink.type is present when that sink has required fields: iceberg and kafka must be present; an absent delta or object_store block means all defaults. A foreign block is forbidden. |
 | <span id="v-085"></span>V-085 | error | `sink.iceberg.strategy` | Only meaningful with write_mode: mirror. |
 | <span id="v-086"></span>V-086 | error | `tables.partitioning transforms` | Each transform supported by the pipeline's sink (Delta v1: identity only; object_store: none). Active once tables.partitioning is promoted … |
 | <span id="v-087"></span>V-087 | error | `tables.column_type_overrides values` | Logical type mappable by the pipeline's sink. |
@@ -149,3 +149,15 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-141"></span>V-141 | error | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (0 would admit no MERGE; off is no limit). |
 | <span id="v-142"></span>V-142 | error | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. |
 | <span id="v-143"></span>V-143 | error | `sink.object_store.compression` | ∈ {none, gzip, zstd}; gzip or zstd only with encoding jsonl, jsona, cbor or csv (parquet compresses inside the file, avro is written uncompressed). |
+| <span id="v-144"></span>V-144 | error | `sink.kafka.brokers` | At least one host:port. |
+| <span id="v-145"></span>V-145 | error | `state.bucket with sink.type kafka` | Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under. |
+| <span id="v-146"></span>V-146 | error | `sink.bucket with sink.type kafka` | Not allowed: the sink writes topics. |
+| <span id="v-147"></span>V-147 | error | `sink.prefix with sink.type kafka` | 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default &lt;prefix&gt;.&lt;schema&gt;.&lt;table&gt;) and starts the default markers topic's. |
+| <span id="v-148"></span>V-148 | error | `sink.kafka.security_protocol, sasl.mechanism, compression` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}. |
+| <span id="v-149"></span>V-149 | error | `sink.kafka.sasl, sink.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. |
+| <span id="v-150"></span>V-150 | error | `sink.kafka.properties` | No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id) and no sasl.* or ssl.* key. |
+| <span id="v-151"></span>V-151 | error | `sink.kafka.max_message_bytes, transaction_timeout, partitions, replication_factor` | max_message_bytes 1KiB – 1GiB; transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set. |
+| <span id="v-152"></span>V-152 | warning | `sink.kafka.sasl.mechanism plain with security_protocol sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. |
+| <span id="v-153"></span>V-153 | error | `sink.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics). |
+| <span id="v-154"></span>V-154 | error | `sink.kafka.markers_topic` | 1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_". |
+| <span id="v-155"></span>V-155 | error | `sink.kafka.markers_topic across pipelines` | Two kafka pipelines on one cluster never share a markers topic (its default is &lt;prefix&gt;._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. |

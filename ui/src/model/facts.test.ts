@@ -8,6 +8,8 @@ describe('a pipeline\'s route', () => {
     expect(route(orders)).toBe('PG orders@pg-prod-replica → Δ lake/orders-pg');
     expect(route(billing)).toBe('MY billing@mysql-8 → Δ lake/billing-mysql');
     expect(route(orders, true)).toBe('PostgreSQL orders@pg-prod-replica → Delta lake/orders-pg');
+    const events = { ...orders, sink: { type: 'kafka' as const, bucket: null, prefix: 'shop' } };
+    expect(route(events)).toBe('PG orders@pg-prod-replica → Kafka shop');
     const files = { ...orders, sink: { ...orders.sink, type: 'object_store' as const } };
     expect(route(files)).toBe('PG orders@pg-prod-replica → files lake/orders-pg');
     expect(route(files, true)).toBe('PostgreSQL orders@pg-prod-replica → Object store lake/orders-pg');

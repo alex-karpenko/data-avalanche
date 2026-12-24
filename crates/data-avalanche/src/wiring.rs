@@ -36,7 +36,7 @@ pub fn delta_config(backend: &Backend, p: &Pipeline) -> Result<DeltaSinkConfig, 
         pipeline_id: p.id.clone(),
         location: DeltaLocation::Bucket {
             backend: backend.clone(),
-            bucket: p.sink.bucket.clone(),
+            bucket: p.sink.store_bucket().to_owned(),
             prefix: p.sink.prefix.clone(),
             options: vec![],
         },
@@ -90,7 +90,7 @@ pub fn object_config(backend: &Backend, p: &Pipeline) -> Result<ObjectSinkConfig
         Backend::Gcs => "gs",
         Backend::Azure { .. } => "az",
     };
-    let root = join(&[&p.sink.bucket, &p.sink.prefix]);
+    let root = join(&[p.sink.store_bucket(), &p.sink.prefix]);
     Ok(ObjectSinkConfig {
         pipeline_id: p.id.clone(),
         prefix: p.sink.prefix.clone(),
@@ -186,7 +186,7 @@ impl Factory {
         let config = object_config(&self.backend, p)?;
         let store = open_bucket(&BucketSpec {
             backend: self.backend.clone(),
-            bucket: p.sink.bucket.clone(),
+            bucket: p.sink.store_bucket().to_owned(),
             options: vec![],
             timeouts,
         })
@@ -215,6 +215,7 @@ impl WorkerFactory for Factory {
         let sink: Arc<dyn Sink> = match p.sink.kind {
             SinkType::Delta => Arc::new(self.delta_sink(p)?),
             SinkType::ObjectStore => Arc::new(self.object_sink(p)?),
+            SinkType::Kafka => return Err("the Kafka sink isn't built yet".into()),
             SinkType::Iceberg => {
                 return Err(ICEBERG_IN_V2.into());
             }
@@ -234,6 +235,7 @@ impl WorkerFactory for Factory {
         Ok(match p.sink.kind {
             SinkType::Delta => Arc::new(DeltaSink::new(delta_reader_config(&self.backend, p)?)),
             SinkType::ObjectStore => Arc::new(self.object_sink_with(p, Timeouts::READ)?),
+            SinkType::Kafka => return Err("the Kafka sink isn't built yet".into()),
             SinkType::Iceberg => return Err(ICEBERG_IN_V2.into()),
         })
     }

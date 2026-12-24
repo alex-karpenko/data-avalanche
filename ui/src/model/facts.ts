@@ -105,13 +105,21 @@ export function at(t: string | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
-const SHORT = { postgres: 'PG', mysql: 'MY', delta: 'Δ', iceberg: 'Iceberg', object_store: 'files' } as const;
+const SHORT = {
+  postgres: 'PG',
+  mysql: 'MY',
+  delta: 'Δ',
+  iceberg: 'Iceberg',
+  object_store: 'files',
+  kafka: 'Kafka',
+} as const;
 const LONG = {
   postgres: 'PostgreSQL',
   mysql: 'MySQL',
   delta: 'Delta',
   iceberg: 'Iceberg',
   object_store: 'Object store',
+  kafka: 'Kafka',
 } as const;
 
 /** A sink type's name: `Delta`, `Object store`. */
@@ -129,9 +137,11 @@ export function reportsMergeCost(type: SinkAt['type'] | undefined): boolean {
 }
 
 /** Where a pipeline reads and writes: `PG orders@pg-prod → Δ lake/orders`, the engines' names
- * written out with `long`. */
+ * written out with `long`. Kafka has no bucket: its prefix is the topics'. */
 export function route(p: { source: SourceAt; sink: SinkAt }, long = false): string {
   const n = long ? LONG : SHORT;
-  const lake = [p.sink.bucket, p.sink.prefix.replace(/^\/+|\/+$/g, '')].filter((s) => s !== '').join('/');
+  const lake = [p.sink.bucket ?? '', p.sink.prefix.replace(/^\/+|\/+$/g, '')]
+    .filter((s) => s !== '')
+    .join('/');
   return `${n[p.source.type]} ${p.source.db}@${p.source.host} → ${n[p.sink.type]} ${lake}`;
 }

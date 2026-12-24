@@ -3,7 +3,7 @@
 use super::{missing, pipeline_at};
 use crate::ctx::{At, Ctx, shown_value};
 use crate::diag::PARSE;
-use crate::enums::{CatalogKind, SinkType, SourceType};
+use crate::enums::{CatalogKind, KafkaSecurity, SaslMechanism, SinkType, SourceType};
 use crate::leaf::Leaf;
 use crate::path::YamlPath;
 use crate::raw::*;
@@ -112,8 +112,119 @@ fn pipeline(name: &str, p: &RawPipeline, ctx: &mut Ctx) {
         );
     }
     let default = RawSink::default();
-    sink(p.sink.as_ref().unwrap_or(&default), &at.key("sink"), ctx);
+    let s = p.sink.as_ref().unwrap_or(&default);
+    sink(s, &at.key("sink"), ctx);
+    // V-145: a Kafka sink has no bucket to co-locate the state under.
+    if ctx.peek(&s.kind) == Some(SinkType::Kafka) {
+        let bucket = p.state.as_ref().and_then(|st| st.bucket.clone());
+        if missing(ctx, &bucket, &at.key("state").key("bucket")) {
+            ctx.error(
+                "V-145",
+                &at.key("state").key("bucket"),
+                None,
+                "a kafka sink has no bucket to keep the pipeline's state under: set state.bucket (on the pipeline or in defaults)",
+            );
+        }
+    }
     required_fields(p, &at, ctx);
+}
+
+/// V-144, V-149 and V-152: the brokers, the security settings each protocol needs, and PLAIN
+/// without TLS.
+fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
+    if k.brokers.as_ref().is_none_or(Vec::is_empty) {
+        ctx.error(
+            "V-144",
+            &at.key("brokers"),
+            None,
+            "sink.kafka.brokers needs at least one host:port",
+        );
+    }
+    let protocol = match &k.security_protocol {
+        None => Some(KafkaSecurity::SaslSsl),
+        Some(_) => ctx.peek(&k.security_protocol),
+    };
+    let Some(protocol) = protocol else {
+        return;
+    };
+    let (uses_sasl, uses_tls) = match protocol {
+        KafkaSecurity::Plaintext => (false, false),
+        KafkaSecurity::Ssl => (false, true),
+        KafkaSecurity::SaslPlaintext => (true, false),
+        KafkaSecurity::SaslSsl => (true, true),
+    };
+    let name = protocol.as_str();
+    match (&k.sasl, uses_sasl) {
+        (None, true) => ctx.error(
+            "V-149",
+            &at.key("sasl"),
+            None,
+            format!("security_protocol {name} (the default is sasl_ssl) needs a sasl block: user and password, or credentials_file; set security_protocol: plaintext for a broker without authentication"),
+        ),
+        (Some(_), false) => ctx.error(
+            "V-149",
+            &at.key("sasl"),
+            None,
+            format!("sink.kafka.sasl applies only to security_protocol sasl_plaintext or sasl_ssl, not {name}"),
+        ),
+        (Some(sasl), true) => {
+            let s_at = at.key("sasl");
+            // V-152: PLAIN sends the password itself, so without TLS it crosses the network
+            // readable (SCRAM, the default, never sends it).
+            if protocol == KafkaSecurity::SaslPlaintext
+                && ctx.peek(&sasl.mechanism) == Some(SaslMechanism::Plain)
+            {
+                ctx.warning(
+                    "V-152",
+                    &s_at.key("mechanism"),
+                    None,
+                    "sasl.mechanism plain over security_protocol sasl_plaintext sends the password unencrypted: use sasl_ssl, or scram-sha-256/512",
+                );
+            }
+            let pair = sasl.user.is_some() || sasl.password.is_some();
+            match (pair, sasl.credentials_file.is_some()) {
+                (true, true) => ctx.error(
+                    "V-149",
+                    &s_at,
+                    None,
+                    "sink.kafka.sasl takes user and password, or credentials_file, not both",
+                ),
+                (false, false) => ctx.error(
+                    "V-149",
+                    &s_at,
+                    None,
+                    "sink.kafka.sasl needs user and password, or credentials_file",
+                ),
+                (true, false) if sasl.user.is_none() || sasl.password.is_none() => ctx.error(
+                    "V-149",
+                    &s_at,
+                    None,
+                    "sink.kafka.sasl needs both user and password",
+                ),
+                _ => {}
+            }
+        }
+        (None, false) => {}
+    }
+    if let Some(tls) = &k.tls {
+        if !uses_tls {
+            ctx.error(
+                "V-149",
+                &at.key("tls"),
+                None,
+                format!(
+                    "sink.kafka.tls applies only to security_protocol ssl or sasl_ssl, not {name}"
+                ),
+            );
+        } else if tls.cert.is_some() != tls.key.is_some() {
+            ctx.error(
+                "V-149",
+                &at.key("tls"),
+                None,
+                "sink.kafka.tls.cert and key go together: a client certificate needs its key",
+            );
+        }
+    }
 }
 
 /// Required fields that §13 gives no V-rule: a strict parse would report them as missing, but the
@@ -249,10 +360,20 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
             "V-091",
             &at.key("type"),
             None,
-            "sink.type is required (iceberg, delta or object_store; there is no default)",
+            "sink.type is required (iceberg, delta, object_store or kafka; there is no default)",
         );
     }
-    if missing(ctx, &s.bucket, &at.key("bucket")) {
+    // V-146: a Kafka sink writes topics; its state needs `state.bucket` (V-145).
+    if ctx.peek(&s.kind) == Some(SinkType::Kafka) {
+        if let Some(l) = &s.bucket {
+            ctx.error(
+                "V-146",
+                &at.key("bucket"),
+                l.loc(),
+                "sink.bucket is not allowed when sink.type is kafka (the sink writes topics; set state.bucket for its state)",
+            );
+        }
+    } else if missing(ctx, &s.bucket, &at.key("bucket")) {
         ctx.error(
             "V-012",
             &at.key("bucket"),
@@ -268,11 +389,13 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
         SinkType::Iceberg => "iceberg",
         SinkType::Delta => "delta",
         SinkType::ObjectStore => "object_store",
+        SinkType::Kafka => "kafka",
     };
     let blocks = [
         ("iceberg", s.iceberg.is_some()),
         ("delta", s.delta.is_some()),
         ("object_store", s.object_store.is_some()),
+        ("kafka", s.kafka.is_some()),
     ];
     let own_present = blocks.iter().any(|(b, present)| *b == own && *present);
     // Every `delta` and `object_store` field has a default, so only a missing `iceberg` block is
@@ -284,6 +407,17 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx) {
             None,
             "sink.type is iceberg but there is no sink.iceberg block (catalog is required)",
         );
+    }
+    if !own_present && kind == SinkType::Kafka {
+        ctx.error(
+            "V-084",
+            &at.key(own),
+            None,
+            "sink.type is kafka but there is no sink.kafka block (brokers is required)",
+        );
+    }
+    if let (SinkType::Kafka, Some(k)) = (kind, &s.kafka) {
+        kafka(k, &at.key("kafka"), ctx);
     }
     for (foreign, _) in blocks.iter().filter(|(b, present)| *b != own && *present) {
         ctx.error(

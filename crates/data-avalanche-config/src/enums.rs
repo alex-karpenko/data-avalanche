@@ -116,7 +116,9 @@ config_enum!(Transform, rule = "V-107", {
 });
 config_enum!(
     /// Every value is valid config; v1 refuses an `iceberg` pipeline at start (D-V1.4), not here.
-    SinkType, rule = "V-083", { Iceberg => "iceberg", Delta => "delta", ObjectStore => "object_store" }
+    SinkType, rule = "V-083", {
+        Iceberg => "iceberg", Delta => "delta", ObjectStore => "object_store", Kafka => "kafka",
+    }
 );
 config_enum!(
     /// `sink.object_store.encoding`: the row envelope's file encoding (`data-avalanche-codec`).
@@ -127,6 +129,24 @@ config_enum!(
 config_enum!(
     /// `sink.object_store.compression`: a text encoding's file compression (V-143).
     ObjectCompression, rule = "V-143", { None => "none", Gzip => "gzip", Zstd => "zstd" }
+);
+config_enum!(
+    /// `sink.kafka.security_protocol`: how the Kafka sink reaches its brokers (V-148).
+    KafkaSecurity, rule = "V-148", {
+        Plaintext => "plaintext", Ssl => "ssl", SaslPlaintext => "sasl_plaintext", SaslSsl => "sasl_ssl",
+    }
+);
+config_enum!(
+    /// `sink.kafka.sasl.mechanism` (V-148).
+    SaslMechanism, rule = "V-148", {
+        Plain => "plain", ScramSha256 => "scram-sha-256", ScramSha512 => "scram-sha-512",
+    }
+);
+config_enum!(
+    /// `sink.kafka.compression`: the producer's `compression.type` (V-148).
+    KafkaCompression, rule = "V-148", {
+        None => "none", Gzip => "gzip", Snappy => "snappy", Lz4 => "lz4", Zstd => "zstd",
+    }
 );
 config_enum!(
     /// `changelog` runs on a sink that declares it (`SinkCapabilities::write_modes`), checked at start.

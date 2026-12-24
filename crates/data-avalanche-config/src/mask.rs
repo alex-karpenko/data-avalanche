@@ -53,6 +53,8 @@ const SECRET_KEYS: &[(&str, Pem)] = &[
     ("globals.console.prometheus.headers.*", Pem::No),
     ("pipelines.*.source.password", Pem::No),
     ("pipelines.*.source.ssl_key", Pem::Inline),
+    ("pipelines.*.sink.kafka.sasl.password", Pem::No),
+    ("pipelines.*.sink.kafka.tls.key", Pem::Inline),
     ("pipelines.*.sink.iceberg.catalog.hive.password", Pem::No),
     ("pipelines.*.sink.iceberg.catalog.rest.token", Pem::No),
     (

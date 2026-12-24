@@ -332,7 +332,7 @@ pub(crate) fn same_slot(a: &Pipeline, b: &Pipeline) -> bool {
 /// Where a pipeline's state lives (config §10): co-located state is under its sink's prefix.
 fn state_location(p: &Pipeline) -> Location {
     match &p.state {
-        StateLocation::CoLocated => colocated_state(&p.sink.bucket, &p.sink.prefix),
+        StateLocation::CoLocated => colocated_state(p.sink.store_bucket(), &p.sink.prefix),
         StateLocation::Explicit {
             bucket,
             parent_prefix,
@@ -1265,7 +1265,7 @@ mod tests {
         assert!(shares(&mysql(&x), &sink));
         // The same prefix in another bucket is another sink, and another co-located state.
         let mut other = y.clone();
-        other.sink.bucket = "other".into();
+        other.sink.bucket = Some("other".into());
         other.sink.prefix = "x".into();
         assert!(!shares(&x, &other));
         let explicit = StateLocation::Explicit {

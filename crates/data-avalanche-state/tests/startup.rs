@@ -90,7 +90,7 @@ fn load(text: &str, key: &FingerprintKey) -> ResolvedConfig {
 
 fn state_location(p: &Pipeline) -> Location {
     match &p.state {
-        StateLocation::CoLocated => colocated_state(&p.sink.bucket, &p.sink.prefix),
+        StateLocation::CoLocated => colocated_state(p.sink.store_bucket(), &p.sink.prefix),
         StateLocation::Explicit {
             bucket,
             parent_prefix,

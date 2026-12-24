@@ -344,6 +344,45 @@ pub(crate) struct RawSink {
     pub iceberg: Option<RawIceberg>,
     pub delta: Option<RawDelta>,
     pub object_store: Option<RawObjectStore>,
+    pub kafka: Option<RawKafka>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawKafka {
+    pub brokers: Option<Vec<Leaf<HostPort>>>,
+    pub topic: L<String>,
+    pub markers_topic: L<String>,
+    pub security_protocol: L<KafkaSecurity>,
+    pub sasl: Option<RawSasl>,
+    pub tls: Option<RawKafkaTls>,
+    pub tombstones: L<bool>,
+    pub schemas: L<bool>,
+    pub compression: L<KafkaCompression>,
+    pub max_message_bytes: L<ByteSize>,
+    pub transaction_timeout: L<Duration>,
+    pub create_topics: L<bool>,
+    pub partitions: L<u32>,
+    pub replication_factor: L<u32>,
+    pub topic_config: Option<BTreeMap<String, Leaf<String>>>,
+    pub properties: Option<BTreeMap<String, Leaf<String>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSasl {
+    pub mechanism: L<SaslMechanism>,
+    pub user: L<String>,
+    pub password: L<String>,
+    pub credentials_file: L<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawKafkaTls {
+    pub ca: L<String>,
+    pub cert: L<String>,
+    pub key: L<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

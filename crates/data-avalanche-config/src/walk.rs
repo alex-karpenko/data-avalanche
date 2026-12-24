@@ -464,7 +464,8 @@ walk_fields!(RawSink {
     metrics,
     iceberg,
     delta,
-    object_store
+    object_store,
+    kafka
 });
 walk_fields!(RawCatalog {
     kind,

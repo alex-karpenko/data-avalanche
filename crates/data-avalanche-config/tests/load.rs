@@ -54,7 +54,7 @@ fn spec_example_resolves() {
         Duration::from_secs(60)
     );
     assert_eq!(orders.sink.kind, SinkType::Iceberg);
-    assert_eq!(orders.sink.bucket, "123456789012-lake");
+    assert_eq!(orders.sink.bucket.as_deref(), Some("123456789012-lake"));
     assert_eq!(
         orders.sink.flush,
         Flush {
@@ -275,6 +275,36 @@ fn absent_mysql_and_delta_blocks_take_every_default() {
     assert_eq!(delta.checkpoint_interval, 10);
     assert_eq!(delta.column_mapping, ColumnMapping::None);
     assert_eq!(delta.merge_memory_limit, None, "no ceiling by default");
+}
+
+#[test]
+fn a_kafka_sink_with_brokers_and_credentials_takes_every_default() {
+    // SASL over TLS with SCRAM-SHA-512 by default; one topic per table; the markers topic follows
+    // the prefix.
+    let yaml = MINIMAL.replace(
+        "      type: delta\n      bucket: lake\n      delta: {}\n",
+        "      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        sasl: { user: cdc, password: \"${PW}\" }\n    state: { bucket: pipeline-state }\n",
+    );
+    assert!(yaml.contains("type: kafka"), "{yaml}");
+    let loaded =
+        load_str(&yaml, &env(&[("PW", "pw")]), &fp_key()).unwrap_or_else(|r| panic!("{r:#?}"));
+    assert!(loaded.warnings.is_empty(), "{:#?}", loaded.warnings);
+    let sink = &loaded.config.pipelines["orders"].sink;
+    assert_eq!(sink.bucket, None, "a Kafka sink has no bucket");
+    assert_eq!(sink.write_mode, WriteMode::Changelog);
+    let kafka = sink.kafka.as_ref().unwrap();
+    assert_eq!(
+        kafka.client.brokers,
+        ["k:9092".parse::<HostPort>().unwrap()]
+    );
+    assert_eq!(kafka.client.security_protocol, KafkaSecurity::SaslSsl);
+    assert_eq!(
+        kafka.client.sasl.as_ref().unwrap().mechanism,
+        SaslMechanism::ScramSha512
+    );
+    assert_eq!(kafka.topic, KAFKA_TOPIC_DEFAULT);
+    assert_eq!(kafka.topic, "{prefix}.{schema}.{table}");
+    assert_eq!(kafka.markers_topic, None);
 }
 
 #[test]

@@ -467,6 +467,24 @@ fn sink(s: &RawSink, at: &At, ctx: &mut Ctx, cross_field: bool) {
         val(ctx, &o.encoding, &o_at.key("encoding"));
         val(ctx, &o.compression, &o_at.key("compression"));
     }
+    if let Some(k) = &s.kafka {
+        kafka(k, &at.key("kafka"), ctx);
+    }
+    // V-147: a Kafka sink's prefix starts its topics' names.
+    if ctx.peek(&s.kind) == Some(SinkType::Kafka)
+        && let Some(l) = &s.prefix
+        && let Some(prefix) = ctx.text(l, &at.key("prefix"))
+        && !kafka_prefix(&prefix)
+    {
+        ctx.error(
+            "V-147",
+            &at.key("prefix"),
+            l.loc(),
+            format!(
+                "a kafka sink's prefix starts its topics' names: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-', got {prefix:?}"
+            ),
+        );
+    }
     // V-109
     let rows_at = at.key("max_transaction_batch_rows");
     if let Some(Some(l)) = &s.max_transaction_batch_rows
@@ -936,5 +954,170 @@ fn console(c: &RawConsole, at: &At, ctx: &mut Ctx) {
     }
     if let Some(headers) = &p.headers {
         http_headers(ctx, headers, &p_at.key("headers"));
+    }
+}
+
+/// The longest prefix V-147 allows: a topic's name is at most 249 characters, and the prefix
+/// leaves room for `.<schema>.<table>`.
+pub(crate) const KAFKA_PREFIX_MAX: usize = 200;
+
+/// The librdkafka properties the Kafka sink sets itself, which `sink.kafka.properties` can't
+/// (V-150): its delivery guarantee, its security and its encoding rest on them. Any `sasl.` or
+/// `ssl.` key is refused too.
+pub(crate) const KAFKA_OWNED_PROPERTIES: &[&str] = &[
+    "bootstrap.servers",
+    "transactional.id",
+    "enable.idempotence",
+    "acks",
+    "partitioner",
+    "compression.type",
+    "compression.codec",
+    "message.max.bytes",
+    "transaction.timeout.ms",
+    "security.protocol",
+    "isolation.level",
+    "enable.auto.commit",
+    "enable.partition.eof",
+    "group.id",
+];
+
+fn kafka_prefix(p: &str) -> bool {
+    (1..=KAFKA_PREFIX_MAX).contains(&p.len())
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The part of a Kafka topic name the sink reserves for its markers topics (`_data_avalanche_`):
+/// a markers topic has it, a table's topic never does, so a reader (from 1.5, the Kafka source)
+/// can always tell them apart.
+pub(crate) const KAFKA_RESERVED: &str = "_data_avalanche_";
+
+/// The characters of a Kafka topic name.
+fn kafka_name_chars(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// V-153: `{prefix}`, `{schema}` and `{table}` and the characters of a topic name; nothing
+/// reserved. `None` when it is valid, else why not.
+pub(crate) fn kafka_topic_template(t: &str) -> Option<String> {
+    if t.is_empty() {
+        return Some("it is empty".into());
+    }
+    let mut rest = t;
+    let mut literal = String::new();
+    while let Some(open) = rest.find('{') {
+        literal.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('}') else {
+            return Some("a '{' has no '}'".into());
+        };
+        let name = &rest[open + 1..open + close];
+        if !matches!(name, "prefix" | "schema" | "table") {
+            return Some(format!(
+                "{{{name}}} isn't a placeholder: {{prefix}}, {{schema}} and {{table}} are"
+            ));
+        }
+        rest = &rest[open + close + 1..];
+    }
+    literal.push_str(rest);
+    if literal.contains('}') {
+        return Some("a '}' has no '{'".into());
+    }
+    if !kafka_name_chars(&literal) {
+        return Some("a topic name has only a-z, A-Z, 0-9, '.', '_' and '-'".into());
+    }
+    if literal.contains(KAFKA_RESERVED) {
+        return Some(format!(
+            "{KAFKA_RESERVED:?} is reserved for the markers topic"
+        ));
+    }
+    None
+}
+
+/// V-148 (the values), V-150, V-151, V-153 and V-154.
+fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
+    // V-153
+    let t_at = at.key("topic");
+    if let Some(l) = &k.topic
+        && let Some(t) = ctx.text(l, &t_at)
+        && let Some(why) = kafka_topic_template(&t)
+    {
+        ctx.error(
+            "V-153",
+            &t_at,
+            l.loc(),
+            format!("sink.kafka.topic {t:?}: {why}"),
+        );
+    }
+    // V-154
+    let m_at = at.key("markers_topic");
+    if let Some(l) = &k.markers_topic
+        && let Some(m) = ctx.text(l, &m_at)
+        && !((1..=249).contains(&m.len()) && kafka_name_chars(&m) && m.contains(KAFKA_RESERVED))
+    {
+        ctx.error(
+            "V-154",
+            &m_at,
+            l.loc(),
+            format!("sink.kafka.markers_topic {m:?}: a topic name of 1 to 249 of a-z, A-Z, 0-9, '.', '_' and '-' that contains {KAFKA_RESERVED:?} (reserved for markers topics)"),
+        );
+    }
+    val(ctx, &k.security_protocol, &at.key("security_protocol"));
+    val(ctx, &k.compression, &at.key("compression"));
+    if let Some(sasl) = &k.sasl {
+        val(ctx, &sasl.mechanism, &at.key("sasl").key("mechanism"));
+    }
+    // V-151
+    let bytes_at = at.key("max_message_bytes");
+    if let Some((v, loc)) = val(ctx, &k.max_message_bytes, &bytes_at)
+        && !(ByteSize::KIB..=ByteSize::GIB).contains(&v.bytes())
+    {
+        ctx.error(
+            "V-151",
+            &bytes_at,
+            loc,
+            "sink.kafka.max_message_bytes must be between 1KiB and 1GiB",
+        );
+    }
+    let timeout_at = at.key("transaction_timeout");
+    if let Some((v, loc)) = val(ctx, &k.transaction_timeout, &timeout_at)
+        && !(Duration::from_secs(1)..=Duration::from_secs(900)).contains(&v)
+    {
+        ctx.error(
+            "V-151",
+            &timeout_at,
+            loc,
+            "sink.kafka.transaction_timeout must be between 1s and 15m (the broker's default ceiling)",
+        );
+    }
+    at_least(
+        ctx,
+        "V-151",
+        &k.partitions,
+        &at.key("partitions"),
+        1,
+        "sink.kafka.partitions",
+    );
+    at_least(
+        ctx,
+        "V-151",
+        &k.replication_factor,
+        &at.key("replication_factor"),
+        1,
+        "sink.kafka.replication_factor",
+    );
+    // V-150
+    for key in k.properties.iter().flat_map(BTreeMap::keys) {
+        if KAFKA_OWNED_PROPERTIES.contains(&key.as_str())
+            || key.starts_with("sasl.")
+            || key.starts_with("ssl.")
+        {
+            ctx.error(
+                "V-150",
+                &at.key("properties").key(key.as_str()),
+                None,
+                format!("sink.kafka.properties can't set {key:?}: the sink sets it (or it's a security setting, which sink.kafka.security_protocol, sasl and tls give)"),
+            );
+        }
     }
 }
