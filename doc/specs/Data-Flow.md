@@ -846,12 +846,15 @@ For each TableChangeLog (after the fence and the changelog guard):
    start's read says whether its commit landed, so a lost answer is `SkippedCovered`, not a
    duplicate. A reader (the API's table facts) never builds a producer, which would fence the
    writer: it reads the markers afresh.
-4. **Messages:** `debezium_json`, or with `encoding: avro` `debezium_avro` (Hop 3c), the `source`
-   block from the source's facts (Phase 0, step 4). In Avro the log's key and value schemas are
-   registered first, under the subjects `schema_registry.subject_strategy` names, each (subject,
-   schema) pair once per process; every registry call comes before `begin_transaction`. A schema
-   the registry refuses halts the table (`SINK_REJECTED`, the registry's reason); a registry that
-   doesn't answer is retried. A table's encoding doesn't change: another one halts it. Per-key
+4. **Messages:** `debezium_json`, or with `encoding: avro` `debezium_avro`, or with
+   `encoding: protobuf` `debezium_protobuf` (Hop 3c), the `source` block from the source's facts
+   (Phase 0, step 4). In Avro and Protobuf the log's key and value schemas are registered first
+   (Protobuf's as `schemaType: PROTOBUF`), under the subjects `schema_registry.subject_strategy`
+   names, each (subject, type, schema) once per process; every registry call comes before
+   `begin_transaction`. A schema the registry refuses halts the table (`SINK_REJECTED`, the
+   registry's reason); a registry that doesn't answer is retried. A table's encoding doesn't
+   change: another one halts it. In Protobuf an array holding a null halts the table: a repeated
+   field can't hold one. Per-key
    order within a partition (the Java client's murmur2 partitioner); a tombstone
    after each delete of a keyed table (`tombstones`); a keyless table's and a truncate's messages
    have a null key, which a compacted topic refuses: a keyless table on one halts, and a truncate
