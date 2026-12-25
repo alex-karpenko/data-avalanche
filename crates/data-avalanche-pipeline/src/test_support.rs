@@ -15,7 +15,9 @@ use data_avalanche_core::{
     Sink, SourcePosition, SourceSeq, TableRef, TableSchema, TableSpec, TransactionBoundary,
     WriteMode,
 };
-use data_avalanche_state::{DocStore, PipelineDocs, SlotDoc, SnapshotStatus, TableSnapshotDoc};
+use data_avalanche_state::{
+    DocStore, PipelineDocs, SlotDoc, SnapshotStatus, StateError, TableSnapshotDoc,
+};
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
 use data_avalanche_testkit::{FakeSource, MemorySink};
 use object_store::memory::InMemory;
@@ -26,7 +28,7 @@ use crate::settings::Settings;
 use crate::status::Streak;
 use crate::{
     Accumulator, Backoff, Command, CommitGuard, FlushPolicy, HookAction, HookPoint, Hooks, Lineage,
-    NoHooks, Observer, RowsRead, Tuning, Unguarded, WorkerStatus,
+    NoHooks, Observer, RowsRead, Timeline, Tuning, Unguarded, WorkerStatus,
 };
 
 /// A span a test saw: its name, its parent's, and its fields as last recorded.
@@ -545,6 +547,45 @@ pub(crate) async fn wait_until(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// A timeline that keeps the gaps recorded, in order (the table, the warning), and fails its next
+/// `failing` writes.
+#[derive(Debug, Default)]
+pub(crate) struct Gaps {
+    recorded: Mutex<Vec<(String, String)>>,
+    failing: AtomicUsize,
+}
+
+impl Gaps {
+    pub fn recorded(&self) -> Vec<(String, String)> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    /// The next `times` writes fail.
+    pub fn fail(&self, times: usize) {
+        self.failing.store(times, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Timeline for Gaps {
+    async fn gap(&self, table: &TableRef, warning: &str) -> Result<(), StateError> {
+        let failing = self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if failing.is_ok() {
+            return Err(StateError::Store(StoreError::Transient {
+                key: "events".into(),
+                reason: "injected".into(),
+            }));
+        }
+        self.recorded
+            .lock()
+            .unwrap()
+            .push((table.to_string(), warning.to_owned()));
+        Ok(())
+    }
+}
+
 /// A source, a sink and the pipeline's state documents.
 #[derive(Debug, Clone)]
 pub(crate) struct World {
@@ -555,6 +596,8 @@ pub(crate) struct World {
     pub store: Arc<FlakyStore>,
     /// The observer of every core [`Self::core`] makes.
     pub ears: Arc<Ears>,
+    /// The timeline of every core [`Self::core`] makes, and of the worker tests' runs.
+    pub gaps: Arc<Gaps>,
 }
 
 impl World {
@@ -571,6 +614,7 @@ impl World {
             docs,
             store,
             ears: Arc::default(),
+            gaps: Arc::default(),
         }
     }
 
@@ -633,6 +677,7 @@ impl World {
             guard: Arc::new(Unguarded),
             hooks: Arc::new(NoHooks),
             observer: self.ears.clone(),
+            timeline: self.gaps.clone(),
             tuning: fast(),
             control: control_rx,
             status,

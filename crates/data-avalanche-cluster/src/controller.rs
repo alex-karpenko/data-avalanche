@@ -34,7 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::events::{Found, HaltWatch, Recorder, StateWatch};
+use crate::events::{Found, HaltWatch, PipelineTimeline, Recorder, StateWatch};
 use crate::jobs::Jobs;
 use crate::reconciler::{same_slot, shares};
 use crate::{Claim, Claimed, LeaseRun, LeaseTiming, RenewEnd, RenewState, release};
@@ -1377,6 +1377,10 @@ impl PipelineController {
                 pipeline: (self.pipeline.id.clone(), self.pipeline.name.clone()),
             }),
             reader_ended: Arc::clone(reader_ended),
+            timeline: Arc::new(PipelineTimeline {
+                recorder: self.recorder.clone(),
+                pipeline: self.pipeline.id.clone(),
+            }),
         };
         let (worker, handle) =
             PipelineWorker::new(&self.pipeline, deps, self.settings.tuning.clone());
@@ -1966,9 +1970,9 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        Fault, Kind, ScriptedStore, TestFactory, acquired, deps, events_until, eventually, holder,
-        leases, metrics, node, pipeline, pipeline_docs, pipeline_docs_on, recorded_node, removals,
-        row, timing, tombstone, until,
+        Fault, Kind, ScriptedStore, TestFactory, acquired, config_text, deps, events_until,
+        eventually, holder, leases, metrics, node, pipeline, pipeline_docs, pipeline_docs_on,
+        recorded_node, recorded_node_of, removals, row, timing, tombstone, until,
     };
 
     /// A real two-second watchdog over `wait` on the paused clock: a controller that spins keeps
@@ -2907,6 +2911,35 @@ mod tests {
         assert_eq!(
             halted, 1,
             "a halt carried into the next worker isn't news: {seen:?}"
+        );
+    }
+
+    /// Data-Flow Phase 0 step 2 §: the gap a start warns of (`never` after a lost position) is
+    /// in the timeline, about its table.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_records_a_starts_gap() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        let never = data_avalanche_config::load_str(
+            &config_text(&["p"]).replace("mode: initial", "mode: never"),
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .expect("the config")
+        .config
+        .pipelines
+        .remove("p")
+        .expect("pipeline p");
+        let (mut n, events) = recorded_node_of("n1", &store, &docs, &f, never);
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        f.source.lose_slot();
+        let has =
+            |seen: &[(String, Option<String>)], kind: &str| seen.iter().any(|(k, _)| k == kind);
+        let seen = events_until(&events, "the gap", |s| has(s, "table.gap")).await;
+        assert!(
+            seen.contains(&("table.gap".to_owned(), Some("public.a".to_owned()))),
+            "{seen:?}"
         );
     }
 

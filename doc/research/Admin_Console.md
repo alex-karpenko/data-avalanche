@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-22
+updated: 2026-12-25
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
 ---
@@ -312,7 +312,8 @@ readable from any node and kept for a configurable retention (default 30 days, C
 An event has: time, kind, object (cluster, node, pipeline, table, job, config), node, actor name and
 role when a person or token caused it, note, and outcome. It records at least: every action of §5
 (accepted, then its outcome); lease hand-offs and failovers; config reloads and generations; halts
-and schema changes (applied, degraded, refused); snapshot job lifecycle; nodes joining, leaving,
+and schema changes (applied, degraded, refused); the gaps a start warns of (`table.gap`: a table's
+changes before now are missing, Data-Flow Phase 0 step 2 §); snapshot job lifecycle; nodes joining, leaving,
 going suspect; removals and their teardown; **refused attempts** (a 403 on a mutating call), so the
 trail shows attempts as well as successes. The Events page filters by time, kind, object, actor and
 node, narrows by dragging across a histogram, and exports CSV or JSON.

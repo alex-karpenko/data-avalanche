@@ -68,6 +68,8 @@ The pipelines stop for as long as no node runs. Each one resumes from its commit
 
 ## From 1.3 to 1.4: tables without a primary key
 
+This section applies to any upgrade from 1.3, to 1.4 or to a later release directly.
+
 A changelog pipeline now tracks a table without a primary key. If a pipeline's `tables.include`
 patterns match such a table, it starts tracking it after the upgrade, with a warning that the table
 isn't copied. On PostgreSQL that happens only for a table with `REPLICA IDENTITY FULL` (or
@@ -93,10 +95,15 @@ and a 1.3 node never reads it, so a rollback leaves it in place without effect. 
 there is switched to a streaming mode and streamed under 1.3, delete `dumps.json` (or remove the
 table from it) before upgrading to 1.4 again: otherwise that start snapshots the table again under
 `initial` (a changelog gets a second copy of its rows; a table without a primary key is only warned)
-or warns falsely under `never`. A table a 1.3
-pipeline dumped and then already switched to a streaming mode before the upgrade isn't caught:
-copy it with a snapshot job. One still under a dump mode at the upgrade is recorded by its first
-start on 1.4.
+or warns falsely under `never`.
+
+A table a 1.3 pipeline dumped and then already switched to a streaming mode before the upgrade
+isn't caught, by 1.4 or any later release: 1.3 kept no record of its dumps, and a dump's snapshot
+document looks like any other snapshot's. Its changes made while it was stopped are missing:
+before the upgrade, list such tables (any table whose `snapshots.mode` or override was a `dump_*`
+mode and isn't now), and after it copy each with a
+[snapshot job](/data-avalanche/runbooks/snapshot-jobs/). One still under a dump mode at the upgrade
+is recorded by its first start on the new release.
 
 ## A new config with the upgrade
 

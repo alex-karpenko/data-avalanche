@@ -10,9 +10,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use data_avalanche_core::{HaltReason, TableRef};
-use data_avalanche_pipeline::Phase;
-use data_avalanche_state::{ActualState, EventDoc, EventSeverity, Events, HaltsDoc, StatusDoc};
+use data_avalanche_pipeline::{Phase, Timeline};
+use data_avalanche_state::{
+    ActualState, EventDoc, EventSeverity, Events, HaltsDoc, StateError, StatusDoc,
+};
 use data_avalanche_telemetry::Metrics;
 use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
@@ -43,6 +46,8 @@ pub struct Recorder {
     /// is in flight.
     pending: Arc<watch::Sender<usize>>,
     metrics: Metrics,
+    /// The timeline and the live streams [`Recorder::record_now`] writes to; `None` when off.
+    now: Option<(Arc<Events>, Feed)>,
 }
 
 impl Recorder {
@@ -56,7 +61,7 @@ impl Recorder {
         let (tx, rx) = mpsc::channel(EVENT_QUEUE);
         let pending = Arc::new(watch::Sender::new(0));
         let task = tokio::spawn(write(
-            events,
+            Arc::clone(&events),
             rx,
             Arc::clone(&pending),
             metrics.clone(),
@@ -68,6 +73,7 @@ impl Recorder {
                 tx: Some(tx),
                 pending,
                 metrics,
+                now: Some((events, feed.clone())),
             },
             task,
         )
@@ -80,6 +86,7 @@ impl Recorder {
             tx: None,
             pending: Arc::new(watch::Sender::new(0)),
             metrics: Metrics::new(),
+            now: None,
         }
     }
 
@@ -115,6 +122,22 @@ impl Recorder {
         e
     }
 
+    /// Writes `event` to the timeline now and waits for the write, then sends it to the live
+    /// streams: for what must be recorded before its caller goes on (a start's `table.gap`,
+    /// Data-Flow Phase 0 step 2 §). A failed write is the caller's error; an off recorder writes
+    /// nothing.
+    pub async fn record_now(&self, event: &EventDoc) -> Result<(), StateError> {
+        let Some((events, feed)) = &self.now else {
+            return Ok(());
+        };
+        let key = events.record(event).await?;
+        self.metrics.event_written();
+        if feed.followed() {
+            feed.publish(Live::event(&key, event));
+        }
+        Ok(())
+    }
+
     /// Queues `event`; never waits. A full queue drops it, counted and logged.
     pub fn record(&self, event: EventDoc) {
         let Some(tx) = &self.tx else {
@@ -130,6 +153,29 @@ impl Recorder {
             };
             tracing::warn!(kind = %event.kind, "an event dropped, the recorder's queue is full or closed: {}", event.text);
         }
+    }
+}
+
+/// A pipeline's timeline as its worker's start sees it: each gap it warns of a `table.gap` event,
+/// written before the start goes on (Data-Flow Phase 0 step 2 §).
+#[derive(Debug, Clone)]
+pub(crate) struct PipelineTimeline {
+    pub recorder: Recorder,
+    /// The pipeline's id.
+    pub pipeline: String,
+}
+
+#[async_trait]
+impl Timeline for PipelineTimeline {
+    async fn gap(&self, table: &TableRef, warning: &str) -> Result<(), StateError> {
+        let mut e = self.recorder.of_pipeline(
+            &self.pipeline,
+            "table.gap",
+            EventSeverity::Warning,
+            format!("{table}: {warning}"),
+        );
+        e.object = Some(table.to_string());
+        self.recorder.record_now(&e).await
     }
 }
 
@@ -642,6 +688,53 @@ mod tests {
         assert!(stream.try_recv().is_err(), "the dropped event isn't sent");
     }
 
+    /// Data-Flow Phase 0 step 2 §: a start's gap is in the timeline, and on the live streams,
+    /// once `gap` returns, with no flush; a store that refuses it is the start's error, and
+    /// nothing is written.
+    #[tokio::test]
+    async fn a_gap_is_written_before_the_start_goes_on() {
+        let events = store(0);
+        let feed = Feed::new();
+        let mut stream = feed.subscribe();
+        let (recorder, _task) =
+            Recorder::start(Arc::clone(&events), "node-a", Metrics::new(), &feed);
+        let timeline = PipelineTimeline {
+            recorder,
+            pipeline: "orders".into(),
+        };
+        let table = TableRef::new("public", "a");
+        timeline
+            .gap(&table, "changes before now are missing")
+            .await
+            .unwrap();
+        let page = events.list(&EventQuery::default()).await.unwrap();
+        let (key, e) = &page.events[0];
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(e.kind, "table.gap");
+        assert_eq!(e.severity, EventSeverity::Warning);
+        assert_eq!(e.pipeline.as_deref(), Some("orders"));
+        assert_eq!(e.object.as_deref(), Some("public.a"));
+        assert_eq!(e.text, "public.a: changes before now are missing");
+        let live = stream.try_recv().expect("sent at once");
+        assert_eq!(live.data["key"], key.as_str());
+
+        let refusing = store(1);
+        let (recorder, _task) = Recorder::start(
+            Arc::clone(&refusing),
+            "node-a",
+            Metrics::new(),
+            &Feed::new(),
+        );
+        let timeline = PipelineTimeline {
+            recorder,
+            pipeline: "orders".into(),
+        };
+        assert!(timeline.gap(&table, "missing").await.is_err());
+        let page = refusing.list(&EventQuery::default()).await.unwrap();
+        assert!(page.events.is_empty(), "{:?}", page.events);
+        assert!(Recorder::off("node-a").record_now(&e.clone()).await.is_ok());
+    }
+
     fn status(actual: ActualState, error: Option<&str>, degraded: Option<&str>) -> StatusDoc {
         StatusDoc {
             holder_node_id: "node-a".into(),
@@ -850,6 +943,7 @@ mod tests {
             tx: Some(tx),
             pending: Arc::new(watch::Sender::new(0)),
             metrics: metrics.clone(),
+            now: None,
         };
         r.record(r.event("a.b", EventSeverity::Info, "1"));
         r.record(r.event("a.b", EventSeverity::Info, "2"));
