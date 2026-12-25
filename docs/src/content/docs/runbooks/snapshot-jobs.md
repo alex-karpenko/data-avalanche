@@ -46,8 +46,8 @@ nothing is emptied: `"truncate": true` appends a truncate event (`T`; Kafka's `o
 copy's rows, which a reader that replays the log takes as the table emptied. A compacted Kafka
 topic takes no truncate event: it is left out, with a warning. A Kafka pipeline in mirror mode
 refuses a truncating job, a retry with truncate included (`422`): to clear an upsert topic, pause
-the pipeline, delete the topic and create it again, compacted, resume, then ask the job without
-truncate (see [The Kafka sink](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)
+the pipeline, delete the topic and create it again, compacted, at once, resume, then ask the job
+without truncate (see [The Kafka sink](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)
 and [Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)).
 
 ## Follow it

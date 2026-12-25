@@ -101,7 +101,8 @@ commit in one transaction, which is what makes each change land once. No two pip
 Kafka cluster may share a markers topic: V-155 refuses two whose `brokers` share a broker, and
 two that reach one cluster through different broker lists each need a `markers_topic` of their
 own. A changed `markers_topic` or `sink.prefix` is a new, empty markers topic: the pipeline then
-writes the changes since its checkpoint again. Move either only after copying every table with a snapshot job, or accept the events repeated since the checkpoint.
+writes the changes since its checkpoint again. After moving either, copy every table with a
+snapshot job, or accept the events repeated since the checkpoint.
 
 ## Change events
 
@@ -176,12 +177,14 @@ primary key, or a `tables.primary_key` entry.
 **A truncate.** Kafka can't empty a topic, and the sink doesn't know every key a topic holds: a
 TRUNCATE at the source halts the table (`SINK_REJECTED`), and a snapshot job with
 `"truncate": true` is refused (`422`). To start a table's topic afresh, pause the pipeline first
-(`POST /v1/pipelines/<id>/pause`): with the broker's and the producer's topic auto-creation on, as
-they are by default, the other tables on a shared topic keep producing between your delete and your
-create, and the topic comes back uncompacted, which makes the create fail. Then delete the topic and
-create it again, compacted, resume the pipeline, and copy the table with a snapshot job without
-truncate. On a topic tables share, that clears every table on it: copy each of them. The commands
-are in [a halted table](/data-avalanche/runbooks/halted-table/#start-a-table-afresh).
+(`POST /v1/pipelines/{id}/pause`), delete the topic, and create it again, compacted, at once. Pausing
+narrows a race rather than closing it: the other tables on a shared topic keep producing, and the
+producer or the broker may create the deleted topic again, uncompacted, before your create (a paused
+pipeline keeps its producer). If the create fails because the topic exists, set it compacted with
+`kafka-configs.sh --alter` (`cleanup.policy=compact`). Then resume the pipeline and copy the table
+with a snapshot job without truncate. On a topic tables share, that clears every table on it: copy
+each of them. The commands are in
+[a halted table](/data-avalanche/runbooks/halted-table/#start-a-table-afresh).
 
 A table keeps the write mode it was created with: a pipeline whose `write_mode` differs from its
 table's halts the table (`SINK_REJECTED`). Write to another `sink.prefix` instead.
