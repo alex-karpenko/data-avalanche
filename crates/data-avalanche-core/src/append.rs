@@ -7,7 +7,8 @@ use std::sync::Arc;
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::{
-    EvolveOutcome, SchemaChange, SchemaDelta, SinkError, TableChangeLog, added_column_field,
+    EvolveOutcome, SchemaChange, SchemaDelta, SinkError, TableChangeLog, TableChangeSet, TableRef,
+    added_column_field,
 };
 
 fn permanent(reason: String) -> SinkError {
@@ -21,19 +22,53 @@ pub fn check_log_columns(
     schema: &Schema,
     log: &TableChangeLog,
 ) -> Result<(), SinkError> {
-    if log.identifier != identifier {
+    check_columns(
+        identifier,
+        schema,
+        &log.identifier,
+        &log.schema,
+        &log.table,
+        "log",
+    )
+}
+
+/// A mirror's change set against the table's recorded schema, as [`check_log_columns`] checks a
+/// log (the Kafka sink's upsert topics, M20f): the same identifier, and every column of the set
+/// in the table with the same type (Data-Flow Phase 4's step 5).
+pub fn check_set_columns(
+    identifier: &[String],
+    schema: &Schema,
+    cs: &TableChangeSet,
+) -> Result<(), SinkError> {
+    check_columns(
+        identifier,
+        schema,
+        &cs.identifier,
+        &cs.schema,
+        &cs.table,
+        "change set",
+    )
+}
+
+fn check_columns(
+    identifier: &[String],
+    schema: &Schema,
+    their_identifier: &[String],
+    their_schema: &Schema,
+    table: &TableRef,
+    what: &str,
+) -> Result<(), SinkError> {
+    if their_identifier != identifier {
         return Err(permanent(format!(
-            "table {}: the log is keyed by {:?}, the table by {:?}",
-            log.table, log.identifier, identifier
+            "table {table}: the {what} is keyed by {their_identifier:?}, the table by {identifier:?}"
         )));
     }
-    for f in log.schema.fields() {
+    for f in their_schema.fields() {
         match schema.field_with_name(f.name()) {
             Ok(t) if t.data_type() == f.data_type() => {}
             Ok(t) => {
                 return Err(permanent(format!(
-                    "table {}: column {:?} is {} in the table but {} in the log",
-                    log.table,
+                    "table {table}: column {:?} is {} in the table but {} in the {what}",
                     f.name(),
                     t.data_type(),
                     f.data_type()
@@ -41,8 +76,7 @@ pub fn check_log_columns(
             }
             Err(_) => {
                 return Err(permanent(format!(
-                    "table {}: column {:?} isn't in the table (evolve first)",
-                    log.table,
+                    "table {table}: column {:?} isn't in the table (evolve first)",
                     f.name()
                 )));
             }

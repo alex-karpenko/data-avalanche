@@ -79,6 +79,10 @@ pub fn kafka_config(p: &Pipeline) -> Result<data_avalanche_sink_kafka::KafkaSink
     out.partitions = c.partitions;
     out.replication_factor = c.replication_factor;
     out.topic_config = c.topic_config.clone();
+    out.write_mode = match p.sink.write_mode {
+        data_avalanche_config::WriteMode::Mirror => data_avalanche_core::WriteMode::Mirror,
+        data_avalanche_config::WriteMode::Changelog => data_avalanche_core::WriteMode::Changelog,
+    };
     Ok(out)
 }
 
@@ -520,6 +524,11 @@ pipelines:
         assert_eq!((k.partitions, k.replication_factor), (Some(6), Some(3)));
         assert_eq!(k.topic_config["retention.ms"], "86400000");
         assert_eq!(k.client.properties["client.id"], "cdc");
+        assert_eq!(
+            k.write_mode,
+            data_avalanche_core::WriteMode::Changelog,
+            "a Kafka sink's default"
+        );
         let factory = Factory::new(&c.globals).unwrap();
         assert_eq!(factory.build(p).unwrap().sink.kind(), SinkKind::Kafka);
         assert_eq!(factory.reader(p).unwrap().kind(), SinkKind::Kafka);
@@ -594,6 +603,45 @@ pipelines:
         };
         assert_eq!(r, k::RegistryConfig::new("https://sr:8081"));
         Factory::new(&c.globals).unwrap().build(p).unwrap();
+    }
+
+    /// A `kafka` pipeline in `write_mode: mirror` gets a sink of upsert topics (M20f), which
+    /// declares the mode.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn a_mirror_kafka_sink_writes_upsert_topics() {
+        use data_avalanche_core::WriteMode;
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  events:
+    id: events
+    source:
+      host: db.example.com
+      db: shop
+      user: cdc
+      password: pw
+      postgres: { publication: p, slot: s }
+    tables:
+      include: [public.orders]
+    sink:
+      type: kafka
+      write_mode: mirror
+      kafka: { brokers: ["k1:9092"], security_protocol: plaintext }
+    state: { bucket: state }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let p = &c.pipelines["events"];
+        assert_eq!(kafka_config(p).unwrap().write_mode, WriteMode::Mirror);
+        let sink = Factory::new(&c.globals).unwrap().build(p).unwrap().sink;
+        assert!(sink.capabilities().write_modes.contains(&WriteMode::Mirror));
     }
 
     /// Every Delta sink the factory builds MERGEs through the node's one gate, at the limit

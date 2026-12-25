@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Architecture
 tags: [architecture, design, system, multi-sink, iceberg, delta-lake, v1-scope]
 sources: []
@@ -34,7 +34,7 @@ MySQL / MariaDB (binlog / GTID)               ─┘        │
 ## Scope (v1)
 
 - **Sources:** PostgreSQL (logical replication, `pgoutput`), MySQL (8.4 and 9.7 LTS), and MariaDB (binlog, row-based, GTID-positioned — both GTID dialects).
-- **Sink:** Delta Lake only (mirror mode: upserts + deletes via one MERGE per table per flush). `sink.type: iceberg` stays a valid config value, but such a pipeline is **refused at start** ("the Iceberg sink ships in v2") while other pipelines keep running — so v1 → v2 needs no config migration. The Iceberg design and probes carry over as the v2 backlog. From 1.3.0: change files in the bucket (`sink.type: object_store`, changelog mode only). From 1.4.0: Debezium change events in Kafka topics (`sink.type: kafka`, changelog mode only).
+- **Sink:** Delta Lake only (mirror mode: upserts + deletes via one MERGE per table per flush). `sink.type: iceberg` stays a valid config value, but such a pipeline is **refused at start** ("the Iceberg sink ships in v2") while other pipelines keep running — so v1 → v2 needs no config migration. The Iceberg design and probes carry over as the v2 backlog. From 1.3.0: change files in the bucket (`sink.type: object_store`, changelog mode only). From 1.4.0: Debezium change events in Kafka topics, or upsert topics in mirror mode (`sink.type: kafka`).
 - **Replication-lag targets** (at default config; measured by `data_avalanche_replication_lag_seconds`): steady-state **p99 ≤ 60s**; after an owner failure, back under that target within **2 min**. Initial/re-snapshot backfill, a single transaction larger than the flush bounds, and heavy random-key MERGE churn on large tables are excluded.
 - **Out of v1 scope** (deferred, with a reopen path): external secret-manager integration (a sidecar writing the credential file is the supported pattern), the `kubernetes` lock backend, per-source-endpoint takeover limits, spill-to-disk for oversized transactions, and atomic visibility **across** tables (each table commits atomically on its own).
 

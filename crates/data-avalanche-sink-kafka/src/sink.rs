@@ -17,20 +17,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use data_avalanche_codec::{
     Connector, DebeziumAvro, DebeziumJson, DebeziumProtobuf, DebeziumSource, KafkaMessage,
-    debezium_avro, debezium_avro_schemas, debezium_json, debezium_protobuf,
-    debezium_protobuf_schemas,
+    UpsertAvro, UpsertJson, UpsertProtobuf, debezium_avro, debezium_avro_schemas, debezium_json,
+    debezium_protobuf, debezium_protobuf_schemas, upsert_avro, upsert_avro_schemas, upsert_json,
+    upsert_protobuf, upsert_protobuf_schemas,
 };
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
     SinkCapabilities, SinkError, SinkKind, SinkTableState, SourceEngine, SourceOrigin,
-    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, WriteMode, appended_schema,
-    check_log_columns,
+    SourcePosition, TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, WriteMode,
+    appended_schema, check_log_columns, check_set_columns,
 };
 use rdkafka::admin::{NewTopic, TopicReplication};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 
-use crate::admin::is_compact;
+use crate::admin::{is_compact, upsert_topic_warning};
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
@@ -181,7 +182,7 @@ impl KafkaSink {
             config,
             registry,
             capabilities: SinkCapabilities {
-                write_modes: [WriteMode::Changelog].into(),
+                write_modes: [WriteMode::Changelog, WriteMode::Mirror].into(),
                 schema_ops: [SchemaOp::AddColumn].into(),
                 partition_transforms: BTreeSet::new(),
             },
@@ -308,6 +309,11 @@ impl KafkaSink {
         let facts = TopicFacts {
             compacted: is_compact(&policy),
         };
+        if self.config.write_mode == WriteMode::Mirror
+            && let Some(warning) = upsert_topic_warning(topic, &policy)
+        {
+            tracing::warn!(pipeline = %self.config.pipeline_id, "{warning}");
+        }
         w.topics.insert(topic.to_owned(), facts);
         Ok(facts)
     }
@@ -342,12 +348,22 @@ impl KafkaSink {
                 r.topic
             )));
         }
+        let mode = self.config.write_mode.as_str();
+        if r.write_mode != mode {
+            return Err(permanent(format!(
+                "table {table}: its topic {} was written in write_mode {}, and sink.write_mode is \
+                 {mode}: a table keeps the mode it was created with (write to another sink.prefix \
+                 (and sink.kafka.markers_topic, if it is set), or re-seed the pipeline)",
+                r.topic, r.write_mode
+            )));
+        }
         let encoding = self.config.encoding.name();
         if r.encoding != encoding {
             return Err(permanent(format!(
                 "table {table}: its messages in topic {} are {}, and sink.kafka.encoding is \
                  {encoding}: a table's encoding doesn't change, since its consumers read one \
-                 format (set sink.kafka.encoding back, or write to another sink.prefix or topic)",
+                 format (set sink.kafka.encoding back, or write to another sink.prefix \
+                 (and sink.kafka.markers_topic, if it is set))",
                 r.topic, r.encoding
             )));
         }
@@ -366,89 +382,175 @@ impl KafkaSink {
         let source = self.debezium_source(table)?;
         let codec = |e: data_avalanche_codec::CodecError| permanent(format!("table {table}: {e}"));
         let shared = self.config.shares_topics();
+        let now_micros = now_micros();
+        let tombstones = self.config.tombstones;
         match &self.config.encoding {
             MessageEncoding::Json => debezium_json(
                 log,
                 &source,
                 &DebeziumJson {
                     schemas: self.config.schemas,
-                    tombstones: self.config.tombstones,
+                    tombstones,
                     table_in_key: shared,
-                    now_micros: now_micros(),
+                    now_micros,
                 },
-            )
-            .map_err(codec),
-            MessageEncoding::Avro(_) | MessageEncoding::Protobuf(_) => {
-                let registry = match &self.registry {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
-                        return Err(permanent(format!(
-                            "table {table}: the {} writer has no schema registry client",
-                            self.config.encoding.name()
-                        )));
-                    }
-                    Err(e) => return Err(permanent(format!("table {table}: {e}"))),
-                };
-                let protobuf = matches!(self.config.encoding, MessageEncoding::Protobuf(_));
-                let (kind, schemas) = if protobuf {
-                    let s = debezium_protobuf_schemas(log, &source, shared).map_err(codec)?;
-                    (
+            ),
+            MessageEncoding::Avro(_) => {
+                let s = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
+                let (key_schema_id, value_schema_id) = self
+                    .register(
+                        table,
+                        topic,
+                        SchemaType::Avro,
+                        (&s.key, &s.key_name),
+                        (&s.value, &s.value_name),
+                    )
+                    .await?;
+                debezium_avro(
+                    log,
+                    &source,
+                    &DebeziumAvro {
+                        tombstones,
+                        now_micros,
+                        key_schema_id,
+                        value_schema_id,
+                        table_in_key: shared,
+                    },
+                )
+            }
+            MessageEncoding::Protobuf(_) => {
+                let s = debezium_protobuf_schemas(log, &source, shared).map_err(codec)?;
+                let (key_schema_id, value_schema_id) = self
+                    .register(
+                        table,
+                        topic,
                         SchemaType::Protobuf,
-                        (s.key, s.key_name, s.value, s.value_name),
+                        (&s.key, &s.key_name),
+                        (&s.value, &s.value_name),
                     )
-                } else {
-                    let s = debezium_avro_schemas(log, &source, shared).map_err(codec)?;
-                    (SchemaType::Avro, (s.key, s.key_name, s.value, s.value_name))
-                };
-                let (key, key_name, value, value_name) = schemas;
-                let strategy = registry.strategy();
-                let key_schema_id = match (&key, &key_name) {
-                    (Some(text), Some(name)) => registry
-                        .register(&strategy.subject(topic, name, true), kind, text)
-                        .await
-                        .map_err(|e| registry_error(table, &e))?,
-                    (None, _) => 0,
-                    (Some(_), None) => {
-                        return Err(permanent(format!(
-                            "table {table}: the key's schema has no name"
-                        )));
-                    }
-                };
-                let value_subject = strategy.subject(topic, &value_name, false);
-                let value_schema_id = registry
-                    .register(&value_subject, kind, &value)
-                    .await
-                    .map_err(|e| registry_error(table, &e))?;
-                let now_micros = now_micros();
-                let tombstones = self.config.tombstones;
-                if protobuf {
-                    debezium_protobuf(
-                        log,
-                        &source,
-                        &DebeziumProtobuf {
-                            tombstones,
-                            now_micros,
-                            key_schema_id,
-                            value_schema_id,
-                            table_in_key: shared,
-                        },
-                    )
-                } else {
-                    debezium_avro(
-                        log,
-                        &source,
-                        &DebeziumAvro {
-                            tombstones,
-                            now_micros,
-                            key_schema_id,
-                            value_schema_id,
-                            table_in_key: shared,
-                        },
-                    )
-                }
-                .map_err(codec)
+                    .await?;
+                debezium_protobuf(
+                    log,
+                    &source,
+                    &DebeziumProtobuf {
+                        tombstones,
+                        now_micros,
+                        key_schema_id,
+                        value_schema_id,
+                        table_in_key: shared,
+                    },
+                )
             }
         }
+        .map_err(codec)
+    }
+
+    /// A mirror's change set as its upsert topic's messages in the sink's encoding (D-M20f.1):
+    /// each delete a tombstone, then each upserted row alone, in the set's own columns
+    /// (D-M20f.5). The schemas are registered as in [`Self::messages`].
+    async fn upserts(
+        &self,
+        cs: &TableChangeSet,
+        topic: &str,
+    ) -> Result<Vec<KafkaMessage>, SinkError> {
+        let table = &cs.table;
+        let source = self.debezium_source(table)?;
+        let codec = |e: data_avalanche_codec::CodecError| permanent(format!("table {table}: {e}"));
+        let shared = self.config.shares_topics();
+        match &self.config.encoding {
+            MessageEncoding::Json => upsert_json(
+                cs,
+                &source,
+                &UpsertJson {
+                    schemas: self.config.schemas,
+                    table_in_key: shared,
+                },
+            ),
+            MessageEncoding::Avro(_) => {
+                let s = upsert_avro_schemas(cs, &source, shared).map_err(codec)?;
+                let (key_schema_id, value_schema_id) = self
+                    .register(
+                        table,
+                        topic,
+                        SchemaType::Avro,
+                        (&s.key, &s.key_name),
+                        (&s.value, &s.value_name),
+                    )
+                    .await?;
+                upsert_avro(
+                    cs,
+                    &source,
+                    &UpsertAvro {
+                        key_schema_id,
+                        value_schema_id,
+                        table_in_key: shared,
+                    },
+                )
+            }
+            MessageEncoding::Protobuf(_) => {
+                let s = upsert_protobuf_schemas(cs, &source, shared).map_err(codec)?;
+                let (key_schema_id, value_schema_id) = self
+                    .register(
+                        table,
+                        topic,
+                        SchemaType::Protobuf,
+                        (&s.key, &s.key_name),
+                        (&s.value, &s.value_name),
+                    )
+                    .await?;
+                upsert_protobuf(
+                    cs,
+                    &source,
+                    &UpsertProtobuf {
+                        key_schema_id,
+                        value_schema_id,
+                        table_in_key: shared,
+                    },
+                )
+            }
+        }
+        .map_err(codec)
+    }
+
+    /// Registers a table's key schema (`None`: a keyless table's, id 0) and value schema under
+    /// the subjects the registry's strategy names, and returns their ids. A schema the registry
+    /// refuses halts the table; one it can't reach now is retried.
+    async fn register(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        kind: SchemaType,
+        (key, key_name): (&Option<String>, &Option<String>),
+        (value, value_name): (&String, &String),
+    ) -> Result<(u32, u32), SinkError> {
+        let registry = match &self.registry {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Err(permanent(format!(
+                    "table {table}: the {} writer has no schema registry client",
+                    self.config.encoding.name()
+                )));
+            }
+            Err(e) => return Err(permanent(format!("table {table}: {e}"))),
+        };
+        let strategy = registry.strategy();
+        let key_id = match (key, key_name) {
+            (Some(text), Some(name)) => registry
+                .register(&strategy.subject(topic, name, true), kind, text)
+                .await
+                .map_err(|e| registry_error(table, &e))?,
+            (None, _) => 0,
+            (Some(_), None) => {
+                return Err(permanent(format!(
+                    "table {table}: the key's schema has no name"
+                )));
+            }
+        };
+        let value_id = registry
+            .register(&strategy.subject(topic, value_name, false), kind, value)
+            .await
+            .map_err(|e| registry_error(table, &e))?;
+        Ok((key_id, value_id))
     }
 
     /// One transaction: `messages` to `topic` (none for a reposition or an evolve), then the
@@ -523,6 +625,72 @@ impl KafkaSink {
             }
             Class::Fenced | Class::Transient => Err(transient(reason)),
         }
+    }
+
+    /// The writer and the table's marker record, for a commit or an append at `owner_epoch`; the
+    /// outcome to return as it is when a newer producer has fenced this one.
+    async fn open<'a>(
+        &self,
+        state: &'a mut State,
+        table: &TableRef,
+        owner_epoch: u64,
+    ) -> Result<Result<(&'a mut Writer, MarkerRecord), CommitOutcome>, SinkError> {
+        let Some(w) = self.live(state).await? else {
+            return Ok(Err(CommitOutcome::Fenced {
+                current_epoch: owner_epoch.saturating_add(1),
+            }));
+        };
+        let Some(r) = w.markers.get(table).cloned() else {
+            return Err(SinkError::NoTable {
+                table: table.clone(),
+            });
+        };
+        self.check_record(table, &r)?;
+        if r.owner_epoch > owner_epoch {
+            return Ok(Err(CommitOutcome::Fenced {
+                current_epoch: r.owner_epoch,
+            }));
+        }
+        Ok(Ok((w, r)))
+    }
+
+    /// A message over `sink.kafka.max_message_bytes` halts the table.
+    fn check_sizes(&self, table: &TableRef, messages: &[KafkaMessage]) -> Result<(), SinkError> {
+        let limit = self.config.max_message_bytes;
+        match messages
+            .iter()
+            .map(message_size)
+            .find(|&size| size as u64 > limit)
+        {
+            Some(size) => Err(permanent(format!(
+                "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The commit's transaction, and its outcome: `Fenced` when a newer producer got there.
+    async fn finish(
+        &self,
+        state: &mut State,
+        topic: &str,
+        table: &TableRef,
+        messages: Vec<KafkaMessage>,
+        next: &MarkerRecord,
+        owner_epoch: u64,
+    ) -> Result<CommitOutcome, SinkError> {
+        Ok(
+            if self.transact(state, topic, table, messages, next).await? {
+                CommitOutcome::Fenced {
+                    current_epoch: owner_epoch.saturating_add(1),
+                }
+            } else {
+                CommitOutcome::Committed {
+                    version: next.sequence,
+                    cost: CommitCost::default(),
+                }
+            },
+        )
     }
 
     async fn transact_on(
@@ -748,6 +916,11 @@ impl Sink for KafkaSink {
                 "table {table}: the Kafka sink partitions by the key only"
             )));
         }
+        if self.config.write_mode == WriteMode::Mirror && spec.identifier.is_empty() {
+            return Err(permanent(format!(
+                "table {table} has no key: an upsert topic's messages are keyed (write_mode mirror)"
+            )));
+        }
         let topic = self.topic(table)?;
         let mut state = self.state.lock().await;
         // The trait gives `ensure_table` no epoch to report a fence with, so nothing here would
@@ -781,6 +954,12 @@ impl Sink for KafkaSink {
             let partitions = self.config.partitions.map_or(-1, |p| p as i32);
             let rf = self.config.replication_factor.map_or(-1, |r| r as i32);
             let mut new = NewTopic::new(&topic, partitions, TopicReplication::Fixed(rf));
+            // An upsert topic is compacted unless topic_config says otherwise (D-M20f.4).
+            let compact = self.config.write_mode == WriteMode::Mirror
+                && !self.config.topic_config.contains_key("cleanup.policy");
+            if compact {
+                new = new.set("cleanup.policy", "compact");
+            }
             for (k, v) in &self.config.topic_config {
                 new = new.set(k, v);
             }
@@ -801,6 +980,7 @@ impl Sink for KafkaSink {
             &self.config.pipeline_id,
             &topic,
             self.config.encoding.name(),
+            self.config.write_mode,
             &spec.schema,
             &spec.identifier,
         )
@@ -873,16 +1053,86 @@ impl Sink for KafkaSink {
         )
     }
 
+    /// A mirror's commit (`write_mode: mirror`, M20f): one transaction of the set's messages in
+    /// the table's upsert topic, each delete a tombstone and each upserted row alone, then the
+    /// table's marker record (Data-Flow Phase 4's contract). A truncate halts the table: Kafka
+    /// can't clear a topic (D-M20f.2). An unchanged (TOAST) cell is Debezium's placeholder
+    /// (D-M20f.3).
     async fn commit(
         &self,
         cs: TableChangeSet,
-        _marker: CommitMarker,
+        marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError> {
         self.writer_only(&format!("table {}", cs.table))?;
-        Err(permanent(format!(
-            "table {}: the Kafka sink appends only (write_mode changelog)",
-            cs.table
-        )))
+        if self.config.write_mode != WriteMode::Mirror {
+            return Err(permanent(format!(
+                "table {}: the Kafka sink appends (write_mode changelog); a mirror's commit needs write_mode mirror",
+                cs.table
+            )));
+        }
+        cs.validate()?;
+        if marker.committed_position != cs.position.end {
+            return Err(permanent(format!(
+                "the marker's position {} isn't the change set's end {}",
+                marker.committed_position, cs.position.end
+            )));
+        }
+        if marker.pipeline_id != self.config.pipeline_id {
+            return Err(permanent(format!(
+                "the marker is pipeline {:?}'s, this sink writes for {:?}",
+                marker.pipeline_id, self.config.pipeline_id
+            )));
+        }
+        let table = cs.table.clone();
+        let mut state = self.state.lock().await;
+        let (w, r) = match self.open(&mut state, &table, marker.owner_epoch).await? {
+            Ok(opened) => opened,
+            Err(outcome) => return Ok(outcome),
+        };
+        let stored = r.marker().map_err(permanent)?;
+        if let Some(s) = &stored
+            && s.covers(&cs)?
+        {
+            return Ok(CommitOutcome::SkippedCovered);
+        }
+        let schema = r.table_schema().map_err(permanent)?;
+        check_set_columns(&r.identifier, &schema, &cs)?;
+        let topic = r.topic.clone();
+        if cs.truncate {
+            return Err(permanent(format!(
+                "table {table}: a truncate can't be written to its upsert topic {topic}: Kafka \
+                 can't clear a topic, and the sink doesn't know every key it holds. Delete and \
+                 re-create the topic, then re-seed the pipeline"
+            )));
+        }
+        // Read once per producer: a topic that isn't compacted warns (D-M20f.4).
+        self.topic_facts(w, &topic).await?;
+        let messages = if cs.is_empty() {
+            vec![]
+        } else {
+            self.upserts(&cs, &topic).await?
+        };
+        self.check_sizes(&table, &messages)?;
+        // The stored position is the union of the prior one and this commit's, or a
+        // reposition's own (Data-Flow Phase 4, step 7).
+        let committed_position = merged_position(&stored, cs.reposition, &marker)?;
+        let mut next = MarkerRecord {
+            sequence: r.sequence + u64::from(!messages.is_empty()),
+            ..r.clone()
+        };
+        next.set_marker(&CommitMarker {
+            committed_position,
+            ..marker
+        });
+        self.finish(
+            &mut state,
+            &topic,
+            &table,
+            messages,
+            &next,
+            marker.owner_epoch,
+        )
+        .await
     }
 
     async fn append(
@@ -891,6 +1141,12 @@ impl Sink for KafkaSink {
         marker: CommitMarker,
     ) -> Result<CommitOutcome, SinkError> {
         self.writer_only(&format!("table {}", log.table))?;
+        if self.config.write_mode != WriteMode::Changelog {
+            return Err(permanent(format!(
+                "table {}: the Kafka sink commits upsert topics (write_mode mirror); an append needs write_mode changelog",
+                log.table
+            )));
+        }
         log.validate()?;
         if marker.committed_position != log.position.end {
             return Err(permanent(format!(
@@ -919,21 +1175,10 @@ impl Sink for KafkaSink {
         }
         let table = log.table.clone();
         let mut state = self.state.lock().await;
-        let fenced = CommitOutcome::Fenced {
-            current_epoch: marker.owner_epoch.saturating_add(1),
+        let (w, r) = match self.open(&mut state, &table, marker.owner_epoch).await? {
+            Ok(opened) => opened,
+            Err(outcome) => return Ok(outcome),
         };
-        let Some(w) = self.live(&mut state).await? else {
-            return Ok(fenced);
-        };
-        let Some(r) = w.markers.get(&table).cloned() else {
-            return Err(SinkError::NoTable { table });
-        };
-        self.check_record(&table, &r)?;
-        if r.owner_epoch > marker.owner_epoch {
-            return Ok(CommitOutcome::Fenced {
-                current_epoch: r.owner_epoch,
-            });
-        }
         let stored = r.marker().map_err(permanent)?;
         let log = match &stored {
             Some(s) => log.after(s)?,
@@ -966,23 +1211,11 @@ impl Sink for KafkaSink {
                 );
             }
         }
-        let limit = self.config.max_message_bytes;
-        if let Some(size) = messages
-            .iter()
-            .map(message_size)
-            .find(|&size| size as u64 > limit)
-        {
-            return Err(permanent(format!(
-                "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
-            )));
-        }
+        self.check_sizes(&table, &messages)?;
         // The stored position is the union of the prior one and the log's end, or a
         // reposition's own; the pin is the log's; the snapshot step is the log's, else the
         // stored one carried on (DA-SINK-23).
-        let committed_position = match &stored {
-            Some(s) if !log.reposition => s.committed_position.union(&marker.committed_position)?,
-            _ => marker.committed_position.clone(),
-        };
+        let committed_position = merged_position(&stored, log.reposition, &marker)?;
         let mut next = MarkerRecord {
             sequence: r.sequence + u64::from(!messages.is_empty()),
             ..r.clone()
@@ -1001,18 +1234,27 @@ impl Sink for KafkaSink {
                 .clone()
                 .or_else(|| stored.and_then(|s| s.snapshot)),
         });
-        Ok(
-            if self
-                .transact(&mut state, &topic, &table, messages, &next)
-                .await?
-            {
-                fenced
-            } else {
-                CommitOutcome::Committed {
-                    version: next.sequence,
-                    cost: CommitCost::default(),
-                }
-            },
+        self.finish(
+            &mut state,
+            &topic,
+            &table,
+            messages,
+            &next,
+            marker.owner_epoch,
         )
+        .await
     }
+}
+
+/// The stored position is the union of the prior one and this commit's, or a reposition's own
+/// (Data-Flow Phase 4, step 7).
+fn merged_position(
+    stored: &Option<CommitMarker>,
+    reposition: bool,
+    marker: &CommitMarker,
+) -> Result<SourcePosition, SinkError> {
+    Ok(match stored {
+        Some(s) if !reposition => s.committed_position.union(&marker.committed_position)?,
+        _ => marker.committed_position.clone(),
+    })
 }

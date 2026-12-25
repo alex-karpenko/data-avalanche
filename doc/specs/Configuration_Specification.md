@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -859,7 +859,7 @@ sink:
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
 | `type` | enum `iceberg`\|`delta`\|`object_store`\|`kafka` | **yes** | **— (no default)** | **PR, re-seed** | Must be set explicitly (pipeline or `defaults`) — V-091. There is deliberately no default, so a pipeline's target format never changes implicitly when the runtime binary is rebuilt with a different compiled-in sink set. The sink must be compiled into the binary (V-083). Pipeline state records the sink type; changing it re-seeds the pipeline's tables (fresh positions, snapshot per `snapshot_mode`) and requires table locations that hold no other format's metadata (start-time check). **v1:** `delta`, (from 1.3.0) `object_store` and (from 1.4.0) `kafka` are implemented. The `kafka` sink is compiled in by the binary's `kafka` feature (on by default); a binary built without it refuses a Kafka pipeline at start, other pipelines run. `iceberg` stays a valid value (so v1 → v2 needs no config migration) but the pipeline is **refused at start** — "the Iceberg sink ships in v2" — while other pipelines run (§11.2, D-V1.4). |
-| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` and `kafka` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. A mirror's tables need an identifier. In `changelog` a table without one is tracked keyless: its changes are logged from where the stream first tracked it, and it is never snapshotted (`Data-Flow.md` Phase 1). `object_store` appends only: `mirror` is an error (V-089). `kafka`: `mirror` (upsert topics) isn't implemented yet: the sink's capabilities refuse it at start (§11.2). |
+| `write_mode` | enum `mirror`\|`changelog` | no | `mirror`; `changelog` for `object_store` and `kafka` | PR, re-seed | `mirror` = the target mirrors the source (upserts + deletes). `changelog` = every change appended in source order with its before-image (`_op` I/U/D/r/T; Data-Flow Phase 3). A sink that does not declare the mode refuses the pipeline at start (§11.2). A table keeps the mode it was created with: a pipeline of the other mode halts it `SINK_REJECTED`, so a switch needs another `prefix` or the tables dropped. A mirror's tables need an identifier. In `changelog` a table without one is tracked keyless: its changes are logged from where the stream first tracked it, and it is never snapshotted (`Data-Flow.md` Phase 1). `object_store` appends only: `mirror` is an error (V-089). `kafka`: `mirror` writes upsert topics (§9.4.5). |
 | `bucket` | string | yes (resolvable); **not allowed** for `kafka` (V-146), which writes topics | — | PR | Object-storage bucket (Azure: container). |
 | `prefix` | string | no | pipeline `id` | PR | Root prefix for this pipeline's tables and co-located state. See §10 for the full path layout. For `kafka`, Debezium's `topic.prefix`: `{prefix}` in `kafka.topic` (by default each table's topic is `<prefix>.<schema>.<table>`), the events' `source.name` and their schemas' names, and the default markers topic's start: 1–200 of `A-Z a-z 0-9 . _ -` (V-147). With `sink.kafka.encoding` `avro` or `protobuf` the prefix also names the schemas (an Avro record's namespace, a Protobuf package), so each of its dot-separated parts is a name, a letter or `_` then letters, digits and `_` (V-159). |
 | `flush` | object | no | (below) | R | Flush triggers (§9.4.1). |
@@ -933,9 +933,15 @@ realization).
 
 #### 9.4.5 `sink.kafka` (iff `type = kafka`)
 
-Every change as a Debezium message (JSON, Avro or Protobuf, the `debezium` envelope, `Type_Mapping.md` Hop 3c) in the
-table's topic, changelog mode only (`Data-Flow.md` Phase 4, Kafka realization). Consumers must read
-with `isolation.level=read_committed`. A topic name has `_data_avalanche_` only if it is a markers
+In `changelog` (the default) every change as a Debezium message (JSON, Avro or Protobuf, the
+`debezium` envelope, `Type_Mapping.md` Hop 3c) in the table's topic. In `mirror` an upsert topic:
+each row change one message keyed by the row's identifier, its value the row alone
+(`<topic>.Value`, as Debezium's `ExtractNewRecordState` writes it at its defaults), a delete a
+tombstone. A mirror's table needs an identifier; a truncate halts the table (`SINK_REJECTED`:
+Kafka can't clear a topic); a cell PostgreSQL left out (unchanged TOAST) that the pipeline can't
+fill carries Debezium's placeholder `__debezium_unavailable_value` (`REPLICA IDENTITY FULL` or
+`source.toast_strategy: re_query` avoid it). Both: `Data-Flow.md` Phase 4, Kafka realization.
+Consumers must read with `isolation.level=read_committed`. A topic name has `_data_avalanche_` only if it is a markers
 topic: a table whose topic would have it halts. `sink.prefix` (§9.4, V-147, default the pipeline id)
 is Debezium's topic prefix: `{prefix}` in `topic`, the events' `source.name` and their schemas'
 names, and the start of the default `markers_topic`.
@@ -949,19 +955,19 @@ names, and the start of the default `markers_topic`.
 | `sasl.mechanism` | enum `plain`\|`scram-sha-256`\|`scram-sha-512` | no | `scram-sha-512` | PR | `sasl` is required with `sasl_*` and refused otherwise (V-149). `plain` over `sasl_plaintext` sends the password unencrypted: a warning (V-152). |
 | `sasl.user` / `sasl.password` / `sasl.credentials_file` | credentials (§4.3) | with `sasl` | — | PR | User and password, or a credentials file, not both (V-149). The password is a secret. |
 | `tls.ca` / `tls.cert` / `tls.key` | PEM (§4.4) | no | the system's roots / none | PR | Only with `ssl` or `sasl_ssl`; `cert` and `key` together (V-149). |
-| `tombstones` | bool | no | `true` | PR | After each delete of a keyed table, a tombstone (the key, a null value), as Debezium writes them. |
+| `tombstones` | bool | no | `true` | PR | After each delete of a keyed table, a tombstone (the key, a null value), as Debezium writes them. In `mirror` the tombstone is the delete: `false` is an error (V-161). |
 | `schemas` | bool | no | `true` | PR | With `encoding: json`: each key and value wrapped with its Connect schema (`JsonConverter`'s `schemas.enable`). Avro and Protobuf messages carry their schemas' registry ids instead. |
 | `encoding` | enum `json`\|`avro`\|`protobuf` | no | `json` | PR | The messages' format: `json` (Debezium's `JsonConverter`), `avro` (Confluent's `AvroConverter`: `0x00` and the schema's registry id before each datum) or `protobuf` (Confluent's `ProtobufConverter` with `optional.for.nullables`: `0x00`, the schema's id, the message index `0`, the message; a nullable column an `optional` field, an array a `repeated` one, so a null array reads as an empty one, and an array holding a null halts the table; fields are numbered by position, so a dropped column, or one added before the last, can halt the table, Schema_Change §7.1.4). `avro` and `protobuf` need `schema_registry` (V-156). A table's encoding doesn't change: another one halts the table (`SINK_REJECTED`). V-148. |
 | `schema_registry.url` | string | with `avro` or `protobuf` | — | PR | The registry's REST API (Confluent Schema Registry, or one that speaks its API): an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment (V-157). Each table's key and value schemas are registered at its first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, the registry's reason), and a registry that doesn't answer is retried. |
 | `schema_registry.user` / `password` / `credentials_file` | credentials (§4.6) | no | none | PR | Basic authentication: user and password, or a credentials file, not both (V-157). The password is a secret. Over `http://` a warning (V-158). |
 | `schema_registry.tls.ca` / `tls.cert` / `tls.key` | PEM (§4.4) | no | the system's roots / none | PR | Only with an `https://` URL; `cert` and `key` together (V-157). `ca` replaces the system's roots. |
-| `schema_registry.subject_strategy` | enum `topic`\|`record`\|`topic_record` | no | `topic` | PR | The subjects, as Confluent's serializers name them: `<topic>-key` and `<topic>-value`; the records' full names (`<prefix>.<schema>.<table>.Key` and `.Envelope`); or `<topic>-<record name>`. V-148, V-160. |
+| `schema_registry.subject_strategy` | enum `topic`\|`record`\|`topic_record` | no | `topic` | PR | The subjects, as Confluent's serializers name them: `<topic>-key` and `<topic>-value`; the records' full names (`<prefix>.<schema>.<table>.Key` and `.Envelope`, or `.Value` in `mirror`); or `<topic>-<record name>`. V-148, V-160. |
 | `compression` | enum `none`\|`gzip`\|`snappy`\|`lz4`\|`zstd` | no | `zstd` | PR | The producer's (V-148). |
 | `max_message_bytes` | ByteSize | no | `1MiB` | PR | The largest message produced; a larger one halts its table `SINK_REJECTED`. The topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range (V-151). |
 | `transaction_timeout` | Duration | no | `60s` | PR | How long one table's append may hold its transaction open; at most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. 1 s – 15 m (V-151). |
 | `create_topics` | bool | no | `true` | PR | Create a missing table topic and the markers topic; with `false` a missing table topic halts the table, a missing markers topic every table. |
 | `partitions` / `replication_factor` | integer \| null | no | the broker's | PR | For the topics the sink creates (the markers topic always has one partition). ≥ 1 (V-151). |
-| `topic_config` | map<string,string> | no | `{}` | PR | Settings of the table topics the sink creates (not the markers topic's). |
+| `topic_config` | map<string,string> | no | `{}` | PR | Settings of the table topics the sink creates (not the markers topic's). In `mirror` a created topic is compacted (`cleanup.policy` `compact`) unless this sets `cleanup.policy`; an existing topic that isn't compacted is used, with a warning. |
 | `properties` | map<string,string> | no | `{}` | PR | librdkafka client settings. The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused (V-150). |
 
 ### 9.5 `sink.iceberg.catalog` (Iceberg sink only)
@@ -1505,6 +1511,7 @@ errors.
 | V-158 | `sink.kafka.schema_registry` credentials with an `http://` url | Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted. | warning | pipeline |
 | V-159 | `sink.prefix`, when `sink.kafka.encoding` = avro or protobuf | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope (an Avro record's full name, a Protobuf package). | error | pipeline |
 | V-160 | `sink.kafka.schema_registry.subject_strategy` with tables sharing a topic | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. | error | pipeline |
+| V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
 
 ### 13.5 Catalog authentication (the 9 rules from `Catalog_Auth_Research.md`)
 
@@ -1877,6 +1884,8 @@ Every deviation, so nothing is silent:
     `oauth2` and no `discovery_url`, the provider's endpoints are read from
     `<issuer>/.well-known/openid-configuration`; an `issuer` that isn't `https` warns too
     (**V-125**): the endpoints could be swapped, and the sign-in's code and client secret taken.
+37. **M20f planning (2026-12-25, S-M20f.1–4)** — `sink.write_mode: mirror` on `kafka` writes
+    upsert topics (§9.4, §9.4.5); `tombstones: false` with it is an error (**V-161**).
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from

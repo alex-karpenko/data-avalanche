@@ -560,6 +560,20 @@ fn sink(s: &RawSink, at: &At, kind: Option<SinkType>, cloud: Option<Cloud>, ctx:
             "the object_store sink appends only: write_mode must be changelog",
         );
     }
+    // V-161: a mirror's deletes are tombstones
+    if kind == Some(SinkType::Kafka)
+        && ctx.peek(&s.write_mode) == Some(WriteMode::Mirror)
+        && let Some(k) = &s.kafka
+        && ctx.peek(&k.tombstones) == Some(false)
+    {
+        let l = k.tombstones.as_ref().expect("peek returned Some");
+        ctx.error(
+            "V-161",
+            &at.key("kafka").key("tombstones"),
+            l.loc(),
+            "with write_mode mirror a delete is a tombstone (the key, a null value): sink.kafka.tombstones can't be false",
+        );
+    }
     // V-143: compression is for the text encodings. An invalid encoding is V-142's alone.
     if kind == Some(SinkType::ObjectStore)
         && let Some(o) = &s.object_store

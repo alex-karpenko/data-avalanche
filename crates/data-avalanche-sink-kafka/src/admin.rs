@@ -157,3 +157,20 @@ pub(crate) fn is_compact(policy: &str) -> bool {
 fn deletes(policy: &str) -> bool {
     policy.split(',').any(|p| p.trim() == "delete")
 }
+
+/// The warning an upsert topic's `cleanup.policy` calls for, if any. An upsert topic is meant
+/// to be compacted only. One that isn't compacted is still right for a consumer that reads it
+/// from the start, and grows; one that also deletes drops the rows unchanged for longer than
+/// its retention (D-M20f.4).
+pub(crate) fn upsert_topic_warning(topic: &str, policy: &str) -> Option<String> {
+    if !is_compact(policy) {
+        return Some(format!(
+            "the upsert topic {topic} isn't compacted (cleanup.policy {policy:?}): it keeps every row's every version; set cleanup.policy=compact"
+        ));
+    }
+    deletes(policy).then(|| {
+        format!(
+            "the upsert topic {topic} also deletes (cleanup.policy {policy:?}): rows unchanged for longer than its retention.ms age out; set cleanup.policy=compact"
+        )
+    })
+}

@@ -591,7 +591,7 @@ fn batch_events<'a>(
 /// the text in a string or `json` column, its UTF-8 bytes in a binary one, the list of the text
 /// in a list of strings, and the bytes as numbers in a list of 32- or 64-bit integers. Every
 /// other type (none that K7 measured) is null; the column is optional in the value's schema.
-fn unavailable(field: &Field) -> Cell<'static> {
+pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
     match field.data_type() {
         DataType::Utf8 => Cell::Text(UNAVAILABLE),
         DataType::Binary => Cell::Bytes(UNAVAILABLE.as_bytes()),
@@ -660,47 +660,14 @@ impl Envelope<'_> {
     /// # Errors
     /// [`CodecError::Shape`] when a key column is named [`TABLE_KEY_FIELD`] in a shared topic.
     pub fn key_schema(&self, table_in_key: bool) -> Result<Option<ConnectSchema>, CodecError> {
-        if self.key_columns.is_empty() {
-            return Ok(None);
-        }
-        let mut fields = self
-            .key_columns
-            .iter()
-            .map(|f| Ok((f.name().clone(), connect_schema(f, false, f.name())?)))
-            .collect::<Result<Vec<_>, CodecError>>()?;
-        if table_in_key {
-            if fields.iter().any(|(name, _)| name == TABLE_KEY_FIELD) {
-                return Err(CodecError::Shape(format!(
-                    "table {}.{}: a key column is named {TABLE_KEY_FIELD}, the field a shared \
-                     topic's key names its table with",
-                    self.schema, self.table
-                )));
-            }
-            fields.push((
-                TABLE_KEY_FIELD.to_string(),
-                ConnectSchema::of(Kind::String, false),
-            ));
-        }
-        Ok(Some(ConnectSchema::structure(
-            fields,
-            false,
-            format!("{}.Key", self.topic),
-            None,
-        )))
+        key_schema(&self.key_columns, &self.topic, table_in_key)
     }
 
     /// The value's schema, `<topic>.Envelope` version 2, its fields in Debezium 3.8's order. In
     /// the images only the identifier's columns are required: our log doesn't keep a source
     /// column's `NOT NULL` (an image may hold a null where Debezium writes a fallback, K7).
     pub fn value_schema(&self) -> Result<ConnectSchema, CodecError> {
-        let is_key = |f: &Field| self.key_columns.iter().any(|k| k.name() == f.name());
-        let image_fields = self
-            .value_columns
-            .iter()
-            .map(|f| Ok((f.name().clone(), connect_schema(f, !is_key(f), f.name())?)))
-            .collect::<Result<_, CodecError>>()?;
-        let image =
-            ConnectSchema::structure(image_fields, true, format!("{}.Value", self.topic), None);
+        let image = image_schema(&self.value_columns, &self.key_columns, &self.topic, true)?;
         let transaction = ConnectSchema::structure(
             vec![
                 ("id".into(), ConnectSchema::of(Kind::String, false)),
@@ -768,6 +735,63 @@ impl Envelope<'_> {
             })
             .collect()
     }
+}
+
+/// The key's schema of a table whose identifier is `key_columns`, `<topic>.Key`; `None` for a
+/// keyless table. With `table_in_key` (a shared topic), [`TABLE_KEY_FIELD`] follows the key's
+/// columns, a required string, as Debezium's topic router adds it.
+pub(crate) fn key_schema(
+    key_columns: &[&Field],
+    topic: &str,
+    table_in_key: bool,
+) -> Result<Option<ConnectSchema>, CodecError> {
+    if key_columns.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = key_columns
+        .iter()
+        .map(|f| Ok((f.name().clone(), connect_schema(f, false, f.name())?)))
+        .collect::<Result<Vec<_>, CodecError>>()?;
+    if table_in_key {
+        if fields.iter().any(|(name, _)| name == TABLE_KEY_FIELD) {
+            return Err(CodecError::Shape(format!(
+                "topic {topic}: a key column is named {TABLE_KEY_FIELD}, the field a shared \
+                 topic's key names its table with"
+            )));
+        }
+        fields.push((
+            TABLE_KEY_FIELD.to_string(),
+            ConnectSchema::of(Kind::String, false),
+        ));
+    }
+    Ok(Some(ConnectSchema::structure(
+        fields,
+        false,
+        format!("{topic}.Key"),
+        None,
+    )))
+}
+
+/// An image's schema, `<topic>.Value`: the source columns, only the identifier's required (our
+/// log doesn't keep a source column's `NOT NULL`, K7). Optional in the envelope's `before` and
+/// `after`; required as an upsert topic's value (D-M20f.1, K13).
+pub(crate) fn image_schema(
+    value_columns: &[&Field],
+    key_columns: &[&Field],
+    topic: &str,
+    optional: bool,
+) -> Result<ConnectSchema, CodecError> {
+    let is_key = |f: &Field| key_columns.iter().any(|k| k.name() == f.name());
+    let fields = value_columns
+        .iter()
+        .map(|f| Ok((f.name().clone(), connect_schema(f, !is_key(f), f.name())?)))
+        .collect::<Result<_, CodecError>>()?;
+    Ok(ConnectSchema::structure(
+        fields,
+        optional,
+        format!("{topic}.Value"),
+        None,
+    ))
 }
 
 /// What a `source` field holds.

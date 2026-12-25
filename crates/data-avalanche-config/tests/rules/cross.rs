@@ -2,7 +2,9 @@
 
 use serde_json::json;
 
-use crate::cases::{Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_object};
+use crate::cases::{
+    Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_kafka, pg_object,
+};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -193,6 +195,22 @@ pub fn cases() -> Vec<Case> {
             "object_store defaults to changelog",
             pg_object,
         ),
+        case("V-161", Error, "a mirror without tombstones", || {
+            pg_kafka()
+                .set("/pipelines/p/sink/write_mode", json!("mirror"))
+                .set("/pipelines/p/sink/kafka/tombstones", json!(false))
+        }),
+        case("V-161", Silent, "a mirror with tombstones", || {
+            pg_kafka()
+                .set("/pipelines/p/sink/write_mode", json!("mirror"))
+                .set("/pipelines/p/sink/kafka/tombstones", json!(true))
+        }),
+        case("V-161", Silent, "a mirror by default", || {
+            pg_kafka().set("/pipelines/p/sink/write_mode", json!("mirror"))
+        }),
+        case("V-161", Silent, "a changelog without tombstones", || {
+            pg_kafka().set("/pipelines/p/sink/kafka/tombstones", json!(false))
+        }),
         case("V-143", Error, "gzip with parquet", || {
             pg_object().set("/pipelines/p/sink/object_store/compression", json!("gzip"))
         }),

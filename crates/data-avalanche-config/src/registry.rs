@@ -1332,6 +1332,14 @@ pub const RULES: &[RuleMeta] = &[
         r#"sink.kafka.schema_registry.subject_strategy with tables sharing a topic"#,
         r#"With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject."#,
     ),
+    rule(
+        "V-161",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.tombstones, when sink.write_mode = mirror"#,
+        r#"Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1345,7 +1353,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 154);
+        assert_eq!(RULES.len(), 155);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

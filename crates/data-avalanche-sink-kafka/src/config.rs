@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use data_avalanche_core::TableRef;
+use data_avalanche_core::{TableRef, WriteMode};
 use rdkafka::config::ClientConfig;
 
 use crate::client::{KafkaClient, RESERVED, topic_name_error};
@@ -100,6 +100,9 @@ pub struct KafkaSinkConfig {
     pub partitions: Option<u32>,
     pub replication_factor: Option<u32>,
     pub topic_config: BTreeMap<String, String>,
+    /// `sink.write_mode`: each change as a Debezium event (`changelog`), or each table's topic an
+    /// upsert topic (`mirror`, M20f: the row alone, a delete a tombstone).
+    pub write_mode: WriteMode,
 }
 
 impl KafkaSinkConfig {
@@ -122,6 +125,7 @@ impl KafkaSinkConfig {
             partitions: None,
             replication_factor: None,
             topic_config: BTreeMap::new(),
+            write_mode: WriteMode::Changelog,
         }
     }
 

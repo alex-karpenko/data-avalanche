@@ -49,6 +49,22 @@ pub enum WriteMode {
     Changelog,
 }
 
+impl WriteMode {
+    /// `mirror` or `changelog`, as `sink.write_mode` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mirror => "mirror",
+            Self::Changelog => "changelog",
+        }
+    }
+}
+
+impl fmt::Display for WriteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Schema operations a sink can apply in place (`evolve` → `Applied`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SchemaOp {
@@ -511,6 +527,12 @@ mod tests {
             snapshot: false,
             reposition: false,
         }
+    }
+
+    #[test]
+    fn write_mode_text_is_the_config_s() {
+        assert_eq!(WriteMode::Mirror.to_string(), "mirror");
+        assert_eq!(WriteMode::Changelog.as_str(), "changelog");
     }
 
     #[test]

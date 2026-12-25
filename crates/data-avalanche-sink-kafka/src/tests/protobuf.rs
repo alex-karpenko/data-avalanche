@@ -10,7 +10,7 @@ use super::avro::{REGISTRY, Raw, get, id_of, raw};
 use super::*;
 use crate::{MessageEncoding, RegistryConfig, SubjectStrategy};
 
-fn protobuf_config(prefix: &str, registry: RegistryConfig) -> KafkaSinkConfig {
+pub(super) fn protobuf_config(prefix: &str, registry: RegistryConfig) -> KafkaSinkConfig {
     let mut c = config(prefix);
     c.encoding = MessageEncoding::Protobuf(registry);
     c
@@ -53,7 +53,7 @@ async fn registered(id: u32, name: &str) -> MessageDescriptor {
 }
 
 /// A framed message decoded with the registry's schema of its id.
-async fn decoded(framed: &[u8], name: &str) -> DynamicMessage {
+pub(super) async fn decoded(framed: &[u8], name: &str) -> DynamicMessage {
     assert_eq!(framed[5], 0, "the message indexes [0]");
     let d = registered(id_of(framed), name).await;
     DynamicMessage::decode(d, &framed[6..]).unwrap()

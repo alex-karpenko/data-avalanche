@@ -751,6 +751,48 @@ mod tests {
         assert_eq!(j.tables[1].status, JobTableStatus::Running, "b goes on");
     }
 
+    /// A sink that refuses a truncating job's truncate for good (`Permanent`; a Kafka mirror
+    /// refuses every truncate) halts that table `SINK_REJECTED` with its rows kept, and its job
+    /// table fails. The start goes on: the other table is emptied and copied (Data-Flow Phase 4,
+    /// Kafka, mirror item 2; D-M20f.2).
+    #[tokio::test]
+    async fn a_refused_truncate_halts_its_table_and_the_start_goes_on() {
+        let w = World::new(&["a", "b"]);
+        established(&w).await;
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "x"))
+                .insert(&t("b"), row(1, "x")),
+        );
+        let (end, _) = run(&w, &never(10), async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        w.sink.fail(SinkOp::Commit, Some(&t("a")), 1, || {
+            data_avalanche_core::SinkError::Permanent {
+                reason: "a truncate can't be written".into(),
+            }
+        });
+        ask_truncating(&w, "p~1", &["a", "b"]).await;
+        let (mut core, _control, status) = w.core(&never(10), &[]);
+        crate::worker::start(&mut core, None).await.unwrap();
+        assert_eq!(w.ids("a"), [1], "not emptied");
+        assert_eq!(w.ids("b"), Vec::<i64>::new(), "b is emptied");
+        let halts = w.docs.halts().await.unwrap().tables;
+        assert_eq!(halts.len(), 1, "{halts:?}");
+        assert_eq!(halts[0].table, t("a"));
+        assert!(!halts[0].copy);
+        let HaltReason::SinkRejected { detail } = &halts[0].reason else {
+            panic!("{halts:?}");
+        };
+        assert!(detail.contains("a truncate can't be written"), "{detail}");
+        assert!(status.borrow().halted.contains_key(&t("a")));
+        assert!(!status.borrow().halted.contains_key(&t("b")));
+        let j = job(&w, "p~1").await;
+        assert_eq!(j.tables[0].status, JobTableStatus::Failed);
+        let error = j.tables[0].error.clone().unwrap();
+        assert!(error.starts_with("SINK_REJECTED: "), "{error}");
+        assert_eq!(j.tables[1].status, JobTableStatus::Running, "b goes on");
+    }
+
     /// DA-SRC-25 × DA-SNAP-15: the same for a job's copy, a table the config doesn't name: its
     /// sink table, made by an earlier copy, is keyed `id`, and the source moved the key to `doc`,
     /// so the copy is described keyed `doc`. The table isn't emptied. Its halt is recorded as the
@@ -1835,7 +1877,8 @@ mod tests {
     }
 
     /// F14: a truncating start notes the copy on its job before it empties the table: a start
-    /// that fails at the truncate leaves the note.
+    /// that fails at the truncate leaves the note. (A `Permanent` refusal halts the table
+    /// instead, and records it.)
     #[tokio::test]
     async fn a_truncating_start_notes_the_copy_before_emptying_the_table() {
         let w = World::new(&["a"]);
@@ -1843,12 +1886,11 @@ mod tests {
         w.source.load(&t("a"), rows(1..=4));
         ask_truncating(&w, "p~1", &["a"]).await;
         w.sink.fail(SinkOp::Commit, None, 1, || {
-            data_avalanche_core::SinkError::Permanent {
-                reason: "down".into(),
-            }
+            data_avalanche_core::SinkError::NoTable { table: t("a") }
         });
         let (mut core, _control, _status) = w.core(&never(2), &[]);
-        let _ = crate::worker::start(&mut core, None).await;
+        // The start fails at the truncate (the injected `NoTable`), after noting the copy.
+        crate::worker::start(&mut core, None).await.unwrap_err();
         let j = job(&w, "p~1").await;
         assert_eq!(j.tables[0].status, JobTableStatus::Queued, "not recorded");
         assert!(j.tables[0].started_at.is_some(), "noted: {:?}", j.tables[0]);

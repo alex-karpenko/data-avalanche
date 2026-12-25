@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-23
+updated: 2026-12-25
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -466,7 +466,7 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | O1 (2026-12-18) | ✅ on RustFS 1.0.7 and Azurite 3.38.0 (`object_store` 0.14.2): overwrites atomic for readers (one PUT and multipart; on RustFS a read cut by an overwrite fails, never splices); create-only and version-checked updates refuse the loser, one of 8 racers wins; listings consistent at once; a crash before the CAS and its replay land every transaction once. ❌ **A file named by its first transaction alone loses data to a zombie** whose PUT lands after the new owner's commit; with the owner epoch in the name nothing is lost (§6 step 1 amended). Real GCS and S3 not in the table (cloud gates) |
 | O3 (2026-12-18) | DuckDB 2.0.1 reads all four encodings (Parquet, JSON lines, CSV, Avro) by name across an added column; Spark 4.3.0 reads Parquet (`mergeSchema`) and JSON lines, ❌ CSV by position (silently wrong), ⚠️ Avro with one file's schema (the new column hidden). ❌ Spark refuses a Parquet file with a `UUID` column, and by default any file with a `time` column. ❌ `time` beyond a day is refused by every reader. ❌ DuckDB's `avro` refuses `local-timestamp-micros`. The clamped `±infinity` dates and timestamps read without an error, as extreme values. M19e's choices: `uuid` in Parquet, long `time`, CSV and Avro across schema changes |
 
-### 11.2 Kafka probes K1–K7 (2026-12-23, `prototypes/stream-capability/`, M20b)
+### 11.2 Kafka probes K1–K7, K12, K13 (2026-12-23 to 25, `prototypes/stream-capability/`, M20b, M20e, M20f)
 
 Measured with `rdkafka` 0.40.0 (librdkafka 2.16.0) on Kafka 4.4.0, Kafka 3.9.2 (KRaft) and Redpanda
 v26.3.2, from the probe's own `compose.yaml` (Schema Registry 8.4.1, Debezium Connect 3.8.0.Final).
@@ -485,6 +485,8 @@ for M20c and later.
 | K6 (README "K6") | ✅ Registry 8.4.1, BACKWARD: a column added as `["null","string"]` with default `null` is compatible, without a default `READER_FIELD_MISSING_DEFAULT_VALUE`; a dropped column is compatible; `long` to `int` and `string` to `int` are `TYPE_MISMATCH`; `int` to `long` is compatible. ✅ `arrow-avro`'s `FingerprintStrategy::Id` rows start `00` and the big-endian id, and the registry's own `kafka-avro-console-consumer` reads all 3 rows (`i64::MAX` exact). Not measured: whether `arrow-avro`'s own schema for a nullable column carries `default: null` (M20d checks) |
 | K7 capture (README "K7, the capture") | ✅ Debezium 3.8.0.Final (JSON with schemas, and Confluent's `AvroConverter`) and our own source on the same changes to PostgreSQL 19 and MySQL 9.7 are checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium/`): 8 events and 3 tombstones on PostgreSQL, 5 and 2 on MySQL. The `debezium` envelope matches every field of them except the divergences in `Type_Mapping.md`'s Hop 3c. An update that changes the key is three Debezium messages (a `d`, its tombstone, a `c`); a default-identity delete's before-image is the key alone, with `NOT NULL` columns at their type's fallback; the unchanged-TOAST placeholder is written in each type's own form |
 | K7 consumers (README "K7, the consumers") | ✅ Debezium's JDBC sink (3.8.0.Final) rebuilt each server's `types` table from a topic our envelope wrote, in JSON and in Avro (read through Confluent's `AvroConverter`), with the differences listed in the README (PostgreSQL's infinities land as 0 in JSON; MySQL's negative `time` can't go to PostgreSQL's `time`). **Tombstones** (D-M20b.7): without them all four runs rebuilt; with them PostgreSQL rebuilt in both encodings, and MySQL's two runs failed at about 121 s with `Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null` and created no table. The sink creates a missing table from the first record of the batch it writes, which on MySQL was a tombstone (key 1's last record after the key change). Inferred, not measured: the sink's default deduplicating buffer keeps each key's last record in the order the keys first came |
+| K12 (README "K12", M20e, 2026-12-24) | ✅ Debezium 3.8.0.Final through Confluent's `ProtobufConverter` 8.4.1 (`optional.for.nullables=true`) on K7's workloads, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium-protobuf/`): the `.proto` text the registry keys ids by, the framing (`0x00`, the id, the message index `[0]`), a decimal's `precision` the value's digit count; a null array element fails the converter (the task `FAILED`, `NullPointerException`) |
+| K13 (README "K13", M20f, 2026-12-25) | ✅ Debezium 3.8.0.Final with `ExtractNewRecordState` at its defaults, in JSON, Avro and Protobuf, on K12's workloads, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium-unwrap/`): the value is the row as a required `<topic>.Value`; a delete is one message, a key change the old key's delete then the new row. ⚠️ **JSON's delete isn't a tombstone**: `JsonConverter` writes the value's schema with a null payload, which compaction keeps; Avro's and Protobuf's are null values. Ours is a tombstone in all three (D-M20f.1) |
 
 The Kafka probes still to run: K8 (consumer) and K10 (cloud) in 1.4.0 and later.
 
@@ -501,9 +503,10 @@ The config stays backward compatible, so these are minor releases:
   - **M20a:** tables without a primary key in changelog mode (deferred from M19a, Q-M19a-1); every append sink gains them.
   - **M20b:** probes K1–K7 and the research update; the `debezium` envelope with K7's golden tests (moved from 1.3.0's codec milestone, Oleksii, 2026-12-18). K9 ran in 1.3.0.
   - **M20c:** producer, transactions, markers, topics.
-  - **M20d:** registry, Avro and Protobuf.
-  - **M20e:** mirror upsert topics.
-  - **M20f:** compose, E2E, docs and image; the console's text per sink (DA-API-24).
+  - **M20d:** registry and Avro.
+  - **M20e:** Protobuf (split off by D-M20d.1).
+  - **M20f:** mirror upsert topics.
+  - **M20g:** compose, E2E, docs and image; the console's text per sink (DA-API-24).
 - **1.5.0, the Kafka source:**
   - **M21a:** `SourceCapabilities` refactor.
   - **M21b:** consumer, offsets, positions.

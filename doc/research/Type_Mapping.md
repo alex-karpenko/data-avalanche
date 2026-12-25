@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Data Types
-tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf]
+tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19]
 sources: []
 ---
@@ -855,6 +855,43 @@ each fact's source named:
   release the envelope is checked against (K7's golden files; the golden comparison takes the
   captured `source.version`, D-M20b.9). That is the version to claim until the envelope is
   checked against another release: a recommendation, not a measurement.
+
+### Upsert topics: the unwrapped record (M20f, 1.4.0; probe K13)
+
+With `sink.write_mode: mirror` the Kafka sink writes an upsert topic: each row change is one
+message, keyed by the row's identifier, its value the row alone, as Debezium 3.8.0.Final writes
+through its `ExtractNewRecordState` transform at its defaults (D-M20f.1). The codec's writers
+are `upsert_json`, `upsert_avro` and `upsert_protobuf` (with `upsert_avro_schemas` and
+`upsert_protobuf_schemas`), on a mirror's `TableChangeSet`, not a log. Measured 2026-12-25
+(probe K13) in all three formats, on K12's workloads; the golden files are
+`crates/data-avalanche-codec/tests/golden/debezium-unwrap/`, asserted by
+`crates/data-avalanche-codec/tests/debezium_upsert_golden.rs`.
+- **The key** is the envelope's `<topic>.Key`, unchanged (with `__dbz__physicalTableIdentifier`
+  on a shared topic).
+- **The value** is the envelope's `after` image as a required struct: JSON `<topic>.Value` with
+  `"optional": false`; Avro a record `Value` in namespace `<topic>`, not a union with `null`;
+  Protobuf a top-level `message Value` in package `<topic>`, message index `[0]`. Its fields are
+  the table's columns (not the lineage), each typed as in the column table above, so the
+  divergences above carry over on the image, and so do the `NOT NULL` non-key columns (`n`,
+  `a`), which are optional in ours (the log keeps `NOT NULL` for the identifier only).
+- **The value has the change set's own columns** (D-M20f.5), the source's at the change, as
+  Debezium's after-image and a changelog's events do. The sink's table keeps a dropped or
+  renamed column (`Schema_Change_Detection_and_Evolution.md` §7.1.4), but later rows lack it.
+- **An unchanged TOAST cell** is the placeholder above, in its type's form (D-M20f.3), measured
+  the same as in the envelope, on the update and on the new key's row after a key change.
+- **A delete is a tombstone**, the key and a null value, in all three formats. **A new
+  divergence:** Debezium's JSON delete isn't a tombstone. `JsonConverter` writes the transform's
+  null value with its schema, `{"schema":{…"name":"<topic>.Value"…},"payload":null}`, which a
+  compacted topic keeps. Its Avro and Protobuf deletes are null values, as ours. Ours is a
+  tombstone in JSON too, so the topic compacts the same whatever the format (chosen, D-M20f.1).
+- **A key change** is the old key's tombstone, then the new key's row: the transform drops the
+  `d` and keeps its tombstone.
+- **No headers.** Debezium adds `__debezium.newkey` to the old key's delete and
+  `__debezium.oldkey` to the new key's row, and the `__debezium.context.*` headers to every
+  message. We write none.
+- **No truncate.** An upsert topic has no message for a truncate: it halts the table
+  `SINK_REJECTED` (D-M20f.2). Kafka can't clear a topic, and a mirror doesn't know every key it
+  holds.
 
 ---
 

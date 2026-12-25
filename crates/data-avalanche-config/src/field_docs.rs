@@ -662,7 +662,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.write_mode",
         Note("mirror; changelog for object_store and kafka"),
-        "`mirror`: the tables mirror the source, rows upserted and deleted. `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied.",
+        "`mirror`: the tables mirror the source, rows upserted and deleted (on `kafka`, an upsert topic: each row keyed by its primary key, a delete a tombstone). `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied.",
     ),
     f(
         "pipelines.*.sink.bucket",
@@ -977,7 +977,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.tombstones",
         Value("true"),
-        "After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key.",
+        "After each delete of a table with a key, a tombstone (the key, a null value), as Debezium writes them, so that a compacted topic drops the key. With `write_mode: mirror` the tombstone is the delete, so this can't be `false` (V-161).",
     ),
     f(
         "pipelines.*.sink.kafka.schemas",
@@ -1027,7 +1027,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.schema_registry.subject_strategy",
         Value("topic"),
-        "The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`.",
+        "The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`, or `.Value` with `write_mode: mirror`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`.",
     ),
     f(
         "pipelines.*.sink.kafka.compression",
@@ -1062,7 +1062,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.sink.kafka.topic_config.*",
         Required,
-        "A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's.",
+        "A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's. With `write_mode: mirror` a created topic is compacted (`cleanup.policy=compact`) unless this sets `cleanup.policy`; an existing topic that isn't compacted is used, with a warning.",
     ),
     f(
         "pipelines.*.sink.kafka.properties.*",

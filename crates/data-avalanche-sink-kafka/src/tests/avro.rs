@@ -76,7 +76,7 @@ pub(super) async fn get(path: &str) -> Value {
 }
 
 /// The registry's latest version of `subject`: its id and its schema, as JSON.
-async fn latest(subject: &str) -> (u32, Value) {
+pub(super) async fn latest(subject: &str) -> (u32, Value) {
     let v = get(&format!("/subjects/{subject}/versions/latest")).await;
     let id = u32::try_from(v["id"].as_u64().unwrap_or_else(|| panic!("{subject}: {v}"))).unwrap();
     (
@@ -272,7 +272,8 @@ async fn a_table_s_encoding_doesn_t_change() {
     let e = avro.ensure_table(&spec(true)).await.unwrap_err();
     assert!(
         matches!(&e, SinkError::Permanent { reason }
-            if reason.contains("are json") && reason.contains("encoding doesn't change")),
+            if reason.contains("are json") && reason.contains("encoding doesn't change")
+                && reason.contains("(and sink.kafka.markers_topic, if it is set)")),
         "{e}"
     );
     let e = append(&avro, log(&[(10, &[(INS, 1, "a")])]), 1)
