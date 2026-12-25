@@ -31,7 +31,7 @@ use rdkafka::admin::{NewTopic, TopicReplication};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 
-use crate::admin::is_compact;
+use crate::admin::{is_compact, upsert_topic_warning};
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
@@ -309,13 +309,10 @@ impl KafkaSink {
         let facts = TopicFacts {
             compacted: is_compact(&policy),
         };
-        // An upsert topic is meant to be compacted; one that isn't is still right for a
-        // consumer that reads it from the start, and grows (D-M20f.4).
-        if self.config.write_mode == WriteMode::Mirror && !facts.compacted {
-            tracing::warn!(
-                pipeline = %self.config.pipeline_id,
-                "the upsert topic {topic} isn't compacted (cleanup.policy {policy:?}): it keeps every row's every version; set cleanup.policy=compact"
-            );
+        if self.config.write_mode == WriteMode::Mirror
+            && let Some(warning) = upsert_topic_warning(topic, &policy)
+        {
+            tracing::warn!(pipeline = %self.config.pipeline_id, "{warning}");
         }
         w.topics.insert(topic.to_owned(), facts);
         Ok(facts)
@@ -355,8 +352,8 @@ impl KafkaSink {
         if r.write_mode != mode {
             return Err(permanent(format!(
                 "table {table}: its topic {} was written in write_mode {}, and sink.write_mode is \
-                 {mode}: a table keeps the mode it was created with (write to another sink.prefix, \
-                 or re-seed the pipeline)",
+                 {mode}: a table keeps the mode it was created with (write to another sink.prefix \
+                 (and sink.kafka.markers_topic, if it is set), or re-seed the pipeline)",
                 r.topic, r.write_mode
             )));
         }
@@ -365,7 +362,8 @@ impl KafkaSink {
             return Err(permanent(format!(
                 "table {table}: its messages in topic {} are {}, and sink.kafka.encoding is \
                  {encoding}: a table's encoding doesn't change, since its consumers read one \
-                 format (set sink.kafka.encoding back, or write to another sink.prefix)",
+                 format (set sink.kafka.encoding back, or write to another sink.prefix \
+                 (and sink.kafka.markers_topic, if it is set))",
                 r.topic, r.encoding
             )));
         }

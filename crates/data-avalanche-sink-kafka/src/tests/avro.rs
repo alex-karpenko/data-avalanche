@@ -272,7 +272,8 @@ async fn a_table_s_encoding_doesn_t_change() {
     let e = avro.ensure_table(&spec(true)).await.unwrap_err();
     assert!(
         matches!(&e, SinkError::Permanent { reason }
-            if reason.contains("are json") && reason.contains("encoding doesn't change")),
+            if reason.contains("are json") && reason.contains("encoding doesn't change")
+                && reason.contains("(and sink.kafka.markers_topic, if it is set)")),
         "{e}"
     );
     let e = append(&avro, log(&[(10, &[(INS, 1, "a")])]), 1)

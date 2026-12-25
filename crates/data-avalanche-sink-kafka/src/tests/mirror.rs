@@ -183,6 +183,44 @@ async fn a_mirror_commit_is_its_tombstones_rows_and_marker_in_one_transaction() 
     assert_eq!(facts.version, 2);
 }
 
+/// A reposition (a source change, Data-Flow Phase 4 step 7) moves the marker onto the new
+/// server's position, even a lower one: the marker is replaced, not joined. It writes no message
+/// and keeps the version.
+#[tokio::test]
+async fn a_mirror_reposition_replaces_the_marker_and_writes_nothing() {
+    require_it!();
+    let prefix = unique("mrepos");
+    let s = mirror(&prefix);
+    s.ensure_table(&spec(true)).await.unwrap();
+    commit(&s, set(10, &[(INS, 1, "a")]), 1).await.unwrap();
+    commit(&s, set(30, &[]), 1).await.unwrap();
+    let mut repos = set(5, &[]);
+    let at = SourcePosition::Pg(Lsn(5));
+    repos.position = PositionRange {
+        start: at.clone(),
+        end: at.clone(),
+        last_change: at.clone(),
+    };
+    repos.reposition = true;
+    assert!(matches!(
+        commit(&s, repos, 1).await.unwrap(),
+        CommitOutcome::Committed { version: 1, .. }
+    ));
+    assert_eq!(rows(&prefix), ["1 a"], "no message");
+    let m = mirror(&prefix)
+        .table_state(&items())
+        .await
+        .unwrap()
+        .marker
+        .unwrap();
+    assert_eq!(
+        m.committed_position, at,
+        "the reposition's own, not the union"
+    );
+    let facts = s.facts(&items()).await.unwrap().unwrap();
+    assert_eq!(facts.version, 1);
+}
+
 #[tokio::test]
 async fn a_newer_owner_fences_a_mirror_commit() {
     require_it!();
@@ -297,6 +335,39 @@ async fn an_upsert_topic_is_created_compacted_unless_topic_config_says_otherwise
     );
     commit(&s, set(10, &[(INS, 1, "a")]), 1).await.unwrap();
     assert_eq!(rows(&prefix), ["1 a"]);
+    // So is one that compacts and deletes (warned of: old rows age out).
+    let prefix = unique("mcompactdelete");
+    let mut c = mirror_config(config(&prefix));
+    c.topic_config
+        .insert("cleanup.policy".into(), "compact,delete".into());
+    let s = bound(c);
+    s.ensure_table(&spec(true)).await.unwrap();
+    assert_eq!(
+        s.cleanup_policy(&format!("{prefix}.public.items"))
+            .await
+            .unwrap(),
+        "compact,delete"
+    );
+    commit(&s, set(10, &[(INS, 1, "a")]), 1).await.unwrap();
+    assert_eq!(rows(&prefix), ["1 a"]);
+}
+
+/// An upsert topic that isn't compacted, or also deletes, gets a warning: one that deletes drops
+/// the rows unchanged for longer than its retention.
+#[test]
+fn an_upsert_topic_that_isnt_only_compacted_is_warned_of() {
+    use crate::admin::upsert_topic_warning;
+    assert_eq!(upsert_topic_warning("t", "compact"), None);
+    assert_eq!(upsert_topic_warning("t", " compact "), None);
+    let w = upsert_topic_warning("t", "delete").unwrap();
+    assert!(w.contains("isn't compacted"), "{w}");
+    for policy in ["compact,delete", "delete, compact"] {
+        let w = upsert_topic_warning("t", policy).unwrap();
+        assert!(
+            w.contains("also deletes") && w.contains("retention.ms"),
+            "{w}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -310,7 +381,8 @@ async fn a_table_keeps_the_write_mode_it_was_created_with() {
     let e = mirror(&prefix).ensure_table(&spec(true)).await.unwrap_err();
     assert!(
         matches!(&e, SinkError::Permanent { reason }
-            if reason.contains("write_mode changelog") && reason.contains("keeps the mode")),
+            if reason.contains("write_mode changelog") && reason.contains("keeps the mode")
+                && reason.contains("(and sink.kafka.markers_topic, if it is set)")),
         "{e}"
     );
 }
