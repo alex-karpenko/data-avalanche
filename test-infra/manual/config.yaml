@@ -27,7 +27,6 @@ defaults:
   tables: { snapshots: { mode: initial } }
   sink:
     type: delta
-    bucket: lake
     # The vacuum's retention (vacuum/vacuum.py): a removed file goes 15 minutes after its commit,
     # and leaves the log at the next checkpoint after that.
     delta: { table_properties: { delta.deletedFileRetentionDuration: interval 15 minutes } }
@@ -43,7 +42,7 @@ pipelines:
       ssl_mode: disable
       postgres: { publication: da_shop_pub, slot: da_shop }
     tables: { include: ['public.*'] }
-    sink: { prefix: lake/pg-shop }
+    sink: { bucket: lake, prefix: lake/pg-shop }
   pg-billing:
     id: pg-billing
     source:
@@ -55,7 +54,7 @@ pipelines:
       ssl_mode: disable
       postgres: { publication: da_billing_pub, slot: da_billing }
     tables: { include: ['public.*'] }
-    sink: { prefix: lake/pg-billing }
+    sink: { bucket: lake, prefix: lake/pg-billing }
   pg-inventory:
     id: pg-inventory
     source:
@@ -67,7 +66,7 @@ pipelines:
       ssl_mode: disable
       postgres: { publication: da_inventory_pub, slot: da_inventory }
     tables: { include: ['public.*'] }
-    sink: { prefix: lake/pg-inventory }
+    sink: { bucket: lake, prefix: lake/pg-inventory }
   my-shop:
     id: my-shop
     source:
@@ -80,7 +79,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/my-shop }
+    sink: { bucket: lake, prefix: lake/my-shop }
   my-billing:
     id: my-billing
     source:
@@ -93,7 +92,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/my-billing }
+    sink: { bucket: lake, prefix: lake/my-billing }
   my-inventory:
     id: my-inventory
     source:
@@ -106,7 +105,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/my-inventory }
+    sink: { bucket: lake, prefix: lake/my-inventory }
   maria-shop:
     id: maria-shop
     source:
@@ -119,7 +118,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/maria-shop }
+    sink: { bucket: lake, prefix: lake/maria-shop }
   maria-billing:
     id: maria-billing
     source:
@@ -132,7 +131,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/maria-billing }
+    sink: { bucket: lake, prefix: lake/maria-billing }
   maria-inventory:
     id: maria-inventory
     source:
@@ -145,7 +144,7 @@ pipelines:
       ssl_mode: disable
       mysql: { replication_type: gtid }
     tables: { include: ['*'] }
-    sink: { prefix: lake/maria-inventory }
+    sink: { bucket: lake, prefix: lake/maria-inventory }
   pg-shop-files:
     id: pg-shop-files
     source:
@@ -159,6 +158,7 @@ pipelines:
     tables: { include: ['public.*'] }
     sink:
       type: object_store
+      bucket: lake
       prefix: files/pg-shop
       object_store: { encoding: parquet }
   my-shop-files:
@@ -175,6 +175,7 @@ pipelines:
     tables: { include: ['*'] }
     sink:
       type: object_store
+      bucket: lake
       prefix: files/my-shop
       object_store: { encoding: jsonl, compression: zstd }
   maria-shop-files:
@@ -191,5 +192,111 @@ pipelines:
     tables: { include: ['*'] }
     sink:
       type: object_store
+      bucket: lake
       prefix: files/maria-shop
       object_store: { encoding: avro }
+  # >>> kafka: the Kafka pipelines (up.sh --without-kafka drops this block, to the line that ends it)
+  # Four Kafka sinks, each set up differently, into the broker `kafka` in this namespace
+  # (kafka.yaml). A Kafka sink has no bucket, so each keeps its state under `lake` (V-145).
+  # Changelog, Debezium JSON with schemas, no authentication, a topic per table:
+  # pg-shop-kafka.public.orders and so on.
+  pg-shop-kafka:
+    id: pg-shop-kafka
+    source:
+      host: postgres
+      port: 5432
+      db: shop
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_shop_kafka_pub, slot: da_shop_kafka }
+    tables: { include: ['public.*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9092"]
+        security_protocol: plaintext
+  # Changelog, Avro through the registry, SCRAM-SHA-512 without TLS, every table in one topic
+  # (my_billing.all, each key naming its table): a shared topic needs the record subject strategy
+  # (V-160). An Avro prefix is a name (V-159), so no '-'.
+  my-billing-kafka:
+    id: my-billing-kafka
+    source:
+      type: mysql
+      host: mysql
+      port: 3306
+      db: billing
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      prefix: my_billing
+      kafka:
+        brokers: ["kafka:9093"]
+        security_protocol: sasl_plaintext
+        sasl: { user: avalanche, password: avalanche }
+        topic: "{prefix}.all"
+        encoding: avro
+        compression: lz4
+        schema_registry: { url: "http://schema-registry:8081", subject_strategy: record }
+  # Mirror: upsert topics (each row keyed by its id, a delete a tombstone), created compacted, in
+  # Protobuf, over SASL_SSL (the product's default) with the setup's throwaway CA, three partitions.
+  maria-inventory-kafka:
+    id: maria-inventory-kafka
+    source:
+      type: mysql
+      host: mariadb
+      port: 3306
+      db: inventory
+      user: cdc
+      password: avalanche
+      ssl_mode: disable
+      mysql: { replication_type: gtid }
+    tables: { include: ['*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      write_mode: mirror
+      prefix: maria_inventory
+      kafka:
+        brokers: ["kafka:9094"]
+        sasl: { user: avalanche, password: avalanche }
+        tls: { ca: /etc/kafka-tls/ca.crt }
+        encoding: protobuf
+        partitions: 3
+        schema_registry: { url: "http://schema-registry:8081" }
+  # Changelog in Avro as Debezium's JDBC sink wants it: no tombstones; over SASL_SSL, three
+  # partitions, gzip, a markers topic of its own name, its topics kept 6 hours, a 10 s flush.
+  pg-billing-kafka:
+    id: pg-billing-kafka
+    source:
+      host: postgres
+      port: 5432
+      db: billing
+      user: avalanche
+      password: avalanche
+      ssl_mode: disable
+      postgres: { publication: da_billing_kafka_pub, slot: da_billing_kafka }
+    tables: { include: ['public.*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      prefix: pg_billing
+      flush: { seconds: 10 }
+      kafka:
+        brokers: ["kafka:9094"]
+        sasl: { user: avalanche, password: avalanche }
+        tls: { ca: /etc/kafka-tls/ca.crt }
+        encoding: avro
+        tombstones: false
+        compression: gzip
+        partitions: 3
+        markers_topic: pg_billing._data_avalanche_markers_jdbc
+        topic_config: { retention.ms: "21600000" }
+        schema_registry: { url: "http://schema-registry:8081", subject_strategy: topic_record }
+  # <<< kafka

@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # Starts the manual-test setup (README.md): test-infra's k3s, the image built from this tree (or the
 # one --image names) and imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS,
-# the loader and the chart's data-avalanche pods (3, or --replicas). Safe to run again: it applies
-# what changed and rolls the pods onto a rebuilt or another image.
+# the loader, Kafka with its registry, Debezium Connect and the Kafka UI (kafka.yaml), and the
+# chart's data-avalanche pods (3, or --replicas). Safe to run again: it applies what changed and
+# rolls the pods onto a rebuilt or another image. The test suites' containers must be stopped first
+# (the setup needs Docker's memory): it refuses while they run, or stops them with --stop-tests.
 #   test-infra/manual/up.sh                     build the image from the working tree
 #   test-infra/manual/up.sh --no-build          use the data-avalanche:k3s image already built
 #   test-infra/manual/up.sh --image REPO:TAG    use that image (pulled if Docker hasn't it), no build
 #   test-infra/manual/up.sh --replicas N        N data-avalanche pods instead of 3
+#   test-infra/manual/up.sh --without-kafka     no Kafka, registry, Connect or UI, no Kafka pipelines
+#   test-infra/manual/up.sh --stop-tests        stop the test suites' containers first (docker
+#                                               compose stop: their data stays)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 infra="$(dirname "$here")"
 repo="$(dirname "$infra")"
 ns=da-manual
-usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N]"; }
+usage() { echo "usage: $0 [--no-build | --image REPO:TAG] [--replicas N] [--without-kafka] [--stop-tests]"; }
 fail() { echo "up.sh: $*" >&2; usage >&2; exit 2; }
-build=yes image="" image_given=no replicas=3
+build=yes image="" image_given=no replicas=3 kafka=yes stop_tests=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) build=no ;;
@@ -22,6 +27,8 @@ while [ $# -gt 0 ]; do
     --image=*) image="${1#*=}" image_given=yes ;;
     --replicas) [ $# -ge 2 ] || fail "--replicas needs a count"; replicas="$2"; shift ;;
     --replicas=*) replicas="${1#*=}" ;;
+    --without-kafka) kafka=no ;;
+    --stop-tests) stop_tests=yes ;;
     -h | --help) usage; exit 0 ;;
     *) fail "unknown option $1" ;;
   esac
@@ -65,6 +72,20 @@ import_once() {
   import "$1"
 }
 
+# The test suites' containers (test-infra/compose.yaml, k3s apart) take the memory the setup needs.
+running=$(docker ps --filter label=com.docker.compose.project=data-avalanche-test \
+  --format '{{.Label "com.docker.compose.service"}}' | grep -vx k3s || true)
+if [ -n "$running" ]; then
+  if [ "$stop_tests" = no ]; then
+    echo "up.sh: the test suites' containers are running: $(echo $running)" >&2
+    echo "up.sh: stop them first, or run up.sh --stop-tests (test-infra/up.sh starts them again)" >&2
+    exit 2
+  fi
+  step "stopping the test suites' containers"
+  # `stop` only: the containers and their volumes stay, nothing is recreated.
+  docker compose -f "$infra/compose.yaml" stop $running
+fi
+
 step "k3s and the data-avalanche image ($da_image)"
 . "$here/k3s-start.sh"
 k3s_start
@@ -88,12 +109,41 @@ import da-manual-loader:dev
 docker build -q -t da-manual-vacuum:dev "$here/vacuum" >/dev/null
 import da-manual-vacuum:dev
 
+if [ "$kafka" = yes ]; then
+  step "Kafka's, the registry's, Connect's and the UI's images"
+  kafka_image=$(image_of kafka); registry=$(image_of schema-registry)
+  ui=$(grep -o 'ghcr.io/kafbat/kafka-ui:[^"]*' "$here/kafka.yaml")
+  for i in "$kafka_image" "$registry" "$ui"; do import_once "$i"; done
+  # Confluent's converters at the registry's own version.
+  docker build -q --build-arg "CONFLUENT=${registry##*:}" -t da-manual-connect:dev "$here/connect" >/dev/null
+  import da-manual-connect:dev
+fi
+
 step "namespace $ns"
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # The console's session key: made once, kept while the namespace lives (a new one signs people out).
 if ! kubectl -n "$ns" get secret data-avalanche-console >/dev/null 2>&1; then
   kubectl -n "$ns" create secret generic data-avalanche-console \
     --from-literal=session-key="$(openssl rand -hex 32)" >/dev/null
+fi
+
+# The broker's throwaway CA and certificate (kafka.yaml), made once, kept while the namespace lives:
+# by openssl in the broker's own image, into a temporary directory removed at once.
+if [ "$kafka" = yes ] && ! kubectl -n "$ns" get secret kafka-tls >/dev/null 2>&1; then
+  tls=$(mktemp -d)
+  docker run --rm --user 0 -v "$tls:/out" --entrypoint bash "$kafka_image" -c '
+    set -e; cd /out
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+      -subj "/CN=da-manual Kafka CA" -keyout ca.key -out ca.crt 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=kafka" \
+      -keyout server.key -out server.csr 2>/dev/null
+    printf "subjectAltName=DNS:kafka,DNS:kafka.da-manual,DNS:kafka.da-manual.svc,DNS:kafka.da-manual.svc.cluster.local\n" > server.ext
+    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 \
+      -extfile server.ext -out server.crt 2>/dev/null
+    chmod 644 ca.crt server.crt server.key'
+  kubectl -n "$ns" create secret generic kafka-tls --from-file=ca.crt="$tls/ca.crt" \
+    --from-file=server.crt="$tls/server.crt" --from-file=server.key="$tls/server.key" >/dev/null
+  rm -rf "$tls"
 fi
 
 step "PostgreSQL, MySQL, MariaDB, RustFS, the loader and the vacuum"
@@ -109,9 +159,30 @@ kubectl -n "$ns" wait --for=condition=complete job/rustfs-bucket --timeout=5m
 # The loader is ready once every database and table exists: the pipelines start on them.
 kubectl -n "$ns" rollout status deployment/loader --timeout=5m
 
+kafka_manifests() {
+  sed -e "s|@KAFKA_IMAGE@|$(image_of kafka)|; s|@REGISTRY_IMAGE@|$(image_of schema-registry)|" "$here/kafka.yaml"
+}
+config="$here/config.yaml"
+if [ "$kafka" = yes ]; then
+  step "Kafka, the registry, Debezium Connect and its connectors, the Kafka UI"
+  # The connectors' Job runs again each time (a Job's pod template can't change); it PUTs configs.
+  kubectl -n "$ns" delete job connectors --ignore-not-found >/dev/null
+  kafka_manifests | kubectl -n "$ns" apply -f -
+  kubectl -n "$ns" rollout restart deployment/connect >/dev/null
+  kubectl -n "$ns" rollout status statefulset/kafka --timeout=5m
+  for d in schema-registry connect kafka-ui; do kubectl -n "$ns" rollout status "deployment/$d" --timeout=5m; done
+  kubectl -n "$ns" wait --for=condition=complete job/connectors --timeout=5m
+else
+  step "no Kafka (--without-kafka): its servers and pipelines removed"
+  kafka_manifests | kubectl -n "$ns" delete --ignore-not-found -f - >/dev/null
+  config=$(mktemp)
+  trap 'rm -f "$config"' EXIT
+  sed '/^  # >>> kafka/,/^  # <<< kafka/d' "$here/config.yaml" > "$config"
+fi
+
 step "data-avalanche ($replicas pods of $da_image)"
 helm upgrade --install data-avalanche "$repo/deploy/helm/data-avalanche" -n "$ns" \
-  -f "$here/values.yaml" --set-file config="$here/config.yaml" \
+  -f "$here/values.yaml" --set-file config="$config" \
   --set "replicaCount=$replicas" \
   --set-string "image.repository=$da_repo" --set-string "image.tag=$da_tag" \
   --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' "$da_image")" \
@@ -123,6 +194,9 @@ cat <<EOF
 The manual-test setup is up. The console:
   KUBECONFIG=$KUBECONFIG kubectl -n $ns port-forward svc/data-avalanche 8080:8080
   then http://localhost:8080/ui/ — user admin, password avalanche
+The Kafka UI (with Kafka):
+  KUBECONFIG=$KUBECONFIG kubectl -n $ns port-forward svc/kafka-ui 8081:8080
+  then http://localhost:8081/
 The loader's rates, each minute:
   KUBECONFIG=$KUBECONFIG kubectl -n $ns logs -f deployment/loader
 Destroy it: test-infra/manual/down.sh

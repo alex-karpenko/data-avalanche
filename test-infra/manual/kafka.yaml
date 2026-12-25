@@ -1,0 +1,304 @@
+# The manual-test setup's Kafka (README.md, "Kafka"), applied by up.sh into the da-manual namespace
+# beside manifests.yaml unless --without-kafka: one KRaft broker, the schema registry, Debezium
+# Connect with three connectors reading the same databases as the Kafka pipelines, and the Kafka UI.
+# up.sh fills @KAFKA_IMAGE@ and @REGISTRY_IMAGE@ from compose.yaml (the test suites' broker and
+# registry), and makes the Secret kafka-tls (a throwaway CA and the broker's certificate) once per
+# namespace. Everything is deleted with the namespace (down.sh).
+#
+# The broker's listeners, every one advertised as `kafka`:
+#   9092 PLAINTEXT        the registry, Connect, the UI, and pg-shop-kafka
+#   9093 SASL_PLAINTEXT   SCRAM-SHA-512, user avalanche: my-billing-kafka
+#   9094 SASL_SSL         SCRAM-SHA-512 over TLS (the Secret's CA): maria-inventory-kafka, pg-billing-kafka
+# Topics are never auto-created: the pipelines create theirs, Connect creates Debezium's. A log is
+# kept 6 hours or 512 MiB a partition, whichever comes first.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: kafka-start }
+data:
+  start.sh: |
+    set -euo pipefail
+    d=/tmp/kafka
+    mkdir -p "$d" /var/lib/kafka/data
+    openssl pkcs12 -export -in /tls/server.crt -inkey /tls/server.key -out "$d/server.p12" \
+      -passout pass:avalanche
+    scram='org.apache.kafka.common.security.scram.ScramLoginModule required;'
+    cat > "$d/server.properties" <<PROPS
+    process.roles=broker,controller
+    node.id=1
+    controller.quorum.voters=1@localhost:9095
+    controller.listener.names=CONTROLLER
+    inter.broker.listener.name=PLAINTEXT
+    listeners=PLAINTEXT://:9092,SASL_PLAINTEXT://:9093,SASL_SSL://:9094,CONTROLLER://:9095
+    advertised.listeners=PLAINTEXT://kafka:9092,SASL_PLAINTEXT://kafka:9093,SASL_SSL://kafka:9094
+    listener.security.protocol.map=PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,SASL_SSL:SASL_SSL,CONTROLLER:PLAINTEXT
+    sasl.enabled.mechanisms=SCRAM-SHA-512
+    listener.name.sasl_plaintext.scram-sha-512.sasl.jaas.config=$scram
+    listener.name.sasl_ssl.scram-sha-512.sasl.jaas.config=$scram
+    ssl.keystore.type=PKCS12
+    ssl.keystore.location=$d/server.p12
+    ssl.keystore.password=avalanche
+    ssl.key.password=avalanche
+    log.dirs=/var/lib/kafka/data/logs
+    offsets.topic.replication.factor=1
+    transaction.state.log.replication.factor=1
+    transaction.state.log.min.isr=1
+    default.replication.factor=1
+    num.partitions=1
+    auto.create.topics.enable=false
+    group.initial.rebalance.delay.ms=0
+    log.retention.hours=6
+    log.retention.bytes=536870912
+    log.segment.bytes=67108864
+    log.retention.check.interval.ms=60000
+    PROPS
+    # The first start formats the volume and makes the SCRAM user; later starts keep both.
+    /opt/kafka/bin/kafka-storage.sh format --ignore-formatted \
+      -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" -c "$d/server.properties" \
+      --add-scram 'SCRAM-SHA-512=[name=avalanche,password=avalanche]' >/dev/null
+    exec /opt/kafka/bin/kafka-server-start.sh "$d/server.properties"
+---
+# Headless, and listing the pod before it is ready: the broker reaches itself as `kafka` while it
+# starts.
+apiVersion: v1
+kind: Service
+metadata: { name: kafka }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: kafka }
+  ports:
+    - { name: plaintext, port: 9092 }
+    - { name: sasl-plaintext, port: 9093 }
+    - { name: sasl-ssl, port: 9094 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: kafka }
+spec:
+  serviceName: kafka
+  selector: { matchLabels: { app: kafka } }
+  template:
+    metadata: { labels: { app: kafka } }
+    spec:
+      # Kubernetes' service variables (KAFKA_PORT, …) would read as the image's settings.
+      enableServiceLinks: false
+      containers:
+        - name: kafka
+          image: "@KAFKA_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          # Root, as in compose.yaml: it writes the volume k3s's provisioner made.
+          securityContext: { runAsUser: 0 }
+          command: ["bash", "/scripts/start.sh"]
+          env:
+            - { name: KAFKA_HEAP_OPTS, value: "-Xms512m -Xmx512m" }
+          ports: [{ containerPort: 9092 }, { containerPort: 9093 }, { containerPort: 9094 }]
+          readinessProbe:
+            exec:
+              command: ["/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 10
+          resources:
+            requests: { cpu: 200m, memory: 768Mi }
+            limits: { memory: 1536Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/kafka/data }
+            - { name: start, mountPath: /scripts }
+            - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+        - { name: start, configMap: { name: kafka-start } }
+        - { name: tls, secret: { secretName: kafka-tls } }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }
+---
+# Confluent's registry, as compose.yaml runs it: plain HTTP without authentication, its schemas in
+# the broker's `_schemas` topic. A broker that lost its volume needs a registry restart.
+apiVersion: v1
+kind: Service
+metadata: { name: schema-registry }
+spec:
+  selector: { app: schema-registry }
+  ports: [{ port: 8081 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: schema-registry }
+spec:
+  selector: { matchLabels: { app: schema-registry } }
+  template:
+    metadata: { labels: { app: schema-registry } }
+    spec:
+      # SCHEMA_REGISTRY_PORT and the like would read as the registry's own settings and stop it.
+      enableServiceLinks: false
+      containers:
+        - name: schema-registry
+          image: "@REGISTRY_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: SCHEMA_REGISTRY_HOST_NAME, value: schema-registry }
+            - { name: SCHEMA_REGISTRY_LISTENERS, value: "http://0.0.0.0:8081" }
+            - { name: SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS, value: "PLAINTEXT://kafka:9092" }
+            - { name: SCHEMA_REGISTRY_HEAP_OPTS, value: "-Xms128m -Xmx256m" }
+          ports: [{ containerPort: 8081 }]
+          readinessProbe:
+            httpGet: { path: /subjects, port: 8081 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 768Mi }
+---
+# Debezium Connect (connect/Dockerfile: Debezium 3.8 and Confluent's Avro and Protobuf converters).
+# Its configs, offsets and statuses in the broker; the connectors are the Job's below.
+apiVersion: v1
+kind: Service
+metadata: { name: connect }
+spec:
+  selector: { app: connect }
+  ports: [{ port: 8083 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: connect }
+spec:
+  selector: { matchLabels: { app: connect } }
+  template:
+    metadata: { labels: { app: connect } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: connect
+          image: da-manual-connect:dev
+          imagePullPolicy: Never
+          env:
+            - { name: BOOTSTRAP_SERVERS, value: "kafka:9092" }
+            - { name: GROUP_ID, value: da-manual-connect }
+            - { name: CONFIG_STORAGE_TOPIC, value: connect_configs }
+            - { name: OFFSET_STORAGE_TOPIC, value: connect_offsets }
+            - { name: STATUS_STORAGE_TOPIC, value: connect_statuses }
+            - { name: HEAP_OPTS, value: "-Xms256m -Xmx768m" }
+          ports: [{ containerPort: 8083 }]
+          readinessProbe:
+            httpGet: { path: /connector-plugins, port: 8083 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 200m, memory: 768Mi }
+            limits: { memory: 1280Mi }
+---
+# Debezium's side of the comparison (README.md, "Kafka"): each connector reads what one Kafka
+# pipeline reads, in that pipeline's encoding, into topics prefixed dbz_.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: connectors }
+data:
+  dbz-pg-shop.json: |
+    {
+      "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+      "database.hostname": "postgres", "database.port": "5432",
+      "database.user": "avalanche", "database.password": "avalanche", "database.dbname": "shop",
+      "topic.prefix": "dbz_pg_shop",
+      "plugin.name": "pgoutput", "slot.name": "dbz_shop", "publication.name": "dbz_shop_pub",
+      "publication.autocreate.mode": "filtered", "table.include.list": "public\\..*",
+      "key.converter": "org.apache.kafka.connect.json.JsonConverter", "key.converter.schemas.enable": "true",
+      "value.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter.schemas.enable": "true",
+      "topic.creation.default.replication.factor": "1", "topic.creation.default.partitions": "1"
+    }
+  dbz-my-billing.json: |
+    {
+      "connector.class": "io.debezium.connector.mysql.MySqlConnector",
+      "database.hostname": "mysql", "database.port": "3306",
+      "database.user": "root", "database.password": "avalanche", "database.server.id": "54001",
+      "topic.prefix": "dbz_my_billing", "database.include.list": "billing",
+      "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",
+      "schema.history.internal.kafka.topic": "dbz_my_billing.history",
+      "key.converter": "io.confluent.connect.avro.AvroConverter",
+      "key.converter.schema.registry.url": "http://schema-registry:8081",
+      "value.converter": "io.confluent.connect.avro.AvroConverter",
+      "value.converter.schema.registry.url": "http://schema-registry:8081",
+      "topic.creation.default.replication.factor": "1", "topic.creation.default.partitions": "1"
+    }
+  dbz-maria-inventory.json: |
+    {
+      "connector.class": "io.debezium.connector.mariadb.MariaDbConnector",
+      "database.hostname": "mariadb", "database.port": "3306",
+      "database.user": "root", "database.password": "avalanche", "database.server.id": "54002",
+      "topic.prefix": "dbz_maria_inventory", "database.include.list": "inventory",
+      "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",
+      "schema.history.internal.kafka.topic": "dbz_maria_inventory.history",
+      "transforms": "unwrap", "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+      "key.converter": "io.confluent.connect.protobuf.ProtobufConverter",
+      "key.converter.schema.registry.url": "http://schema-registry:8081",
+      "key.converter.optional.for.nullables": "true",
+      "value.converter": "io.confluent.connect.protobuf.ProtobufConverter",
+      "value.converter.schema.registry.url": "http://schema-registry:8081",
+      "value.converter.optional.for.nullables": "true",
+      "topic.creation.default.replication.factor": "1", "topic.creation.default.partitions": "1",
+      "topic.creation.default.cleanup.policy": "compact"
+    }
+---
+# Puts each connector's config (PUT, so a run again changes only what changed), once Connect
+# answers. up.sh deletes the Job before it applies, so each up.sh runs it again.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: connectors }
+spec:
+  backoffLimit: 30
+  template:
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      containers:
+        - name: connectors
+          image: da-manual-connect:dev
+          imagePullPolicy: Never
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+              until curl -sf http://connect:8083/connectors >/dev/null; do sleep 3; done
+              for f in /connectors/*.json; do
+                n=$(basename "$f" .json)
+                curl -sf -X PUT -H 'Content-Type: application/json' --data @"$f" \
+                  "http://connect:8083/connectors/$n/config" >/dev/null
+                echo "$n configured"
+              done
+          volumeMounts: [{ name: connectors, mountPath: /connectors }]
+      volumes:
+        - { name: connectors, configMap: { name: connectors } }
+---
+# The Kafka UI (kafbat): the topics, their messages decoded through the registry, consumer groups,
+# and Connect's connectors. Reached by port-forward, as the console is.
+apiVersion: v1
+kind: Service
+metadata: { name: kafka-ui }
+spec:
+  selector: { app: kafka-ui }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kafka-ui }
+spec:
+  selector: { matchLabels: { app: kafka-ui } }
+  template:
+    metadata: { labels: { app: kafka-ui } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: kafka-ui
+          image: "ghcr.io/kafbat/kafka-ui:v1.5.1"
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: KAFKA_CLUSTERS_0_NAME, value: da-manual }
+            - { name: KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS, value: "kafka:9092" }
+            - { name: KAFKA_CLUSTERS_0_SCHEMAREGISTRY, value: "http://schema-registry:8081" }
+            - { name: KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME, value: debezium }
+            - { name: KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS, value: "http://connect:8083" }
+            - { name: JAVA_OPTS, value: "-Xms128m -Xmx384m" }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /actuator/health, port: 8080 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 768Mi }
