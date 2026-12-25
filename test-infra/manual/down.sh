@@ -25,4 +25,4 @@ k3s exec -T k3s sh -c 'rm -rf /var/lib/rancher/k3s/storage/*_da-manual_*'
 if [ "${1:-}" != --keep-k3s ]; then
   k3s stop k3s
 fi
-echo "The manual-test setup is gone."
+echo "The manual-test setup is gone. The test suites' containers, if up.sh stopped them: test-infra/up.sh"

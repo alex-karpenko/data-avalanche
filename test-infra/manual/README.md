@@ -2,8 +2,9 @@
 
 A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
 of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
-pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS and three into change files
-beside them, and a loader that never stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
+pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, three into change files
+beside them and four into Kafka, Debezium reading the same databases into the same Kafka, and a
+loader that never stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
 containers and the CI smoke deploy.
 
 ```sh
@@ -12,6 +13,8 @@ test-infra/manual/up.sh --no-build   # use the data-avalanche:k3s image already 
 test-infra/manual/up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1
                                      # use that image instead, pulled if Docker hasn't it; no build
 test-infra/manual/up.sh --replicas 5 # five data-avalanche pods instead of three (with any of the above)
+test-infra/manual/up.sh --without-kafka  # no Kafka, registry, Connect, UI or Kafka pipelines
+test-infra/manual/up.sh --stop-tests # stop the test suites' containers first (with any of the above)
 test-infra/manual/down.sh            # delete everything, stop k3s
 test-infra/manual/down.sh --keep-k3s # delete everything, leave k3s running
 ```
@@ -23,6 +26,12 @@ export KUBECONFIG=$PWD/test-infra/.k3s/kubeconfig.yaml
 kubectl -n da-manual port-forward svc/data-avalanche 8080:8080
 # http://localhost:8080/ui/ — user admin, password avalanche
 ```
+
+**Stop the test suites' containers first.** The setup takes most of a laptop's Docker memory (k3s
+held 4.5 GiB of 7.7 just after a start with Kafka, more as the tables grow), so `up.sh` refuses
+while `test-infra/compose.yaml`'s containers run (k3s apart), and names them. `--stop-tests` stops
+them (`docker compose stop`: their containers and data stay); `test-infra/up.sh` starts them again
+once the setup is down.
 
 Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20 minutes) and
 imports the servers' images into k3s; a later one with `--no-build` or `--image` takes a few
@@ -42,6 +51,10 @@ cluster's state; the next `up.sh` starts from nothing.
 | RustFS | `rustfs:9000` | compose.yaml's `rustfs`; the bucket `lake` holds the state (`globals/`), the lakes (`lake/<pipeline>/`) and the change files (`files/<pipeline>/`) |
 | The loader | Deployment `loader` | `loader/loader.py` |
 | The vacuum | CronJob `vacuum`, every 10 minutes | `vacuum/vacuum.py`: every lake, in delta-rs's Full mode, 15 minutes' retention |
+| Kafka | StatefulSet `kafka`, `kafka:9092` (PLAINTEXT), `:9093` (SASL_PLAINTEXT), `:9094` (SASL_SSL) | compose.yaml's `kafka` image, one KRaft node (`kafka.yaml`); SCRAM-SHA-512 user `avalanche`; a throwaway CA (Secret `kafka-tls`); no auto-created topics; logs kept 6 hours or 512 MiB a partition |
+| Schema registry | `schema-registry:8081` | compose.yaml's `schema-registry` image; plain HTTP, no authentication |
+| Debezium Connect | `connect:8083`, the Job `connectors` | `connect/Dockerfile`: Debezium 3.8 with Confluent's Avro and Protobuf converters |
+| The Kafka UI | `kafka-ui:8080` | kafbat's: topics, messages decoded through the registry, consumer groups, connectors |
 
 Every password is `avalanche`, as in the rest of test-infra; the servers' images and settings
 come from `compose.yaml`, so they move with each release's refresh. The servers keep their data on
@@ -69,6 +82,30 @@ a marker beside them. One encoding each: Parquet on PostgreSQL, JSON lines (zstd
 on MariaDB. PostgreSQL's has its own publication and slot (`da_shop_files_pub`, `da_shop_files`).
 The files only grow: nothing compacts or deletes them, and the vacuum leaves them alone (it vacuums
 Delta tables only).
+
+**The Kafka pipelines.** Four, each a different Kafka sink, into the broker above (a Kafka sink has
+no bucket: each keeps its state under `lake/<pipeline>/`):
+
+| Pipeline | Reads | The sink |
+|---|---|---|
+| `pg-shop-kafka` | PostgreSQL `shop` (its own slot `da_shop_kafka`) | changelog, Debezium JSON with schemas, PLAINTEXT, a topic per table (`pg-shop-kafka.public.orders`, …), zstd |
+| `my-billing-kafka` | MySQL `billing` | changelog, Avro, SASL_PLAINTEXT (SCRAM-SHA-512), every table in one topic `my_billing.all` (the record subject strategy), lz4 |
+| `maria-inventory-kafka` | MariaDB `inventory` | mirror: upsert topics, compacted, a delete a tombstone; Protobuf, SASL_SSL, 3 partitions |
+| `pg-billing-kafka` | PostgreSQL `billing` (its own slot `da_billing_kafka`) | changelog, Avro without tombstones (as Debezium's JDBC sink wants), SASL_SSL, 3 partitions, gzip, its own markers topic, topics kept 6 hours, a 10 s flush |
+
+**Debezium beside them.** Three connectors read what three of the pipelines read, in the same
+encoding, into topics prefixed `dbz_`: `dbz-pg-shop` (JSON, its own slot `dbz_shop`),
+`dbz-my-billing` (Avro) and `dbz-maria-inventory` (Protobuf, Debezium's `ExtractNewRecordState`,
+as an upsert topic). The same row is then in both writers' topics:
+`pg-shop-kafka.public.orders` beside `dbz_pg_shop.public.orders`, and so on. Where the two are
+meant to differ is the docs' [Debezium compatibility](../../docs/src/content/docs/configuration/kafka.md#debezium-compatibility).
+
+```sh
+kubectl -n da-manual port-forward svc/kafka-ui 8081:8080         # the Kafka UI: http://localhost:8081/
+kubectl -n da-manual exec kafka-0 -- /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic pg-shop-kafka.public.orders \
+  --isolation-level read_committed --from-beginning --max-messages 3  # what a consumer must read
+```
 
 **The loader** creates the databases, the tables and the `cdc` user, then writes to every table on
 its own connection: about half inserts, a third updates and the rest deletes, until a table holds
@@ -123,6 +160,17 @@ says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
   config generation, not its file.
 - **A schema change:** `kubectl -n da-manual exec -it postgres-0 -- psql -U avalanche -d shop`,
   then for example `ALTER TABLE orders ADD COLUMN note text;`.
+- **Kafka lost:** `kubectl -n da-manual delete pod kafka-0`. The Kafka pipelines' appends fail and
+  are retried; each comes back where its markers say, with nothing written twice to a
+  `read_committed` consumer.
+- **The registry lost:** `kubectl -n da-manual scale deployment schema-registry --replicas=0`,
+  then `=1`. The Avro and Protobuf pipelines' flushes wait, then go on.
+- **A schema change on a Kafka table:** add a column on MySQL's `billing` (above): a new version
+  of the table's value schema in the registry, in ours (`my_billing.billing.<table>.Envelope`, the
+  record strategy) and in Debezium's (`dbz_my_billing.billing.<table>-value`).
+- **A truncate on the mirror pipeline:** `TRUNCATE inventory.stock` on MariaDB halts that table
+  (an upsert topic can't be emptied); the way out is the docs' (pause, delete the topic and create
+  it again compacted, copy the table without truncate).
 - **The actions:** pause, resume, restart and flush a pipeline, a node's leave and shutdown, a
   snapshot job's cancel and retry; each lands in Events.
 

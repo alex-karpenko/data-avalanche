@@ -28,3 +28,13 @@ resources:
   limits: { memory: 1Gi }
 podDisruptionBudget:
   enabled: false
+# The Kafka pipelines' CA (kafka.yaml's broker certificate, from the Secret up.sh makes): optional,
+# so the pods start without it under --without-kafka.
+extraVolumes:
+  - name: kafka-tls
+    secret:
+      secretName: kafka-tls
+      optional: true
+      items: [{ key: ca.crt, path: ca.crt }]
+extraVolumeMounts:
+  - { name: kafka-tls, mountPath: /etc/kafka-tls, readOnly: true }
