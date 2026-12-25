@@ -1889,7 +1889,8 @@ mod tests {
             data_avalanche_core::SinkError::NoTable { table: t("a") }
         });
         let (mut core, _control, _status) = w.core(&never(2), &[]);
-        let _ = crate::worker::start(&mut core, None).await;
+        // The start fails at the truncate (the injected `NoTable`), after noting the copy.
+        crate::worker::start(&mut core, None).await.unwrap_err();
         let j = job(&w, "p~1").await;
         assert_eq!(j.tables[0].status, JobTableStatus::Queued, "not recorded");
         assert!(j.tables[0].started_at.is_some(), "noted: {:?}", j.tables[0]);
