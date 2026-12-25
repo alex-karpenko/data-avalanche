@@ -50,11 +50,11 @@ export function sinkOf(d: TableDetail): string {
 }
 
 /** The words for the table in its sink, in its pipeline's `mode` (DA-API-24). */
-export function wordsOf(d: TableDetail, mode?: WriteMode): SinkWords {
+export function wordsOf(d: TableDetail, mode: WriteMode): SinkWords {
   return sinkWords(d.sink_type, mode);
 }
 
-export function tableHeader(d: TableDetail, words: SinkWords = wordsOf(d)): TableHeader {
+export function tableHeader(d: TableDetail, words: SinkWords): TableHeader {
   const live = d.live;
   const state: TableHeader['state'] =
     live === null
@@ -94,7 +94,7 @@ export interface HaltPanel {
   dropped: string;
 }
 
-export function haltPanel(d: TableDetail, now: number, words: SinkWords = wordsOf(d)): HaltPanel | null {
+export function haltPanel(d: TableDetail, now: number, words: SinkWords): HaltPanel | null {
   const h = d.halt ?? (d.live?.halt ? { ...d.live.halt, at: '', copy: false } : null);
   if (h === null) return null;
   const since = at(h.since);
@@ -129,7 +129,7 @@ function columnStates(words: SinkWords): Record<Column['state'], { label: string
 }
 
 /** Its columns at the source against the sink's, in the server's order. */
-export function columnRows(columns: Column[], words: SinkWords = sinkWords('delta')): ColumnRow[] {
+export function columnRows(columns: Column[], words: SinkWords): ColumnRow[] {
   const states = columnStates(words);
   return columns.map((c) => ({
     name: c.name,
@@ -170,7 +170,7 @@ export function copies(jobs: TableJob[], now: number): Copy[] {
 
 /** What copying it again does: a halted table's halt is cleared; truncate or not, in the sink's
  * words; a sink that takes no truncating job (a Kafka mirror) says why it isn't offered. */
-export function copyLines(d: TableDetail, truncate: boolean, words: SinkWords = wordsOf(d)): string[] {
+export function copyLines(d: TableDetail, truncate: boolean, words: SinkWords): string[] {
   const on = d.node === null ? '' : ` on ${d.node}`;
   const halted = d.halt !== null || d.live?.halt != null;
   return [

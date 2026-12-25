@@ -126,7 +126,7 @@ const KAFKA_LOG: SinkWords = {
   keeps: (it) =>
     `Without truncate, the copy writes ${it}'s rows to its topic as snapshot events (op r): a row deleted at the source meanwhile gets no delete event.`,
   truncates: (it) =>
-    `Truncate first writes a truncate event (op t) to ${it}'s topic, then the copy's rows (r): consumers take the t as the table emptied. A compacted topic takes no truncate event: it is left out, with a warning.`,
+    `Truncate first writes a truncate event (op t) to ${it}'s topic, then the copy's rows (r): consumers take the t as ${it} emptied. A compacted topic takes no truncate event: it is left out, with a warning.`,
   deleted: 'A row deleted at the source meanwhile gets no delete event in the topic, unless the copy truncates first (a truncate event).',
   emptied: logEmptied('consumers'),
   fixes: KAFKA_FIXES,
@@ -138,11 +138,12 @@ const KAFKA_UPSERT: SinkWords = {
   unknown: "the messages' unknown",
   readers: 'consumers',
   keeps: (it) =>
-    `The copy writes each of ${it}'s rows as its key's latest message; a row deleted at the source meanwhile keeps its last message (no tombstone).`,
+    `The copy writes the rows of ${it} as their keys' latest messages; a row deleted at the source meanwhile keeps its last message (no tombstone).`,
   truncates: null,
   deleted: "A row deleted at the source meanwhile keeps its last message: an upsert topic can't be emptied.",
-  // No job truncates an upsert topic; one recorded so (by hand) left what a log's would.
-  emptied: logEmptied('consumers'),
+  // No job truncates an upsert topic; one recorded so (by hand) halted the table and wrote nothing.
+  emptied: (many) =>
+    `the job's truncate halted ${many ? 'them' : 'it'} and wrote nothing (an upsert topic can't be emptied), so ${many ? 'their topics keep' : 'its topic keeps'} the messages`,
   fixes: KAFKA_FIXES,
 };
 

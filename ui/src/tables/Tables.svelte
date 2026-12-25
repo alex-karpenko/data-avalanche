@@ -22,8 +22,12 @@
   }
   let { model, lines, router, now, stale, last }: Props = $props();
 
-  const q = $derived(parseQuery(router.query));
   const all = $derived(tableRows(model.facts, lines.schema, lines.lines, now));
+  const allDelta = $derived(all.every((r) => r.merges));
+  const anyDelta = $derived(all.length === 0 || all.some((r) => r.merges));
+  // `?show=costly` is Delta's: with no Delta table listed (no chip) it shows all.
+  const asked = $derived(parseQuery(router.query));
+  const q = $derived(asked.show === 'costly' && !anyDelta ? { ...asked, show: 'all' as const } : asked);
   const shown = $derived(view(all, q));
   const n = $derived(counts(all));
   const pipelines = $derived(model.facts.pipelines.map((p) => p.id).sort());
@@ -49,8 +53,6 @@
   // `width`: a column whose value ticks keeps that width (app.css), so the table stays still.
   // Every sink's tables in one list: "Delta version" while all are Delta's, else "Version"; the
   // MERGE's files while any is Delta's, its cell empty on another sink's row (M19g).
-  const allDelta = $derived(all.every((r) => r.merges));
-  const anyDelta = $derived(all.length === 0 || all.some((r) => r.merges));
   // "Costly MERGE" is a Delta table's: no chip while none is listed (DA-API-24).
   const chips = $derived(SHOWS.filter((s) => s.id !== 'costly' || anyDelta));
   const headings: { column: Column | null; label: string; width?: string }[] = $derived([

@@ -50,6 +50,17 @@ describe('the snapshot jobs', () => {
     ]);
   });
 
+  it("says the running job's tables are partly copied for the sink's readers, not the lake's", () => {
+    const f = jobFacts();
+    const sink = f.pipelines.find((p) => p.id === 'customers')!.sink;
+    sink.type = 'kafka';
+    sink.write_mode = 'changelog';
+    expect(runningCards(f, NOW)[0].lake).toBe('public.entries is partly copied for consumers until it ends.');
+    sink.type = 'object_store';
+    delete sink.write_mode;
+    expect(runningCards(f, NOW)[0].lake).toBe('public.entries is partly copied for readers until it ends.');
+  });
+
   it('dates a running job asked days ago and a queued one that has waited days, by their day too', () => {
     const f = jobFacts();
     const long = NOW - 3 * 24 * HOUR;

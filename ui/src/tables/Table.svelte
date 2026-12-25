@@ -37,6 +37,9 @@
   // Its pipeline's sink, from the list: right before the detail is read, and its write mode.
   const at = $derived(model.facts.pipelines.find((p) => p.id === page.pipeline)?.sink);
   const words = $derived(sinkWords(d?.sink_type ?? at?.type, at?.write_mode));
+  // A Kafka table's mode is known once the list has named its pipeline: until then it may be a
+  // mirror's upsert topic, which no job truncates, so none is offered (DA-API-24).
+  const mayTruncate = $derived(words.truncates !== null && !((d?.sink_type ?? at?.type) === 'kafka' && at === undefined));
   const head = $derived(d === null ? null : tableHeader(d, words));
   const sink = $derived(d === null ? 'Delta' : sinkOf(d));
   // The MERGE's files over a day: Delta's only (M19g).
@@ -77,7 +80,7 @@
       const { job_id } = await api.send<{ job_id: string }>(
         'POST',
         `/v1/pipelines/${encodeURIComponent(page.pipeline)}/snapshots`,
-        { tables: [page.table], truncate, ...noteBody(note) },
+        { tables: [page.table], truncate: truncate && mayTruncate, ...noteBody(note) },
       );
       router.go(jobHref(job_id));
       return null;
@@ -90,7 +93,7 @@
 {#if page.missing}
   <h2>{page.table}</h2>
   <p role="alert">
-    {page.pipeline} has no trace of a table {page.table}: none is configured, halted, copied or in the lake.
+    {page.pipeline} has no trace of a table {page.table}: none is configured, halted, copied or in its sink.
   </p>
   <a href="/ui/tables">All tables →</a>
 {:else}
@@ -226,14 +229,14 @@
   {#if copying && d !== null}
     <Dialog
       title="Copy {page.table} again?"
-      lines={copyLines(d, truncate, words)}
+      lines={copyLines(d, truncate && mayTruncate, words)}
       recorded="snapshot started by {session.name} ({session.role})"
       confirm="Copy the table"
       {blocked}
       onConfirm={copy}
       onClose={() => (copying = false)}
     >
-      {#if words.truncates !== null}
+      {#if mayTruncate}
         <label><input type="checkbox" bind:checked={truncate} /> Truncate the table first</label>
       {/if}
     </Dialog>

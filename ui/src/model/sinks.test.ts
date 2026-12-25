@@ -28,4 +28,23 @@ describe("a sink's words", () => {
     }
     expect(sinkWords('delta').fixes.SCHEMA_MISMATCH).toMatch(/drop the Delta table/);
   });
+
+  it("says a Kafka mirror's truncate halted the table and wrote nothing, not that it was emptied", () => {
+    const words = sinkWords('kafka', 'mirror');
+    expect(words.emptied(false)).toBe(
+      "the job's truncate halted it and wrote nothing (an upsert topic can't be emptied), so its topic keeps the messages",
+    );
+    expect(words.emptied(true)).toMatch(/^the job's truncate halted them and wrote nothing .*their topics keep the messages$/);
+    expect(sinkWords('kafka', 'changelog').emptied(false)).toMatch(/appended its truncate event first/);
+  });
+
+  it('reads well of one table and of each, in every set that takes a truncate', () => {
+    expect(sinkWords('kafka', 'mirror').keeps('the table')).toBe(
+      "The copy writes the rows of the table as their keys' latest messages; a row deleted at the source meanwhile keeps its last message (no tombstone).",
+    );
+    expect(sinkWords('kafka', 'mirror').keeps('each table')).toMatch(/^The copy writes the rows of each table as their keys' latest messages;/);
+    expect(sinkWords('kafka', 'mirror').keeps('each table')).not.toMatch(/each of/);
+    expect(sinkWords('kafka', 'changelog').truncates?.('each table')).toMatch(/consumers take the t as each table emptied\./);
+    expect(sinkWords('kafka', 'changelog').truncates?.('the table')).toMatch(/consumers take the t as the table emptied\./);
+  });
 });

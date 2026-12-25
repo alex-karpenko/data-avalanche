@@ -2,65 +2,67 @@ import { describe, expect, it } from 'vitest';
 import { clock } from '../lib/format';
 import { NOW } from '../model/fixtures';
 import { tableDetail, tableFacts } from './fixtures';
-import { NO_TRUNCATE, sinkWords } from '../model/sinks';
+import { modeOf, NO_TRUNCATE, sinkWords } from '../model/sinks';
 import { columnRows, copies, copyLines, haltPanel, seedDetail, sinkOf, tableHeader, wordsOf } from './view';
 
 const MIN = 60_000;
+/** The table's words in its sink's own write mode (the sink's default here). */
+const W = (d: ReturnType<typeof tableDetail>) => wordsOf(d, modeOf({ type: d.sink_type ?? 'delta' }));
 /** The table's live figures, streaming again. */
 const streaming = () => ({ ...tableDetail().live!, state: 'streaming', halt: null });
 
 describe("a table's page", () => {
   it('draws what the console knows of a table before its detail is read: its state, halt and Delta version', () => {
     const seed = seedDetail(tableFacts(), 'orders-pg', 'public.refunds')!;
-    expect(tableHeader(seed)).toEqual({ state: { label: 'halted', tone: 'red' }, where: 'in orders-pg (on n2) · Delta · version 2210' });
-    expect(haltPanel(seed, NOW)?.title).toBe(`Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`);
+    expect(tableHeader(seed, W(seed))).toEqual({ state: { label: 'halted', tone: 'red' }, where: 'in orders-pg (on n2) · Delta · version 2210' });
+    expect(haltPanel(seed, NOW, W(seed))?.title).toBe(`Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`);
     expect([seed.columns, seed.jobs]).toEqual([[], []]);
     expect(seedDetail(tableFacts(), 'orders-pg', 'public.nope')).toBeNull();
   });
 
   it('says in its header where the table lives and how big it is', () => {
-    expect(tableHeader(tableDetail())).toEqual({
+    expect(tableHeader(tableDetail(), W(tableDetail()))).toEqual({
       state: { label: 'halted', tone: 'red' },
       where: 'in orders-pg (on n2) · Delta s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
     });
-    expect(tableHeader(tableDetail({ halt: null, live: streaming() })).state).toEqual({ label: 'running', tone: 'green' });
+    expect(tableHeader(tableDetail({ halt: null, live: streaming() }), W(tableDetail())).state).toEqual({ label: 'running', tone: 'green' });
     // The node couldn't be asked, Delta couldn't be read: the header says what it knows.
     const unread = tableDetail({ node: null, live: null, delta: null, delta_error: 'the read ran past 2 s' });
-    expect(tableHeader(unread)).toEqual({
+    expect(tableHeader(unread, W(unread))).toEqual({
       state: { label: 'halted', tone: 'red' },
       where: "in orders-pg · Delta couldn't be read: the read ran past 2 s · key id",
     });
     const none = tableDetail({ node: null, halt: null, live: null, delta: null, columns: [] });
-    expect(tableHeader(none)).toEqual({ state: { label: 'not streamed now', tone: 'grey' }, where: 'in orders-pg · no Delta table yet' });
+    expect(tableHeader(none, W(none))).toEqual({ state: { label: 'not streamed now', tone: 'grey' }, where: 'in orders-pg · no Delta table yet' });
   });
 
   it("names the table's sink: an object-store table's files, a node before 1.3.0's Delta", () => {
     const files = tableDetail({ sink_type: 'object_store', halt: null, live: streaming() });
     expect(sinkOf(files)).toBe('Object store');
-    expect(tableHeader(files).where).toBe(
+    expect(tableHeader(files, W(files)).where).toBe(
       'in orders-pg (on n2) · Object store s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
     );
-    expect(tableHeader({ ...files, delta: null }).where).toBe('in orders-pg (on n2) · no files yet · key id');
+    expect(tableHeader({ ...files, delta: null }, W(files)).where).toBe('in orders-pg (on n2) · no files yet · key id');
     expect(sinkOf(tableDetail({ sink_type: undefined }))).toBe('Delta');
   });
 
   it('says since when a halted table is halted, why, how to fix it, and what its copy brings back', () => {
-    expect(haltPanel(tableDetail(), NOW)).toEqual({
+    expect(haltPanel(tableDetail(), NOW, W(tableDetail()))).toEqual({
       title: `Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`,
       detail: tableDetail().halt!.detail,
       fix: sinkWords('delta').fixes.UNSAFE_DDL,
       dropped: `Changes to this table since ${clock(NOW - 26 * MIN)} are dropped, not queued: a copy is what brings it back. Rows deleted at the source meanwhile stay in Delta unless the copy truncates first.`,
     });
-    expect(haltPanel(tableDetail({ halt: null, live: streaming() }), NOW)).toBeNull();
+    expect(haltPanel(tableDetail({ halt: null, live: streaming() }), NOW, W(tableDetail()))).toBeNull();
     // A halt recorded before 1.1.0 has no time; a code the page doesn't know links the runbook alone.
-    const old = haltPanel(tableDetail({ halt: { code: 'SOMETHING_NEW', detail: 'd', at: '', since: null, copy: false } }), NOW)!;
+    const old = haltPanel(tableDetail({ halt: { code: 'SOMETHING_NEW', detail: 'd', at: '', since: null, copy: false } }), NOW, W(tableDetail()))!;
     expect(old.title).toBe('Halted · SOMETHING_NEW · survives restarts and failovers');
     expect(old.fix).toBe('See the runbook for this code.');
     expect(old.dropped).toMatch(/^Changes to this table since its halt are dropped/);
   });
 
   it("lists its columns at the source against Delta's, the key marked", () => {
-    expect(columnRows(tableDetail().columns)).toEqual([
+    expect(columnRows(tableDetail().columns, W(tableDetail()))).toEqual([
       { name: 'id', key: true, source: 'bigint', delta: 'long', state: { label: '', tone: 'normal' } },
       { name: 'order_id', key: false, source: 'bigint', delta: 'long', state: { label: '', tone: 'normal' } },
       { name: 'amount', key: false, source: 'text', delta: 'integer', state: { label: '', tone: 'normal' } },
@@ -79,12 +81,12 @@ describe("a table's page", () => {
 
   it("says what copying it again does: a halted one's halt is cleared", () => {
     const d = tableDetail();
-    expect(copyLines(d, false)).toEqual([
+    expect(copyLines(d, false, W(d))).toEqual([
       "The job clears the halt, takes public.refunds's schema from the source and copies the table; orders-pg restarts on n2 to take it, then keeps streaming.",
       'Without truncate, lake readers see the table as it is while it copies; rows deleted at the source meanwhile stay in Delta.',
     ]);
     const running = tableDetail({ halt: null, live: streaming(), node: null });
-    expect(copyLines(running, true)).toEqual([
+    expect(copyLines(running, true, W(running))).toEqual([
       'A job copies public.refunds again from the source; orders-pg restarts to take it, then keeps streaming.',
       'Truncate empties the table first: lake readers see it empty or partly copied until its copy ends.',
     ]);
@@ -103,23 +105,23 @@ describe("a table's page", () => {
     // A mirror's job takes no truncate: the dialog says why, whatever the box was.
     expect(copyLines(upserts, true, mirror)).toEqual([
       "The job clears the halt, takes public.refunds's schema from the source and copies the table; orders-pg restarts on n2 to take it, then keeps streaming.",
-      "The copy writes each of the table's rows as its key's latest message; a row deleted at the source meanwhile keeps its last message (no tombstone).",
+      "The copy writes the rows of the table as their keys' latest messages; a row deleted at the source meanwhile keeps its last message (no tombstone).",
       NO_TRUNCATE,
     ]);
     // A changelog topic takes a truncate's event.
     expect(copyLines(upserts, true, wordsOf(upserts, 'changelog'))[1]).toMatch(/^Truncate first writes a truncate event \(op t\)/);
-    expect(copyLines(upserts, true, wordsOf(upserts))).toHaveLength(2);
+    expect(copyLines(upserts, true, W(upserts))).toHaveLength(2);
   });
 
   it("speaks of a changelog's copy as events appended, not rows replaced", () => {
     const files = tableDetail({ sink_type: 'object_store' });
-    expect(copyLines(files, false)[1]).toBe(
+    expect(copyLines(files, false, W(files))[1]).toBe(
       "Without truncate, the copy appends the table's rows to the table's files as snapshot events (r): a row deleted at the source meanwhile gets no delete event.",
     );
-    expect(copyLines(files, true)[1]).toBe(
+    expect(copyLines(files, true, W(files))[1]).toBe(
       "Truncate first appends a truncate event (T) to the table's files, then the copy's rows (r): a reader that replays the log takes the T as the table emptied.",
     );
-    expect(haltPanel(files, NOW)!.fix).toBe(sinkWords('object_store').fixes.UNSAFE_DDL);
+    expect(haltPanel(files, NOW, W(files))!.fix).toBe(sinkWords('object_store').fixes.UNSAFE_DDL);
     const log = tableDetail();
     expect(copyLines(log, false, wordsOf(log, 'changelog'))[1]).toBe(
       "Without truncate, the copy appends the table's rows as snapshot events (r): a row deleted at the source meanwhile gets no delete event.",

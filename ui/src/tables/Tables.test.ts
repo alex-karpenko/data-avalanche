@@ -144,4 +144,16 @@ describe('the Tables page', () => {
     expect(foot(t)).toContain('committed to the table in its Delta table or its files');
     expect(foot(t)).toContain("Delta's tables only.");
   });
+
+  it("shows every table for ?show=costly while no Delta table is listed, as the hidden chip can't be cleared", () => {
+    const every = facts().pipelines.map((p) => p.id);
+    const rows = (t: HTMLElement) => t.querySelectorAll('tbody tr').length;
+    const all = render({ objectStore: every });
+    const n = rows(all.t);
+    unmount(mounted!);
+    const { t } = render({ path: '/ui/tables?show=costly', objectStore: every });
+    expect(rows(t)).toBe(n);
+    expect(n).toBeGreaterThan(0);
+    expect([...t.querySelectorAll('.chips a[aria-current="true"]')].map((a) => a.textContent?.trim().split(' ')[0])).toEqual(['All']);
+  });
 });

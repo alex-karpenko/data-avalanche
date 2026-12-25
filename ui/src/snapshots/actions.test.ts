@@ -58,7 +58,7 @@ describe("a job's actions", () => {
   it("speaks of the job's tables in their sink's words: a Kafka mirror's retry takes no truncate", () => {
     const done = jobs()[5];
     const lines = retryLines(done, 'all', true, null, sinkWords('kafka', 'mirror'));
-    expect(lines[1]).toMatch(/as its key's latest message/);
+    expect(lines[1]).toMatch(/their keys' latest messages/);
     expect(lines[2]).toBe(NO_TRUNCATE);
     expect(cancelLines(running(), 'n1', sinkWords('object_store'))[2]).toBe(
       'public.entries halts (COPY_CANCELLED): the job appended its truncate event first, so readers see it emptied, then partly copied, until a new job copies it.',

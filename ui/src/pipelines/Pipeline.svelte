@@ -100,7 +100,7 @@
     try {
       await api.send('POST', `/v1/pipelines/${encodeURIComponent(id)}/snapshots`, {
         tables: chosen,
-        truncate,
+        truncate: truncate && words.truncates !== null,
         ...noteBody(note),
       });
       chosen = [];

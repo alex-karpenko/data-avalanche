@@ -63,6 +63,8 @@ function render(
     listSink?: SinkAt['type'];
     /** The pipeline list's write mode. */
     mode?: SinkAt['write_mode'];
+    /** The pipeline list isn't read yet. */
+    noList?: boolean;
   } = {},
 ) {
   history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
@@ -74,6 +76,7 @@ function render(
   if (over.sink !== undefined) model.facts.pipelines[0].sink.type = over.sink;
   if (over.listSink !== undefined) model.facts.pipelines[0].sink.type = over.listSink;
   if (over.mode !== undefined) model.facts.pipelines[0].sink.write_mode = over.mode;
+  if (over.noList) model.facts.pipelines = [];
   const page = new TablePage(api, 'orders-pg', 'public.refunds');
   page.detail = over.missing || over.noDetail ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
   if (over.sink !== undefined && page.detail !== null) page.detail.sink_type = over.sink;
@@ -166,7 +169,7 @@ describe("a table's page", () => {
 
   it("says when the pipeline has no trace of the table", () => {
     const { t } = render({ missing: true });
-    expect(text(t.querySelector('[role="alert"]'))).toBe('orders-pg has no trace of a table public.refunds: none is configured, halted, copied or in the lake.');
+    expect(text(t.querySelector('[role="alert"]'))).toBe('orders-pg has no trace of a table public.refunds: none is configured, halted, copied or in its sink.');
   });
 
   it("says which parts couldn't be read", () => {
@@ -201,10 +204,32 @@ describe("a table's page", () => {
     const dialog = t.querySelector('[role="dialog"]')!;
     expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
     expect(text(dialog)).toContain("An upsert topic can't be emptied, so the job doesn't truncate.");
-    expect(text(dialog)).toContain("as its key's latest message");
+    expect(text(dialog)).toContain("their keys' latest messages");
     expect(text(t.querySelector('.halt'))).toContain('start the table afresh in Kafka');
     dialog.querySelector<HTMLButtonElement>('button.go')!.click();
     for (let i = 0; i < 4; i++) await tick();
     expect(api.sent).toEqual([['POST', '/v1/pipelines/orders-pg/snapshots', { tables: ['public.refunds'], truncate: false }]]);
+  });
+
+  it("offers a Kafka table no truncate until the list names its pipeline: its mode isn't known", async () => {
+    const { t, api } = render({ sink: 'kafka', noList: true });
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    expect(t.querySelector('[role="dialog"] input[type="checkbox"]')).toBeNull();
+    t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')!.click();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(api.sent[0][2]).toEqual({ tables: ['public.refunds'], truncate: false });
+  });
+
+  it("offers a Kafka changelog table's copy its truncate once the list says so, and sends it", async () => {
+    const { t, api } = render({ sink: 'kafka', mode: 'changelog' });
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    const box = t.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!;
+    box.click();
+    flushSync();
+    t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')!.click();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(api.sent[0][2]).toEqual({ tables: ['public.refunds'], truncate: true });
   });
 });
