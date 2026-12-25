@@ -10,7 +10,9 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use data_avalanche_core::{CommitMarker, SnapshotStep, SourcePosition, TableRef, TxnPin};
+use data_avalanche_core::{
+    CommitMarker, SnapshotStep, SourcePosition, TableRef, TxnPin, WriteMode,
+};
 use serde::{Deserialize, Serialize};
 
 /// The record's format; another is refused, naming both.
@@ -38,6 +40,10 @@ pub struct MarkerRecord {
     pub identifier: Vec<String>,
     /// The messages' encoding the table was created with (`json`, `avro`, `protobuf`): it doesn't change.
     pub encoding: String,
+    /// The table's write mode, `changelog` (its events) or `mirror` (an upsert topic): it doesn't
+    /// change (config §9.4). A record written before M20f has none: `changelog`.
+    #[serde(default = "changelog")]
+    pub write_mode: String,
     /// The table's Hop 2 schema (its `upsert_schema` and every column `evolve` added), as an
     /// Arrow IPC schema message, base64.
     pub schema: String,
@@ -63,6 +69,10 @@ pub enum StepDoc {
     },
 }
 
+fn changelog() -> String {
+    WriteMode::Changelog.as_str().to_owned()
+}
+
 /// A table's key in the markers topic: `["<pipeline>","<schema>","<table>"]`, so no name needs
 /// escaping, and two pipelines' records never share a key (D-M20c.16).
 pub fn marker_key(pipeline: &str, table: &TableRef) -> Vec<u8> {
@@ -81,6 +91,7 @@ impl MarkerRecord {
         pipeline: &str,
         topic: &str,
         encoding: &str,
+        write_mode: WriteMode,
         schema: &SchemaRef,
         identifier: &[String],
     ) -> Result<Self, String> {
@@ -95,6 +106,7 @@ impl MarkerRecord {
             topic: topic.to_owned(),
             identifier: identifier.to_vec(),
             encoding: encoding.to_owned(),
+            write_mode: write_mode.as_str().to_owned(),
             schema: schema_text(schema)?,
         })
     }
@@ -238,8 +250,15 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_with_its_marker_and_schema() {
-        let mut r = MarkerRecord::new("p", "shop.public.orders", "json", &schema(), &["id".into()])
-            .unwrap();
+        let mut r = MarkerRecord::new(
+            "p",
+            "shop.public.orders",
+            "json",
+            WriteMode::Changelog,
+            &schema(),
+            &["id".into()],
+        )
+        .unwrap();
         assert_eq!(r.marker().unwrap(), None);
         let marker = CommitMarker {
             owner_epoch: 3,
@@ -280,8 +299,21 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_a_write_mode_is_a_changelog_s() {
+        let r = MarkerRecord::new("p", "t", "json", WriteMode::Mirror, &schema(), &[]).unwrap();
+        assert_eq!(r.write_mode, "mirror");
+        let mut v: serde_json::Value = serde_json::from_slice(&r.to_bytes()).unwrap();
+        v.as_object_mut().unwrap().remove("write_mode");
+        let old = MarkerRecord::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(
+            old.write_mode, "changelog",
+            "M20c's records are a changelog's"
+        );
+    }
+
+    #[test]
     fn a_corrupt_record_is_an_error() {
-        let good = MarkerRecord::new("p", "t", "json", &schema(), &[]).unwrap();
+        let good = MarkerRecord::new("p", "t", "json", WriteMode::Mirror, &schema(), &[]).unwrap();
         let mut other = good.clone();
         other.version = 2;
         assert!(

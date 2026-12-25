@@ -76,7 +76,7 @@ pub(super) async fn get(path: &str) -> Value {
 }
 
 /// The registry's latest version of `subject`: its id and its schema, as JSON.
-async fn latest(subject: &str) -> (u32, Value) {
+pub(super) async fn latest(subject: &str) -> (u32, Value) {
     let v = get(&format!("/subjects/{subject}/versions/latest")).await;
     let id = u32::try_from(v["id"].as_u64().unwrap_or_else(|| panic!("{subject}: {v}"))).unwrap();
     (

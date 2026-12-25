@@ -29,6 +29,7 @@ use crate::sink::BeforeCommit;
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 mod avro;
+mod mirror;
 mod protobuf;
 
 const BROKER: &str = "localhost:59092";
@@ -306,7 +307,7 @@ async fn a_callers_bug_is_refused_before_any_connection() {
         reposition: false,
     };
     let e = s.commit(cs, marker(1, &l)).await.unwrap_err();
-    assert!(e.to_string().contains("appends only"), "{e}");
+    assert!(e.to_string().contains("needs write_mode mirror"), "{e}");
     let partitioned = TableSpec {
         partition_by: vec![data_avalanche_core::PartitionField {
             column: "id".into(),

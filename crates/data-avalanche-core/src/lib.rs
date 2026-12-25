@@ -22,7 +22,7 @@ pub mod source;
 pub mod table;
 pub mod value;
 
-pub use append::{appended_schema, check_log_columns, with_fields};
+pub use append::{appended_schema, check_log_columns, check_set_columns, with_fields};
 pub use change_log::{
     BEFORE_IMAGE_COLUMN, LogTxn, TRUNCATE_OP, TableChangeLog, TableChanges, UNCHANGED_COLUMN,
     log_schema, unchanged_field, unchanged_names,
