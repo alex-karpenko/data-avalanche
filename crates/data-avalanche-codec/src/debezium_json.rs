@@ -7,7 +7,7 @@ use std::io::Write;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use data_avalanche_core::TableChangeLog;
+use data_avalanche_core::{TableChangeLog, TableChangeSet};
 
 use crate::CodecError;
 use crate::cell::Cell;
@@ -15,6 +15,7 @@ use crate::debezium::{
     ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Scalar, TABLE_KEY_FIELD,
     encode_times, envelope, push_event, twos_complement, uuid_text, zoned_text,
 };
+use crate::debezium_upsert::upserts;
 use crate::json::{Obj, non_finite, string};
 
 /// How [`debezium_json`] writes the messages.
@@ -64,6 +65,57 @@ pub fn debezium_json(
         push_event(&mut messages, e.op, key, value, opts.tombstones);
     }
     Ok(messages)
+}
+
+/// How [`upsert_json`] writes an upsert topic's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpsertJson {
+    /// Wrap the key and the value with their Connect schemas (`JsonConverter`'s
+    /// `schemas.enable`).
+    pub schemas: bool,
+    /// The table shares its topic: each key also carries [`TABLE_KEY_FIELD`], as in
+    /// [`DebeziumJson`].
+    pub table_in_key: bool,
+}
+
+/// A mirror's change set as an upsert topic's JSON messages (D-M20f.1, probe K13): each delete a
+/// tombstone (the key, a null value), then each upsert the row alone, `<topic>.Value`, in
+/// the set's columns. Debezium's own JSON delete through `ExtractNewRecordState` is the value's
+/// schema with a null payload, which compaction keeps: ours is a tombstone, as Avro's and
+/// Protobuf's are (`Type_Mapping.md` Hop 3c).
+///
+/// # Errors
+/// The set has no key; a cell's errors otherwise.
+pub fn upsert_json(
+    cs: &TableChangeSet,
+    source: &DebeziumSource,
+    opts: &UpsertJson,
+) -> Result<Vec<KafkaMessage>, CodecError> {
+    let u = upserts(cs, source)?;
+    let key_schema = schema_text(&u.key_schema(opts.table_in_key)?);
+    let value_schema = schema_text(&u.value_schema()?);
+    let shared = opts.table_in_key.then_some(u.topic.as_str());
+    u.messages
+        .iter()
+        .map(|m| {
+            let key = wrap(opts.schemas, &key_schema, |out| {
+                fields(out, &u.key_columns, &m.key, shared)
+            })?;
+            let value = m
+                .row
+                .as_ref()
+                .map(|row| {
+                    wrap(opts.schemas, &value_schema, |out| {
+                        fields(out, &u.value_columns, row, None)
+                    })
+                })
+                .transpose()?;
+            Ok(KafkaMessage {
+                key: Some(key),
+                value,
+            })
+        })
+        .collect()
 }
 
 /// `body`, wrapped as `{"schema": schema, "payload": body}` when `schemas`.

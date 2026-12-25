@@ -13,7 +13,7 @@
 //! scalars packed. A repeated field can't hold a null: an array with a null element is refused
 //! (D-M20e.2), as the converter fails on it.
 
-use data_avalanche_core::TableChangeLog;
+use data_avalanche_core::{TableChangeLog, TableChangeSet};
 
 use crate::CodecError;
 use crate::avro::avro_name;
@@ -22,6 +22,7 @@ use crate::debezium::{
     ConnectSchema, DebeziumSource, Envelope, Event, KafkaMessage, Kind, Scalar, encode_times,
     envelope, push_event, twos_complement, uuid_text, zoned_text,
 };
+use crate::debezium_upsert::{Upserts, upserts};
 
 /// How [`debezium_protobuf`] writes the messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,96 @@ pub fn debezium_protobuf(
         );
     }
     Ok(messages)
+}
+
+/// How [`upsert_protobuf`] writes an upsert topic's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpsertProtobuf {
+    /// The id of the key's subject's schema ([`ProtobufSchemas::key`]), framed into every key.
+    pub key_schema_id: u32,
+    /// The id of the value's subject's schema ([`ProtobufSchemas::value`]), framed into every
+    /// value.
+    pub value_schema_id: u32,
+    /// The table shares its topic: each key also carries
+    /// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD), as in [`DebeziumProtobuf`].
+    pub table_in_key: bool,
+}
+
+/// An upsert topic's `.proto` files (D-M20f.1, probe K13): the key's, as the `debezium`
+/// envelope's, and the value's, message `Value` in package `<topic>`; `key` and `key_name` are
+/// always present.
+///
+/// # Errors
+/// As [`upsert_protobuf`].
+pub fn upsert_protobuf_schemas(
+    cs: &TableChangeSet,
+    source: &DebeziumSource,
+    table_in_key: bool,
+) -> Result<ProtobufSchemas, CodecError> {
+    upsert_schemas(&upserts(cs, source)?, table_in_key).map(|(texts, ..)| texts)
+}
+
+fn upsert_schemas(
+    u: &Upserts<'_>,
+    table_in_key: bool,
+) -> Result<(ProtobufSchemas, ConnectSchema, ConnectSchema), CodecError> {
+    let key = u.key_schema(table_in_key)?;
+    let value = u.value_schema()?;
+    let texts = ProtobufSchemas {
+        key: Some(proto_file(&key)?),
+        value: proto_file(&value)?,
+        key_name: key.name.clone(),
+        value_name: value
+            .name
+            .clone()
+            .ok_or_else(|| CodecError::Shape("the value schema has no name".into()))?,
+    };
+    Ok((texts, key, value))
+}
+
+/// A mirror's change set as an upsert topic's Protobuf messages, framed with the given schema
+/// ids: each delete a tombstone, then each upsert the row alone, in the set's columns.
+///
+/// # Errors
+/// The set has no key; a name that isn't a Protobuf identifier, and
+/// an array with a null element (D-M20e.2); a cell's errors otherwise.
+pub fn upsert_protobuf(
+    cs: &TableChangeSet,
+    source: &DebeziumSource,
+    opts: &UpsertProtobuf,
+) -> Result<Vec<KafkaMessage>, CodecError> {
+    let u = upserts(cs, source)?;
+    let (_, key_schema, value_schema) = upsert_schemas(&u, opts.table_in_key)?;
+    let (Kind::Struct(key_fields), Kind::Struct(value_fields)) =
+        (&key_schema.kind, &value_schema.kind)
+    else {
+        return Err(CodecError::Shape(
+            "a key or value schema isn't a struct".into(),
+        ));
+    };
+    let shared = opts.table_in_key.then(|| Cell::Text(&u.topic));
+    u.messages
+        .iter()
+        .map(|m| {
+            let cells: Vec<Cell<'_>> = m.key.iter().cloned().chain(shared.clone()).collect();
+            let mut body = Vec::new();
+            message(&mut body, key_fields, &cells, "the key")?;
+            let key = framed(opts.key_schema_id, &body);
+            let value = m
+                .row
+                .as_deref()
+                .map(|row| {
+                    let mut body = Vec::new();
+                    message(&mut body, value_fields, row, "the value")
+                        .map(|()| framed(opts.value_schema_id, &body))
+                })
+                .transpose()?;
+            Ok(KafkaMessage {
+                key: Some(key),
+                value,
+            })
+        })
+        .collect()
 }
 
 /// Confluent's framing: `0x00`, the id big-endian, the message indexes `[0]` as one `0x00`.

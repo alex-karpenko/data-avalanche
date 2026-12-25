@@ -5,7 +5,9 @@
 //! (D-M20b.3), Debezium 3.8's change events as Kafka messages, in JSON ([`debezium_json`]) or
 //! in Avro in Confluent's wire format ([`debezium_avro`], its schemas [`debezium_avro_schemas`]),
 //! or in Protobuf in the same framing ([`debezium_protobuf`], its `.proto` files
-//! [`debezium_protobuf_schemas`]).
+//! [`debezium_protobuf_schemas`]); and a mirror's change set as an **upsert topic**'s messages
+//! (D-M20f.1), each row alone as Debezium's `ExtractNewRecordState` leaves it and each delete a
+//! tombstone ([`upsert_json`], [`upsert_avro`], [`upsert_protobuf`]).
 
 mod avro;
 mod cbor;
@@ -15,6 +17,7 @@ mod debezium;
 mod debezium_avro;
 mod debezium_json;
 mod debezium_protobuf;
+mod debezium_upsert;
 mod encoding;
 mod error;
 mod json;
@@ -22,10 +25,14 @@ mod parquet_file;
 mod row;
 
 pub use debezium::{Connector, DebeziumSource, KafkaMessage, TABLE_KEY_FIELD, debezium_topic};
-pub use debezium_avro::{AvroSchemas, DebeziumAvro, debezium_avro, debezium_avro_schemas};
-pub use debezium_json::{DebeziumJson, debezium_json};
+pub use debezium_avro::{
+    AvroSchemas, DebeziumAvro, UpsertAvro, debezium_avro, debezium_avro_schemas, upsert_avro,
+    upsert_avro_schemas,
+};
+pub use debezium_json::{DebeziumJson, UpsertJson, debezium_json, upsert_json};
 pub use debezium_protobuf::{
-    DebeziumProtobuf, ProtobufSchemas, debezium_protobuf, debezium_protobuf_schemas,
+    DebeziumProtobuf, ProtobufSchemas, UpsertProtobuf, debezium_protobuf,
+    debezium_protobuf_schemas, upsert_protobuf, upsert_protobuf_schemas,
 };
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;

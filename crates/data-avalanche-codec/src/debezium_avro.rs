@@ -21,7 +21,7 @@ use arrow_avro::writer::WriterBuilder;
 use arrow_avro::writer::format::AvroSoeFormat;
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
-use data_avalanche_core::TableChangeLog;
+use data_avalanche_core::{TableChangeLog, TableChangeSet};
 
 use crate::avro::avro_name;
 use crate::cell::Cell;
@@ -29,6 +29,7 @@ use crate::debezium::{
     ConnectSchema, DebeziumSource, Envelope, KafkaMessage, Kind, Scalar, encode_times, envelope,
     push_event, uuid_text, zoned_text,
 };
+use crate::debezium_upsert::{Upserts, upserts};
 use crate::json::{Obj, string};
 use crate::{CodecError, Encoding};
 
@@ -155,6 +156,114 @@ pub fn debezium_avro(
         push_event(&mut messages, e.op, key, value, opts.tombstones);
     }
     Ok(messages)
+}
+
+/// How [`upsert_avro`] writes an upsert topic's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpsertAvro {
+    /// The id of the key's subject's schema ([`AvroSchemas::key`]), framed into every key.
+    pub key_schema_id: u32,
+    /// The id of the value's subject's schema ([`AvroSchemas::value`]), framed into every value.
+    pub value_schema_id: u32,
+    /// The table shares its topic: each key also carries
+    /// [`TABLE_KEY_FIELD`](crate::TABLE_KEY_FIELD), as in [`DebeziumAvro`].
+    pub table_in_key: bool,
+}
+
+/// An upsert topic's Avro schemas (D-M20f.1, probe K13): the key's, as the `debezium`
+/// envelope's, and the value's, the record `Value` in namespace `<topic>`; `key` and `key_name`
+/// are always present.
+///
+/// # Errors
+/// As [`upsert_avro`]; a name that isn't an Avro name, as [`debezium_avro_schemas`].
+pub fn upsert_avro_schemas(
+    cs: &TableChangeSet,
+    source: &DebeziumSource,
+    table_in_key: bool,
+) -> Result<AvroSchemas, CodecError> {
+    upsert_schemas(&upserts(cs, source)?, table_in_key)
+}
+
+fn upsert_schemas(u: &Upserts<'_>, table_in_key: bool) -> Result<AvroSchemas, CodecError> {
+    let key = u.key_schema(table_in_key)?;
+    let value = u.value_schema()?;
+    Ok(AvroSchemas {
+        key: Some(schema_text(&key)?),
+        value: schema_text(&value)?,
+        key_name: key.name,
+        value_name: value
+            .name
+            .ok_or_else(|| CodecError::Shape("the value schema has no name".into()))?,
+    })
+}
+
+/// A mirror's change set as an upsert topic's Avro messages, framed with the given schema ids:
+/// each delete a tombstone, then each upsert the row alone, in the set's columns.
+///
+/// # Errors
+/// The set has no key; a name that isn't an Avro name; a cell's errors otherwise.
+pub fn upsert_avro(
+    cs: &TableChangeSet,
+    source: &DebeziumSource,
+    opts: &UpsertAvro,
+) -> Result<Vec<KafkaMessage>, CodecError> {
+    let u = upserts(cs, source)?;
+    let texts = upsert_schemas(&u, opts.table_in_key)?;
+    if u.messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_schema = u.key_schema(opts.table_in_key)?;
+    let Kind::Struct(key_fields) = &key_schema.kind else {
+        unreachable!("a key schema is a struct")
+    };
+    let shared = opts.table_in_key.then(|| Cell::Text(&u.topic));
+    let keys: Vec<Vec<Cell<'_>>> = u
+        .messages
+        .iter()
+        .map(|m| m.key.iter().cloned().chain(shared.clone()).collect())
+        .collect();
+    let keys: Vec<&[Cell<'_>]> = keys.iter().map(Vec::as_slice).collect();
+    let key_text = texts.key.as_deref().expect("an upsert topic's key schema");
+    let keys = encode(
+        &key_schema,
+        key_text,
+        opts.key_schema_id,
+        struct_columns(key_fields, &keys)?,
+    )?;
+    let value_schema = u.value_schema()?;
+    let Kind::Struct(value_fields) = &value_schema.kind else {
+        unreachable!("a value schema is a struct")
+    };
+    let rows: Vec<&[Cell<'_>]> = u.messages.iter().filter_map(|m| m.row.as_deref()).collect();
+    let mut values = if rows.is_empty() {
+        Vec::new()
+    } else {
+        encode(
+            &value_schema,
+            &texts.value,
+            opts.value_schema_id,
+            struct_columns(value_fields, &rows)?,
+        )?
+    }
+    .into_iter();
+    u.messages
+        .iter()
+        .zip(keys)
+        .map(|(m, key)| {
+            let value = match m.row {
+                Some(_) => Some(
+                    values
+                        .next()
+                        .ok_or_else(|| CodecError::Shape("a row without its datum".into()))?,
+                ),
+                None => None,
+            };
+            Ok(KafkaMessage {
+                key: Some(key),
+                value,
+            })
+        })
+        .collect()
 }
 
 /// Each row of `columns` (a record of `schema`) as one framed datum, through `arrow-avro`'s
