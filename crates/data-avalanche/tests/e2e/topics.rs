@@ -8,7 +8,7 @@ use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::Value;
@@ -53,7 +53,12 @@ pub fn raw(topic: &str) -> Vec<Raw> {
     let mut out = vec![];
     loop {
         match consumer.poll(Duration::from_secs(20)) {
-            None => panic!("{topic}: no end in 20 s"),
+            // No end in time: what was read so far, which a caller inside `eventually` reads
+            // again; a test that asserts on it fails on what is missing.
+            None => {
+                eprintln!("{topic}: no end in 20 s; {} messages so far", out.len());
+                return out;
+            }
             Some(Err(KafkaError::PartitionEOF(_))) => return out,
             Some(Err(e)) => panic!("{topic}: {e}"),
             Some(Ok(m)) => out.push((m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec))),
@@ -141,7 +146,35 @@ pub async fn delete_topics(prefix: &str) {
         .await
         .expect("the topics deleted")
     {
-        r.unwrap_or_else(|(t, e)| panic!("{t} isn't deleted: {e}"));
+        match r {
+            // Already gone, or being deleted.
+            Ok(_) | Err((_, RDKafkaErrorCode::UnknownTopicOrPartition)) => {}
+            Err((t, e)) => panic!("{t} isn't deleted: {e}"),
+        }
+    }
+}
+
+/// Deletes every registry subject whose name starts with `prefix` (a topic's `-key` and
+/// `-value`): soft, then permanently, so a run leaves none behind. What the registry doesn't
+/// answer or doesn't know is left: a test that never used it has none.
+pub async fn delete_subjects(prefix: &str) {
+    let http = reqwest::Client::new();
+    let Ok(listed) = http.get(format!("{REGISTRY}/subjects")).send().await else {
+        return;
+    };
+    let Ok(text) = listed.text().await else {
+        return;
+    };
+    let Ok(subjects) = serde_json::from_str::<Vec<String>>(&text) else {
+        return;
+    };
+    for subject in subjects.iter().filter(|s| s.starts_with(prefix)) {
+        for suffix in ["", "?permanent=true"] {
+            let _ = http
+                .delete(format!("{REGISTRY}/subjects/{subject}{suffix}"))
+                .send()
+                .await;
+        }
     }
 }
 

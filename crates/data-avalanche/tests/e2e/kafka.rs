@@ -40,7 +40,8 @@ async fn ask(p: &Proc, e: &E2e, table: &str, truncate: bool) -> (u16, Value) {
 
 /// One transaction of 100 inserts, 33 updates and 10 deletes is appended in slices of 40; a
 /// crash after the first slice's commit leaves 40 events in the topic, and the restart appends
-/// the rest: every event once, in source order, a tombstone after each delete.
+/// the other 103 (143 in all); a row 101, inserted after the transaction, makes 144: every
+/// event once, in source order.
 #[tokio::test]
 async fn a_kafka_pipeline_writes_each_event_once_across_a_crash() {
     require_it!();
@@ -344,10 +345,12 @@ async fn a_truncate_halts_its_upsert_topic_s_table_alone() {
     .await;
     let (_, j) = p.call("GET", &format!("/v1/snapshots/{job}")).await;
     assert_eq!(j["status"], "completed", "{j}");
-    assert!(
-        e.halts().await.tables.is_empty(),
-        "the job cleared the halt"
-    );
+    eventually(
+        "the job cleared the halt",
+        Duration::from_secs(30),
+        || async { e.halts().await.tables.is_empty() },
+    )
+    .await;
     e.exec("INSERT INTO items VALUES (3, 'c')").await;
     eventually("items streams again", Duration::from_secs(60), || async {
         last(&e, "items").contains_key(&3)

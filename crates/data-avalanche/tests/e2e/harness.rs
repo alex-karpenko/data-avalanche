@@ -1034,6 +1034,7 @@ pipelines:
         delete_prefix(self.store.objects().as_ref(), &self.prefix).await;
         if self.kafka {
             crate::topics::delete_topics(&self.topic_prefix()).await;
+            crate::topics::delete_subjects(&self.topic_prefix()).await;
         }
         self.cleaned = true;
     }
