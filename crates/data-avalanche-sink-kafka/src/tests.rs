@@ -1021,6 +1021,26 @@ async fn two_tables_never_fill_the_template_to_one_topic() {
     assert_eq!(messages(&plain(), &topic).len(), 1);
 }
 
+/// The table page reads a table's facts and its columns at once, through one reader: one read
+/// of the markers topic serves both. A later call reads it again.
+#[tokio::test]
+async fn a_reader_s_calls_made_at_once_share_one_markers_read() {
+    require_it!();
+    let prefix = unique("oneread");
+    let w = bound(config(&prefix));
+    w.ensure_table(&spec(true)).await.unwrap();
+    append(&w, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    let r = KafkaSink::reader(config(&prefix));
+    let reads = || r.markers_reads.load(std::sync::atomic::Ordering::Relaxed);
+    let t = items();
+    let (facts, state) = tokio::join!(r.facts(&t), r.table_state(&t));
+    assert_eq!(facts.unwrap().unwrap().version, 1);
+    assert!(state.unwrap().schema.is_some(), "the marker's columns");
+    assert_eq!(reads(), 1, "one read for both");
+    assert_eq!(r.facts(&items()).await.unwrap().unwrap().version, 1);
+    assert_eq!(reads(), 2, "a later call reads again");
+}
+
 #[tokio::test]
 async fn the_reader_never_fences_the_writer() {
     require_it!();

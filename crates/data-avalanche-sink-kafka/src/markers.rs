@@ -21,6 +21,9 @@ impl KafkaSink {
     /// The markers topic's records, read to its high watermark, committed only: the last per
     /// table. `Transient` while an open transaction holds the read back past the timeout.
     pub(crate) async fn read_markers(&self) -> Result<BTreeMap<TableRef, MarkerRecord>, SinkError> {
+        #[cfg(test)]
+        self.markers_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let topic = self.config.markers_topic();
         if !self.exists(&topic).await? {
             return Ok(BTreeMap::new());

@@ -11,7 +11,7 @@
 //! markers it reads say whether the failed commit landed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -99,6 +99,9 @@ struct TopicFacts {
     compacted: bool,
 }
 
+/// The pipeline's marker records, by table: the last one each table has.
+type Markers = BTreeMap<TableRef, MarkerRecord>;
+
 /// The live producer and what it has read.
 struct Writer {
     producer: OffRuntime<FutureProducer<Errors>>,
@@ -123,8 +126,12 @@ pub struct KafkaSink {
     capabilities: SinkCapabilities,
     pub(crate) errors: Errors,
     /// `false` for a reader (the API's table facts): it never builds a producer, which would
-    /// fence the writer, and reads the markers afresh each call.
+    /// fence the writer, and reads the markers afresh, but for calls made at once.
     writes: bool,
+    /// A reader's last markers read and when it ended. A call that asked before that end takes
+    /// it, so calls made at once share one read (the table page's facts and columns, read
+    /// together); a later call reads again.
+    last_read: tokio::sync::Mutex<Option<(Instant, Arc<Markers>)>>,
     source: Mutex<Option<DebeziumSource>>,
     /// The writer's registry client, with [`MessageEncoding::Avro`] and
     /// [`MessageEncoding::Protobuf`]; built with the sink, so a
@@ -137,6 +144,9 @@ pub struct KafkaSink {
     /// Tests: how long the markers read may wait for the partition's end.
     #[cfg(test)]
     pub(crate) markers_timeout: Mutex<Duration>,
+    /// Tests: how many times the markers topic was read.
+    #[cfg(test)]
+    pub(crate) markers_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Tests: just before an append's `commit_transaction`, the process dies (the producer is
@@ -188,12 +198,15 @@ impl KafkaSink {
             },
             errors: Errors::default(),
             writes,
+            last_read: tokio::sync::Mutex::new(None),
             source: Mutex::new(None),
             state: tokio::sync::Mutex::new(State::Idle),
             #[cfg(test)]
             before_commit: Mutex::new(BeforeCommit::Continue),
             #[cfg(test)]
             markers_timeout: Mutex::new(CALL_TIMEOUT),
+            #[cfg(test)]
+            markers_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -279,14 +292,23 @@ impl KafkaSink {
         })
     }
 
-    /// `f` of the markers: the writer's cache, or a fresh read (a reader's, or a fenced
-    /// writer's: what the newer owner wrote).
+    /// `f` of the markers: the writer's cache, or a fresh read (a reader's, shared by the calls
+    /// made at once, or a fenced writer's: what the newer owner wrote).
     async fn with_markers<T>(
         &self,
         f: impl FnOnce(&BTreeMap<TableRef, MarkerRecord>) -> T,
     ) -> Result<T, SinkError> {
         if !self.writes {
-            return Ok(f(&self.read_markers().await?));
+            let asked = Instant::now();
+            let mut last = self.last_read.lock().await;
+            if let Some((ended, markers)) = last.as_ref()
+                && *ended >= asked
+            {
+                return Ok(f(markers));
+            }
+            let markers = Arc::new(self.read_markers().await?);
+            *last = Some((Instant::now(), Arc::clone(&markers)));
+            return Ok(f(&markers));
         }
         let mut state = self.state.lock().await;
         match self.live(&mut state).await? {
@@ -1101,8 +1123,9 @@ impl Sink for KafkaSink {
         if cs.truncate {
             return Err(permanent(format!(
                 "table {table}: a truncate can't be written to its upsert topic {topic}: Kafka \
-                 can't clear a topic, and the sink doesn't know every key it holds. Delete and \
-                 re-create the topic, then re-seed the pipeline"
+                 can't clear a topic, and the sink doesn't know every key it holds. To start the \
+                 topic afresh, delete it and create it again, compacted, then copy the table with \
+                 a snapshot job without truncate (on a topic tables share, every table on it)"
             )));
         }
         // Read once per producer: a topic that isn't compacted warns (D-M20f.4).
