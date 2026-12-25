@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -308,7 +308,9 @@ Parquet).
 #### 7.1.4 Kafka (Debezium events)
 
 Each message carries its own schema (with `sink.kafka.schemas: true`), or in Avro and Protobuf its
-schemas' registry ids; the table's marker record keeps the table's (M20c, `Data-Flow.md` Phase 4). Hence:
+schemas' registry ids; the table's marker record keeps the table's (M20c, `Data-Flow.md` Phase 4).
+In mirror mode (upsert topics, M20f) the schema is the row's, `<topic>.Value`, and evolves the
+same way: a row carries the columns the source had at the change. Hence:
 
 - **Add column** → Applied: later messages carry it.
 - **Drop column** → **Degraded**: later messages lack it.

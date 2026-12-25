@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-25
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -573,10 +573,12 @@ For every `TableChangeSet` the sink must:
    `truncate` clear precedes them in the same flush. Cross-table atomicity is not provided
    (per-table commits). The object-store sink commits a table by its marker: a reader that lists
    the files may see an uncommitted attempt's files until the table's next append deletes them
-   (Object-store realization).
+   (Object-store realization). Kafka's upsert topics can't be cleared: a `truncate` halts the
+   table (Kafka realization, mirror mode).
 2. **Be idempotent under replay.** Mirror (`commit`): applying the same change set twice yields the
    same table content (PK-upsert semantics); idempotency is the correctness basis, and the position
-   guard is an optimization. Changelog (`append`): an append isn't idempotent, so the
+   guard is an optimization. Kafka's upsert topics append, so there the marker record in the
+   transaction is the basis, as in changelog. Changelog (`append`): an append isn't idempotent, so the
    per-transaction guard below is the correctness basis, and the events and the marker land in one
    atomic commit (object store: the marker's commit CAS is the commit point; the files land before
    it. Kafka: the transaction holding the events and the marker record; its commit is the commit
@@ -814,8 +816,8 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
 
 ### Kafka realization (`sink.type: kafka`)
 
-Debezium change events in Kafka topics, changelog mode only (probes K1–K5; M20c). One Kafka
-transaction per table per flush:
+Debezium change events in Kafka topics (probes K1–K5; M20c), or in mirror mode upsert topics
+(probe K13; M20f). One Kafka transaction per table per flush:
 
 ```
 For each TableChangeLog (after the fence and the changelog guard):
@@ -866,6 +868,27 @@ For each TableChangeLog (after the fence and the changelog guard):
    `Schema_Change_Detection_and_Evolution.md` §7.1.4). An append writes its own events; nothing is
    read or rewritten. Consumers read with `isolation.level=read_committed`, and an open
    transaction stalls them on its partitions for up to `transaction_timeout` (K4).
+
+**Mirror mode (`write_mode: mirror`, M20f).** A `TableChangeSet` is committed as changelog's log
+is appended: one transaction of the set's messages and the marker record, after the fence and the
+guard (a marker that covers the set's position: `SkippedCovered`), items 1–3 and 5 unchanged.
+1. **Messages:** `upsert_json`, `upsert_avro` or `upsert_protobuf` (Hop 3c, upsert topics): the
+   deletes first, each a tombstone (the key, a null value), then each upserted row, keyed by its
+   identifier, its value the row alone as Debezium's `ExtractNewRecordState` writes it at its
+   defaults (`<topic>.Value`; in Avro and Protobuf registered as item 4 says). The value has the
+   set's own columns: a column dropped since is no longer in it. A cell PostgreSQL left out
+   (unchanged TOAST) carries `__debezium_unavailable_value`. No headers are written.
+2. **Truncate:** a set that truncates, a snapshot job's truncate among them, halts the table
+   (`SINK_REJECTED`) and writes nothing: Kafka can't clear a topic, and the sink doesn't know
+   every key the topic holds. The way out is a new topic and a re-seed.
+3. **Topics:** a table needs an identifier (a keyless one halts). A topic the sink creates is
+   compacted (`cleanup.policy` `compact`) unless `topic_config` sets `cleanup.policy`; an existing
+   topic that isn't compacted is used, with a warning.
+4. **The mode is the table's:** the marker record keeps the write mode the table was created
+   with (a record without one, written before M20f, is a changelog's), and a pipeline of the
+   other mode halts the table (`SINK_REJECTED`).
+5. **A set without rows** (a reposition, or every change already covered) writes the marker
+   record alone.
 
 ---
 
