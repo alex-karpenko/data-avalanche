@@ -647,7 +647,8 @@ DA-API-24. The release (`v1.4.0-release.md`) comes next.
 
 Oleksii asked (2026-12-25) for all six tasks, the whole-branch review and the PR without pauses, for this
 milestone only. Each task was implemented from the verified patch's slice, test-first, with one reviewer per
-task; then a whole-branch review; then one fix wave.
+task; then a whole-branch review; then two fix waves, each with a scoped re-review, and a last
+wording fix of this record.
 
 1. **Page counts (V9).** The docs build makes 34 pages with `kafka.md` (33 source pages plus the 404 page);
    `main` makes 33. V9 had counted one fewer on both sides.
@@ -667,15 +668,17 @@ task; then a whole-branch review; then one fix wave.
    registry. The example gained `encoding: avro` and `schema_registry.url`.
 5. **Review Focus 1 corrected.** It said the emptied-words "still say what a log's truncate leaves". On an
    upsert topic a truncate halts the table and writes nothing, so a Kafka mirror's words say that instead.
-6. **The way out on a shared topic.** The docs now pause the pipeline before deleting and re-creating a topic:
+6. **The way out on a shared topic.** The docs now pause the pipeline before deleting a topic:
    otherwise the other tables on it keep producing, the broker auto-creates the topic uncompacted, and the
-   create fails. The product's texts (API, sink, console) and the spec's wording (S-M20g.1) are unchanged; the
+   create fails. Pausing narrows that window, it doesn't close it (a paused pipeline keeps its producer), so
+   the topic is created again right after the delete, with a `kafka-configs.sh` fallback if it came back. The product's texts (API, sink, console) and the spec's wording (S-M20g.1) are unchanged; the
    spec's wording could take the same step (to propose separately).
 7. **The whole-branch review** found no Critical issue; one Important (this record) and minors (the console's
    words: an upsert topic's emptied text, "each of each table's", the running job card's "lake readers", no
    truncate before a Kafka table's mode is known, a stale ticked truncate; tests: a failed markers read isn't
    kept, the retry's 422 text, the Job page; the E2E: registry subjects left behind, a topic already deleted,
-   halts checked at once; docs: the doubled link, "re-seed"). All fixed in one wave, then a scoped re-review.
+   halts checked at once; docs: the doubled link, "re-seed"). They were fixed in the first wave, the
+   re-review's leftovers in the second (item 9).
    The wave's UI tests and the failed-markers-read test were written after their code (the latter pins
    behaviour that already held). A registry subject left by earlier Avro runs was deleted by hand from
    the test registry; the harness now deletes its own.
