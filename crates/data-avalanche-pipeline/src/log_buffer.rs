@@ -204,7 +204,7 @@ impl TableLog {
             .map(|e| {
                 Ok(LoggedEvent {
                     values: carry(&e.values)?,
-                    before: e.before.as_deref().map(&carry).transpose()?,
+                    before: e.before.as_deref().map(carry).transpose()?,
                     ..e.clone()
                 })
             })

@@ -66,7 +66,7 @@ fn v2_cpu(text: &str) -> Option<f64> {
     let mut parts = text.split_whitespace();
     let quota: f64 = parts.next()?.parse().ok()?;
     let period: f64 = parts.next()?.parse().ok()?;
-    (period > 0.0).then(|| quota / period)
+    (period > 0.0).then_some(quota / period)
 }
 
 /// cgroup v1's `memory.limit_in_bytes`: a huge number for none.
@@ -78,7 +78,7 @@ fn v1_memory(text: &str) -> Option<u64> {
 fn v1_cpu(quota: &str, period: &str) -> Option<f64> {
     let quota: f64 = quota.trim().parse().ok()?;
     let period: f64 = period.trim().parse().ok()?;
-    (quota > 0.0 && period > 0.0).then(|| quota / period)
+    (quota > 0.0 && period > 0.0).then_some(quota / period)
 }
 
 /// The figures under `root` (`/` on a real host), so a test can lay out a fake `/proc` and
