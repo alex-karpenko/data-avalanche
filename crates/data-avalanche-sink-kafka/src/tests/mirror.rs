@@ -7,10 +7,15 @@
 use data_avalanche_core::WriteMode;
 use data_avalanche_pipeline::TableBuffer;
 
-use super::avro::{REGISTRY, avro_config, id_of, latest, raw};
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_avro::reader::ReaderBuilder;
+use arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaStore};
+
+use super::avro::{REGISTRY, avro_config, get, id_of, latest, raw};
 use super::protobuf::{decoded, protobuf_config};
 use super::*;
-use crate::RegistryConfig;
+use crate::{RegistryConfig, SubjectStrategy};
 
 fn mirror_config(mut c: KafkaSinkConfig) -> KafkaSinkConfig {
     c.write_mode = WriteMode::Mirror;
@@ -315,33 +320,44 @@ async fn an_avro_upsert_topic_registers_its_row_as_record_value() {
     require_it!();
     let prefix = unique("mavro");
     let topic = format!("{prefix}.public.items");
-    let s = bound(mirror_config(avro_config(
-        &prefix,
-        RegistryConfig::new(REGISTRY),
-    )));
+    let mut registry = RegistryConfig::new(REGISTRY);
+    registry.subject_strategy = SubjectStrategy::Record;
+    let s = bound(mirror_config(avro_config(&prefix, registry)));
     s.ensure_table(&spec(true)).await.unwrap();
     commit(&s, set(10, &[(INS, 1, "a"), (DEL, 2, "")]), 1)
         .await
         .unwrap();
     let got = raw(&topic);
     assert_eq!(got.len(), 2, "the delete's tombstone, then the row");
-    assert!(got[0].1.is_none());
-    let (key_id, _) = latest(&format!("{topic}-key")).await;
-    let (value_id, value_schema) = latest(&format!("{topic}-value")).await;
+    assert!(got[0].1.is_none(), "the tombstone");
+    let (key_id, _) = latest(&format!("{topic}.Key")).await;
+    let (value_id, value_schema) = latest(&format!("{topic}.Value")).await;
     assert!(
         got.iter()
             .all(|(k, _)| id_of(k.as_deref().unwrap()) == key_id)
     );
-    assert_eq!(id_of(got[1].1.as_deref().unwrap()), value_id);
+    let row = got[1].1.as_deref().unwrap();
+    assert_eq!(id_of(row), value_id);
     assert_eq!(value_schema["name"], "Value");
     assert_eq!(value_schema["namespace"], topic.as_str());
-    let fields: Vec<&str> = value_schema["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(fields, ["id", "doc"], "the source columns alone");
+    let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+    let text = get(&format!("/schemas/ids/{value_id}")).await;
+    store
+        .set(
+            Fingerprint::Id(value_id),
+            AvroSchema::new(text["schema"].as_str().unwrap().into()),
+        )
+        .unwrap();
+    let mut d = ReaderBuilder::new()
+        .with_writer_schema_store(store)
+        .build_decoder()
+        .unwrap();
+    assert_eq!(d.decode(row).unwrap(), row.len(), "one datum");
+    let b = d.flush().unwrap().unwrap();
+    assert_eq!(b.num_rows(), 1);
+    let id = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+    let doc = b.column_by_name("doc").unwrap().as_string::<i32>();
+    assert_eq!((id.value(0), doc.value(0)), (1, "a"));
 }
 
 #[tokio::test]
@@ -354,12 +370,23 @@ async fn a_protobuf_upsert_topic_s_rows_are_message_value() {
         RegistryConfig::new(REGISTRY),
     )));
     s.ensure_table(&spec(true)).await.unwrap();
-    commit(&s, set(10, &[(INS, 1, "a")]), 1).await.unwrap();
+    commit(&s, set(10, &[(INS, 1, "a"), (DEL, 2, "")]), 1)
+        .await
+        .unwrap();
     let got = raw(&topic);
-    assert_eq!(got.len(), 1);
-    let row = decoded(got[0].1.as_deref().unwrap(), "Value").await;
-    assert_eq!(row.get_field_by_name("id").unwrap().as_i64(), Some(1));
-    assert_eq!(row.get_field_by_name("doc").unwrap().as_str(), Some("a"));
-    let key = decoded(got[0].0.as_deref().unwrap(), "Key").await;
+    assert_eq!(got.len(), 2, "the delete's tombstone, then the row");
+    assert!(got[0].1.is_none(), "the tombstone's value is null");
+    let row = got[1].1.as_deref().unwrap();
+    let registered = get(&format!("/schemas/ids/{}", id_of(row))).await;
+    let text = registered["schema"].as_str().unwrap();
+    assert!(
+        text.lines().any(|l| l == format!("package {topic};")),
+        "{text}"
+    );
+    assert!(text.contains("message Value {"), "{text}");
+    let value = decoded(row, "Value").await;
+    assert_eq!(value.get_field_by_name("id").unwrap().as_i64(), Some(1));
+    assert_eq!(value.get_field_by_name("doc").unwrap().as_str(), Some("a"));
+    let key = decoded(got[1].0.as_deref().unwrap(), "Key").await;
     assert_eq!(key.get_field_by_name("id").unwrap().as_i64(), Some(1));
 }

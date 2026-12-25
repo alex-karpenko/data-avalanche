@@ -24,8 +24,8 @@ use data_avalanche_codec::{
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
     SinkCapabilities, SinkError, SinkKind, SinkTableState, SourceEngine, SourceOrigin,
-    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, WriteMode, appended_schema,
-    check_log_columns, check_set_columns,
+    SourcePosition, TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, WriteMode,
+    appended_schema, check_log_columns, check_set_columns,
 };
 use rdkafka::admin::{NewTopic, TopicReplication};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -629,6 +629,72 @@ impl KafkaSink {
         }
     }
 
+    /// The writer and the table's marker record, for a commit or an append at `owner_epoch`; the
+    /// outcome to return as it is when a newer producer has fenced this one.
+    async fn open<'a>(
+        &self,
+        state: &'a mut State,
+        table: &TableRef,
+        owner_epoch: u64,
+    ) -> Result<Result<(&'a mut Writer, MarkerRecord), CommitOutcome>, SinkError> {
+        let Some(w) = self.live(state).await? else {
+            return Ok(Err(CommitOutcome::Fenced {
+                current_epoch: owner_epoch.saturating_add(1),
+            }));
+        };
+        let Some(r) = w.markers.get(table).cloned() else {
+            return Err(SinkError::NoTable {
+                table: table.clone(),
+            });
+        };
+        self.check_record(table, &r)?;
+        if r.owner_epoch > owner_epoch {
+            return Ok(Err(CommitOutcome::Fenced {
+                current_epoch: r.owner_epoch,
+            }));
+        }
+        Ok(Ok((w, r)))
+    }
+
+    /// A message over `sink.kafka.max_message_bytes` halts the table.
+    fn check_sizes(&self, table: &TableRef, messages: &[KafkaMessage]) -> Result<(), SinkError> {
+        let limit = self.config.max_message_bytes;
+        match messages
+            .iter()
+            .map(message_size)
+            .find(|&size| size as u64 > limit)
+        {
+            Some(size) => Err(permanent(format!(
+                "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The commit's transaction, and its outcome: `Fenced` when a newer producer got there.
+    async fn finish(
+        &self,
+        state: &mut State,
+        topic: &str,
+        table: &TableRef,
+        messages: Vec<KafkaMessage>,
+        next: &MarkerRecord,
+        owner_epoch: u64,
+    ) -> Result<CommitOutcome, SinkError> {
+        Ok(
+            if self.transact(state, topic, table, messages, next).await? {
+                CommitOutcome::Fenced {
+                    current_epoch: owner_epoch.saturating_add(1),
+                }
+            } else {
+                CommitOutcome::Committed {
+                    version: next.sequence,
+                    cost: CommitCost::default(),
+                }
+            },
+        )
+    }
+
     async fn transact_on(
         &self,
         producer: &FutureProducer<Errors>,
@@ -1021,21 +1087,10 @@ impl Sink for KafkaSink {
         }
         let table = cs.table.clone();
         let mut state = self.state.lock().await;
-        let fenced = CommitOutcome::Fenced {
-            current_epoch: marker.owner_epoch.saturating_add(1),
+        let (w, r) = match self.open(&mut state, &table, marker.owner_epoch).await? {
+            Ok(opened) => opened,
+            Err(outcome) => return Ok(outcome),
         };
-        let Some(w) = self.live(&mut state).await? else {
-            return Ok(fenced);
-        };
-        let Some(r) = w.markers.get(&table).cloned() else {
-            return Err(SinkError::NoTable { table });
-        };
-        self.check_record(&table, &r)?;
-        if r.owner_epoch > marker.owner_epoch {
-            return Ok(CommitOutcome::Fenced {
-                current_epoch: r.owner_epoch,
-            });
-        }
         let stored = r.marker().map_err(permanent)?;
         if let Some(s) = &stored
             && s.covers(&cs)?
@@ -1059,22 +1114,10 @@ impl Sink for KafkaSink {
         } else {
             self.upserts(&cs, &topic).await?
         };
-        let limit = self.config.max_message_bytes;
-        if let Some(size) = messages
-            .iter()
-            .map(message_size)
-            .find(|&size| size as u64 > limit)
-        {
-            return Err(permanent(format!(
-                "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
-            )));
-        }
+        self.check_sizes(&table, &messages)?;
         // The stored position is the union of the prior one and this commit's, or a
         // reposition's own (Data-Flow Phase 4, step 7).
-        let committed_position = match &stored {
-            Some(s) if !cs.reposition => s.committed_position.union(&marker.committed_position)?,
-            _ => marker.committed_position.clone(),
-        };
+        let committed_position = merged_position(&stored, cs.reposition, &marker)?;
         let mut next = MarkerRecord {
             sequence: r.sequence + u64::from(!messages.is_empty()),
             ..r.clone()
@@ -1083,19 +1126,15 @@ impl Sink for KafkaSink {
             committed_position,
             ..marker
         });
-        Ok(
-            if self
-                .transact(&mut state, &topic, &table, messages, &next)
-                .await?
-            {
-                fenced
-            } else {
-                CommitOutcome::Committed {
-                    version: next.sequence,
-                    cost: CommitCost::default(),
-                }
-            },
+        self.finish(
+            &mut state,
+            &topic,
+            &table,
+            messages,
+            &next,
+            marker.owner_epoch,
         )
+        .await
     }
 
     async fn append(
@@ -1138,21 +1177,10 @@ impl Sink for KafkaSink {
         }
         let table = log.table.clone();
         let mut state = self.state.lock().await;
-        let fenced = CommitOutcome::Fenced {
-            current_epoch: marker.owner_epoch.saturating_add(1),
+        let (w, r) = match self.open(&mut state, &table, marker.owner_epoch).await? {
+            Ok(opened) => opened,
+            Err(outcome) => return Ok(outcome),
         };
-        let Some(w) = self.live(&mut state).await? else {
-            return Ok(fenced);
-        };
-        let Some(r) = w.markers.get(&table).cloned() else {
-            return Err(SinkError::NoTable { table });
-        };
-        self.check_record(&table, &r)?;
-        if r.owner_epoch > marker.owner_epoch {
-            return Ok(CommitOutcome::Fenced {
-                current_epoch: r.owner_epoch,
-            });
-        }
         let stored = r.marker().map_err(permanent)?;
         let log = match &stored {
             Some(s) => log.after(s)?,
@@ -1185,23 +1213,11 @@ impl Sink for KafkaSink {
                 );
             }
         }
-        let limit = self.config.max_message_bytes;
-        if let Some(size) = messages
-            .iter()
-            .map(message_size)
-            .find(|&size| size as u64 > limit)
-        {
-            return Err(permanent(format!(
-                "table {table}: a message of {size} bytes is over sink.kafka.max_message_bytes ({limit}); raise it, and the topic's max.message.bytes with it"
-            )));
-        }
+        self.check_sizes(&table, &messages)?;
         // The stored position is the union of the prior one and the log's end, or a
         // reposition's own; the pin is the log's; the snapshot step is the log's, else the
         // stored one carried on (DA-SINK-23).
-        let committed_position = match &stored {
-            Some(s) if !log.reposition => s.committed_position.union(&marker.committed_position)?,
-            _ => marker.committed_position.clone(),
-        };
+        let committed_position = merged_position(&stored, log.reposition, &marker)?;
         let mut next = MarkerRecord {
             sequence: r.sequence + u64::from(!messages.is_empty()),
             ..r.clone()
@@ -1220,18 +1236,27 @@ impl Sink for KafkaSink {
                 .clone()
                 .or_else(|| stored.and_then(|s| s.snapshot)),
         });
-        Ok(
-            if self
-                .transact(&mut state, &topic, &table, messages, &next)
-                .await?
-            {
-                fenced
-            } else {
-                CommitOutcome::Committed {
-                    version: next.sequence,
-                    cost: CommitCost::default(),
-                }
-            },
+        self.finish(
+            &mut state,
+            &topic,
+            &table,
+            messages,
+            &next,
+            marker.owner_epoch,
         )
+        .await
     }
+}
+
+/// The stored position is the union of the prior one and this commit's, or a reposition's own
+/// (Data-Flow Phase 4, step 7).
+fn merged_position(
+    stored: &Option<CommitMarker>,
+    reposition: bool,
+    marker: &CommitMarker,
+) -> Result<SourcePosition, SinkError> {
+    Ok(match stored {
+        Some(s) if !reposition => s.committed_position.union(&marker.committed_position)?,
+        _ => marker.committed_position.clone(),
+    })
 }
