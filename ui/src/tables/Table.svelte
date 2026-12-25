@@ -38,8 +38,10 @@
   const at = $derived(model.facts.pipelines.find((p) => p.id === page.pipeline)?.sink);
   const words = $derived(sinkWords(d?.sink_type ?? at?.type, at?.write_mode));
   // A Kafka table's mode is known once the list has named its pipeline: until then it may be a
-  // mirror's upsert topic, which no job truncates, so none is offered (DA-API-24).
-  const mayTruncate = $derived(words.truncates !== null && !((d?.sink_type ?? at?.type) === 'kafka' && at === undefined));
+  // mirror's upsert topic, which no job truncates, so none is offered and the dialog says nothing
+  // of what the copy does by mode (DA-API-24).
+  const modeKnown = $derived(!((d?.sink_type ?? at?.type) === 'kafka' && at === undefined));
+  const mayTruncate = $derived(words.truncates !== null && modeKnown);
   const head = $derived(d === null ? null : tableHeader(d, words));
   const sink = $derived(d === null ? 'Delta' : sinkOf(d));
   // The MERGE's files over a day: Delta's only (M19g).
@@ -229,7 +231,7 @@
   {#if copying && d !== null}
     <Dialog
       title="Copy {page.table} again?"
-      lines={copyLines(d, truncate && mayTruncate, words)}
+      lines={modeKnown ? copyLines(d, truncate && mayTruncate, words) : copyLines(d, false, words).slice(0, 1)}
       recorded="snapshot started by {session.name} ({session.role})"
       confirm="Copy the table"
       {blocked}

@@ -76,7 +76,7 @@ async function render(
   await vi.dynamicImportSettled();
   await tick();
   flushSync();
-  return target;
+  return Object.assign(target, { page });
 }
 
 const settle = async () => {
@@ -298,5 +298,24 @@ describe("a pipeline's page", () => {
     all[all.length - 1].click();
     flushSync();
     expect(dialog.textContent).toContain('Truncate first writes a truncate event (op t)');
+  });
+
+  it("sends no truncate when the box was ticked and the pipeline then turns out a Kafka mirror", async () => {
+    const api = client();
+    const t = await render({ api, sink: 'kafka', mode: 'changelog' });
+    button(t, 'Snapshot…').click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    const all = dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    all[all.length - 1].click();
+    flushSync();
+    t.page.detail!.sink.write_mode = 'mirror';
+    flushSync();
+    expect(dialog.querySelectorAll('input[type="checkbox"]').length).toBeLessThan(all.length);
+    dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0].click();
+    flushSync();
+    dialog.querySelector<HTMLButtonElement>('.go')!.click();
+    await settle();
+    expect(api.sent[0][2]).toEqual({ tables: ['public.refunds'], truncate: false });
   });
 });

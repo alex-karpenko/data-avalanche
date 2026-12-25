@@ -90,7 +90,7 @@ function render(
     props: { page, model, session: session(over.role ?? 'operator'), api, router, now: NOW, stale: false, last: NOW, offline: over.offline ?? false },
   });
   flushSync();
-  return { t: target, api, router };
+  return { t: target, api, router, model };
 }
 
 const text = (e: Element | null | undefined) => e?.textContent?.replace(/\s+/g, ' ').trim();
@@ -214,6 +214,22 @@ describe("a table's page", () => {
   it("offers a Kafka table no truncate until the list names its pipeline: its mode isn't known", async () => {
     const { t, api } = render({ sink: 'kafka', noList: true });
     [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    expect(t.querySelector('[role="dialog"] input[type="checkbox"]')).toBeNull();
+    // Its words claim no mode: the one line is what the job does of the table, nothing of the log.
+    expect(text(t.querySelector('[role="dialog"]'))).not.toMatch(/snapshot events|truncate event|latest message/);
+    t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')!.click();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(api.sent[0][2]).toEqual({ tables: ['public.refunds'], truncate: false });
+  });
+
+  it("sends no truncate when the box was ticked and the list then says it is a Kafka mirror's", async () => {
+    const { t, api, model } = render({ sink: 'kafka', mode: 'changelog' });
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    t.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!.click();
+    flushSync();
+    model.facts.pipelines[0].sink.write_mode = 'mirror';
     flushSync();
     expect(t.querySelector('[role="dialog"] input[type="checkbox"]')).toBeNull();
     t.querySelector<HTMLButtonElement>('[role="dialog"] button.go')!.click();
