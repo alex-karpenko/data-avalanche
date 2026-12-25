@@ -353,7 +353,7 @@ Tasks 1–6 were applied together: 50 files changed, 6 of them new. The patch is
   - the API's refusal: `202` where `422` was wanted;
   - `kafka.md`'s example without `state`: V-145.
   The scratch tree was then the saved patch again, byte for byte.
-- **V9, the docs:** `npm run build` in `docs/`: 33 pages (32 on `main`, built the same way). The three build
+- **V9, the docs:** `npm run build` in `docs/`: 34 pages with `kafka.md` (33 source pages plus the 404 page; 33 on `main`, built the same way). The three build
   warnings (the `i18n` collection, the 404 entry, the chunk size) are `main`'s too. The examples
   test validates `kafka.md`'s YAML.
 - **V10, the spec patches:** the script applied all 7 replacements to copies of the three
@@ -632,15 +632,47 @@ data-path,overview,schema-changes}.md`, `deployment/container.md`.
   - **`sink.md`, `storage.md`, `index.md`, `examples.md`:** the links, the explicit state, and
     the sidebar order.
 - [ ] **Step 4: Run it to see it pass:** `cargo test -p xtask --test docs`, `npm run build` in
-  `docs/` (33 pages), then the gates.
+  `docs/` (34 pages), then the gates.
 - [ ] **Step 5: Commit.** `docs(site): the Kafka sink's page; each page's Kafka facts`.
 
 ## After the last task
 
-Pause (CLAUDE.md). The whole-branch review starts when Oleksii asks. Then push and open the PR
+Pause (CLAUDE.md), unless Oleksii has asked, for this milestone, to go on without pauses (he did: see the Deviations). The whole-branch review, its fixes, then push and open the PR
 `1.4.0 M20g: delivery for the Kafka sink`. After the merge, the gap PR records M20g and closes
 DA-API-24. The release (`v1.4.0-release.md`) comes next.
 
 ## Deviations during execution
 
-(None yet.)
+Oleksii asked (2026-12-25) for all six tasks, the whole-branch review and the PR without pauses, for this
+milestone only. Each task was implemented from the verified patch's slice, test-first, with one reviewer per
+task; then a whole-branch review; then one fix wave.
+
+1. **Page counts (V9).** The docs build makes 34 pages with `kafka.md` (33 source pages plus the 404 page);
+   `main` makes 33. V9 had counted one fewer on both sides.
+2. **A `git stash` in Task 2.** Task 2's implementer split its failing-first run from the code with a temporary
+   `git stash`, which this project forbids (the stash list is shared with the other checkouts). It dropped only
+   its own entry; the two older entries were left as they were. Later tasks split with `git apply
+   --include/--exclude` or by hand.
+3. **The test Kafka recreated from the worktree (Task 5).** The implementer ran `docker compose -f
+   test-infra/compose.yaml up -d --no-deps --wait kafka schema-registry` from the branch's worktree, as Task 2's
+   Step 4 (and the task dispatches) suggested without saying where to run it. Compose recreated the shared
+   `kafka` container with the worktree's bind mounts (its `kafka-tls.sh` and git-ignored `.tls`, which got a
+   fresh throwaway CA), and the registry lost its `_schemas` topic; the Avro scenario failed until the registry
+   was restarted. Then the controller recreated `kafka` from the main checkout's `test-infra` and restarted the
+   registry; the four PostgreSQL scenarios passed again (4/4, 58.7 s). A plan defect: such a command runs from
+   the main checkout only (shared compose project `data-avalanche-test`).
+4. **Task 6, one fix round.** The page's example was a JSON pipeline; the brief asked for Avro with the
+   registry. The example gained `encoding: avro` and `schema_registry.url`.
+5. **Review Focus 1 corrected.** It said the emptied-words "still say what a log's truncate leaves". On an
+   upsert topic a truncate halts the table and writes nothing, so a Kafka mirror's words say that instead.
+6. **The way out on a shared topic.** The docs now pause the pipeline before deleting and re-creating a topic:
+   otherwise the other tables on it keep producing, the broker auto-creates the topic uncompacted, and the
+   create fails. The product's texts (API, sink, console) and the spec's wording (S-M20g.1) are unchanged; the
+   spec's wording could take the same step (to propose separately).
+7. **The whole-branch review** found no Critical issue; one Important (this record) and minors (the console's
+   words: an upsert topic's emptied text, "each of each table's", the running job card's "lake readers", no
+   truncate before a Kafka table's mode is known, a stale ticked truncate; tests: a failed markers read isn't
+   kept, the retry's 422 text, the Job page; the E2E: registry subjects left behind, a topic already deleted,
+   halts checked at once; docs: the doubled link, "re-seed"). All fixed in one wave, then a scoped re-review.
+8. **Environment, as the Global Constraints expected:** the TLS tests that read `test-infra/.tls/` fail in the
+   worktree (`each_security_protocol_commits` among them).
