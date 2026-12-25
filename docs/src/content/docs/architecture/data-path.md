@@ -1,6 +1,6 @@
 ---
 title: The data path
-description: How one change travels from the source's log to a Delta commit, and when the source may forget it.
+description: How one change travels from the source's log to a Delta commit, a file or a Kafka topic, and when the source may forget it.
 sidebar:
   order: 2
 ---
@@ -43,7 +43,15 @@ deleted is removed, the others are inserted or replaced. Each table's MERGE is o
 atomic on its own; tables are committed one after the other, so a reader may see one table of a
 flush before another.
 
-A TRUNCATE at the source becomes a metadata-only delete of every row.
+In [changelog mode](/data-avalanche/configuration/sink/#changelog-mode) nothing is collapsed: each
+table's events are appended, to its Delta table or, with the object-store sink, to a file. The
+[Kafka sink](/data-avalanche/configuration/kafka/) writes each table's messages and its marker
+record in one Kafka transaction: its change events, or in mirror mode each key's last state (a
+delete a tombstone).
+
+A TRUNCATE at the source becomes a metadata-only delete of every row of a Delta mirror table, a
+truncate event in a changelog, and a halt of a Kafka upsert topic's table, which Kafka can't
+empty.
 
 ## Checkpointing
 

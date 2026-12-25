@@ -1,19 +1,21 @@
 ---
 title: Sink and flushing
-description: The Delta and object-store sinks' settings, when changes are committed, what a commit costs, and how source types land in the lake.
+description: The Delta and object-store sinks' settings, when changes are committed, what a commit costs, and how source types land in the lake; the Kafka sink has a page of its own.
 sidebar:
   order: 5
 ---
 
 Every pipeline names its sink with `sink.type`, which has no default: Delta Lake tables (`delta`),
-or change files in the bucket (`object_store`, from 1.3: [below](#the-object-store-sink)).
+change files in the bucket (`object_store`, from 1.3: [below](#the-object-store-sink)), or Kafka
+topics (`kafka`, from 1.4: [The Kafka sink](/data-avalanche/configuration/kafka/)).
 `iceberg` is accepted by the config but refused at start ("the Iceberg sink ships in v2"), while
 the other pipelines run.
 
 ## Flushing
 
 A pipeline buffers changes in memory and commits them in a **flush**: one Delta MERGE per table that
-changed, each table committed atomically, then the pipeline's checkpoint. A flush fires when the
+changed (an append, for the other sinks and for changelog mode), each table committed atomically,
+then the pipeline's checkpoint. A flush fires when the
 first of its triggers is met, always at a source transaction boundary:
 
 | `sink.flush` | Default | |

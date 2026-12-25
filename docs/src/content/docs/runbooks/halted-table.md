@@ -9,7 +9,8 @@ sidebar:
 stops changing in the lake.
 
 A table halts when a change can't be applied correctly. The pipeline records the halt with its
-reason, keeps the table's Delta rows as they were, and goes on with its other tables. It drops the
+reason, keeps what the sink holds of the table as it was (its Delta rows, its files, its topic),
+and goes on with its other tables. It drops the
 halted table's later changes, so the table can't simply resume: a **snapshot job** copies it afresh
 once the cause is fixed. The halt stays across restarts and failovers until then.
 
@@ -23,15 +24,15 @@ Its `halted_tables` lists each halted table with its code, a detail, and `since`
 A halt recorded before 1.1.0 has none, and keeps none while it halts for the same reason; it
 gets one if it halts again for another. Without `since` the table has no `fresh_as_of` either.
 The table's page,
-`GET /v1/pipelines/shop/tables/public.orders`, adds its columns at the source against Delta's and
+`GET /v1/pipelines/shop/tables/public.orders`, adds its columns at the source against its sink's and
 the jobs that copied it ([A pipeline's tables and figures](/data-avalanche/runbooks/pipeline-figures/)).
 
 ## 2. Fix the cause
 
 | Code | Cause | Fix |
 |---|---|---|
-| `UNSAFE_DDL` | a schema change the table can't follow: a type change, a key change, `ENUM` or `SET` members reordered, removed or renamed, a partition operation, an unparsable DDL | decide whether the Delta table can keep its history; if not, drop or move it |
-| `EVOLUTION_UNSUPPORTED` | a change Delta can't apply, such as widening a column, or a column added or renamed to a name that differs from a Delta column's by case alone (Delta folds Unicode case), the detail naming both | as for `UNSAFE_DDL`; for a case-only clash, rename the source column, or drop the Delta table and copy the table again |
+| `UNSAFE_DDL` | a schema change the table can't follow: a type change, a key change, `ENUM` or `SET` members reordered, removed or renamed, a partition operation, an unparsable DDL | decide whether the table can keep its history in the sink; if not, [start it afresh](#start-a-table-afresh) |
+| `EVOLUTION_UNSUPPORTED` | a change the sink can't apply: in Delta, widening a column, or a column added or renamed to a name that differs from a Delta column's by case alone (Delta folds Unicode case), the detail naming both; in the object store and Kafka, a column's type change | as for `UNSAFE_DDL`; for a case-only clash, rename the source column, or start the table afresh |
 | `EVOLUTION_DISABLED` | any schema change, with `schema_evolution.enabled: false` | enable it, or accept the change by hand |
 | `TABLE_DROPPED` | the table was dropped, or renamed away, at the source; on MySQL and MariaDB also a lost `SELECT` on it, when the user holds no other privilege on the table (`information_schema` then hides it). Where the server refuses to read such a table (`1142`), the pipeline's status carries a warning naming `1142`: the server hides whether the table was dropped or the user lost `SELECT` | check the grants first on MySQL and MariaDB (`SHOW GRANTS`): for a lost `SELECT`, grant it again and go on to step 3; otherwise remove it from the config (reload), or, if it was created again, go on to step 3 |
 | `RESERVED_COLUMN_COLLISION` | a column named `_op`, `_ts`, `_lsn`, `_seq`, `_source_db`, `_pipeline` or `__data_avalanche_…` | rename the column at the source |
@@ -42,12 +43,39 @@ the jobs that copied it ([A pipeline's tables and figures](/data-avalanche/runbo
 | `TABLE_NOT_REPLICABLE` | an `UNLOGGED` PostgreSQL table, or a table the source can't stream; a PostgreSQL table without a primary key in a changelog pipeline, whose `REPLICA IDENTITY` is neither `FULL` nor `USING INDEX` (the detail says it needs it); a PostgreSQL table its publication publishes with a row filter or a column list (some of its changes never reach the stream); a table whose snapshot read fails for a reason of its own, such as a lost `SELECT` or a type or collation error (the detail names it) | make it logged, or drop it from the config; for a table without a key, `ALTER TABLE … REPLICA IDENTITY FULL` (or `USING INDEX`), then ask a snapshot job for the table: it clears the halt and streams the table from then on, with nothing copied (a tracked table whose identity goes back to the default fails its own UPDATEs and DELETEs at the source: see [Changelog mode](/data-avalanche/configuration/sink/#tables-without-a-primary-key)); publish the table whole in one transaction (`BEGIN; ALTER PUBLICATION … DROP TABLE …; ALTER PUBLICATION … ADD TABLE …; COMMIT;`), then copy it again; for a failed read, fix the cause the detail names (grant `SELECT` again) |
 | `NUMERIC_OVERFLOW` | a value that doesn't fit its decimal type | widen the type with `tables.column_type_overrides`, or `numeric_overflow_action: string` |
 | `INVALID_DATE_VALUE` | MySQL: a zero or invalid date such as `2024-00-15` | override the column to `string`, or fix the rows |
-| `SCHEMA_MISMATCH` | a column whose type the stream and the table disagree on, or an override that can't apply; on PostgreSQL, a Delta column that matches a source column by case alone (Delta names are case-insensitive), the detail naming both spellings (on MySQL and MariaDB, whose column names are case-insensitive too, it is the same column, and keeps the Delta table's spelling); or a Delta table the pipeline meets for the first time (left by a state that's gone, or made by a job's copy) holding a non-null column the source lacks | correct the `column_type_overrides` entry; for a case-only match or a non-null column the source lacks, drop the Delta table and copy the table again |
-| `SINK_REJECTED` | Delta refused the table's changes for good, for example a MERGE over `merge_memory_limit`; a table whose two source columns differ by case alone, which a Delta table can't hold; a table whose reposition after a source change Delta refused (the detail says `its reposition fails`); or a table a truncating job asked for whose Delta table is keyed otherwise than the pipeline's, by other columns or the same spelled otherwise (the detail says `a truncating job`), which isn't emptied; a table made for the other `sink.write_mode` (the detail says `a table keeps its write mode`); or a changelog table whose log no longer holds the pipeline's last commit to it, after log cleanup (the detail says `could repeat events`) | the detail names it: raise the limit, or lower the `flush` bounds; rename one of the two source columns; for a truncating job's table, drop or move the Delta table, then ask the job again; for a refused reposition, fix what the detail names, or drop or move the Delta table, then copy the table again; for a write mode or a changelog table's lost commit, move the Delta table aside (its events stay there) or point the pipeline at another `sink.prefix`, then copy the table again. A table the pipeline doesn't replicate is repositioned at that start (and again at a later source change, which doesn't end the halt), not at a later start from the same server, so its halt stays while the lake holds its Delta table: drop or move that table (the next start clears the halt), or add the table to the config and copy it again |
+| `SCHEMA_MISMATCH` | a column whose type the stream and the table disagree on, or an override that can't apply; on PostgreSQL, a Delta column that matches a source column by case alone (Delta names are case-insensitive), the detail naming both spellings (on MySQL and MariaDB, whose column names are case-insensitive too, it is the same column, and keeps the Delta table's spelling); or a Delta table the pipeline meets for the first time (left by a state that's gone, or made by a job's copy) holding a non-null column the source lacks | correct the `column_type_overrides` entry; for a case-only match or a non-null column the source lacks, start the table afresh |
+| `SINK_REJECTED` | Delta refused the table's changes for good, for example a MERGE over `merge_memory_limit`; a table whose two source columns differ by case alone, which a Delta table can't hold; a table whose reposition after a source change Delta refused (the detail says `its reposition fails`); or a table a truncating job asked for whose Delta table is keyed otherwise than the pipeline's, by other columns or the same spelled otherwise (the detail says `a truncating job`), which isn't emptied; a table made for the other `sink.write_mode` (the detail says `a table keeps its write mode`); or a changelog table whose log no longer holds the pipeline's last commit to it, after log cleanup (the detail says `could repeat events`). In the object store: another pipeline's marker, or the other write mode. In Kafka: a message over `max_message_bytes`; a schema the registry refuses (the detail gives its reason); another `encoding` or `write_mode` than the table's; a topic template that now names another topic, or a topic another table has; a table without a key on a compacted topic; a TRUNCATE of a mirror's table, which an upsert topic can't take | the detail names it: raise the limit, or lower the `flush` bounds; rename one of the two source columns; for a truncating job's table, drop or move the Delta table, then ask the job again; for a refused reposition, fix what the detail names, or drop or move the Delta table, then copy the table again; for a write mode or a changelog table's lost commit, move the Delta table aside (its events stay there) or point the pipeline at another `sink.prefix`, then copy the table again. In Kafka: raise `max_message_bytes` (and the topic's `max.message.bytes`); make the change one the registry's compatibility check takes, or start the table afresh; set `encoding`, `write_mode` or `topic` back, or write to another `sink.prefix`; for a mirror's truncate, delete the table's topic and create it again, compacted, then copy the table without truncate (on a topic tables share, copy each of them). A table the pipeline doesn't replicate is repositioned at that start (and again at a later source change, which doesn't end the halt), not at a later start from the same server, so its halt stays while the lake holds its Delta table: drop or move that table (the next start clears the halt), or add the table to the config and copy it again |
 | `SNAPSHOT_TIMEOUT` | the table's snapshot ran past `source.timeouts.snapshot` | raise the timeout |
 | `COPY_CANCELLED` | a snapshot job that was bringing the table back from a halt, or a truncating job that had begun to copy it, was cancelled before its copy completed (the detail names the job): the Delta table holds part of the table's rows | copy the table again (step 3), or retry the job (`POST /v1/snapshots/{job_id}/retry`, see [Snapshot jobs](/data-avalanche/runbooks/snapshot-jobs/#retry-a-job)) |
 
 A config fix goes through `POST /v1/config/reload`; most of these keys restart the pipeline.
+
+## Start a table afresh
+
+When a table can't keep its history in the sink (a type change, a key change), move it aside
+there, then copy it (step 3): the job writes the table anew, with the source's schema.
+
+- **Delta**: drop or move the Delta table, `<sink.bucket>/<sink.prefix>/<schema>/<table>/`.
+- **The object store**: move the table's folder aside, `<sink.prefix>/<schema>/<table>/` in the
+  bucket, its `_data_avalanche/marker` with it.
+- **Kafka**: the table's marker record holds its schema, so remove the record, and the topic
+  unless its consumers should keep the old messages. The job's restart reads the markers topic
+  again, and the sink then creates the table's topic, if it's gone.
+  1. Delete the topic: `kafka-topics.sh --bootstrap-server … --delete --topic shop.public.orders`.
+  2. In Avro or Protobuf, when the registry wouldn't take the new schema as the subject's next
+     version, delete the table's subjects too (with the default `topic` strategy
+     `<topic>-key` and `<topic>-value`): `DELETE /subjects/<subject>`, then
+     `DELETE /subjects/<subject>?permanent=true`.
+  3. Write a tombstone under the table's key in the markers topic, `["<pipeline>","<schema>","<table>"]`:
+
+     ```sh
+     echo '["shop","public","orders"]|NULL' | kafka-console-producer.sh \
+       --bootstrap-server … --topic shop._data_avalanche_markers \
+       --reader-property parse.key=true --reader-property 'key.separator=|' \
+       --reader-property null.marker=NULL
+     ```
+
+     Add `--producer.config` with the broker's security settings.
 
 ## 3. Copy the table again
 
@@ -65,7 +93,10 @@ in the job (its log lacks the changes made while it was halted).
 :::caution[Rows deleted while the table was halted]
 A job upserts every row it reads. A row deleted at the source while the table was halted stays in
 the Delta table, unless the job is asked with `"truncate": true`: it empties the Delta table before
-its copy, so readers see it empty, then partly copied, until the job completes.
+its copy, so readers see it empty, then partly copied, until the job completes. In a changelog
+(Delta's changelog mode, the object store, a Kafka changelog topic) the copy appends the rows as
+snapshot events, and `"truncate": true` appends a truncate event first. A Kafka upsert topic keeps a
+deleted row's last message, and takes no truncating job: start the table afresh instead.
 :::
 
 :::note[A table created again while the pipeline was down]

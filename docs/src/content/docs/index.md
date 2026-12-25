@@ -1,6 +1,6 @@
 ---
 title: data-avalanche
-description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables or change files on S3, Google Cloud Storage and Azure Blob Storage.
+description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables or change files on S3, Google Cloud Storage and Azure Blob Storage, or into Kafka topics.
 sidebar:
   label: Overview
 ---
@@ -15,7 +15,8 @@ In [changelog mode](/data-avalanche/configuration/sink/#changelog-mode) the Delt
 every change instead, in the source's order, each one once. The
 [object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink) writes that changelog
 as files (Parquet, Avro, JSON lines, JSON arrays, CBOR or CSV) that any reader opens without a
-table format.
+table format. The [Kafka sink](/data-avalanche/configuration/kafka/) writes each table's changes to a
+Kafka topic as Debezium does, in JSON, Avro or Protobuf, or keeps an upsert topic of its rows.
 
 :::caution[Not ready for production]
 data-avalanche has not been run against production databases or workloads. Until it has been,
@@ -64,7 +65,8 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
   Databricks, Trino, delta-rs tooling). data-avalanche writes Delta checkpoints and cleans up the
   expired transaction log, nothing more. The object-store sink's files are never compacted or
   expired: that's a bucket lifecycle rule or a job of yours.
-- **Transactions across tables** aren't atomic in the lake: each table commits on its own.
+- **Transactions across tables** aren't atomic in the lake, or in Kafka: each table commits on its
+  own.
 - **Tables without a primary key** replicate with a `tables.primary_key` override, or as a
   [changelog](/data-avalanche/configuration/sink/#tables-without-a-primary-key) from the stream on.
 
