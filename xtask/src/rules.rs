@@ -23,25 +23,28 @@ pub(crate) enum RuleTarget {
 /// its list (`a.b, c, d`; a comma inside `{x,y}` doesn't split it), each with the spellings it
 /// may have. An item's path is its leading dotted one (`globals.api.auth` of
 /// `globals.api.auth = basic`), each branch of `{x,y}`; a pipeline's field (`source.host`) under
-/// `pipelines.*`. An item after the first is itself, else a key beside the first item's
-/// (`sink.kafka.schema_registry.url, user` names `sink.kafka.schema_registry.user`).
+/// `pipelines.*`. An item after the first is itself, else a key beside the first item's (beside
+/// each of its branches': `sink.kafka.schema_registry.url, user` names
+/// `sink.kafka.schema_registry.user`).
 pub(crate) fn named_paths(field: &str) -> Vec<Vec<Vec<String>>> {
     field
         .split(" / ")
         .map(|alternative| {
-            let mut parent: Option<String> = None;
+            let mut parents: Vec<String> = Vec::new();
             let mut items = Vec::new();
             for (i, item) in list_items(alternative).into_iter().enumerate() {
                 for path in leading_paths(item) {
                     let mut spellings = vec![placed(&path)];
                     if i == 0 {
-                        parent.get_or_insert_with(|| {
-                            path.rsplit_once('.')
-                                .map(|(p, _)| p.to_owned())
-                                .unwrap_or_default()
-                        });
-                    } else if let Some(p) = parent.as_deref().filter(|p| !p.is_empty()) {
-                        spellings.push(placed(&format!("{p}.{path}")));
+                        if let Some((p, _)) = path.rsplit_once('.')
+                            && !parents.iter().any(|q| q == p)
+                        {
+                            parents.push(p.to_owned());
+                        }
+                    } else {
+                        for p in &parents {
+                            spellings.push(placed(&format!("{p}.{path}")));
+                        }
                     }
                     items.push(spellings);
                 }
@@ -171,6 +174,14 @@ pub(crate) fn page() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_item_may_sit_beside_any_branch_of_the_first() {
+        let paths = named_paths("a.{b.x,c.y}, z");
+        let last = paths[0].last().unwrap();
+        assert!(last.contains(&placed("a.b.z")), "{last:?}");
+        assert!(last.contains(&placed("a.c.z")), "{last:?}");
+    }
 
     #[test]
     fn a_rule_names_its_key_its_block_or_neither() {
