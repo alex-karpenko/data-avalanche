@@ -1322,7 +1322,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"sink.prefix, when sink.kafka.encoding = avro or protobuf"#,
-        r#"Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope (an Avro record's full name, a Protobuf package)."#,
+        r#"Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope, or .Value in mirror (an Avro record's full name, a Protobuf package)."#,
     ),
     rule(
         "V-160",

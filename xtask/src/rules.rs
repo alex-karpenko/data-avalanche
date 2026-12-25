@@ -19,58 +19,114 @@ pub(crate) enum RuleTarget {
     Elsewhere,
 }
 
-/// The paths a rule's "Path / Scope" text names: its leading dotted path (`globals.api.auth` of
-/// `globals.api.auth = basic`), each alternative of `a / b`, each branch of `{x,y}`; a pipeline's
-/// field (`source.host`) under `pipelines.*`.
-pub(crate) fn named_paths(field: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for alternative in field.split(" / ") {
-        let lead: String = alternative
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || "._{},".contains(*c))
-            .collect();
-        let lead = lead
-            .strip_prefix("pipeline.")
-            .unwrap_or(&lead)
-            .trim_end_matches(['.', ',']);
-        let expanded = match (lead.find('{'), lead.find('}')) {
-            (Some(open), Some(close)) if open < close => lead[open + 1..close]
-                .split(',')
-                .map(|branch| format!("{}{branch}{}", &lead[..open], &lead[close + 1..]))
-                .collect(),
-            _ => vec![lead.to_string()],
-        };
-        for path in expanded {
-            if path.is_empty() {
-                continue;
+/// The paths a rule's "Path / Scope" text names, for each alternative of `a / b`: each item of
+/// its list (`a.b, c, d`; a comma inside `{x,y}` doesn't split it), each with the spellings it
+/// may have. An item's path is its leading dotted one (`globals.api.auth` of
+/// `globals.api.auth = basic`), each branch of `{x,y}`; a pipeline's field (`source.host`) under
+/// `pipelines.*`. An item after the first is itself, else a key beside the first item's
+/// (`sink.kafka.schema_registry.url, user` names `sink.kafka.schema_registry.user`).
+pub(crate) fn named_paths(field: &str) -> Vec<Vec<Vec<String>>> {
+    field
+        .split(" / ")
+        .map(|alternative| {
+            let mut parent: Option<String> = None;
+            let mut items = Vec::new();
+            for (i, item) in list_items(alternative).into_iter().enumerate() {
+                for path in leading_paths(item) {
+                    let mut spellings = vec![placed(&path)];
+                    if i == 0 {
+                        parent.get_or_insert_with(|| {
+                            path.rsplit_once('.')
+                                .map(|(p, _)| p.to_owned())
+                                .unwrap_or_default()
+                        });
+                    } else if let Some(p) = parent.as_deref().filter(|p| !p.is_empty()) {
+                        spellings.push(placed(&format!("{p}.{path}")));
+                    }
+                    items.push(spellings);
+                }
             }
-            out.push(if path.starts_with("globals") || path == "config_version" {
-                path
-            } else {
-                format!("pipelines.*.{path}")
-            });
+            items
+        })
+        .collect()
+}
+
+/// `text` split at each `, ` outside braces.
+fn list_items(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 && text[i + 1..].starts_with(' ') => {
+                out.push(&text[start..i]);
+                start = i + 2;
+            }
+            _ => {}
         }
     }
+    out.push(&text[start..]);
     out
 }
 
+/// The dotted paths `item` leads with (each branch of `{x,y}`), without `pipelines.*`.
+fn leading_paths(item: &str) -> Vec<String> {
+    let lead: String = item
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || "._{},".contains(*c))
+        .collect();
+    let lead = lead
+        .strip_prefix("pipeline.")
+        .unwrap_or(&lead)
+        .trim_end_matches(['.', ',']);
+    let expanded = match (lead.find('{'), lead.find('}')) {
+        (Some(open), Some(close)) if open < close => lead[open + 1..close]
+            .split(',')
+            .map(|branch| format!("{}{branch}{}", &lead[..open], &lead[close + 1..]))
+            .collect(),
+        _ => vec![lead.to_string()],
+    };
+    expanded.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// A path as the config's keys name it: a pipeline's under `pipelines.*`.
+fn placed(path: &str) -> String {
+    if path.starts_with("globals") || path == "config_version" {
+        path.to_owned()
+    } else {
+        format!("pipelines.*.{path}")
+    }
+}
+
 /// Each rule with the key or block of the config file it checks; a rule naming several gets one
-/// entry each.
+/// entry each. A list whose first item names no key or block (prose that names a path later)
+/// places nothing.
 pub(crate) fn targets() -> Vec<(&'static str, RuleTarget)> {
     let keys: BTreeSet<String> = config_keys().into_iter().map(|k| k.path).collect();
+    let target = |path: &str| {
+        if keys.contains(path) {
+            Some(RuleTarget::Key(path.to_owned()))
+        } else if keys.iter().any(|k| k.starts_with(&format!("{path}."))) {
+            Some(RuleTarget::Block(path.to_owned()))
+        } else {
+            None
+        }
+    };
     let mut out = Vec::new();
     for rule in RULES {
         let mut placed = false;
-        for path in named_paths(rule.field) {
-            let target = if keys.contains(&path) {
-                RuleTarget::Key(path)
-            } else if keys.iter().any(|k| k.starts_with(&format!("{path}."))) {
-                RuleTarget::Block(path)
-            } else {
-                continue;
-            };
-            placed = true;
-            out.push((rule.id, target));
+        for items in named_paths(rule.field) {
+            for (i, spellings) in items.iter().enumerate() {
+                match spellings.iter().find_map(|s| target(s)) {
+                    Some(t) => {
+                        placed = true;
+                        out.push((rule.id, t));
+                    }
+                    None if i == 0 => break,
+                    None => {}
+                }
+            }
         }
         if !placed {
             out.push((rule.id, RuleTarget::Elsewhere));
@@ -145,16 +201,46 @@ mod tests {
             [RuleTarget::Key("globals.api.auth".into())]
         );
         assert_eq!(target("V-063"), [RuleTarget::Elsewhere]);
-        // A field text that lists keys after its first (`a.b, c, d`) links its leading key.
+        // A list names each of its items, a later one beside the first item's key.
+        let kafka = |k: &str| RuleTarget::Key(format!("pipelines.*.sink.kafka.{k}"));
         assert_eq!(
             target("V-157"),
-            [RuleTarget::Key(
-                "pipelines.*.sink.kafka.schema_registry.url".into()
-            )]
+            [
+                kafka("schema_registry.url"),
+                kafka("schema_registry.user"),
+                kafka("schema_registry.password"),
+                kafka("schema_registry.credentials_file"),
+                RuleTarget::Block("pipelines.*.sink.kafka.schema_registry.tls".into()),
+            ]
         );
+        assert_eq!(
+            target("V-148"),
+            [
+                kafka("security_protocol"),
+                kafka("sasl.mechanism"),
+                kafka("compression"),
+                kafka("encoding"),
+                kafka("schema_registry.subject_strategy"),
+            ]
+        );
+        assert_eq!(
+            target("V-065"),
+            [
+                RuleTarget::Block("globals.api".into()),
+                RuleTarget::Block("pipelines.*.source".into()),
+                RuleTarget::Block("pipelines.*.sink.iceberg.catalog.hive".into()),
+            ]
+        );
+        // A condition after the list (`, when …`) names nothing; nor does a comma in braces.
         assert_eq!(
             target("V-159"),
             [RuleTarget::Key("pipelines.*.sink.prefix".into())]
         );
+        assert_eq!(
+            target("V-135"),
+            [RuleTarget::Key("globals.console.enabled".into())]
+        );
+        // Prose whose first item names no key places nothing, though it names paths later.
+        assert_eq!(target("V-068"), [RuleTarget::Elsewhere]);
     }
 }
