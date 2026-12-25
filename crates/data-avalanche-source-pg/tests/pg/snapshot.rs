@@ -671,17 +671,25 @@ async fn a_waiting_chunk_read_holds_up_no_other_read() {
     );
     locker.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(waiting.await.unwrap().unwrap().rows.len(), 1);
+    // This connector's read connections only: the other tests of this binary run at the same
+    // time on the same database, under the same application name. An idle read connection's
+    // last statement is a chunk read, which names its table with this test's schema.
+    let own = format!("%\"{}\".%", n.schema);
     let connections = async || {
         a.query_one(
             "SELECT count(*) FROM pg_stat_activity \
-             WHERE application_name = $1 AND datname = current_database()",
-            &[&data_avalanche_source_pg::APPLICATION_NAME],
+             WHERE application_name = $1 AND datname = current_database() AND query LIKE $2",
+            &[&data_avalanche_source_pg::APPLICATION_NAME, &own],
         )
         .await
         .unwrap()
         .get::<_, i64>(0)
     };
     let before = connections().await;
+    assert!(
+        before > 0,
+        "the count finds this connector's read connections"
+    );
     for _ in 0..3 {
         c.read_chunk(&tb, None, 10).await.unwrap();
     }
