@@ -42,10 +42,10 @@ vitest in `ui/`, Astro Starlight in `docs/`. The E2E runs use test-infra's `kafk
 
 **Spec:**
 - `doc/specs/Data-Flow.md`, Phase 4 (the Kafka realization's mirror items 2 and 5) and the
-  On-Demand Snapshot Flow's step 1: **to patch**, S-M20g.1–3 (proposed below).
-- `doc/specs/Configuration_Specification.md` §9.4.5, §13 (V-159), §15: **to patch**,
+  On-Demand Snapshot Flow's step 1: **patched**, S-M20g.1–3 (below).
+- `doc/specs/Configuration_Specification.md` §9.4.5, §13 (V-159), §15: **patched**,
   S-M20g.4–6.
-- `doc/specs/System-Overview.md`, the API table's Request snapshot row: **to patch**, S-M20g.7.
+- `doc/specs/System-Overview.md`, the API table's Request snapshot row: **patched**, S-M20g.7.
 - Design records:
   - `doc/v1.4/M20c-kafka-sink.md` (D-M20c.12, Kafka in test-infra; the Review Focus and
     Deviations: what the docs must say, and the reader's reads);
@@ -242,7 +242,7 @@ vitest in `ui/`, Astro Starlight in `docs/`. The E2E runs use test-infra's `kafk
   - a test of the image's `--no-default-features` build. The release's checklist builds the
     image.
 
-## Spec patches (proposed; to apply on approval, in the spec commit after the plan's)
+## Spec patches (approved 2026-12-25; applied in the spec commit after the plan's)
 
 The patches are also a script that applies each one to copies of the three specs. Each old text
 occurs exactly once: `/private/tmp/claude-501/s/285969122695/scratchpad/m20g-spec.py`, with its
