@@ -28,6 +28,9 @@ mod source;
 #[allow(dead_code)]
 #[path = "../e2e/store.rs"]
 mod store;
+#[allow(dead_code)]
+#[path = "../e2e/topics.rs"]
+mod topics;
 
 mod bench;
 mod chaos;
