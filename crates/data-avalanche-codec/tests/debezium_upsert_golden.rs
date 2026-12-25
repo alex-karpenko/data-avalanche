@@ -1092,8 +1092,6 @@ fn protobuf_upserts_match_debezium() {
             }
             assert_eq!(mine, theirs, "{server} #{i}: the Value");
         }
-        // In proto3 a null is absent: a divergence may meet no value only where every row's
-        // is null or its type's default.
-        let _ = seen;
+        all_seen(server, &divergences, &seen);
     }
 }

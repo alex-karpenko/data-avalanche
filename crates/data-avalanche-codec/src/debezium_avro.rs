@@ -181,20 +181,25 @@ pub fn upsert_avro_schemas(
     source: &DebeziumSource,
     table_in_key: bool,
 ) -> Result<AvroSchemas, CodecError> {
-    upsert_schemas(&upserts(cs, source)?, table_in_key)
+    upsert_schemas(&upserts(cs, source)?, table_in_key).map(|(texts, ..)| texts)
 }
 
-fn upsert_schemas(u: &Upserts<'_>, table_in_key: bool) -> Result<AvroSchemas, CodecError> {
+fn upsert_schemas(
+    u: &Upserts<'_>,
+    table_in_key: bool,
+) -> Result<(AvroSchemas, ConnectSchema, ConnectSchema), CodecError> {
     let key = u.key_schema(table_in_key)?;
     let value = u.value_schema()?;
-    Ok(AvroSchemas {
+    let texts = AvroSchemas {
         key: Some(schema_text(&key)?),
         value: schema_text(&value)?,
-        key_name: key.name,
+        key_name: key.name.clone(),
         value_name: value
             .name
+            .clone()
             .ok_or_else(|| CodecError::Shape("the value schema has no name".into()))?,
-    })
+    };
+    Ok((texts, key, value))
 }
 
 /// A mirror's change set as an upsert topic's Avro messages, framed with the given schema ids:
@@ -208,13 +213,16 @@ pub fn upsert_avro(
     opts: &UpsertAvro,
 ) -> Result<Vec<KafkaMessage>, CodecError> {
     let u = upserts(cs, source)?;
-    let texts = upsert_schemas(&u, opts.table_in_key)?;
+    let (texts, key_schema, value_schema) = upsert_schemas(&u, opts.table_in_key)?;
     if u.messages.is_empty() {
         return Ok(Vec::new());
     }
-    let key_schema = u.key_schema(opts.table_in_key)?;
-    let Kind::Struct(key_fields) = &key_schema.kind else {
-        unreachable!("a key schema is a struct")
+    let (Kind::Struct(key_fields), Kind::Struct(value_fields), Some(key_text)) =
+        (&key_schema.kind, &value_schema.kind, texts.key.as_deref())
+    else {
+        return Err(CodecError::Shape(
+            "a key or value schema isn't a struct".into(),
+        ));
     };
     let shared = opts.table_in_key.then(|| Cell::Text(&u.topic));
     let keys: Vec<Vec<Cell<'_>>> = u
@@ -223,17 +231,12 @@ pub fn upsert_avro(
         .map(|m| m.key.iter().cloned().chain(shared.clone()).collect())
         .collect();
     let keys: Vec<&[Cell<'_>]> = keys.iter().map(Vec::as_slice).collect();
-    let key_text = texts.key.as_deref().expect("an upsert topic's key schema");
     let keys = encode(
         &key_schema,
         key_text,
         opts.key_schema_id,
         struct_columns(key_fields, &keys)?,
     )?;
-    let value_schema = u.value_schema()?;
-    let Kind::Struct(value_fields) = &value_schema.kind else {
-        unreachable!("a value schema is a struct")
-    };
     let rows: Vec<&[Cell<'_>]> = u.messages.iter().filter_map(|m| m.row.as_deref()).collect();
     let mut values = if rows.is_empty() {
         Vec::new()

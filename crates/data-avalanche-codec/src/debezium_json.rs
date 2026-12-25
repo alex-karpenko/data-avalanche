@@ -92,8 +92,14 @@ pub fn upsert_json(
     opts: &UpsertJson,
 ) -> Result<Vec<KafkaMessage>, CodecError> {
     let u = upserts(cs, source)?;
-    let key_schema = schema_text(&u.key_schema(opts.table_in_key)?);
-    let value_schema = schema_text(&u.value_schema()?);
+    // The schemas are built only when the messages carry them.
+    let (key_schema, value_schema) = match opts.schemas {
+        true => (
+            schema_text(&u.key_schema(opts.table_in_key)?),
+            schema_text(&u.value_schema()?),
+        ),
+        false => (String::new(), String::new()),
+    };
     let shared = opts.table_in_key.then_some(u.topic.as_str());
     u.messages
         .iter()

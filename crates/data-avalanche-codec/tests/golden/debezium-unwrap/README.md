@@ -20,12 +20,19 @@ and an update that changes the key two: the old key's delete, then the new key's
 delete the key's delete, a key-changing update the old key's delete and the new key's upsert,
 the masks from the event's `__data_avalanche_unchanged:<col>` columns), so each Debezium message
 is one of ours. It checks, per directory:
-- the message count, and that our deletes are where Debezium's are;
-- JSON: each key and each row equal to Debezium's (schema and payload), the value schema a
-  required struct `<topic>.Value`, the divergences asserted field by field;
-- Avro: the key and value schemas equal to the registry's but for the divergences, and the
-  messages, decoded with each side's own schema, equal but for the divergences;
-- Protobuf: the same, with the `.proto` texts (`protox` compiles them, `prost-reflect` decodes).
+- the message count in each format, and that our tombstones are where Debezium's deletes are
+  (its JSON value with a null payload, its Avro and Protobuf tombstones);
+- JSON (`json_upserts_match_debezium`): each key equal to Debezium's; each row's schema and
+  payload equal but for the divergences, asserted field by field; the value schema a required
+  struct `<topic>.Value`;
+- Avro (`avro_schemas_match_debezium`, `avro_upserts_match_debezium`): the key schema equal to
+  the registry's, the value schema too but for the divergences' fields; the framed schema ids;
+  the keys and the rows, decoded with each side's own schema, equal but for the divergences;
+- Protobuf (`protobuf_schemas_match_debezium`, `protobuf_upserts_match_debezium`): the same,
+  with the `.proto` texts (`protox` compiles them, `prost-reflect` decodes); the key's bytes past
+  the framing are Debezium's own.
+
+In each format every divergence must meet a value in at least one row.
 
 ## The files
 
@@ -49,8 +56,9 @@ is one of ours. It checks, per directory:
 - **TOAST.** `pg-keyed`'s update leaves its TOASTed columns unchanged (default identity), and
   Debezium writes its placeholder in them: `__debezium_unavailable_value` for text and `jsonb`,
   its bytes for `bytea`, a one-element list of it for a `text[]`, and its bytes as the elements of
-  a numeric array (`int[]`: `[95, 95, 100, …]`). The new key's row after the key change carries
-  the same placeholders. Ours is the same (D-M20f.3), as in the envelope.
+  a numeric array: `int[]` (`a`) and `bigint[]` (`b`) hold `[95, 95, 100, …]`. The new key's
+  row after the key change carries the same placeholders. Ours is the same (D-M20f.3), as in the
+  envelope.
 - **Headers.** On a key change the old key's delete carries `__debezium.newkey` and the new
   key's row `__debezium.oldkey`; every message carries the `__debezium.context.*` headers. We
   write no headers.
@@ -71,8 +79,9 @@ is one of ours. It checks, per directory:
 | `mysql` | `c_enum`, `c_bit`, `c_year` | `Enum`, `Bits`, `Year` (named types) | plain `string`, `bytes`, `int32` |
 | all | a delete in JSON | the value's schema, a null payload | a tombstone |
 
-The per-run fields are dropped from both sides before comparing: none in the row itself, since
-the transform drops `source` and the `ts_*`.
+No field of the row is per-run: the transform drops `source` and the `ts_*`. The only per-run
+values are the `__debezium.context.*` headers (`runId` among them), which the tests don't
+compare: we write no headers.
 
 ## Recapture
 
