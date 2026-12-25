@@ -513,6 +513,7 @@ The config stays backward compatible, so these are minor releases:
   - **M21c:** Debezium / row decode, registry.
   - **M21d:** E2E Debezium → Delta.
   - **M21e:** the console's sink and source facts (DA-API-25; added by Oleksii, 2026-12-25): each sink's config and live status beside the source's, the Kafka source's partitions and lag.
+  - **M21f:** the user-facing documentation audited and fixed for correctness, completeness and coverage (DA-OPS-16; added by Oleksii, 2026-12-25).
 - **Iceberg:** changelog mode can follow M19b, once a catalog milestone is planned and the arrow lines match (§8.1); mirror when the crate can delete.
 - **Later (separate research each):** PG/MySQL target sink, ClickHouse, SQL Server source, MongoDB source, fan-out.
 

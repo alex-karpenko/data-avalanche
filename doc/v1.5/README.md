@@ -1,18 +1,18 @@
 ---
 updated: 2026-12-25
 domain: Architecture
-tags: [v1.5, implementation-plan, index, kafka-source, debezium, console]
+tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
 ---
 
 # v1.5 planning artifacts
 
 This folder holds the plans for building 1.5.0. 1.5.0 is a minor release: the Kafka source,
-reading Debezium's (or our own) change topics into any sink, and the console's facts about each
-pipeline's sink beside its source. The research behind the source is
+reading Debezium's (or our own) change topics into any sink, the console's facts about each
+pipeline's sink beside its source, and an audit of the user-facing documentation. The research behind the source is
 `doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
-rollout); its decisions are Q-SS-1…11 (Oleksii, 2026-12-13). The console milestone is Oleksii's
-request of 2026-12-25 (DA-API-25). The backlog is the gap tracker's §108. When a plan and a spec
+rollout); its decisions are Q-SS-1…11 (Oleksii, 2026-12-13). The console milestone (DA-API-25) and
+the documentation audit (DA-OPS-16) are Oleksii's requests of 2026-12-25. The backlog is the gap tracker's §108. When a plan and a spec
 disagree, the spec wins: stop and raise it.
 
 The plans follow `doc/v1.0/README.md`. How they are written and run, the test gates, the release
@@ -31,7 +31,7 @@ runs (`doc/v1.0/README.md`).
 
 ## For 1.5.0
 
-Built as five plans, each on its own branch with its own PR, then the release record. The names
+Built as six plans, each on its own branch with its own PR, then the release record. The names
 are working names; each plan settles its own.
 
 1. **M21a, `SourceCapabilities`** (DA-SRC-42). `SourceConnector` is database-shaped: a Kafka
@@ -89,7 +89,32 @@ are working names; each plan settles its own.
      consumer group when offsets are committed, the registry.
    - `openapi.json`, `doc/research/Admin_Console.md` (§4 and its mockups 06 and 07) and the docs
      site's console page.
-6. **The release** (`v1.5.0-release.md`), by `doc/v1.0/README.md`'s checklist: the dependency
+6. **M21f, the user-facing documentation audited and fixed** (DA-OPS-16; Oleksii, 2026-12-25: a
+   deep gap analysis of correctness, completeness and coverage, the last milestone, so it covers
+   the Kafka source and the console as built). The docs grew a page or a section per milestone;
+   nothing has checked them whole against what the product does.
+   - **What is audited:** `README.md`, the docs site (`docs/`: getting started, architecture,
+     configuration, deployment, runbooks, reference), the Helm chart's `README.md` and
+     `values.yaml` comments, the console's help texts, and the generated reference pages (config
+     keys, V-rules, the API) for what their sources' doc comments leave out.
+   - **Against what:** the code and the specs as they are: every config key and its default, every
+     V-rule, every halt code and its way out, every API route and error, every metric and event,
+     the type mapping per source and sink (Hop 1 to Hop 3c), each sink's and source's capabilities
+     and refusals, the supported servers and versions (and what the CI runs), the privileges and
+     server settings each source needs, the behaviour under failure (failover, fencing, replays,
+     retention lost, a truncate, a schema change per sink), the delivery guarantees each sink
+     gives and what a reader must do, the limits (sizes, timeouts, memory) and the upgrade and
+     rollback rules.
+   - **Three questions per fact:** is it right (correctness), is it said where a user looks
+     (completeness), and is every feature, requirement, restriction and behaviour documented
+     somewhere (coverage). Seen at a glance, to confirm: no page of limitations, no type-mapping
+     reference for users, no list of supported versions, no metric or halt-code reference of its
+     own.
+   - **The output:** a coverage matrix (each fact, where it is documented, the verdict) in the
+     plan, then the fixes: pages corrected, sections and pages added, and what can be generated
+     generated (`cargo xtask docs`) so it can't drift again; each fix checked against the code or
+     a run, not against another doc.
+7. **The release** (`v1.5.0-release.md`), by `doc/v1.0/README.md`'s checklist: the dependency
    refresh (Rust 1.101 once its image is published, §108), the holds re-checked, the Dependabot
    triage, the docs-consistency check, the verification, the bump and the tag.
 
