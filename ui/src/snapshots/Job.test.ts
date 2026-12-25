@@ -52,14 +52,19 @@ function client(fail: HttpError | null = null): Client & { sent: unknown[][] } {
 const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
 
 function render(
-  over: { missing?: boolean; read?: Partial<JobPage['read']>; job?: number; role?: Role; offline?: boolean; fail?: HttpError; retriedTwice?: boolean } = {},
+  over: { missing?: boolean; read?: Partial<JobPage['read']>; job?: number; role?: Role; offline?: boolean; fail?: HttpError; retriedTwice?: boolean; kafka?: 'mirror' | 'changelog'; truncating?: boolean } = {},
 ) {
   history.replaceState(null, '', '/ui/snapshots/x');
   const router = new Router();
   const api = client(over.fail ?? null);
   const model = new Model(api);
   model.facts = jobFacts();
-  const job = jobs()[over.job ?? 1];
+  const job = { ...jobs()[over.job ?? 1], ...(over.truncating === undefined ? {} : { truncate: over.truncating }) };
+  if (over.kafka !== undefined) {
+    const sink = model.facts.pipelines.find((p) => p.id === job.pipeline)!.sink;
+    sink.type = 'kafka';
+    sink.write_mode = over.kafka;
+  }
   if (over.retriedTwice) {
     // Two ids can still share their last 8 characters, the uuid's random part, rarely.
     for (const tail of ['1', '2']) {
@@ -188,6 +193,25 @@ describe("a job's page", () => {
     dialog.querySelector<HTMLButtonElement>('button.go')!.click();
     await vi.waitFor(() => expect(t.router.path).toBe('/ui/snapshots/customers~4d5e6f707d5e'));
     expect(t.api.sent).toEqual([['POST', `/v1/snapshots/${jobs()[4].job_id}/retry`, { tables: 'not_copied', truncate: true }]]);
+  });
+
+  it("retries a Kafka mirror's recorded truncating job without truncate: no box, and says why", async () => {
+    const t = render({ job: 4, kafka: 'mirror', truncating: true });
+    button(t, 'Retry…')!.click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    expect(dialog.querySelector('input[name="truncate"]')).toBeNull();
+    expect(text(dialog)).toContain("An upsert topic can't be emptied, so the job doesn't truncate.");
+    dialog.querySelector<HTMLButtonElement>('button.go')!.click();
+    await vi.waitFor(() => expect(t.router.path).toBe('/ui/snapshots/customers~4d5e6f707d5e'));
+    expect(t.api.sent).toEqual([['POST', `/v1/snapshots/${jobs()[4].job_id}/retry`, { tables: 'not_copied', truncate: false }]]);
+  });
+
+  it("retries a Kafka changelog's truncating job with truncate ticked, as the job did", async () => {
+    const t = render({ job: 4, kafka: 'changelog', truncating: true });
+    button(t, 'Retry…')!.click();
+    flushSync();
+    expect(t.querySelector<HTMLInputElement>('[role="dialog"] input[name="truncate"]')!.checked).toBe(true);
   });
 
   it("keeps the dialog open, saying why, when the server refuses; offers a viewer nothing", async () => {

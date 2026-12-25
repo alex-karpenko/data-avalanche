@@ -3,6 +3,7 @@
 // server checks the role again and records the action.
 
 import type { Session } from '../lib/session';
+import { NO_TRUNCATE, sinkWords, type SinkWords } from '../model/sinks';
 import type { Job, JobTable } from '../model/types';
 import { shortJob } from '../overview/attention';
 
@@ -23,8 +24,9 @@ export function retried(verb: JobVerb, s: Pick<Session, 'name' | 'role'>): strin
 const list = (ts: JobTable[]) => ts.map((t) => t.table).join(', ');
 const began = (t: JobTable) => t.started_at !== null || t.status === 'running';
 
-/** What a cancel does: the pipeline restarts to end the job; what becomes of each table. */
-export function cancelLines(j: Job, node: string | null): string[] {
+/** What a cancel does: the pipeline restarts to end the job; what becomes of each table, in its
+ * sink's words. */
+export function cancelLines(j: Job, node: string | null, words: SinkWords = sinkWords('delta')): string[] {
   const copied = j.tables.filter((t) => t.status === 'completed');
   const open = j.tables.filter((t) => t.status !== 'completed');
   const back = open.filter((t) => t.from_halt !== null);
@@ -44,7 +46,7 @@ export function cancelLines(j: Job, node: string | null): string[] {
   }
   if (emptied.length > 0) {
     out.push(
-      `${list(emptied)} ${one(emptied, 'halts', 'halt')} (COPY_CANCELLED): the job emptied ${one(emptied, 'it', 'them')} first, so lake readers see ${one(emptied, 'it', 'them')} partly copied until a new job copies ${one(emptied, 'it', 'them')}.`,
+      `${list(emptied)} ${one(emptied, 'halts', 'halt')} (COPY_CANCELLED): ${words.emptied(emptied.length > 1)}.`,
     );
   }
   if (kept.length > 0) {
@@ -59,16 +61,22 @@ export function retryTables(j: Job, which: Which): string[] {
   return j.tables.filter((t) => which === 'all' || t.status !== 'completed').map((t) => t.table);
 }
 
-/** What a retry does: a new job of the tables, its pipeline restarted to take it, the two linked. */
-export function retryLines(j: Job, which: Which, truncate: boolean, node: string | null): string[] {
+/** What a retry does: a new job of the tables, its pipeline restarted to take it, the two linked;
+ * truncate or not in the sink's words, and why a sink that takes no truncating job offers none. */
+export function retryLines(
+  j: Job,
+  which: Which,
+  truncate: boolean,
+  node: string | null,
+  words: SinkWords = sinkWords('delta'),
+): string[] {
   const tables = retryTables(j, which);
   return [
     tables.length === 0
       ? 'No table is left to copy: every one was copied.'
       : `A new job copies ${tables.join(', ')} again; ${j.pipeline} restarts${node === null ? '' : ` on ${node}`} to take it, then keeps streaming.`,
-    truncate
-      ? 'Truncate empties each table first: lake readers see it empty or partly copied until its copy ends.'
-      : 'Without truncate, lake readers see each table as it is while it copies; rows deleted at the source meanwhile stay in Delta.',
+    truncate && words.truncates !== null ? words.truncates('each table') : words.keeps('each table'),
+    ...(words.truncates === null ? [NO_TRUNCATE] : []),
     `It is recorded as retrying ${shortJob(j.job_id)}, and its page links the two.`,
   ];
 }

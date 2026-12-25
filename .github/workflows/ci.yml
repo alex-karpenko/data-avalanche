@@ -204,7 +204,8 @@ jobs:
   # The slice-1 E2E suite on MySQL and MariaDB (Q-M7b-1, Q-M7b-2), one job per target beside the
   # integration job: MySQL 9.7 in GTID and file/position mode, MariaDB 12.3 in GTID mode (MySQL 8.4,
   # MariaDB 12.3's file/position mode, 11.8, 11.4 and 10.11 run in weekly.yml). The failover
-  # scenario on mysql-97-nogtid fails over to mysql-97, so mysql-97 runs in every job. No secrets.
+  # scenario on mysql-97-nogtid fails over to mysql-97, so mysql-97 runs in every job. The Kafka
+  # scenarios (kafka.rs) need the broker and the schema registry. No secrets.
   e2e-mysql:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -227,15 +228,15 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       # uv runs the type scenario's DuckDB read.
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Start ${{ matrix.target }}, mysql-97, RustFS and Jaeger
+      - name: Start ${{ matrix.target }}, mysql-97, RustFS, Jaeger, Kafka and its registry
         run: |
-          docker compose -f test-infra/compose.yaml up -d --wait "${{ matrix.target }}" mysql-97 rustfs jaeger
+          docker compose -f test-infra/compose.yaml up -d --wait "${{ matrix.target }}" mysql-97 rustfs jaeger kafka schema-registry
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: Slice-1 E2E
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml logs --no-color "${{ matrix.target }}" mysql-97 rustfs jaeger
+        run: docker compose -f test-infra/compose.yaml logs --no-color "${{ matrix.target }}" mysql-97 rustfs jaeger kafka schema-registry
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml down -v

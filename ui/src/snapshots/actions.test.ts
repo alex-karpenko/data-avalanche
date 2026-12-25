@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { jobs } from './fixtures';
+import { NO_TRUNCATE, sinkWords } from '../model/sinks';
 import { cancelLines, canCancel, canRetry, retried, retryLines, retryTables } from './actions';
 
 const running = () => jobs()[1];
@@ -52,5 +53,15 @@ describe("a job's actions", () => {
   it('records each as the server does', () => {
     const s = { name: 'Oleksii', role: 'operator' as const };
     expect([retried('cancel', s), retried('retry', s)]).toEqual(['cancelled by Oleksii (operator)', 'retried by Oleksii (operator)']);
+  });
+
+  it("speaks of the job's tables in their sink's words: a Kafka mirror's retry takes no truncate", () => {
+    const done = jobs()[5];
+    const lines = retryLines(done, 'all', true, null, sinkWords('kafka', 'mirror'));
+    expect(lines[1]).toMatch(/their keys' latest messages/);
+    expect(lines[2]).toBe(NO_TRUNCATE);
+    expect(cancelLines(running(), 'n1', sinkWords('object_store'))[2]).toBe(
+      'public.entries halts (COPY_CANCELLED): the job appended its truncate event first, so readers see it emptied, then partly copied, until a new job copies it.',
+    );
   });
 });

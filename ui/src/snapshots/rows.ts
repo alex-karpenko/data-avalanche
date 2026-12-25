@@ -5,6 +5,7 @@
 import { clock, duration, stamp } from '../lib/format';
 import { compact } from '../lib/series';
 import { at, type Facts } from '../model/facts';
+import { modeOf, sinkWords } from '../model/sinks';
 import type { Job, JobStatus } from '../model/types';
 import { shortJob } from '../overview/attention';
 import type { Tone } from '../overview/derive';
@@ -148,12 +149,14 @@ export function runningCards(f: Facts, now: number): Card[] {
         j.eta_seconds === null ? null : `ETA ${duration(j.eta_seconds)}`,
       ];
       const seen = j.tables.filter((t) => t.lake === 'empty' || t.lake === 'partial');
+      const sink = f.pipelines.find((p) => p.id === j.pipeline)?.sink;
+      const readers = sinkWords(sink?.type, modeOf(sink)).readers;
       const lake =
         seen.length === 0
           ? null
           : seen.length === 1
-            ? `${seen[0].table} is ${seen[0].lake === 'empty' ? 'empty' : 'partly copied'} for lake readers until it ends.`
-            : `${seen.map((t) => t.table).join(', ')} are empty or partly copied for lake readers until it ends.`;
+            ? `${seen[0].table} is ${seen[0].lake === 'empty' ? 'empty' : 'partly copied'} for ${readers} until it ends.`
+            : `${seen.map((t) => t.table).join(', ')} are empty or partly copied for ${readers} until it ends.`;
       return {
         short: shortJob(j.job_id),
         href: jobHref(j.job_id),

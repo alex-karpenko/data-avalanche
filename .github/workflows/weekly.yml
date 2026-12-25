@@ -42,9 +42,10 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Start PostgreSQL ${{ matrix.version }}, RustFS and Jaeger
+      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs).
+      - name: Start PostgreSQL ${{ matrix.version }}, RustFS, Jaeger, Kafka and its registry
         run: |
-          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "postgres-${{ matrix.version }}" rustfs jaeger
+          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "postgres-${{ matrix.version }}" rustfs jaeger kafka schema-registry
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: PostgreSQL source tests
         run: 'cargo test --locked -p data-avalanche-source-pg --test pg --test slot_invalidation -- --test-threads=1 --skip tls::'
@@ -54,7 +55,7 @@ jobs:
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "postgres-${{ matrix.version }}" rustfs jaeger
+        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "postgres-${{ matrix.version }}" rustfs jaeger kafka schema-registry
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile matrix down -v
@@ -118,15 +119,16 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Start ${{ matrix.service }}, mysql-84, RustFS and Jaeger
+      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs).
+      - name: Start ${{ matrix.service }}, mysql-84, RustFS, Jaeger, Kafka and its registry
         run: |
-          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}" mysql-84 rustfs jaeger
+          docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}" mysql-84 rustfs jaeger kafka schema-registry
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: Slice-1 E2E
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.service }}" mysql-84 rustfs jaeger
+        run: docker compose -f test-infra/compose.yaml --profile matrix logs --no-color "${{ matrix.service }}" mysql-84 rustfs jaeger kafka schema-registry
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile matrix down -v

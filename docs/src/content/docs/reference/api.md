@@ -177,7 +177,7 @@ Least role: `operator`.
 | `404` | no such pipeline in the generation this node runs |
 | `409` | paused, stopped, no node holds the lease, or an unfinished job holds a table |
 | `413` | the body is over 1 MiB |
-| `422` | the body names no table, a glob, or a table not in the source's form; or the note is too long, not a string, holds a control character, or the body isn't a JSON object |
+| `422` | the body names no table, a glob, or a table not in the source's form; or it truncates the tables of a Kafka mirror pipeline, upsert topics Kafka can't empty; or the note is too long, not a string, holds a control character, or the body isn't a JSON object |
 | `429` | with `basic`: the caller's address failed too many basic sign-ins, and waits: `Retry-After` says how long |
 
 ### `POST /v1/pipelines/{id}/stop`
@@ -304,7 +304,7 @@ Least role: `operator`.
 | `404` | no such job |
 | `409` | the job hasn't ended, it left no table to copy, the pipeline doesn't run, no node holds its lease, or an unfinished job holds a table |
 | `413` | the body is over 1 MiB |
-| `422` | the body isn't of that form; or the note is too long, not a string, holds a control character, or the body isn't a JSON object |
+| `422` | the body isn't of that form; or the job truncates the tables of a Kafka mirror pipeline, upsert topics Kafka can't empty; or the note is too long, not a string, holds a control character, or the body isn't a JSON object |
 | `429` | with `basic`: the caller's address failed too many basic sign-ins, and waits: `Retry-After` says how long |
 
 ## config

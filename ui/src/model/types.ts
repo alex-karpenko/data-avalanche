@@ -15,10 +15,15 @@ export interface SourceAt {
 /** Where a pipeline writes: its config's `sink`. */
 export interface SinkAt {
   type: 'delta' | 'iceberg' | 'object_store' | 'kafka';
+  /** Its `sink.write_mode`; absent from a node before 1.4.0 (the sink's default: [`modeOf`]). */
+  write_mode?: WriteMode;
   /** `null` for Kafka, which writes topics (from 1.4.0). */
   bucket: string | null;
   prefix: string;
 }
+
+/** What a sink's tables hold: each row's last state, or every change (`sink.write_mode`). */
+export type WriteMode = 'mirror' | 'changelog';
 
 /** `GET /v1/pipelines`'s rows. */
 export interface PipelineItem {

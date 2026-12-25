@@ -253,7 +253,7 @@ One pipeline: a source database, its tables, and the sink they replicate to. The
 
 The source database and the connection to it.
 
-Rules for the whole block: [V-001](/data-avalanche/reference/validation-rules/#v-001), [V-010](/data-avalanche/reference/validation-rules/#v-010).
+Rules for the whole block: [V-001](/data-avalanche/reference/validation-rules/#v-001), [V-010](/data-avalanche/reference/validation-rules/#v-010), [V-065](/data-avalanche/reference/validation-rules/#v-065).
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
@@ -431,10 +431,10 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 | `encoding` | `json` \| `avro` \| `protobuf` | `json` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The messages' format: `json` (Debezium's `JsonConverter`), `avro` (Confluent's `AvroConverter`: the registry's wire format, `0x00` and the schema's id before each datum) or `protobuf` (Confluent's `ProtobufConverter` with `optional.for.nullables`: `0x00`, the schema's id, the message index `0`, then the message; a nullable column is an `optional` field, an array a `repeated` one, and a null array reads as an empty one, and an array holding a null halts the table, as a repeated field has no presence and can't hold a null; fields are numbered by position, so a dropped column or one added before the last can halt the table); `avro` and `protobuf` need `schema_registry`. A table's encoding doesn't change: another one halts the table. |
 | `compression` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` | `zstd` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The producer's compression: `none`, `gzip`, `snappy`, `lz4` or `zstd`. |
 | `max_message_bytes` | byte size | `1MiB` | pipeline restart | [V-151](/data-avalanche/reference/validation-rules/#v-151) | The largest message the sink produces. A larger one halts its table `SINK_REJECTED`; the topic's `max.message.bytes` must allow it too. 1 KiB – 1,000,000,000 bytes, librdkafka's `message.max.bytes` range. |
-| `transaction_timeout` | duration | `60s` | pipeline restart |  | How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. |
+| `transaction_timeout` | duration | `60s` | pipeline restart | [V-151](/data-avalanche/reference/validation-rules/#v-151) | How long one table's append may take, its transaction open; the broker aborts a transaction older than this. At most the broker's `transaction.max.timeout.ms`. An open transaction stalls `read_committed` readers of its partitions. |
 | `create_topics` | boolean | `true` | pipeline restart |  | Create a missing table topic and the markers topic. With `false` a missing table topic halts the table, a missing markers topic every table. |
-| `partitions` | integer | the broker's num.partitions | pipeline restart |  | The partition count of the topics the sink creates (the markers topic always has one partition). |
-| `replication_factor` | integer | the broker's default.replication.factor | pipeline restart |  | The replication factor of the topics the sink creates (the markers topic included). |
+| `partitions` | integer | the broker's num.partitions | pipeline restart | [V-151](/data-avalanche/reference/validation-rules/#v-151) | The partition count of the topics the sink creates (the markers topic always has one partition). |
+| `replication_factor` | integer | the broker's default.replication.factor | pipeline restart | [V-151](/data-avalanche/reference/validation-rules/#v-151) | The replication factor of the topics the sink creates (the markers topic included). |
 | `topic_config.<key>` | map of string | — | pipeline restart |  | A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's. With `write_mode: mirror` a created topic is compacted (`cleanup.policy=compact`) unless this sets `cleanup.policy`; an existing topic that isn't compacted is used, with a warning. |
 | `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused. |
 
@@ -455,6 +455,8 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 
 TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.
 
+Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v-149).
+
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
@@ -470,14 +472,16 @@ Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `url` | string | — | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried. |
-| `user` | string | none | pipeline restart |  | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
-| `password` | string | none | pipeline restart |  | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
-| `credentials_file` | string | none | pipeline restart |  | A JSON file of `{user, password}`, instead of `user` and `password`. |
+| `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
+| `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
+| `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file of `{user, password}`, instead of `user` and `password`. |
 | `subject_strategy` | `topic` \| `record` \| `topic_record` | `topic` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-160](/data-avalanche/reference/validation-rules/#v-160) | The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`, or `.Value` with `write_mode: mirror`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`. |
 
 ## `pipelines.<name>.sink.kafka.schema_registry.tls`
 
 TLS material (PEM) for an `https://` registry.
+
+Rules for the whole block: [V-157](/data-avalanche/reference/validation-rules/#v-157).
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|

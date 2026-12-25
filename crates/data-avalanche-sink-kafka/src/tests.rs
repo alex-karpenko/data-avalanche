@@ -1021,6 +1021,61 @@ async fn two_tables_never_fill_the_template_to_one_topic() {
     assert_eq!(messages(&plain(), &topic).len(), 1);
 }
 
+/// The table page reads a table's facts and its columns at once, through one reader: one read
+/// of the markers topic serves both. A later call reads it again.
+#[tokio::test]
+async fn a_reader_s_calls_made_at_once_share_one_markers_read() {
+    require_it!();
+    let prefix = unique("oneread");
+    let w = bound(config(&prefix));
+    w.ensure_table(&spec(true)).await.unwrap();
+    append(&w, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    let r = KafkaSink::reader(config(&prefix));
+    let reads = || r.markers_reads.load(std::sync::atomic::Ordering::Relaxed);
+    let t = items();
+    let (facts, state) = tokio::join!(r.facts(&t), r.table_state(&t));
+    assert_eq!(facts.unwrap().unwrap().version, 1);
+    assert!(state.unwrap().schema.is_some(), "the marker's columns");
+    assert_eq!(reads(), 1, "one read for both");
+    assert_eq!(r.facts(&items()).await.unwrap().unwrap().version, 1);
+    assert_eq!(reads(), 2, "a later call reads again");
+}
+
+/// A read that failed (another pipeline's open transaction holds the markers topic) is not kept:
+/// the next call reads again, and succeeds once the cause is gone.
+#[tokio::test]
+async fn a_reader_s_failed_markers_read_is_not_kept() {
+    require_it!();
+    let markers = format!("{}._data_avalanche_markers", unique("failed"));
+    let (a, b) = (unique("a"), unique("b"));
+    let with = |pipeline: &str| {
+        let mut c = config(pipeline);
+        c.markers_topic = Some(markers.clone());
+        c
+    };
+    let w = bound(with(&a));
+    w.ensure_table(&spec(true)).await.unwrap();
+    append(&w, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    let open = open_transaction(&markers, &b);
+    append(&w, log(&[(20, &[(INS, 2, "b")])]), 1).await.unwrap();
+    let r = KafkaSink::reader(with(&a));
+    *r.markers_timeout.lock().unwrap() = Duration::from_secs(3);
+    let reads = || r.markers_reads.load(std::sync::atomic::Ordering::Relaxed);
+    let e = r.facts(&items()).await.unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Transient { reason } if reason.contains("open transaction")),
+        "{e}"
+    );
+    assert_eq!(reads(), 1);
+    open.abort_transaction(Duration::from_secs(20)).unwrap();
+    assert_eq!(r.facts(&items()).await.unwrap().unwrap().version, 2);
+    assert_eq!(
+        reads(),
+        2,
+        "the failed read wasn't kept: the next call read again"
+    );
+}
+
 #[tokio::test]
 async fn the_reader_never_fences_the_writer() {
     require_it!();

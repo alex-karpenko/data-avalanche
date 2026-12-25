@@ -24,13 +24,14 @@ curl -s -X POST https://cdc.example.internal/v1/pipelines/shop/snapshots \
   job already holds one of the tables. When that job is still queued, the call also asks the
   pipeline's restart for it again, in case the first ask was lost: the job starts at the owner's
   next poll.
-- `422`: no table, a pattern, or a name not in the source's form.
+- `422`: no table, a pattern, or a name not in the source's form; or `"truncate": true` on a Kafka
+  pipeline in mirror mode, whose upsert topics Kafka can't empty (below).
 
 The call needs the `operator` role. Any node accepts it; the pipeline's owner restarts the
 pipeline to take the job, which replays from the last checkpoint and is harmless.
 
-To make the lake an exact copy, add `"truncate": true`: each of the job's tables is emptied in the
-lake before its copy starts, so rows deleted at the source while the table wasn't streamed go.
+To make a Delta mirror table an exact copy, add `"truncate": true`: each of the job's tables is
+emptied in the lake before its copy starts, so rows deleted at the source while the table wasn't streamed go.
 Until the job completes, those tables are empty or partly copied: readers see that. A job
 interrupted by a crash after the truncate goes on copying; it doesn't empty the table again.
 A table whose Delta table is keyed otherwise than the pipeline's (other columns, or the same
@@ -39,6 +40,15 @@ the config replicates also halts (see [A halted table](/data-avalanche/runbooks/
 a table the config doesn't replicate, the reason shows only as that table's `error` in the job
 (`GET /v1/snapshots/{job_id}`, below), not in the pipeline's halted tables. Either way, drop or
 move the Delta table, then ask the job again.
+
+In a changelog (Delta's changelog mode, the object store, a Kafka topic in changelog mode)
+nothing is emptied: `"truncate": true` appends a truncate event (`T`; Kafka's `op` `t`) before the
+copy's rows, which a reader that replays the log takes as the table emptied. A compacted Kafka
+topic takes no truncate event: it is left out, with a warning. A Kafka pipeline in mirror mode
+refuses a truncating job, a retry with truncate included (`422`): to clear an upsert topic, pause
+the pipeline, delete the topic and create it again, compacted, at once, resume, then ask the job
+without truncate (see [The Kafka sink](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)
+and [Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)).
 
 ## Follow it
 
@@ -137,7 +147,8 @@ job holds one of the tables.
 ## What it doesn't do
 
 - **Delete**, unless asked to. A job upserts. Rows deleted at the source while the table wasn't
-  streamed stay in the lake, unless the job is asked with `truncate`.
+  streamed stay in the lake, unless the job is asked with `truncate`; in a changelog they get no
+  delete event, and in a Kafka upsert topic they keep their last message.
 - **Stop the stream.** The pipeline keeps streaming every table; a change to a row the job is
   copying wins over the job's copy.
 

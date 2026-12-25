@@ -11,6 +11,7 @@
   import type { Router } from '../lib/router.svelte';
   import type { Session } from '../lib/session';
   import { at } from '../model/facts';
+  import { sinkWords } from '../model/sinks';
   import type { Model } from '../model/model.svelte';
   import { lagTarget, shortJob } from '../overview/attention';
   import { activity, marks } from '../pipelines/detail';
@@ -56,6 +57,9 @@
   let which = $state<Which>('not_copied');
   let truncate = $state(false);
   const node = $derived(j === null ? null : nodeOf(model.facts, j.pipeline));
+  // The job's tables in their sink's words; a Kafka mirror's job takes no truncate (DA-API-24).
+  const sinkAt = $derived(j === null ? undefined : model.facts.pipelines.find((p) => p.id === j.pipeline)?.sink);
+  const words = $derived(sinkWords(sinkAt?.type, sinkAt?.write_mode));
   const blocked = $derived(
     offline
       ? 'Offline: actions wait until the console is live again.'
@@ -67,7 +71,7 @@
   /** Opens an action's dialog: a retry truncates as the job did, of the tables not copied. */
   function open(v: JobVerb) {
     which = 'not_copied';
-    truncate = j?.truncate ?? false;
+    truncate = words.truncates !== null && (j?.truncate ?? false);
     acting = v;
   }
 
@@ -216,7 +220,7 @@
 {#if acting === 'cancel' && j !== null}
   <Dialog
     title="Cancel job {shortJob(j.job_id)} on {j.pipeline}?"
-    lines={cancelLines(j, node)}
+    lines={cancelLines(j, node, words)}
     recorded={retried('cancel', session)}
     confirm="Cancel the job"
     destructive
@@ -227,7 +231,7 @@
 {:else if acting === 'retry' && j !== null}
   <Dialog
     title="Retry job {shortJob(j.job_id)} on {j.pipeline}?"
-    lines={retryLines(j, which, truncate, node)}
+    lines={retryLines(j, which, truncate, node, words)}
     recorded={retried('retry', session)}
     confirm="Retry the job"
     {blocked}
@@ -241,7 +245,9 @@
       </label>
       <label><input type="radio" name="tables" value="all" bind:group={which} /> All ({j.tables.length})</label>
     </fieldset>
-    <label><input type="checkbox" name="truncate" bind:checked={truncate} /> Truncate each table first</label>
+    {#if words.truncates !== null}
+      <label><input type="checkbox" name="truncate" bind:checked={truncate} /> Truncate each table first</label>
+    {/if}
   </Dialog>
 {/if}
 

@@ -17,7 +17,9 @@ use data_avalanche_sink_delta::{DeltaLocation, DeltaSink, DeltaSinkConfig};
 use data_avalanche_state::{
     DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError, TableSnapshotDoc, Versioned,
 };
-use data_avalanche_storage::{ObjectStoreVersioned, StoreError, colocated_state, table_root};
+use data_avalanche_storage::{
+    ObjectStoreVersioned, StoreError, colocated_state, explicit_state, table_root,
+};
 use data_avalanche_testkit::{delete_prefix, unique_prefix};
 use futures_util::TryStreamExt;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -25,6 +27,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
 pub use crate::source::{Db, Source};
+
+/// test-infra's broker, its PLAINTEXT listener.
+pub const KAFKA: &str = "127.0.0.1:59092";
 pub use crate::store::Store;
 
 /// Polls `cond` every 100 ms until it holds, for at most `within`.
@@ -66,6 +71,11 @@ pub struct Options<'a> {
     /// `sink.type: object_store` with these `sink.object_store` entries (the inside of a flow
     /// map, e.g. `encoding: jsonl, compression: gzip`); `None` is the Delta sink.
     pub object_store: Option<&'a str>,
+    /// `sink.type: kafka` on the test broker's PLAINTEXT listener, with these `sink.kafka`
+    /// entries beyond `brokers` and `security_protocol`, each starting with `, ` (e.g.
+    /// `, encoding: avro`): `Some("")` for the defaults. Its `sink.prefix` is
+    /// [`E2e::topic_prefix`], and its state is under the store's bucket, `<prefix>/state`.
+    pub kafka: Option<&'a str>,
     /// `source` keys beyond the connection, one YAML line, e.g. `timeouts: { command: 2s }`.
     pub source: &'a str,
     /// `source.postgres` entries, on PostgreSQL.
@@ -130,6 +140,8 @@ pub struct E2e {
     /// The suffixes of [`Options::pipelines`]' `@SOURCE(<suffix>)@`: the test's other sources,
     /// which [`Self::cleanup`] drops too.
     sources: Vec<String>,
+    /// The pipeline writes Kafka topics ([`Options::kafka`]): [`Self::cleanup`] deletes them.
+    kafka: bool,
 }
 
 /// How a test reaches a node's API: plain HTTP, or TLS trusting one certificate.
@@ -205,6 +217,7 @@ impl E2e {
             client: Client::default(),
             cleaned: false,
             sources: source_suffixes(o.pipelines),
+            kafka: o.kafka.is_some(),
         };
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
@@ -307,7 +320,7 @@ pipelines:
     id: {test}
 {source}
     tables: {{ include: ['{include}']{tables} }}
-    sink: {{ type: {sink_type}, bucket: {bucket}, prefix: {prefix}/lake, {sink_block}{flush}{sink} }}
+    {sink_line}
     {pipeline}
 {more}
 "#,
@@ -317,27 +330,13 @@ pipelines:
             test = self.test,
             source = self.source_block("", o.port, o.source, o.postgres, o.mysql),
             tables = self.qualify(o.tables),
-            sink = o.sink,
-            sink_type = if o.object_store.is_some() {
-                "object_store"
-            } else {
-                "delta"
-            },
-            sink_block = match o.object_store {
-                Some(entries) => format!("object_store: {{ {entries} }}"),
-                None => "delta: {}".to_owned(),
-            },
+            sink_line = self.sink_line(o),
             pipeline = o.pipeline,
             cluster = o.cluster.replace(", ", "\n    "),
             lease = if o.defaults {
                 ""
             } else {
                 "\n    lease_duration: 6s\n    lease_renewal_interval: 2s"
-            },
-            flush = if o.defaults {
-                ""
-            } else {
-                ", flush: { seconds: 1 }"
             },
             memberlist = o.memberlist,
             api = o.api,
@@ -348,6 +347,51 @@ pipelines:
                 o.log
             },
         )
+    }
+
+    /// The pipeline's `sink` line: Delta, the object store or Kafka ([`Options`]); Kafka's with
+    /// its `state` line before it, since it has no bucket.
+    fn sink_line(&self, o: &Options<'_>) -> String {
+        let (bucket, prefix) = (self.store.bucket(), &self.prefix);
+        let flush = if o.defaults {
+            ""
+        } else {
+            ", flush: { seconds: 1 }"
+        };
+        let sink = o.sink;
+        match (o.object_store, o.kafka) {
+            (_, Some(entries)) => format!(
+                "state: {{ bucket: {bucket}, prefix: {prefix}/state }}
+    sink: {{ type: kafka, prefix: {topics}, kafka: {{ brokers: [\"{KAFKA}\"], security_protocol: plaintext{entries} }}{flush}{sink} }}",
+                topics = self.topic_prefix(),
+            ),
+            (Some(entries), None) => format!(
+                "sink: {{ type: object_store, bucket: {bucket}, prefix: {prefix}/lake, object_store: {{ {entries} }}{flush}{sink} }}"
+            ),
+            (None, None) => format!(
+                "sink: {{ type: delta, bucket: {bucket}, prefix: {prefix}/lake, delta: {{}}{flush}{sink} }}"
+            ),
+        }
+    }
+
+    /// The Kafka sink's `sink.prefix` ([`Options::kafka`]), Debezium's topic prefix: the test's
+    /// own, `e2e_<test>_<12 hex digits>`, since a topic's name can't hold the store prefix's `/`.
+    pub fn topic_prefix(&self) -> String {
+        let run: String = self
+            .prefix
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(12)
+            .collect();
+        format!("e2e_{}_{run}", self.test)
+    }
+
+    /// The table's topic, as the Kafka sink names it by default: `<prefix>.<schema>.<table>`.
+    pub fn topic(&self, table: &str) -> String {
+        format!("{}.{}.{table}", self.topic_prefix(), self.schema)
     }
 
     /// Starts the binary as node `n1`; `env` adds variables (a crash point).
@@ -766,8 +810,22 @@ pipelines:
 
     /// The pipeline's own documents, co-located with the lake (`<sink.prefix>/.pipeline-state`).
     pub fn docs(&self) -> PipelineDocs {
-        let at = colocated_state(&self.store.bucket(), &self.lake_prefix());
-        PipelineDocs::new(self.docs_at(&at.root))
+        PipelineDocs::new(self.docs_at(&self.state_root()))
+    }
+
+    /// Where the pipeline's own documents are: beside its lake (`<sink.prefix>/.pipeline-state`),
+    /// or a Kafka pipeline's explicit `state.prefix` ([`Options::kafka`]).
+    fn state_root(&self) -> String {
+        if self.kafka {
+            explicit_state(
+                &self.store.bucket(),
+                None,
+                &format!("{}/state", self.prefix),
+            )
+            .root
+        } else {
+            colocated_state(&self.store.bucket(), &self.lake_prefix()).root
+        }
     }
 
     /// The table's snapshot document.
@@ -916,8 +974,7 @@ pipelines:
     /// Deletes the pipeline's own documents (`<sink.prefix>/.pipeline-state`), as a lost state
     /// would: the next start meets the lake's tables with no schema cached (DA-SNAP-13).
     pub async fn wipe_state(&self) {
-        let at = colocated_state(&self.store.bucket(), &self.lake_prefix());
-        delete_prefix(self.store.objects().as_ref(), &at.root).await;
+        delete_prefix(self.store.objects().as_ref(), &self.state_root()).await;
     }
 
     /// The metrics' `source_db` label: PostgreSQL's database, MySQL's (the test's).
@@ -975,6 +1032,10 @@ pipelines:
                 .expect("cleanup"),
         }
         delete_prefix(self.store.objects().as_ref(), &self.prefix).await;
+        if self.kafka {
+            crate::topics::delete_topics(&self.topic_prefix()).await;
+            crate::topics::delete_subjects(&self.topic_prefix()).await;
+        }
         self.cleaned = true;
     }
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
   // A table's page (Admin_Console §4, mockup 07): where it lives and how big it is; its halt, why
   // and how to fix it; its changes, MERGE cost and commit time over a day; its columns at the
-  // source against Delta's; its history; the jobs that copied it; an operator's "Copy again".
+  // source against its sink's; its history; the jobs that copied it; an operator's "Copy again".
+  // Each in its sink's and write mode's words (DA-API-24).
   import type { Client } from '../lib/api';
   import { mayAct, noteBody } from '../lib/actions';
   import Chart from '../lib/Chart.svelte';
@@ -10,6 +11,7 @@
   import type { Router } from '../lib/router.svelte';
   import type { Session } from '../lib/session';
   import { reportsMergeCost } from '../model/facts';
+  import { sinkWords } from '../model/sinks';
   import type { Model } from '../model/model.svelte';
   import { activity, marks } from '../pipelines/detail';
   import { HISTORY_SINCE_S, TABLE_PART_NAMES, TABLE_PARTS, type TablePage } from './page.svelte';
@@ -32,14 +34,20 @@
   let { page, model, session, api, router, now, stale, last, offline }: Props = $props();
 
   const d = $derived(page.detail);
-  const head = $derived(d === null ? null : tableHeader(d));
+  // Its pipeline's sink, from the list: right before the detail is read, and its write mode.
+  const at = $derived(model.facts.pipelines.find((p) => p.id === page.pipeline)?.sink);
+  const words = $derived(sinkWords(d?.sink_type ?? at?.type, at?.write_mode));
+  // A Kafka table's mode is known once the list has named its pipeline: until then it may be a
+  // mirror's upsert topic, which no job truncates, so none is offered and the dialog says nothing
+  // of what the copy does by mode (DA-API-24).
+  const modeKnown = $derived(!((d?.sink_type ?? at?.type) === 'kafka' && at === undefined));
+  const mayTruncate = $derived(words.truncates !== null && modeKnown);
+  const head = $derived(d === null ? null : tableHeader(d, words));
   const sink = $derived(d === null ? 'Delta' : sinkOf(d));
   // The MERGE's files over a day: Delta's only (M19g).
-  const merges = $derived(
-    reportsMergeCost(d?.sink_type ?? model.facts.pipelines.find((p) => p.id === page.pipeline)?.sink.type),
-  );
-  const halt = $derived(d === null ? null : haltPanel(d, now));
-  const columns = $derived(d === null ? [] : columnRows(d.columns));
+  const merges = $derived(reportsMergeCost(d?.sink_type ?? at?.type));
+  const halt = $derived(d === null ? null : haltPanel(d, now, words));
+  const columns = $derived(d === null ? [] : columnRows(d.columns, words));
   const jobs = $derived(d === null ? [] : copies(d.jobs, now));
   /** Its detail not read yet: the columns and jobs aren't known, only being read. */
   const reading = $derived(page.read.detail.at === null && page.read.detail.error === null);
@@ -74,7 +82,7 @@
       const { job_id } = await api.send<{ job_id: string }>(
         'POST',
         `/v1/pipelines/${encodeURIComponent(page.pipeline)}/snapshots`,
-        { tables: [page.table], truncate, ...noteBody(note) },
+        { tables: [page.table], truncate: truncate && mayTruncate, ...noteBody(note) },
       );
       router.go(jobHref(job_id));
       return null;
@@ -87,7 +95,7 @@
 {#if page.missing}
   <h2>{page.table}</h2>
   <p role="alert">
-    {page.pipeline} has no trace of a table {page.table}: none is configured, halted, copied or in the lake.
+    {page.pipeline} has no trace of a table {page.table}: none is configured, halted, copied or in its sink.
   </p>
   <a href="/ui/tables">All tables →</a>
 {:else}
@@ -223,14 +231,16 @@
   {#if copying && d !== null}
     <Dialog
       title="Copy {page.table} again?"
-      lines={copyLines(d, truncate)}
+      lines={modeKnown ? copyLines(d, truncate && mayTruncate, words) : copyLines(d, false, words).slice(0, 1)}
       recorded="snapshot started by {session.name} ({session.role})"
       confirm="Copy the table"
       {blocked}
       onConfirm={copy}
       onClose={() => (copying = false)}
     >
-      <label><input type="checkbox" bind:checked={truncate} /> Truncate the table first</label>
+      {#if mayTruncate}
+        <label><input type="checkbox" bind:checked={truncate} /> Truncate the table first</label>
+      {/if}
     </Dialog>
   {/if}
 {/if}

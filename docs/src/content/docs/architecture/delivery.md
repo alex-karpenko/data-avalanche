@@ -68,6 +68,17 @@ stays, and the reader's rule excludes it: of the files that share a sequence, on
 epoch's count. Until the cleanup a reader that lists the files may see such files; the marker says
 which sequence committed. A reposition writes no file and keeps the sequence.
 
+## Kafka topics
+
+The Kafka sink ([its page](/data-avalanche/configuration/kafka/)) commits each table's
+messages and its marker record in one Kafka transaction, so a consumer that reads
+`read_committed` sees both or neither. The marker records the source position the messages cover,
+and a replay skips what it covers, as for a changelog table, in mirror mode too (an upsert topic
+appends). The producer's transactional id is the pipeline's: a new owner's start fences the old
+owner's producer and aborts its open transaction, and the marker records the lease term, so a
+restarted older writer is refused. A commit whose answer is lost is read back from the markers
+topic at the writer's next start, and isn't written again.
+
 ## What stops a table instead
 
 When a change can't be applied correctly (an unsafe schema change, a value the table can't hold,
@@ -81,4 +92,6 @@ A snapshot row is written as an upsert too, and a change streamed while the snap
 the snapshot's copy of the same row (see [Snapshots](/data-avalanche/architecture/snapshots/)). A
 snapshot never deletes: a row deleted at the source while its table wasn't being streamed stays in
 the lake, through a copy too. To remove such rows, copy the table with a snapshot job asked with
-`"truncate": true`, which empties the Delta table first.
+`"truncate": true`, which empties the Delta table first. In a changelog the job's truncate is an
+event, appended before the copy's rows; a Kafka upsert topic can't be emptied, so such a job is
+refused there ([Snapshot jobs](/data-avalanche/runbooks/snapshot-jobs/)).

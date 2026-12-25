@@ -18,18 +18,20 @@ flowchart TB
   subgraph node [A node]
     reader[Reader<br/>decodes the change stream]
     buffer[Buffer<br/>Arrow batches per table]
-    sink[Delta sink<br/>one MERGE per table per flush]
+    sink[Sink<br/>Delta, files or Kafka<br/>one commit per table per flush]
     coord[Cluster<br/>gossip, ring, leases]
     api[REST API, /metrics]
   end
   subgraph storage [Object storage]
-    tables[(Delta tables)]
+    tables[(Delta tables<br/>or change files)]
     pstate[(Pipeline state<br/>positions, snapshots, halts)]
     cstate[(Cluster state<br/>anchor, config, leases)]
   end
   pg --> reader
   my --> reader
+  topics[(Kafka topics)]
   reader --> buffer --> sink --> tables
+  sink --> topics
   sink --> pstate
   coord <--> cstate
   api --> coord
@@ -48,7 +50,9 @@ A pipeline joins one source database to one sink location:
   **sink** commits each changed table in one Delta MERGE: upserts and deletes together. In
   [changelog mode](/data-avalanche/configuration/sink/#changelog-mode) the buffer keeps every
   change and the sink appends them, to a Delta table or to files in the bucket (the
-  [object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink)).
+  [object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink)). The
+  [Kafka sink](/data-avalanche/configuration/kafka/) writes each table to a topic, in one Kafka
+  transaction per table.
 - **The checkpoint** then records the source position the commits cover, and the reader confirms
   it to the source, which may then release the WAL or binlog behind it.
 

@@ -1797,6 +1797,8 @@ dependencies = [
  "object_store 0.14.3",
  "parquet",
  "rcgen",
+ "rdkafka",
+ "reqwest 0.13.5",
  "rustls",
  "serde_json",
  "tempfile",

@@ -11,7 +11,7 @@ use axum::Extension;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use data_avalanche_config::{Pipeline, SourceType, key_table};
+use data_avalanche_config::{Pipeline, SinkType, SourceType, WriteMode, key_table};
 use data_avalanche_core::TableRef;
 use data_avalanche_state::{
     Action, DesiredState, JobCancel, JobStatus, JobTable, JobTableStatus, PipelineDocs, Request,
@@ -254,8 +254,19 @@ struct Start {
     retry_of: Option<String>,
 }
 
+/// Why a truncating job of a Kafka mirror pipeline is refused (422): its tables are upsert
+/// topics, which Kafka can't empty, so its truncate would halt each table (Data-Flow Phase 4,
+/// Kafka realization, mirror item 2).
+pub(crate) const NO_TRUNCATE: &str = "a Kafka mirror pipeline's tables are upsert topics, which can't be emptied: ask the job without truncate. To start a table's topic afresh, delete the topic and create it again, compacted, then copy the table (on a topic tables share, every table on it)";
+
+/// Whether a job of pipeline `p` may empty its tables first: not a Kafka mirror's.
+pub(crate) fn may_truncate(p: &Pipeline) -> bool {
+    !(p.sink.kind == SinkType::Kafka && p.sink.write_mode == WriteMode::Mirror)
+}
+
 /// Records job `start` of pipeline `p`, asked by `by`, then its restart: 202 with the job. 409
-/// when the pipeline doesn't run, no node holds its lease, or an unfinished job holds a table.
+/// when the pipeline doesn't run, no node holds its lease, or an unfinished job holds a table;
+/// 422 for a truncating job of a Kafka mirror pipeline ([`NO_TRUNCATE`]).
 async fn start_job(
     node: &Node,
     p: &Pipeline,
@@ -269,6 +280,9 @@ async fn start_job(
         note,
         retry_of,
     } = start;
+    if truncate && !may_truncate(p) {
+        return Failure::new(StatusCode::UNPROCESSABLE_ENTITY, NO_TRUNCATE).into();
+    }
     let r = match read(node, p, docs).await {
         Ok(r) => r,
         Err(e) => return unavailable(&e),
@@ -1394,6 +1408,116 @@ mod tests {
         assert_eq!(one["estimate"], Value::Null, "one table has none: {one}");
         assert_eq!(one["tables"][0]["estimate"], 600, "{one}");
         assert_eq!(one["tables"][1]["estimate"], Value::Null, "{one}");
+    }
+
+    /// A Kafka mirror pipeline's tables are upsert topics, which Kafka can't empty: a job asked
+    /// with truncate, or retried with it, is refused before anything is recorded (422); without
+    /// truncate it runs. A Kafka changelog pipeline's job may truncate (the topic gets the
+    /// truncate's message).
+    #[tokio::test]
+    async fn a_kafka_mirror_pipeline_takes_no_truncating_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        let kafka = |id: &str, mode: &str| {
+            format!(
+                "  {id}:
+    id: {id}
+    source:
+      host: db.example.com
+      db: shop
+      user: cdc
+      password: pw
+      postgres: {{ publication: {id}_pub, slot: {id}_slot }}
+    tables:
+      include: [public.orders]
+    state: {{ bucket: app-state }}
+    sink:
+      type: kafka
+      write_mode: {mode}
+      kafka: {{ brokers: [\"k:9092\"], security_protocol: plaintext }}
+"
+            )
+        };
+        let text = format!(
+            "{CONFIG}{}{}",
+            kafka("upserts", "mirror"),
+            kafka("events", "changelog")
+        );
+        std::fs::write(&file, &text).unwrap();
+        let env = std::sync::Arc::new(data_avalanche_config::ProcessEnv);
+        let lone = crate::test_support::lone_with(file, &text, env).await;
+        let config = lone.node.coordinator.config().await;
+        let docs = (lone.node.docs)(&config.pipelines["upserts"]).unwrap();
+        let a = api(open());
+        a.node.set(lone.node.clone()).unwrap();
+        let addr = serve(a).await;
+        for id in ["upserts", "events"] {
+            let holder = Holder {
+                node_id: "node-b".into(),
+                incarnation: 1,
+            };
+            lone.leases
+                .acquire(id, &holder, Duration::from_secs(30), Timestamp::now())
+                .await
+                .unwrap();
+        }
+        let post = |path: String, body: &'static str| async move {
+            let (code, _, text) = request(
+                addr,
+                "POST",
+                &path,
+                &[("Content-Type", "application/json")],
+                body,
+            )
+            .await;
+            (code, serde_json::from_str::<Value>(&text).unwrap())
+        };
+        let ask =
+            |id: &str, body: &'static str| post(format!("/v1/pipelines/{id}/snapshots"), body);
+        let (code, v) = ask(
+            "upserts",
+            r#"{"tables": ["public.orders"], "truncate": true}"#,
+        )
+        .await;
+        assert_eq!(code, 422, "{v}");
+        assert_eq!(v["error"], super::NO_TRUNCATE, "{v}");
+        assert!(
+            docs.snapshot_jobs().await.unwrap().is_empty(),
+            "nothing recorded"
+        );
+        let (code, v) = ask("upserts", r#"{"tables": ["public.orders"]}"#).await;
+        assert_eq!(code, 202, "{v}");
+        let job = v["job_id"].as_str().unwrap().to_owned();
+        docs.update_snapshot_job(&job, |j| j.status = JobStatus::Completed)
+            .await
+            .unwrap();
+        let retried = |body: &'static str| post(format!("/v1/snapshots/{job}/retry"), body);
+        let (code, v) = retried(r#"{"tables": "all", "truncate": true}"#).await;
+        assert_eq!(code, 422, "{v}");
+        assert_eq!(v["error"], super::NO_TRUNCATE, "{v}");
+        assert_eq!(
+            docs.snapshot_jobs().await.unwrap().len(),
+            1,
+            "no retry recorded"
+        );
+        let (code, v) = ask(
+            "events",
+            r#"{"tables": ["public.orders"], "truncate": true}"#,
+        )
+        .await;
+        assert_eq!(
+            code, 202,
+            "a changelog topic takes a truncate's message: {v}"
+        );
+        let events = (lone.node.docs)(&config.pipelines["events"]).unwrap();
+        let recorded = events.snapshot_jobs().await.unwrap();
+        let job = v["job_id"].as_str().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|j| j.doc.job_id == job && j.doc.truncate),
+            "the job records its truncate: {recorded:?}"
+        );
     }
 
     /// [`CONFIG`] and a second pipeline, `billing`, its state elsewhere.

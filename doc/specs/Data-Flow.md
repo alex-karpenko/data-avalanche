@@ -880,15 +880,19 @@ guard (a marker that covers the set's position: `SkippedCovered`), items 1–3 a
    (unchanged TOAST) carries `__debezium_unavailable_value`. No headers are written.
 2. **Truncate:** a set that truncates, a snapshot job's truncate among them, halts the table
    (`SINK_REJECTED`) and writes nothing: Kafka can't clear a topic, and the sink doesn't know
-   every key the topic holds. The way out is a new topic and a re-seed.
+   every key the topic holds. A snapshot job that truncates is refused before it is recorded
+   (On-Demand Snapshot Flow, step 1), so the truncate that halts a table is the stream's. The
+   way out: delete the table's topic and create it again, compacted, then copy the table with a
+   snapshot job without `truncate`, which clears the halt (on a topic tables share, every table
+   on it).
 3. **Topics:** a table needs an identifier (a keyless one halts). A topic the sink creates is
    compacted (`cleanup.policy` `compact`) unless `topic_config` sets `cleanup.policy`; an existing
    topic that isn't compacted is used, with a warning.
 4. **The mode is the table's:** the marker record keeps the write mode the table was created
    with (a record without one, written before M20f, is a changelog's), and a pipeline of the
    other mode halts the table (`SINK_REJECTED`).
-5. **A set without rows** (a reposition, or every change already covered) writes the marker
-   record alone.
+5. **A set without rows** (a reposition, say) writes the marker record alone. A set whose
+   position the stored marker covers writes nothing (`SkippedCovered`).
 
 ---
 
@@ -1005,7 +1009,8 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
                   (exact table names, no globs; may include tables not in pipeline config;
                    truncate: empty each table's sink table first, default false)
 
-1. Validate: tables list non-empty, no globs.
+1. Validate: tables list non-empty, no globs; no `truncate` on a Kafka mirror pipeline, whose
+   upsert topics can't be emptied (`422`; the way out is the Kafka realization's mirror item 2).
    Persist a job record snapshots/jobs/<job_id>.json (status queued) and request a restart of the
    pipeline's worker under the job's id before responding.
 2. The owner takes the restart at its next poll; the new worker's Phase 0 snapshots each table from

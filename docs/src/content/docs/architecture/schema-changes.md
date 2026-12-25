@@ -44,6 +44,12 @@ you want, with your Delta engine once nothing reads them.
 
 `schema_evolution.enabled: false` halts a table at any schema change (`EVOLUTION_DISABLED`).
 
+The object-store sink's files and the Kafka sink's messages carry each change's own columns: an
+added column is in the later ones, a dropped one is missing from them, a renamed one is written
+under its new name, and a type change halts the table. See
+[The object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink) and
+[The Kafka sink](/data-avalanche/configuration/kafka/#schema-changes).
+
 ## Online migrations
 
 MySQL tools that copy a table to a shadow and swap it in (gh-ost's `_t_gho`, pt-online-schema-change's

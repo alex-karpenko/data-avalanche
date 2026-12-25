@@ -59,7 +59,8 @@ support conditional writes: `If-None-Match: *` and `If-Match` on `PutObject`.
 |---|---|
 | a table | `<sink.bucket>/<sink.prefix>/<schema>/<table>/`: `_delta_log/` and the Parquet files |
 | a pipeline's state, by default | `<sink.bucket>/<sink.prefix>/.pipeline-state/` |
-| a pipeline's state, with `state.bucket` | `<state.bucket>/[<defaults.state.prefix>/]<state.prefix>/` |
+| a pipeline's state, with `state.bucket` (a Kafka pipeline's always: it has no `sink.bucket`) | `<state.bucket>/[<defaults.state.prefix>/]<state.prefix>/` |
+| a Kafka pipeline's tables | topics, by default `<sink.prefix>.<schema>.<table>`, and its markers topic ([The Kafka sink](/data-avalanche/configuration/kafka/#topics)) |
 | the cluster's state | `<globals.state.bucket>/<globals.state.prefix>/` |
 
 - `sink.prefix` and `state.prefix` default to the pipeline's `id`.

@@ -300,7 +300,8 @@ async fn a_truncate_halts_a_mirror_table_and_writes_nothing() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&e, SinkError::Permanent { reason } if reason.contains("can't clear a topic")),
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("can't clear a topic")
+            && reason.contains("create it again, compacted")),
         "{e}"
     );
     assert_eq!(rows(&prefix), ["1 a"]);
