@@ -938,7 +938,7 @@ In `changelog` (the default) every change as a Debezium message (JSON, Avro or P
 each row change one message keyed by the row's identifier, its value the row alone
 (`<topic>.Value`, as Debezium's `ExtractNewRecordState` writes it at its defaults), a delete a
 tombstone. A mirror's table needs an identifier; a truncate halts the table (`SINK_REJECTED`:
-Kafka can't clear a topic); a cell PostgreSQL left out (unchanged TOAST) that the pipeline can't
+Kafka can't clear a topic), and a snapshot job that truncates is refused (`422`); a cell PostgreSQL left out (unchanged TOAST) that the pipeline can't
 fill carries Debezium's placeholder `__debezium_unavailable_value` (`REPLICA IDENTITY FULL` or
 `source.toast_strategy: re_query` avoid it). Both: `Data-Flow.md` Phase 4, Kafka realization.
 Consumers must read with `isolation.level=read_committed`. A topic name has `_data_avalanche_` only if it is a markers
@@ -1509,7 +1509,7 @@ errors.
 | V-155 | `sink.kafka.markers_topic` across pipelines | Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. | error | pipeline |
 | V-157 | `sink.kafka.schema_registry.url`, `user`, `password`, `credentials_file`, `tls` | url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together. | error | pipeline |
 | V-158 | `sink.kafka.schema_registry` credentials with an `http://` url | Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted. | warning | pipeline |
-| V-159 | `sink.prefix`, when `sink.kafka.encoding` = avro or protobuf | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope (an Avro record's full name, a Protobuf package). | error | pipeline |
+| V-159 | `sink.prefix`, when `sink.kafka.encoding` = avro or protobuf | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope, or .Value in mirror (an Avro record's full name, a Protobuf package). | error | pipeline |
 | V-160 | `sink.kafka.schema_registry.subject_strategy` with tables sharing a topic | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. | error | pipeline |
 | V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
 
@@ -1886,6 +1886,8 @@ Every deviation, so nothing is silent:
     (**V-125**): the endpoints could be swapped, and the sign-in's code and client secret taken.
 37. **M20f planning (2026-12-25, S-M20f.1–4)** — `sink.write_mode: mirror` on `kafka` writes
     upsert topics (§9.4, §9.4.5); `tombstones: false` with it is an error (**V-161**).
+38. **M20g planning (2026-12-25, S-M20g.4–6)** — a Kafka mirror's snapshot job that truncates is
+    refused (§9.4.5); **V-159**'s text names mirror's `.Value`.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
