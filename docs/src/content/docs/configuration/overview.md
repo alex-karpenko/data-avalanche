@@ -84,9 +84,9 @@ reload or start brought it (see
 - **Lists are replaced**, never concatenated: a pipeline's `tables.include` replaces the one in
   `defaults`.
 - **The engine and format blocks are alternatives.** `source.postgres` and `source.mysql` are
-  chosen by `source.type`, `sink.delta` and `sink.iceberg` by `sink.type`: a pipeline that sets
-  `source.type: mysql` drops a `postgres` block it inherits, and keeps the common keys (`host`,
-  `port`, `user`, …).
+  chosen by `source.type`; `sink.delta`, `sink.object_store`, `sink.kafka` and `sink.iceberg` by
+  `sink.type`: a pipeline that sets `source.type: mysql` drops a `postgres` block it inherits, and
+  keeps the common keys (`host`, `port`, `user`, …).
 - A value that resolves to empty (`${VAR:-}` with the variable unset) counts as absent and
   inherits, except a `prefix`, where empty means the bucket's root.
 

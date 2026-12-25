@@ -124,8 +124,35 @@ Built as seven plans, each on its own branch with its own PR, then the release r
 8. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
    - the dependency refresh, the holds re-checked (RustFS 1.0.7 among them, §99);
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
+   - the open Dependabot alerts triaged, a step every release now takes (Oleksii, 2026-12-25);
    - the verification, the bump and the tag.
 
 Not in 1.4.0: DA-SINK-22 (a changelog append halts when the Delta log no longer holds its
 marker) waits for delta-rs to write the `domainMetadata` feature. The Kafka source is 1.5.0's
 (research §12: M21a–d).
+
+## For the 1.4.0 release notes
+
+Collected at the release (`v1.4.0-release.md`, R-1.4.0.7):
+
+- **The Kafka sink** (M20b–M20g): `sink.type: kafka` writes each table's changes to a Kafka topic
+  (one per table, or a topic template that tables share), each table's append in one Kafka
+  transaction with its marker, so a consumer reading `read_committed` sees each change once. The
+  messages are Debezium's envelope in JSON, Avro or Protobuf (`sink.kafka.encoding`; Avro and
+  Protobuf through a schema registry, `schema_registry`); with `write_mode: mirror` the topic is an
+  upsert topic instead, each row keyed by its identifier and a delete a tombstone. TLS and SASL
+  (SCRAM-SHA-512 by default). The docs site's
+  [Kafka page](https://alex-karpenko.github.io/data-avalanche/configuration/kafka/) says what a
+  consumer must do (`read_committed`; `tombstones: false` for Debezium's JDBC sink) and where the
+  messages differ from Debezium's.
+- **Tables without a primary key in changelog mode** (M20a): tracked from the stream on, never
+  copied; on PostgreSQL with `REPLICA IDENTITY FULL` (or `USING INDEX`).
+- **The console and the API** (M20g): each sink's tables in its own words; a Kafka mirror
+  pipeline is offered no truncate, and the API refuses one (`422`).
+- **Upgrading from 1.3** (`runbooks/upgrade.md`, "From 1.3 to 1.4"): a rolling restart. Keyless
+  tables and `dumps.json` as the runbook says; add a Kafka pipeline once every node runs 1.4, and
+  remove it before going back to 1.3.
+- **Dependencies:** `pgwire-replication` 0.6.0 and the rest at their newest; Rust stays at 1.100.1
+  until its image is published (`v1.4.0-release.md`, §1). Of the 35 open Dependabot alerts, the
+  29 in the docs site and the prototypes are fixed; the 6 left are the prototypes', which never
+  ship.

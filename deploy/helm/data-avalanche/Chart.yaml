@@ -1,6 +1,6 @@
 apiVersion: v2
 name: data-avalanche
-description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables
+description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables, change files or Kafka topics
 type: application
 version: 1.3.0
 appVersion: "1.3.0"

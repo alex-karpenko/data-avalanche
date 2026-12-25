@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM gcr.io/distroless/cc-debian13:nonroot
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="data-avalanche" \
-      org.opencontainers.image.description="Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake" \
+      org.opencontainers.image.description="Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake, change files or Kafka" \
       org.opencontainers.image.source="https://github.com/alex-karpenko/data-avalanche" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
