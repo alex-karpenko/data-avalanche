@@ -3,7 +3,7 @@
 
 import { ago, clock, duration } from '../lib/format';
 import { at, reportsMergeCost, tablesOf, type Facts } from '../model/facts';
-import type { EventItem, TableItem } from '../model/types';
+import type { EventItem, SinkAt, TableItem } from '../model/types';
 import type { Tone } from '../overview/derive';
 
 /** A table as the server lists it (`GET /v1/tables`' `listed_as`), worst first. */
@@ -122,6 +122,8 @@ export interface TableRow {
   costly: boolean;
   /** Its sink reports a MERGE's cost and a Delta version (Delta's); `false` for another sink. */
   merges: boolean;
+  /** Its pipeline's sink type (Delta's for a node before 1.3.0). */
+  sink: SinkAt['type'];
   schema: string;
   /** Its schema changed in the last 24 h. */
   changed: boolean;
@@ -216,6 +218,7 @@ export function tableRows(
           !merges || t.files_rewritten === null ? null : `${t.files_rewritten}${t.files === null ? '' : ` of ${t.files}`}`,
         costly: merges && costlyOf(t),
         merges,
+        sink: sinks.get(t.pipeline) ?? 'delta',
         schema: schemaText,
         changed: change !== undefined,
       };
@@ -235,6 +238,36 @@ function shows(r: TableRow, show: Show): boolean {
     case 'costly':
       return r.costly;
   }
+}
+
+/** Where each sink keeps a table, for the footnote. */
+const PLACES: Record<SinkAt['type'], string> = {
+  delta: 'its Delta table',
+  iceberg: 'its Iceberg table',
+  object_store: 'its files',
+  kafka: 'its topic',
+};
+
+/**
+ * The list's footnote (DA-API-24): what "Fresh as of" means for the sinks listed, and the costly
+ * MERGE's note while a Delta table is listed. Taken over all the rows, as the columns are.
+ */
+export function footnote(all: TableRow[]): string {
+  const delta = all.length === 0 || all.some((r) => r.merges);
+  const sinks = [...new Set(all.map((r) => r.sink))].sort();
+  const fresh =
+    sinks.length === 0 || sinks.every((k) => k === 'delta')
+      ? '"Fresh as of" is the source time of the newest change committed to the Delta table: what a lake reader sees.'
+      : `"Fresh as of" is the source time of the newest change committed to the table in ${places(sinks.map((k) => PLACES[k]))}: what its readers see.`;
+  const costly = delta
+    ? ` Costly MERGE: the last MERGE rewrote over half the table's files (random-key churn, the cost on the bill)${sinks.every((k) => k === 'delta') ? '' : "; Delta's tables only"}.`
+    : '';
+  return `${fresh} Stale: older than its pipeline's lag target while the source changes it.${costly} The filters and sort stay in the address, so a link shows the same view.`;
+}
+
+/** `a`, `a or b`, `a, b or c`. */
+function places(ps: string[]): string {
+  return ps.length < 2 ? ps.join('') : `${ps.slice(0, -1).join(', ')} or ${ps[ps.length - 1]}`;
 }
 
 /** How many rows each filter shows. */

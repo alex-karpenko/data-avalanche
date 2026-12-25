@@ -61,6 +61,8 @@ function render(
     sink?: SinkAt['type'];
     /** Only the pipeline list's sink type, not the table's detail. */
     listSink?: SinkAt['type'];
+    /** The pipeline list's write mode. */
+    mode?: SinkAt['write_mode'];
   } = {},
 ) {
   history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
@@ -71,6 +73,7 @@ function render(
   model.facts.pipelines[0].desired_state = over.desired ?? 'running';
   if (over.sink !== undefined) model.facts.pipelines[0].sink.type = over.sink;
   if (over.listSink !== undefined) model.facts.pipelines[0].sink.type = over.listSink;
+  if (over.mode !== undefined) model.facts.pipelines[0].sink.write_mode = over.mode;
   const page = new TablePage(api, 'orders-pg', 'public.refunds');
   page.detail = over.missing || over.noDetail ? null : over.seed ? seedDetail(tableFacts(), 'orders-pg', 'public.refunds') : tableDetail();
   if (over.sink !== undefined && page.detail !== null) page.detail.sink_type = over.sink;
@@ -189,5 +192,19 @@ describe("a table's page", () => {
     unmount(mounted!);
     ({ t } = render({ sink: 'delta', listSink: 'object_store' }));
     expect(captions(t)).toEqual(['Changes/min, 24 h', 'Files rewritten / MERGE, 24 h', 'Commit duration, 24 h']);
+  });
+
+  it("offers a Kafka mirror table's copy no truncate, and says why; its words are Kafka's", async () => {
+    const { t, api } = render({ sink: 'kafka', mode: 'mirror' });
+    [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();
+    flushSync();
+    const dialog = t.querySelector('[role="dialog"]')!;
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(text(dialog)).toContain("An upsert topic can't be emptied, so the job doesn't truncate.");
+    expect(text(dialog)).toContain("as its key's latest message");
+    expect(text(t.querySelector('.halt'))).toContain('start the table afresh in Kafka');
+    dialog.querySelector<HTMLButtonElement>('button.go')!.click();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(api.sent).toEqual([['POST', '/v1/pipelines/orders-pg/snapshots', { tables: ['public.refunds'], truncate: false }]]);
   });
 });

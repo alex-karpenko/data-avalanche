@@ -130,4 +130,18 @@ describe('the Tables page', () => {
     expect(heads(t)).toContain('Files rewritten / MERGE');
     expect(empty(t)).toEqual(['8', 'No table shown: change the filters.']);
   });
+
+  it("says what 'Fresh as of' means for the sinks listed, and offers 'Costly MERGE' only while a Delta table is", () => {
+    const chips = (t: HTMLElement) => [...t.querySelectorAll('.chips a')].map((a) => a.textContent?.replace(/\s+/g, ' ').trim().split(' ')[0]);
+    const foot = (t: HTMLElement) => t.querySelector('p.foot')?.textContent?.trim();
+    let { t } = render({ objectStore: facts().pipelines.map((p) => p.id) });
+    expect(chips(t)).not.toContain('Costly');
+    expect(foot(t)).toMatch(/^"Fresh as of" is the source time of the newest change committed to the table in its files: what its readers see\./);
+    expect(foot(t)).not.toContain('MERGE');
+    unmount(mounted!);
+    ({ t } = render({ objectStore: ['billing-mysql'] }));
+    expect(chips(t)).toContain('Costly');
+    expect(foot(t)).toContain('committed to the table in its Delta table or its files');
+    expect(foot(t)).toContain("Delta's tables only.");
+  });
 });

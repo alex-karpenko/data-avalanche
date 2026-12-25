@@ -12,6 +12,7 @@
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
   import { at, reportsMergeCost } from '../model/facts';
+  import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
   import { activity, header, marks, snapshotPanel, sourceLines, tableLines } from './detail';
@@ -37,6 +38,9 @@
   const tables = $derived(tableLines(id, page.figures, page.detail, page.events, now));
   // Delta's version and MERGE files; another sink's tables show their version only (M19g).
   const merges = $derived(reportsMergeCost(page.detail?.sink.type ?? item?.sink.type));
+  // What a copy does in the sink's words, and whether a job may truncate (DA-API-24).
+  const sinkAt = $derived(page.detail?.sink ?? item?.sink);
+  const words = $derived(sinkWords(sinkAt?.type, sinkAt?.write_mode));
   const source = $derived(sourceLines(page.figures, thresholds(model.facts)));
   const snap = $derived(snapshotPanel(page.jobs, now));
   const lines = $derived(activity(page.events, now));
@@ -262,9 +266,8 @@
       title="Snapshot tables of {id}?"
       lines={[
         `A job copies the chosen tables again from the source; ${id} restarts${target.node === null ? '' : ` on ${target.node}`} to take it, then keeps streaming.`,
-        truncate
-          ? 'Truncate empties each table first: lake readers see it empty or partly copied until its copy ends.'
-          : 'Without truncate, lake readers see each table as it is while it copies; rows deleted at the source meanwhile stay in Delta.',
+        truncate && words.truncates !== null ? words.truncates('each table') : words.keeps('each table'),
+        ...(words.truncates === null ? [NO_TRUNCATE] : []),
       ]}
       recorded="snapshot started by {session.name} ({session.role})"
       confirm={chosen.length === 1 ? 'Copy 1 table' : `Copy ${chosen.length} tables`}
@@ -278,7 +281,9 @@
           <label><input type="checkbox" checked={chosen.includes(t.table)} onchange={() => pick(t.table)} /> {t.table}</label>
         {/each}
       </fieldset>
-      <label><input type="checkbox" bind:checked={truncate} /> Truncate each table first</label>
+      {#if words.truncates !== null}
+        <label><input type="checkbox" bind:checked={truncate} /> Truncate each table first</label>
+      {/if}
     </Dialog>
   {/if}
 {/if}

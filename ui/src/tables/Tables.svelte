@@ -9,7 +9,7 @@
   import { PART_NAMES, type Model } from '../model/model.svelte';
   import Sparkline from '../overview/Sparkline.svelte';
   import type { TableLines } from './lines.svelte';
-  import { counts, parseQuery, queryString, SHOWS, sortBy, tableRows, view, type Column, type TablesQuery } from './rows';
+  import { counts, footnote, parseQuery, queryString, SHOWS, sortBy, tableRows, view, type Column, type TablesQuery } from './rows';
 
   interface Props {
     model: Model;
@@ -51,6 +51,8 @@
   // MERGE's files while any is Delta's, its cell empty on another sink's row (M19g).
   const allDelta = $derived(all.every((r) => r.merges));
   const anyDelta = $derived(all.length === 0 || all.some((r) => r.merges));
+  // "Costly MERGE" is a Delta table's: no chip while none is listed (DA-API-24).
+  const chips = $derived(SHOWS.filter((s) => s.id !== 'costly' || anyDelta));
   const headings: { column: Column | null; label: string; width?: string }[] = $derived([
     { column: 'table', label: 'Table' },
     { column: 'pipeline', label: 'Pipeline' },
@@ -75,7 +77,7 @@
 {/each}
 
 <nav class="chips" aria-label="Show">
-  {#each SHOWS as s (s.id)}
+  {#each chips as s (s.id)}
     <a
       href={at({ ...q, show: s.id })}
       aria-current={q.show === s.id ? 'true' : undefined}
@@ -138,12 +140,7 @@
     {/each}
   </tbody>
 </table>
-<p class="muted foot">
-  "Fresh as of" is the source time of the newest change committed to the Delta table: what a lake
-  reader sees. Stale: older than its pipeline's lag target while the source changes it. Costly
-  MERGE: the last MERGE rewrote over half the table's files (random-key churn, the cost on the
-  bill). The filters and sort stay in the address, so a link shows the same view.
-</p>
+<p class="muted foot">{footnote(all)}</p>
 
 <style>
   table {

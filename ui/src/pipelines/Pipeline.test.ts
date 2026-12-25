@@ -54,11 +54,11 @@ function client(): Client & { sent: unknown[][] } {
 const session = (role: Role): Session => ({ name: 'Oleksii', role, auth: 'basic', expires: null, signed_in: null, csrf: 't' });
 
 async function render(
-  over: { role?: Role; offline?: boolean; missing?: boolean; stale?: boolean; last?: number | null; read?: Partial<PipelinePage['read']>; cluster?: Model['read']['cluster']; api?: Client; sink?: SinkAt['type'] } = {},
+  over: { role?: Role; offline?: boolean; missing?: boolean; stale?: boolean; last?: number | null; read?: Partial<PipelinePage['read']>; cluster?: Model['read']['cluster']; api?: Client; sink?: SinkAt['type']; mode?: SinkAt['write_mode'] } = {},
 ) {
   const api = over.api ?? client();
   const page = new PipelinePage(api, 'orders-pg', liveFigures(), () => NOW);
-  page.detail = detail(over.sink === undefined ? {} : { sink: { ...facts().pipelines[0].sink, type: over.sink } });
+  page.detail = detail(over.sink === undefined ? {} : { sink: { ...facts().pipelines[0].sink, type: over.sink, write_mode: over.mode } });
   page.jobs = jobs();
   page.events = events();
   page.missing = over.missing ?? false;
@@ -273,5 +273,30 @@ describe("a pipeline's page", () => {
     t = await render({ sink: 'object_store' });
     expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Version', 'Schema']);
     expect([...t.querySelectorAll('.cols table tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([6, 6]);
+  });
+
+  it("offers a Kafka mirror's snapshot no truncate, saying why; a changelog's says what its truncate appends", async () => {
+    const api = client();
+    let t = await render({ api, sink: 'kafka', mode: 'mirror' });
+    button(t, 'Snapshot…').click();
+    flushSync();
+    let dialog = t.querySelector('[role="dialog"]')!;
+    const boxes = dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(boxes).toHaveLength(2);
+    expect(dialog.textContent).toContain("An upsert topic can't be emptied, so the job doesn't truncate.");
+    boxes[0].click();
+    flushSync();
+    dialog.querySelector<HTMLButtonElement>('.go')!.click();
+    await settle();
+    expect(api.sent).toEqual([['POST', '/v1/pipelines/orders-pg/snapshots', { tables: ['public.refunds'], truncate: false }]]);
+    unmount(mounted!);
+    t = await render({ sink: 'kafka', mode: 'changelog' });
+    button(t, 'Snapshot…').click();
+    flushSync();
+    dialog = t.querySelector('[role="dialog"]')!;
+    const all = dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    all[all.length - 1].click();
+    flushSync();
+    expect(dialog.textContent).toContain('Truncate first writes a truncate event (op t)');
   });
 });

@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { clock } from '../lib/format';
 import { NOW } from '../model/fixtures';
 import { tableDetail, tableFacts } from './fixtures';
-import { columnRows, copies, copyLines, FIXES, haltPanel, seedDetail, sinkOf, tableHeader } from './view';
+import { NO_TRUNCATE, sinkWords } from '../model/sinks';
+import { columnRows, copies, copyLines, haltPanel, seedDetail, sinkOf, tableHeader, wordsOf } from './view';
 
 const MIN = 60_000;
 /** The table's live figures, streaming again. */
@@ -39,7 +40,7 @@ describe("a table's page", () => {
     expect(tableHeader(files).where).toBe(
       'in orders-pg (on n2) · Object store s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
     );
-    expect(tableHeader({ ...files, delta: null }).where).toBe('in orders-pg (on n2) · no Object store table yet · key id');
+    expect(tableHeader({ ...files, delta: null }).where).toBe('in orders-pg (on n2) · no files yet · key id');
     expect(sinkOf(tableDetail({ sink_type: undefined }))).toBe('Delta');
   });
 
@@ -47,7 +48,7 @@ describe("a table's page", () => {
     expect(haltPanel(tableDetail(), NOW)).toEqual({
       title: `Halted at ${clock(NOW - 26 * MIN)} · UNSAFE_DDL · 26m 0s · survives restarts and failovers`,
       detail: tableDetail().halt!.detail,
-      fix: FIXES.UNSAFE_DDL,
+      fix: sinkWords('delta').fixes.UNSAFE_DDL,
       dropped: `Changes to this table since ${clock(NOW - 26 * MIN)} are dropped, not queued: a copy is what brings it back. Rows deleted at the source meanwhile stay in Delta unless the copy truncates first.`,
     });
     expect(haltPanel(tableDetail({ halt: null, live: streaming() }), NOW)).toBeNull();
@@ -87,5 +88,42 @@ describe("a table's page", () => {
       'A job copies public.refunds again from the source; orders-pg restarts to take it, then keeps streaming.',
       'Truncate empties the table first: lake readers see it empty or partly copied until its copy ends.',
     ]);
+  });
+
+  it("speaks of a Kafka table in Kafka's terms: its messages, its fixes, a mirror's copy without truncate", () => {
+    const upserts = tableDetail({ sink_type: 'kafka', delta: null });
+    const mirror = wordsOf(upserts, 'mirror');
+    expect(tableHeader(upserts, mirror).where).toBe('in orders-pg (on n2) · no messages yet · key id');
+    const states = columnRows(upserts.columns, mirror).map((c) => c.state.label);
+    expect(states).toContain('not in the messages yet');
+    const panel = haltPanel(upserts, NOW, mirror)!;
+    expect(panel.fix).toBe(sinkWords('kafka', 'mirror').fixes.UNSAFE_DDL);
+    expect(panel.fix).toMatch(/start the table afresh in Kafka/);
+    expect(panel.dropped).toMatch(/keeps its last message: an upsert topic can't be emptied\.$/);
+    // A mirror's job takes no truncate: the dialog says why, whatever the box was.
+    expect(copyLines(upserts, true, mirror)).toEqual([
+      "The job clears the halt, takes public.refunds's schema from the source and copies the table; orders-pg restarts on n2 to take it, then keeps streaming.",
+      "The copy writes each of the table's rows as its key's latest message; a row deleted at the source meanwhile keeps its last message (no tombstone).",
+      NO_TRUNCATE,
+    ]);
+    // A changelog topic takes a truncate's event.
+    expect(copyLines(upserts, true, wordsOf(upserts, 'changelog'))[1]).toMatch(/^Truncate first writes a truncate event \(op t\)/);
+    expect(copyLines(upserts, true, wordsOf(upserts))).toHaveLength(2);
+  });
+
+  it("speaks of a changelog's copy as events appended, not rows replaced", () => {
+    const files = tableDetail({ sink_type: 'object_store' });
+    expect(copyLines(files, false)[1]).toBe(
+      "Without truncate, the copy appends the table's rows to the table's files as snapshot events (r): a row deleted at the source meanwhile gets no delete event.",
+    );
+    expect(copyLines(files, true)[1]).toBe(
+      "Truncate first appends a truncate event (T) to the table's files, then the copy's rows (r): a reader that replays the log takes the T as the table emptied.",
+    );
+    expect(haltPanel(files, NOW)!.fix).toBe(sinkWords('object_store').fixes.UNSAFE_DDL);
+    const log = tableDetail();
+    expect(copyLines(log, false, wordsOf(log, 'changelog'))[1]).toBe(
+      "Without truncate, the copy appends the table's rows as snapshot events (r): a row deleted at the source meanwhile gets no delete event.",
+    );
+    expect(columnRows(log.columns, wordsOf(log, 'changelog')).map((c) => c.state.label)).toContain('not in Delta yet');
   });
 });
