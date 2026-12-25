@@ -1,0 +1,10 @@
+{
+  "key": {
+    "id": 25,
+    "schema": "syntax = \"proto3\";\npackage k13pgp.k13_pg.types;\n\nmessage Key {\n  int32 id = 1;\n}\n"
+  },
+  "value": {
+    "id": 28,
+    "schema": "syntax = \"proto3\";\npackage k13pgp.k13_pg.types;\n\nimport \"confluent/type/decimal.proto\";\n\nmessage Value {\n  int32 id = 1;\n  optional int32 c_smallint = 2 [(confluent.field_meta) = {\n    params: [\n      {\n        key: \"connect.type\",\n        value: \"int16\"\n      }\n    ]\n  }];\n  optional int64 c_bigint = 3;\n  optional confluent.type.Decimal c_numeric = 4 [(confluent.field_meta) = {\n    params: [\n      {\n        value: \"12\",\n        key: \"precision\"\n      },\n      {\n        value: \"3\",\n        key: \"scale\"\n      }\n    ]\n  }];\n  optional VariableScaleDecimal c_numeric_any = 5;\n  optional float c_real = 6;\n  optional double c_double = 7;\n  optional bool c_boolean = 8;\n  optional string c_text = 9;\n  optional int32 c_date = 10;\n  optional int64 c_time = 11;\n  optional int64 c_timestamp = 12;\n  optional string c_timestamptz = 13;\n  optional string c_uuid = 14;\n  optional string c_jsonb = 15;\n  optional bytes c_bytea = 16;\n  repeated int32 c_int_array = 17;\n\n  message VariableScaleDecimal {\n    int32 scale = 1;\n    bytes value = 2;\n  }\n}\n"
+  }
+}

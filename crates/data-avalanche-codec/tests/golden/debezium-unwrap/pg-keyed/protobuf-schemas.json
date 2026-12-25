@@ -1,0 +1,10 @@
+{
+  "key": {
+    "id": 31,
+    "schema": "syntax = \"proto3\";\npackage k13pgp.k13_pg.keyed;\n\nmessage Key {\n  int32 id = 1;\n}\n"
+  },
+  "value": {
+    "id": 32,
+    "schema": "syntax = \"proto3\";\npackage k13pgp.k13_pg.keyed;\n\nmessage Value {\n  int32 id = 1;\n  optional string v = 2;\n  optional string t = 3;\n  int32 n = 4;\n  repeated int32 a = 5;\n  repeated string ta = 6;\n  repeated int64 b = 7;\n  optional bytes y = 8;\n  optional string j = 9;\n}\n"
+  }
+}

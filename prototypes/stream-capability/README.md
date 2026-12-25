@@ -24,7 +24,10 @@ test-infra's PostgreSQL 19 and MySQL 9.7):
 - **K7:** the `debezium` envelope against real Debezium output (the codec's golden files), and
   Debezium's JDBC sink rebuilding a table from our topic;
 - **K12** (M20e): Debezium through Confluent's `ProtobufConverter`, the `.proto` text and the
-  wire format the Protobuf envelope must match (the codec's `debezium-protobuf` golden files).
+  wire format the Protobuf envelope must match (the codec's `debezium-protobuf` golden files);
+- **K13** (M20f): Debezium's `ExtractNewRecordState` transform at its defaults, in JSON, Avro and
+  Protobuf: the upsert topic's messages the mirror mode must match (the codec's
+  `debezium-unwrap` golden files).
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -680,3 +683,49 @@ What the capture measured (the text and wire rules are in the golden README,
 - A decimal's `precision` field is the value's digit count, not the column's.
 - An array with a null element halts the table (D-M20e.2), where Debezium's connector fails.
 
+## K13 (2026-12-25, `compose.yaml`'s Debezium Connect 3.8.0.Final with Confluent's Avro and Protobuf converters 8.4.1, its registry 8.4.1; test-infra's PostgreSQL 19 and MySQL 9.7)
+
+K12's tables and workloads on `k13_*` tables, through three connectors per server, one per
+converter (`k13-pgj`, `k13-pga`, `k13-pgp`; `k13-myj`, `k13-mya`, `k13-myp`; MySQL server ids
+184091–184093, ours 184090). Each sets `transforms=unwrap`,
+`transforms.unwrap.type=io.debezium.transforms.ExtractNewRecordState` and nothing else on the
+transform, with `tombstones.on.delete=true` (the default). Our source runs a changelog pipeline,
+as in K7, and its log is the golden files' `log.arrow`.
+
+```sh
+docker compose -f compose.yaml up -d --wait
+cargo test --features k13 --test probe_k13 -- --nocapture --test-threads=1
+```
+
+| Test | What | Result |
+|---|---|---|
+| `k13_capture_postgresql` | `pg` and `pg-keyed`: each converter's messages (and the JSON ones' headers), the registry's schemas and our log, written to the codec's golden dirs | ✅ pg 4 events; JSON 4 messages (0 tombstones), Avro 4 (1), Protobuf 4 (1). pg-keyed 4 events; JSON 5 (0), Avro 5 (2), Protobuf 5 (2) |
+| `k13_capture_mysql` | `mysql`, the same | ✅ 5 events; JSON 6 (0), Avro 6 (2), Protobuf 6 (2) |
+
+Both passed in 41.0 s; every run ended "no k13% … left".
+
+What the capture measured (the details are in the golden README,
+`crates/data-avalanche-codec/tests/golden/debezium-unwrap/README.md`):
+- **One message per row change.** The transform drops the delete event and keeps its tombstone,
+  so a delete is one message, and a key change two: the old key's delete, then the new key's row.
+- **The value is the row.** JSON: a required struct `<topic>.Value`. Avro: a record `Value` in
+  namespace `<topic>`, no `null` union. Protobuf: `message Value` in package `<topic>`, message
+  index `[0]`. The key is the envelope's `Key`.
+- **JSON's delete isn't a tombstone.** `JsonConverter` writes the transform's null value with
+  its schema, `{"schema":{…},"payload":null}`, a non-null message that compaction keeps. Avro's
+  and Protobuf's deletes are null values.
+- **TOAST:** an unchanged TOASTed column carries `__debezium_unavailable_value`, as in the
+  envelope (a numeric array holds its bytes as elements).
+- **Headers:** `__debezium.newkey` on the old key's delete, `__debezium.oldkey` on the new key's
+  row, and the `__debezium.context.*` headers on every message.
+
+### K13: what it means for M20f
+
+- The upsert writers (`upsert_json`, `upsert_avro`, `upsert_protobuf`) build the value from the
+  envelope's `Value` schema as a required struct, and the golden tests match Debezium's messages
+  in all three formats, apart from the envelope's divergences (D-M20b.3).
+- Ours writes a tombstone for a delete in JSON too (D-M20f.1): our upsert topics compact the same
+  whatever the format. A consumer of Debezium's JSON that tells a delete by its null payload
+  sees a null value instead.
+- An unchanged TOASTed cell is Debezium's placeholder (D-M20f.3).
+- We write no headers: a consumer relying on `__debezium.oldkey` doesn't get it.

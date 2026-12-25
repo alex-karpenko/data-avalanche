@@ -1,0 +1,10 @@
+{
+  "key": {
+    "id": 21,
+    "schema": "syntax = \"proto3\";\npackage k13myp.k13_my.types;\n\nmessage Key {\n  int32 id = 1;\n}\n"
+  },
+  "value": {
+    "id": 23,
+    "schema": "syntax = \"proto3\";\npackage k13myp.k13_my.types;\n\nimport \"confluent/type/decimal.proto\";\n\nmessage Value {\n  int32 id = 1;\n  optional int32 c_tinyint = 2 [(confluent.field_meta) = {\n    params: [\n      {\n        key: \"connect.type\",\n        value: \"int8\"\n      }\n    ]\n  }];\n  optional int32 c_bool = 3 [(confluent.field_meta) = {\n    params: [\n      {\n        key: \"connect.type\",\n        value: \"int8\"\n      }\n    ]\n  }];\n  optional int64 c_ubigint = 4;\n  optional confluent.type.Decimal c_decimal = 5 [(confluent.field_meta) = {\n    params: [\n      {\n        value: \"12\",\n        key: \"precision\"\n      },\n      {\n        value: \"3\",\n        key: \"scale\"\n      }\n    ]\n  }];\n  optional float c_float = 6;\n  optional double c_double = 7;\n  optional string c_varchar = 8;\n  optional int32 c_date = 9;\n  optional int64 c_time = 10;\n  optional int64 c_datetime = 11;\n  optional string c_timestamp = 12;\n  optional string c_json = 13;\n  optional bytes c_blob = 14;\n  optional string c_enum = 15;\n  optional string c_set = 16;\n  optional bytes c_bit = 17;\n  optional int32 c_year = 18;\n}\n"
+  }
+}

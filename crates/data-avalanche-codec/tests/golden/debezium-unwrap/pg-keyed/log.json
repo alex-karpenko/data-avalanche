@@ -1,0 +1,49 @@
+{
+  "table": {
+    "schema": "k13_pg",
+    "name": "keyed"
+  },
+  "identifier": [
+    "id"
+  ],
+  "required": [
+    "id"
+  ],
+  "position": {
+    "start": "pg:1/33D0C398",
+    "end": "pg:1/33D23010",
+    "last_change": "pg:1/33D23010"
+  },
+  "txns": [
+    {
+      "txn": "pg:1/33D22368",
+      "commit": "pg:1/33D22398",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33D22488",
+      "commit": "pg:1/33D224B8",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33D22600",
+      "commit": "pg:1/33D22630",
+      "first_event": 0,
+      "events": 1
+    },
+    {
+      "txn": "pg:1/33D22FE0",
+      "commit": "pg:1/33D23010",
+      "first_event": 0,
+      "events": 1
+    }
+  ],
+  "source": {
+    "connector": "postgresql",
+    "name": "k13pgj",
+    "server_id": null,
+    "binlog_base": null
+  }
+}

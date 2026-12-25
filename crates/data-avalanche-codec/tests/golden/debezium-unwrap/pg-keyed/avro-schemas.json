@@ -1,0 +1,10 @@
+{
+  "key": {
+    "id": 29,
+    "schema": "{\"type\":\"record\",\"name\":\"Key\",\"namespace\":\"k13pga.k13_pg.keyed\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}],\"connect.name\":\"k13pga.k13_pg.keyed.Key\"}"
+  },
+  "value": {
+    "id": 30,
+    "schema": "{\"type\":\"record\",\"name\":\"Value\",\"namespace\":\"k13pga.k13_pg.keyed\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"v\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"t\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"n\",\"type\":\"int\"},{\"name\":\"a\",\"type\":{\"type\":\"array\",\"items\":[\"null\",\"int\"]}},{\"name\":\"ta\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"string\"]}],\"default\":null},{\"name\":\"b\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"long\"]}],\"default\":null},{\"name\":\"y\",\"type\":[\"null\",\"bytes\"],\"default\":null},{\"name\":\"j\",\"type\":[\"null\",{\"type\":\"string\",\"connect.version\":1,\"connect.name\":\"io.debezium.data.Json\"}],\"default\":null}],\"connect.name\":\"k13pga.k13_pg.keyed.Value\"}"
+  }
+}
