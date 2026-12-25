@@ -5,8 +5,8 @@
 ## What this project is
 
 A **Rust-based Change Data Capture (CDC) system** that replicates row-level changes from
-PostgreSQL and MySQL into **lakehouse tables on cloud object storage** (S3, GCS, Azure Blob). The
-target is **pluggable per pipeline** (`sink.type`, required, no default):
+PostgreSQL and MySQL into **lakehouse tables on cloud object storage** (S3, GCS, Azure Blob), or
+into Kafka topics. The target is **pluggable per pipeline** (`sink.type`, required, no default):
 
 - **Delta Lake** via `delta-rs` — the v1 mirror sink (MERGE commits deletes + upserts atomically);
   from 1.3.0 also **changelog mode** (`sink.write_mode: changelog`: every change appended, in
@@ -14,6 +14,10 @@ target is **pluggable per pipeline** (`sink.type`, required, no default):
 - **Change files** (`sink.type: object_store`, from 1.3.0) — the changelog as Parquet, Avro, JSON
   lines, JSON arrays, CBOR or CSV files in a Hive layout (`data-avalanche-codec` serializes them),
   committed by a compare-and-swap of a marker per table.
+- **Kafka** (`sink.type: kafka`, from 1.4.0, `rdkafka` over librdkafka) — the changelog as
+  Debezium's envelope in JSON, Avro or Protobuf (a schema registry), each table's append one
+  Kafka transaction with its marker; or, in mirror mode, an upsert topic (key = identifier,
+  delete = tombstone).
 - **Apache Iceberg** via `iceberg-rust` — designed and partly probed, but **deferred to v2**
   (2026-09-26): mirror mode needs a delete-capable commit iceberg-rust doesn't ship (DA-SINK-1i). In
   v1 an Iceberg pipeline is refused at start; the Iceberg gaps are the ⏭ v2 backlog (tracker §26.2).
@@ -49,7 +53,8 @@ what is where. What the tree doesn't say:
   acceptance runs (`--test load`); `crates/data-avalanche-api/openapi.json` is checked in.
 - `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`. `dependency-exceptions.yaml`
   and `.cargo/audit.toml` are the release gates' holds.
-- `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Jaeger),
+- `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Kafka and
+  its schema registry, Jaeger),
   `up.sh`/`down.sh`, `k3s.sh`, `manual/`. `.github/workflows/`: `ci.yml` (PRs), `cloud.yml` (real
   clouds), `weekly.yml` (older servers), `docs.yml`, `release.yml` (tags `v*`).
 - `doc/`: `specs/` (source of truth), `research/`, `v1.<n>/` (one folder per release: plans,
@@ -126,7 +131,7 @@ sources: [source name, ...]     # from Sources_Index_v3.md (omit if none)
 - **Design decisions** live in research docs: `D-<n>` / `D-<gap>.<n>` (e.g. `D-13.1`), multi-sink
   `D-MS.<n>`, v1 scope `D-V1.<n>`, revisions `R-<n>`.
 - Probe IDs: lease `T1–T10`, iceberg `G1–G5` (+ `G2b`, `G2c`), delta `P1–P10`, source `S-PG0–8` / `S-MY0–9`,
-  cluster `F1–F8` (foca) / `C*` (memberlist), streams `K1–K10` (Kafka, replay) / `O1–O3` (object store, writers) /
+  cluster `F1–F8` (foca) / `C*` (memberlist), streams `K1–K13` (Kafka, replay) / `O1–O3` (object store, writers) /
   `I1` (Iceberg).
 
 When closing a gap, mark it ✅ and add a one-line rationale pointing at the doc/section (or probe)
@@ -170,6 +175,12 @@ checkbox, release note) is never proof: verify against the compiled crate or a r
 - **Object store (`object_store`, 1.3.0):** changelog only; one file per table per UTC day per append,
   `dt=<day>/part-<sequence>-e<epoch>.<ext>`; the marker (`_data_avalanche/marker`) is the commit
   point and the fence (probe O1); a reader keeps the files the marker counts
+- **Kafka (`rdkafka`, 1.4.0):** one transactional producer per pipeline (`transactional.id` per
+  pipeline: a new owner's `init_transactions` fences the old); each table's append is one
+  transaction with its marker record in the pipeline's compacted markers topic; consumers read
+  `read_committed`; Debezium's envelope (golden files from probes K7, K12, K13) through the
+  registry's subject strategies; mirror = an upsert topic, and a truncate halts the table (a topic
+  can't be emptied)
 - **Apache Iceberg (iceberg-rust):** MOR equality deletes / COW designed; public `Transaction` API is
   **append-only** on every release so far → mirror gated; fence = `cdc.owner_epoch` table property
   (+ snapshot summary), position = own-snapshot walk-back (DA-X-10); commits are **pinned to the
@@ -217,7 +228,10 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   opened; `release.yml` doesn't re-run it at the tag. The release also drops every
   `.cargo/audit.toml` exception nothing matches any more and re-checks the rest
   (`cargo xtask audit`); `release.yml` refuses a tag while `cargo xtask audit --check` fails.
-  The checklist is `doc/v1.0/README.md` (Releases).
+  The release also triages the open Dependabot alerts: it closes every one a dependency move can
+  close, and records each one left open with its reason (no fix yet, or a dependency that needs
+  the old version). An open alert is not a release blocker. The checklist is `doc/v1.0/README.md`
+  (Releases).
 - **Every release checks its docs for consistency.** Before a release's version bump, check
   `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the `doc/` indexes (the newest
   `doc/v1.<n>/README.md`, the gap tracker's counts) against the repository as it is: the

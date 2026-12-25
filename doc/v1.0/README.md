@@ -98,8 +98,15 @@ checklist, in order:
    calls an hour (about three runs): `GITHUB_TOKEN=$(gh auth token) cargo xtask deps --check`.
    Then run `cargo xtask audit`: drop every `.cargo/audit.toml` exception nothing in `Cargo.lock`
    matches any more, re-check the rest, and triage a new advisory: fix it, or accept it with its
-   reason and what lifts it. `cargo xtask deps --check` and `cargo xtask audit --check` pass before
-   the release's PR is opened.
+   reason and what lifts it. Then triage the open Dependabot alerts
+   (`gh api --paginate '/repos/alex-karpenko/data-avalanche/dependabot/alerts?state=open&per_page=100'`):
+   close every one a move can close, the prototypes' lockfiles and the docs site's included (a
+   prototype moves only its alerted crates, semver-compatibly, and still builds; its probe isn't
+   re-run), and re-check every npm `overrides` entry, dropping the ones the parent's own range now
+   covers. Record each alert left open with its reason: no fixed version yet, or a dependency that
+   requires the vulnerable line. An open alert doesn't block the release. Dependabot closes a fixed
+   alert at the merge; the release record lists which closed. `cargo xtask deps --check` and
+   `cargo xtask audit --check` pass before the release's PR is opened.
 2. **Verify.** The hermetic suite; full integration and E2E on both sources (CI's MySQL/MariaDB
    matrix); k3s; `cloud.yml` on S3, GCS and Azure; and, when the Delta engine or a source transport
    moves, `cargo xtask bench` and `chaos` on both sources.

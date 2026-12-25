@@ -1,10 +1,11 @@
 # data-avalanche
 
-Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables, or change files, on
-object storage (S3, GCS, Azure Blob), written in Rust. A cluster of nodes shares the pipelines: membership by
-gossip, ownership by a lease in the object store, so a node that leaves or dies hands its
-pipelines to the others. Each node serves a management API with an embedded admin console, and
-each release ships as a container image and a Helm chart, with a documentation site.
+Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables or change files on
+object storage (S3, GCS, Azure Blob), or into Kafka topics, written in Rust. A cluster of nodes
+shares the pipelines: membership by gossip, ownership by a lease in the object store, so a node that
+leaves or dies hands its pipelines to the others. Each node serves a management API with an embedded
+admin console, and each release ships as a container image and a Helm chart, with a documentation
+site.
 
 > [!WARNING]
 > **Not ready for production.** data-avalanche has not been run against production databases or
@@ -35,6 +36,10 @@ each release ships as a container image and a Helm chart, with a documentation s
     key), or, in changelog mode, appends every change in the source's order.
   - Change files in the bucket (the object-store sink): the changelog as Parquet, Avro, JSON lines,
     JSON arrays, CBOR or CSV, in a Hive-style layout any reader opens without a table format.
+  - Kafka, one topic per table (or a topic tables share): each change as Debezium writes it, in
+    JSON, Avro or Protobuf through a schema registry, each table's changes in one Kafka
+    transaction, so a `read_committed` consumer sees each once; or an upsert topic of the rows,
+    a delete a tombstone.
   - Apache Iceberg is designed but not built: it waits on the `iceberg-rust` crate.
 - **Storage:** Amazon S3 (and S3-compatible stores), Google Cloud Storage, Azure Blob Storage.
 
@@ -50,23 +55,24 @@ each release ships as a container image and a Helm chart, with a documentation s
 
 ## Status
 
-The current release is **1.3.0**. data-avalanche is released one minor release at a time, each
+The current release is **1.4.0**. data-avalanche is released one minor release at a time, each
 planned as milestones in its own folder under `doc/`:
 - v1 (1.0.0) in [`doc/v1.0/`](doc/v1.0/README.md), which also holds the conventions every release
   follows;
 - 1.1.0 in [`doc/v1.1/`](doc/v1.1/README.md);
 - 1.2.0 and the 1.2.1 and 1.2.2 patch releases in [`doc/v1.2/`](doc/v1.2/README.md);
-- 1.3.0 in [`doc/v1.3/`](doc/v1.3/README.md).
+- 1.3.0 in [`doc/v1.3/`](doc/v1.3/README.md);
+- 1.4.0 in [`doc/v1.4/`](doc/v1.4/README.md).
 
 The newest folder's `README.md` says what has landed and what is next. The research for the next
-features (a Kafka sink, a Kafka source) is
+feature (a Kafka source) is
 [`doc/research/Sources_and_Sinks_Expansion.md`](doc/research/Sources_and_Sinks_Expansion.md).
 
 ## Layout
 
-- `crates/`: the application, one crate per subsystem (core types, config, storage and state,
-  the PostgreSQL and MySQL sources, the pipeline, the serialization codec, the Delta and
-  object-store sinks, the cluster, the management API, telemetry, the test kit, the binary).
+- `crates/`: the application, one crate per subsystem (core types, config, storage and state, the
+  PostgreSQL and MySQL sources, the pipeline, the serialization codec, the Delta, object-store and
+  Kafka sinks, the cluster, the management API, telemetry, the test kit, the binary).
 - `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`: the generated reference
   pages, the release gates, and the acceptance runs.
 - `ui/`: the admin console (Svelte), embedded into the binary.

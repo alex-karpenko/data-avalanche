@@ -77,6 +77,11 @@ exactly in `tables.include` halts (`TABLE_NOT_REPLICABLE`). To track it, set the
 halted one ask a snapshot job for it, which clears the halt and streams the table, with nothing
 copied. Mirror pipelines are unchanged.
 
+A pipeline on the [Kafka sink](/data-avalanche/configuration/kafka/) (`sink.type: kafka`) goes in a
+config reloaded once every node runs 1.4 (below): 1.3 doesn't know `kafka`. To go back to 1.3
+later, remove such pipelines from the config first; their topics and their markers topic stay on
+the Kafka cluster.
+
 To go back to 1.3, first exclude those tables from the pipeline: a 1.3 node can't read a keyless
 table's cached schema, so the pipeline doesn't start there. Then remove their schema documents under
 the pipeline's state location, `schemas/`.

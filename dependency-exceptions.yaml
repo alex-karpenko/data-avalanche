@@ -23,3 +23,4 @@
 - { kind: image, name: mariadb, held: "*", reason: "the source support matrix (P-8: MariaDB's LTS lines, 10.11, 11.4, 11.8 and 12.3), not a build dependency; widening it is a feature" }
 - { kind: image, name: rustfs/rustfs, held: "1.0.7", reason: "RustFS 1.1.0 refuses object_store's list requests whose prefix holds escaped characters (a space, ~, ü): a 403 to object_store 0.14.3, an error to deltalake's 0.13.2; both sinks' RustFS scenarios fail on it and pass on 1.0.7 (measured 2026-12-22)" }
 - { kind: tool, name: duckdb, held: "2.0.0", reason: "DuckDB 2.0.1 publishes no delta extension for osx_amd64 (HTTP 404, checked 2026-12-22), so the Delta read-back tests can't run on an Intel Mac; Linux and arm64 have it" }
+- { kind: toolchain, name: rust, held: "1.100", reason: "the rust:1.101.0-trixie image isn't on Docker Hub yet (checked 2026-12-25); the toolchain file and the Dockerfile's build image move together" }

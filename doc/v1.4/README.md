@@ -30,7 +30,7 @@ nothing is tagged until the last one merges.
 | [`M20e-kafka-protobuf.md`](M20e-kafka-protobuf.md) | Protobuf for the Kafka sink: `sink.kafka.encoding: protobuf`, probe K12 of Confluent's `ProtobufConverter` on Debezium 3.8 (golden files), a hand-written writer, the registry's `PROTOBUF` schemas (D-M20d.1) | **Merged** 2026-12-24 (#109; gap §104, no change): 4 tasks, reviewed one by one, then the whole branch (one fix wave). The review found that a column added before the last renumbers fields like a drop, and that a null array reads as `[]`: the docs and spec patches S-M20e.6–7 (approved, applied) say both. **Plan approved** 2026-12-24, with spec patches S-M20e.1–5 (applied): 4 tasks, replayed in a scratch worktree (V1–V8; K12 captured). Four questions decided by Oleksii as recommended: nullable columns `optional`, an array holding a null halts the table, a hand-written writer, a new probe (D-M20e.1–4). Q-M20e-1 decided (A): fields numbered by position, as the converter numbers them, so a drop that shifts a field onto another type's number halts the table |
 | [`M20f-kafka-upsert.md`](M20f-kafka-upsert.md) | Mirror upsert topics for the Kafka sink: `write_mode: mirror` on `kafka`, each row keyed by its identifier, its value the row as Debezium's `ExtractNewRecordState` writes it, a delete a tombstone; probe K13 (golden files in JSON, Avro and Protobuf); V-161 | **Merged** 2026-12-25 (#113; gap §106, no change): 4 tasks, reviewed one by one, then the whole branch (one fix wave). Found in review and fixed: a truncating snapshot job on a Kafka mirror table put the whole pipeline in ERROR, where the spec halts the table; `commit` copied `append`'s steps; three spec wordings proposed, not applied (plan, Deviations). **Plan approved** 2026-12-25, with spec patches S-M20f.1–7 (applied): 4 tasks, replayed in a scratch worktree (V1–V8; K13 captured). Four questions decided by Oleksii as recommended (D-M20f.1–4): Debezium's unwrapped record, a truncate halts the table, the TOAST placeholder, created topics compacted. Found in verification: a row's value has the set's own columns, not the table's, so a dropped column leaves later rows (D-M20f.5); and Debezium's JSON delete isn't a tombstone, where ours is (a new divergence) |
 | [`M20g-kafka-delivery.md`](M20g-kafka-delivery.md) | Delivery for the Kafka sink: four E2E scenarios on PostgreSQL and MySQL/MariaDB, Kafka in the E2E jobs; the docs site's Kafka page; the console's words per sink and mode (DA-API-24); the API refuses a Kafka mirror's truncating job (`422`); the carry-overs (one markers read for the table page, the generator's `named_paths`) | **Merged** 2026-12-25 (#115; gap §107: DA-API-24 ✅): 6 tasks, reviewed one by one, then the whole branch (two fix waves, then a wording fix of the record). **Plan approved** 2026-12-25, with spec patches S-M20g.1–7 (applied; the three wordings of #113 among them): 6 tasks, replayed in a scratch worktree (V1–V10). Four questions decided by Oleksii as recommended (D-M20g.1–4). Found in verification: the E2E's halts and jobs are in a Kafka pipeline's explicit state; a truncate's way out keeps the marker, and the texts say to create the topic again compacted, since the producer would bring it back uncompacted |
-| `v1.4.0-release.md` | The `1.4.0` release by `doc/v1.0/README.md`'s checklist | Planned |
+| [`v1.4.0-release.md`](v1.4.0-release.md) | The `1.4.0` release by `doc/v1.0/README.md`'s checklist, with a new step: the open Dependabot alerts triaged at every release (Oleksii, 2026-12-25) | **Executed** 2026-12-25 on its branch (PR to open): the refresh (`pgwire-replication` 0.6.0, `serde-saphyr` 3.2.0; Rust held at 1.100.1, its image not yet published), 29 of 35 Dependabot alerts fixed (6 left, the prototypes', with reasons), the verification (E2E 83/83 on PostgreSQL 19 and MySQL 9.7, bench and chaos on both, `cloud.yml` and the `release.yml` dry run green), the docs, the bump. **Plan approved** 2026-12-25 (Q-1.4.0-1–3 as recommended: `pgwire-replication` 0.6.0, the docs site's `svgo` override, bench and chaos on both sources): the refresh measured (`pgwire-replication` 0.6.0, Rust 1.101.0 if its image is out, 35 Dependabot alerts: 20 closed by moves, 9 by the override, 6 left open with reasons) |
 
 The file names are working names; each plan settles its own. M20d split Protobuf off as M20e
 (D-M20d.1), so mirror upsert topics became M20f and delivery M20g; the merged M20c plan and the
@@ -124,8 +124,35 @@ Built as seven plans, each on its own branch with its own PR, then the release r
 8. **The release** (`v1.4.0-release.md`), by `doc/v1.0/README.md`'s checklist:
    - the dependency refresh, the holds re-checked (RustFS 1.0.7 among them, §99);
    - the docs-consistency check: `README.md`, `CLAUDE.md`, the docs site, the `doc/` indexes;
+   - the open Dependabot alerts triaged, a step every release now takes (Oleksii, 2026-12-25);
    - the verification, the bump and the tag.
 
 Not in 1.4.0: DA-SINK-22 (a changelog append halts when the Delta log no longer holds its
 marker) waits for delta-rs to write the `domainMetadata` feature. The Kafka source is 1.5.0's
 (research §12: M21a–d).
+
+## For the 1.4.0 release notes
+
+Collected at the release (`v1.4.0-release.md`, R-1.4.0.7):
+
+- **The Kafka sink** (M20b–M20g): `sink.type: kafka` writes each table's changes to a Kafka topic
+  (one per table, or a topic template that tables share), each table's append in one Kafka
+  transaction with its marker, so a consumer reading `read_committed` sees each change once. The
+  messages are Debezium's envelope in JSON, Avro or Protobuf (`sink.kafka.encoding`; Avro and
+  Protobuf through a schema registry, `schema_registry`); with `write_mode: mirror` the topic is an
+  upsert topic instead, each row keyed by its identifier and a delete a tombstone. TLS and SASL
+  (SCRAM-SHA-512 by default). The docs site's
+  [Kafka page](https://alex-karpenko.github.io/data-avalanche/configuration/kafka/) says what a
+  consumer must do (`read_committed`; `tombstones: false` for Debezium's JDBC sink) and where the
+  messages differ from Debezium's.
+- **Tables without a primary key in changelog mode** (M20a): tracked from the stream on, never
+  copied; on PostgreSQL with `REPLICA IDENTITY FULL` (or `USING INDEX`).
+- **The console and the API** (M20g): each sink's tables in its own words; a Kafka mirror
+  pipeline is offered no truncate, and the API refuses one (`422`).
+- **Upgrading from 1.3** (`runbooks/upgrade.md`, "From 1.3 to 1.4"): a rolling restart. Keyless
+  tables and `dumps.json` as the runbook says; add a Kafka pipeline once every node runs 1.4, and
+  remove it before going back to 1.3.
+- **Dependencies:** `pgwire-replication` 0.6.0 and the rest at their newest; Rust stays at 1.100.1
+  until its image is published (`v1.4.0-release.md`, §1). Of the 35 open Dependabot alerts, the
+  29 in the docs site and the prototypes are fixed; the 6 left are the prototypes', which never
+  ship.

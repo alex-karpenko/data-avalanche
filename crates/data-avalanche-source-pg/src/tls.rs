@@ -77,10 +77,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(crate) fn replication_tls(mode: SslMode, files: &PemFiles) -> TlsConfig {
     let mut tls = match mode {
         SslMode::Disable => TlsConfig::disabled(),
-        SslMode::Allow | SslMode::Prefer => TlsConfig {
-            mode: pgwire_replication::SslMode::Prefer,
-            ..TlsConfig::disabled()
-        },
+        SslMode::Allow | SslMode::Prefer => {
+            let mut tls = TlsConfig::disabled();
+            tls.mode = pgwire_replication::SslMode::Prefer;
+            tls
+        }
         SslMode::Require => TlsConfig::require(),
         SslMode::VerifyCa => TlsConfig::verify_ca(files.ca.clone()),
         SslMode::VerifyFull => TlsConfig::verify_full(files.ca.clone()),
