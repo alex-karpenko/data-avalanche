@@ -1,0 +1,104 @@
+---
+updated: 2026-12-25
+domain: Architecture
+tags: [v1.5, implementation-plan, index, kafka-source, debezium, console]
+resolves: []
+---
+
+# v1.5 planning artifacts
+
+This folder holds the plans for building 1.5.0. 1.5.0 is a minor release: the Kafka source,
+reading Debezium's (or our own) change topics into any sink, and the console's facts about each
+pipeline's sink beside its source. The research behind the source is
+`doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
+rollout); its decisions are Q-SS-1…11 (Oleksii, 2026-12-13). The console milestone is Oleksii's
+request of 2026-12-25 (DA-API-25). The backlog is the gap tracker's §108. When a plan and a spec
+disagree, the spec wins: stop and raise it.
+
+The plans follow `doc/v1.0/README.md`. How they are written and run, the test gates, the release
+checklist (its docs-consistency and Dependabot steps included) and the commit conventions all
+apply unchanged. 1.5.0 is one release built as several milestones, each on its own branch with
+its own PR, and nothing is tagged until the last one merges.
+
+## Index
+
+| File | What it is | Status |
+|---|---|---|
+| [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 and 1.4.0 built its sinks (`doc/v1.3/`, `doc/v1.4/`); §7 is this release's |
+
+No plan is written yet. Each is written, replayed in a scratch worktree and approved before it
+runs (`doc/v1.0/README.md`).
+
+## For 1.5.0
+
+Built as five plans, each on its own branch with its own PR, then the release record. The names
+are working names; each plan settles its own.
+
+1. **M21a, `SourceCapabilities`** (DA-SRC-42). `SourceConnector` is database-shaped: a Kafka
+   source has no keyset snapshot (`read_chunk`), no `fetch_rows`, no catalog and no server-side
+   acknowledgment. Each source declares what it can do, as sinks do (`SinkCapabilities`), and the
+   pipeline refuses at start what its source can't: snapshot jobs and `re_query` among them
+   (Q-SS-7: the on-demand snapshot is refused in the first release).
+2. **M21b, the consumer, offsets and positions** (DA-SRC-43). Probe K8 first (assign and seek,
+   `OffsetOutOfRange`, a topic created again, a partition added). `rdkafka` (the sink's client,
+   its settings shaped for the source in M20c, D-M20c.18), manual `assign` and `seek` with no
+   consumer-group rebalancing, `read_committed`. `SourcePosition::Kafka` (per-partition offsets;
+   pointwise covers, union and intersect), `SourceSeq::Kafka`, `ServerIdentity::Kafka` (cluster id,
+   topic ids); a checkpoint document for the offsets. `_seq` across partitions (KS-P1): the
+   Debezium `source` block's order, or a halt on a key seen in two partitions. The source's
+   `SourceDetail::Kafka` for the console (per-partition position, high watermark and lag; the
+   last stable offset), read at each heartbeat like PostgreSQL's and MySQL's.
+3. **M21c, the decode and the registry.** Debezium's envelope (JSON, Avro, Protobuf) and the `row`
+   envelope into `CdcEvent`: the inverse of `Type_Mapping.md`'s Hop 3c (KS-P4), the codec's
+   golden files read back. Schemas from the registry (the sink's client, M20d) or declared;
+   schemaless inference refused (KS-P3); the key from the registry or `tables.primary_key`
+   (KS-P5). A changed schema id is a schema signal.
+4. **M21d, delivery of the source.** E2E Debezium → Delta (and → object store), the compose's
+   Debezium Connect for the tests, the CI legs, the docs site's Kafka source page, the upgrade
+   runbook.
+5. **M21e, the console's sink and source facts** (DA-API-25; Oleksii, 2026-12-25: one milestone,
+   last, so that it reads M21b's `SourceDetail::Kafka`; the config facts plus a light live
+   status). The pipeline's and table's pages show today only the source's side: the route
+   `→ Kafka <prefix>`, no sink panel, and a Kafka or object-store table's header only its topic or
+   folder and its marker's sequence named "version".
+   - **The sink's config** (`/v1/pipelines/{id}`'s `sink.detail`, no secret in it), a **Sink**
+     panel beside the Source panel:
+     - Delta: the tables' root, the write mode, the partitioning, the checkpoint interval;
+     - object store: the location, encoding, compression, envelope, the layout
+       (`dt=<day>/part-…`), the marker's path;
+     - Kafka: the brokers, the security protocol and SASL mechanism (never a user or password),
+       the topic template, the markers topic, encoding, envelope, compression, tombstones, the
+       partitions and replication factor of created topics, the registry's URL (credentials
+       stripped, as the sink's `shown_location` does) and subject strategy, the
+       `transactional.id`;
+     - every sink: where the pipeline's state lives (`state.bucket` and prefix).
+   - **The sink's live status**, a `SinkDetail` in the heartbeat beside `SourceDetail`: the last
+     commit or append and its sequence; Kafka's transactions committed and aborted, its last
+     fence or error, the registry reached or not; the object store's last file.
+   - **A table's sink facts**, read on request as `TableFacts` are now (D-M20g.8's "console page
+     of topic facts"): Kafka's topic, its partitions, end offsets and message count,
+     `cleanup.policy`, the registry's subject and latest version; the object store's folder, last
+     file, and the day's files and bytes; "version" in each sink's words.
+   - **The route and the lists:** the header's route says where the data goes (`→ Kafka
+     kafka:9092 {prefix}.{schema}.{table}`, `→ s3://lake/shop (parquet)`); the pipelines list and
+     a pipeline's tables list gain a sink column.
+   - **The source's facts reviewed:** PostgreSQL's slot `wal_status` (red when `lost`, orange when
+     `unreserved`) and `restart_lsn`, already in the API, not shown; MySQL and MariaDB: the GTID
+     mode and dialect, `binlog_row_image`, the server id; the Kafka source (M21b): its brokers and
+     topics, each partition's position, high watermark and lag, a last-stable-offset stall, the
+     consumer group when offsets are committed, the registry.
+   - `openapi.json`, `doc/research/Admin_Console.md` (§4 and its mockups 06 and 07) and the docs
+     site's console page.
+6. **The release** (`v1.5.0-release.md`), by `doc/v1.0/README.md`'s checklist: the dependency
+   refresh (Rust 1.101 once its image is published, §108), the holds re-checked, the Dependabot
+   triage, the docs-consistency check, the verification, the bump and the tag.
+
+Carried, not planned:
+- **DA-SINK-22** (a changelog append halts when the Delta log no longer holds its marker) waits
+  for delta-rs to write the `domainMetadata` feature.
+- **D-M20g.8's other items:** a cleanup of the topics a failed test leaves, the Kafka scenarios in
+  the cloud and k3s jobs, a test of the image's `--no-default-features` build.
+- **S-M20g.1's pause step** (a shared topic's way out pauses the pipeline first): a spec wording
+  to propose separately.
+- **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds; not in 1.5.0.
+- **DA-SNAP-25 and DA-SNAP-26**, the two open v1 rows (§100.1).
