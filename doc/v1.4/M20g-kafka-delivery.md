@@ -353,7 +353,8 @@ Tasks 1–6 were applied together: 50 files changed, 6 of them new. The patch is
   - the API's refusal: `202` where `422` was wanted;
   - `kafka.md`'s example without `state`: V-145.
   The scratch tree was then the saved patch again, byte for byte.
-- **V9, the docs:** `npm run build` in `docs/`: 34 pages with `kafka.md` (33 source pages plus the 404 page; 33 on `main`, built the same way). The three build
+- **V9, the docs:** `npm run build` in `docs/`: 34 pages with `kafka.md` (33 source pages plus the 404
+  page; 33 on `main`, built the same way). The three build
   warnings (the `i18n` collection, the 404 entry, the chunk size) are `main`'s too. The examples
   test validates `kafka.md`'s YAML.
 - **V10, the spec patches:** the script applied all 7 replacements to copies of the three
@@ -637,7 +638,8 @@ data-path,overview,schema-changes}.md`, `deployment/container.md`.
 
 ## After the last task
 
-Pause (CLAUDE.md), unless Oleksii has asked, for this milestone, to go on without pauses (he did: see the Deviations). The whole-branch review, its fixes, then push and open the PR
+Pause (CLAUDE.md), unless Oleksii has asked, for this milestone, to go on without pauses (he did: see
+the Deviations). The whole-branch review, its fixes, then push and open the PR
 `1.4.0 M20g: delivery for the Kafka sink`. After the merge, the gap PR records M20g and closes
 DA-API-24. The release (`v1.4.0-release.md`) comes next.
 
@@ -674,5 +676,14 @@ task; then a whole-branch review; then one fix wave.
    truncate before a Kafka table's mode is known, a stale ticked truncate; tests: a failed markers read isn't
    kept, the retry's 422 text, the Job page; the E2E: registry subjects left behind, a topic already deleted,
    halts checked at once; docs: the doubled link, "re-seed"). All fixed in one wave, then a scoped re-review.
+   The wave's UI tests and the failed-markers-read test were written after their code (the latter pins
+   behaviour that already held). A registry subject left by earlier Avro runs was deleted by hand from
+   the test registry; the harness now deletes its own.
 8. **Environment, as the Global Constraints expected:** the TLS tests that read `test-infra/.tls/` fail in the
    worktree (`each_security_protocol_commits` among them).
+9. **Fix wave 2** (from the scoped re-review): a stale ticked truncate is not sent (tests for the pipeline's and
+   the table's dialogs); the copy dialog claims no write mode until the list names a Kafka table's; a timed-out
+   topic read is retried, not counted as a short one; the docs' re-seed wording gave the wrong order, and a
+   mirror's topic is created again compacted right after its delete, with a `kafka-configs.sh` fallback if the
+   producer got there first (pausing narrows the window, it doesn't close it: a paused pipeline keeps its
+   producer).
