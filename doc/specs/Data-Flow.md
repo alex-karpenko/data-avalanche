@@ -73,8 +73,9 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
      recorded by the start that dumps or stops a table, dropped by the first start that streams it.
    § Each warning a start raises that a table's changes before now are missing (`never` after a
      gap, a dump or an addition; a keyless table's gap) is also recorded in the cluster's timeline
-     as a `table.gap` event, written and awaited before the start's first state write. A crash after
-     it records it again at the next start: a warning may repeat, never be lost.
+     as a `table.gap` event, written and awaited before the start persists its decisions (its halts,
+     snapshot requests, `dumps.json`, schemas and checkpoint). A crash after it records it again at
+     the next start: a warning may repeat, never be lost.
 
 3. Apply table include/exclude glob filters → resolved table set
    └── per resolved table: a source column named like a lineage column → halt that table
