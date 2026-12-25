@@ -1322,16 +1322,49 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         // holds it already (DA-SINK-23).
         // Every table to empty was picked by `truncating.contains_key`.
         let job = truncating[schema.table()].clone();
-        commit_empty(
+        let table = schema.table();
+        match commit_empty(
             core,
             &tuning,
-            schema.table(),
+            table,
             schema.identifier(),
             &at,
             at_seq,
             Empty::Truncate { job },
         )
-        .await?;
+        .await
+        {
+            Ok(_) => {}
+            // A sink that refuses the truncate for good (a Kafka mirror refuses every one) halts
+            // the table, its rows kept, and its job table fails; the other tables go on.
+            Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
+                let reason = HaltReason::SinkRejected {
+                    detail: format!(
+                        "a truncating job asked to copy it again, and the sink refuses the \
+                         truncate: {reason}"
+                    ),
+                };
+                let copy = copies.contains_key(table);
+                core.may_write()?;
+                core.docs
+                    .record_halt(&TableHalt {
+                        table: table.clone(),
+                        reason: reason.clone(),
+                        at: at.clone(),
+                        copy,
+                    })
+                    .await?;
+                started.remove(table);
+                failed.insert(table.clone(), format!("{}: {reason}", reason.code()));
+                // A copy's halt fails its job table only: it isn't the pipeline's.
+                if !copy {
+                    core.update(|st| {
+                        st.halted.insert(table.clone(), reason);
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
     // The started tables' row estimates, for a progress and an ETA: a source that can't give
     // them doesn't fail the start.
