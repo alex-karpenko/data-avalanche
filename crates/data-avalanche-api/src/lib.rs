@@ -573,7 +573,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                             ),
                             (
                                 422,
-                                "the body names no table, a glob, or a table not in the source's form",
+                                "the body names no table, a glob, or a table not in the source's form; or it truncates the tables of a Kafka mirror pipeline, upsert topics Kafka can't empty",
                             ),
                         ],
                     )
@@ -659,7 +659,10 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                                 409,
                                 "the job hasn't ended, it left no table to copy, the pipeline doesn't run, no node holds its lease, or an unfinished job holds a table",
                             ),
-                            (422, "the body isn't of that form"),
+                            (
+                                422,
+                                "the body isn't of that form; or the job truncates the tables of a Kafka mirror pipeline, upsert topics Kafka can't empty",
+                            ),
                         ],
                     )
                 },

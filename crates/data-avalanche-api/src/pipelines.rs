@@ -148,7 +148,12 @@ fn summary(p: &Pipeline, r: &Read, members: &Members) -> Value {
             "port": p.source.port,
             "db": p.source.db,
         },
-        "sink": { "type": p.sink.kind.as_str(), "bucket": p.sink.bucket, "prefix": p.sink.prefix },
+        "sink": {
+            "type": p.sink.kind.as_str(),
+            "write_mode": p.sink.write_mode.as_str(),
+            "bucket": p.sink.bucket,
+            "prefix": p.sink.prefix,
+        },
     })
 }
 
@@ -481,7 +486,7 @@ mod tests {
         );
         assert_eq!(
             v["sink"],
-            json!({ "type": "delta", "bucket": "lake", "prefix": "shop" })
+            json!({ "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop" })
         );
 
         let lease = held_by(&lone, "node-b").await;
@@ -677,7 +682,7 @@ mod tests {
                 "id": "orders", "name": "orders", "desired_state": "running",
                 "actual_state": "paused", "lag_target_seconds": 60.0, "holder": "node-b", "holder_stale": true,
                 "source": { "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop" },
-                "sink": { "type": "delta", "bucket": "lake", "prefix": "shop" },
+                "sink": { "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop" },
             }] })
         );
     }
