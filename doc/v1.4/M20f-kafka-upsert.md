@@ -637,4 +637,62 @@ and K13. The probe compose (started for K13) is stopped when the milestone no lo
 
 ## Deviations during execution
 
-(None yet.)
+Oleksii asked for every task, the whole-branch review and the PR without the per-task pauses
+(2026-12-25). The rulings below are the controller's, from the execution ledger.
+
+- **Every task applied its slice of the verified patch.** The plan's code was replayed in a
+  scratch worktree before approval (Verification), and each implementer applied that task's files
+  from it. The RED came from applying the tests first, or from withholding an export or a field.
+- **Task 1** (`578afc0`). K13 was re-run, as Step 2 says: 2 passed in 41.0 s, every count as in V1.
+  The golden data differ from the verified run only in positions and schema ids. The probe
+  README's run time changed to 41.0 s. Review clean; its minors went to the final wave.
+- **The build directory.** Task 2's workspace run failed the docs test
+  (`the_generated_pages_are_current`). The cause was the build directory: the shared
+  `CARGO_TARGET_DIR` held a `target/debug/xtask` built in the scratch worktree, with V-161's text,
+  and `cargo xtask docs` ran it. From Task 2 on, the branch builds in a target directory of its own.
+  There, Task 2's gates passed: 2,251 tests, the docs test among them.
+- **Task 2** (`424ff78`). Applied as planned. Review clean; minors to the final wave.
+- **Task 3** (`14e6fc5`, fix `1624f29`).
+  - **Shared steps.** The review found that the plan's code copied three of `append`'s blocks into
+    `commit`: the record and fence preamble, the size check, and the transaction's tail. The
+    position union was nearly a copy too. They are now shared helpers (`open`, `check_sizes`,
+    `finish`, `merged_position`). Each path's order and every message are unchanged.
+  - **The Avro and Protobuf mirror tests now do what the plan's prose says, not what its patch
+    did.** Avro runs under `Record`, checks the `.Key` and `.Value` subjects, and decodes the row.
+    Protobuf asserts the registered text's package and `message Value`, and has a delete whose
+    tombstone is checked.
+  - The broker run: 74 passed; `each_security_protocol_commits` failed for the environment, as in
+    M20e.
+- **Task 4** (`618c1ba`). Applied as planned; `cargo xtask docs` left the pages as the patch had
+  them. Review clean.
+- **The whole-branch review** (one fix wave: `19420cf`, `c22e3da`, `0bedcc2`; its scoped re-review
+  clean, and its one note, a test that never asserted its start failed, fixed in the commit after
+  this record).
+  - **A truncating snapshot job put the whole pipeline in ERROR** (Critical). The Kafka mirror
+    refuses a truncate with `Permanent`, as D-M20f.2 says. But the worker's loop over the truncating
+    jobs passed that error up, out of `start`, so every table stopped, again at each restart.
+    The plan's file map left out the pipeline crate, and every truncate test ran against the sink
+    alone. The loop now halts the table `SINK_REJECTED` and goes on with the others, as the spec's
+    mirror item 2 says, with a pipeline test.
+  - **Fixed with it:**
+    - an upsert topic whose `cleanup.policy` is `compact,delete` warns too;
+    - the mode and encoding checks name `sink.kafka.markers_topic` beside `sink.prefix`;
+    - `upsert_avro` returns errors where it panicked on its own invariants, and builds its schemas
+      once;
+    - `upsert_json` builds schema texts only with `schemas`;
+    - the Protobuf golden test asserts which divergences met a value;
+    - the golden README's wording;
+    - a mirror reposition broker test.
+  - **Not done, by ruling:**
+    - the probe's exact counts (a re-capture; the golden test pins them);
+    - a 400 from the API for `truncate: true` on a Kafka mirror (new API surface; the spec's answer
+      is the table's halt);
+    - the wiring's `From` impl;
+    - a mirror test of a lost answer (the path is `append`'s, tested there);
+    - a test of an env-expanded `tombstones`.
+  - **Three spec wordings found in review, proposed in the PR, not applied:**
+    - the truncate's way out: delete and re-create the topic, then run a snapshot job without
+      truncate; on a shared topic, every table on it;
+    - Data-Flow's mirror item 5: a set every change of which is covered is `SkippedCovered`, not a
+      marker write;
+    - V-159's rule text: `.Value` in mirror.
