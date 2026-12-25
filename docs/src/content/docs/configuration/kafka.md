@@ -47,10 +47,14 @@ pipelines:
         sasl:
           user: cdc
           password: ${KAFKA_PASSWORD}
+        encoding: avro
+        schema_registry:
+          url: https://schema-registry.example.internal:8081
 ```
 
 The topics here are `shop.public.orders` and `shop.public.order_lines`, written over SASL_SSL with
-SCRAM-SHA-512, the defaults. Every key is in the
+SCRAM-SHA-512, the defaults, in Avro, with the schemas registered in the registry at `schema_registry.url`
+(Avro needs one, V-156). Every key is in the
 [configuration reference](/data-avalanche/reference/configuration/).
 
 ## Brokers and security
