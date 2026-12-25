@@ -28,8 +28,20 @@ fn client() -> ClientConfig {
 }
 
 /// `topic`'s committed messages, in order; none while it doesn't exist. test-infra's broker
-/// gives a new topic one partition, so the order is the sink's.
+/// gives a new topic one partition, so the order is the sink's. A read that doesn't reach the
+/// partition's end in time is read again, never returned short: after three, it fails loudly.
 pub fn raw(topic: &str) -> Vec<Raw> {
+    for attempt in 1..=3 {
+        if let Some(messages) = read_once(topic) {
+            return messages;
+        }
+        eprintln!("{topic}: no end in 20 s (read {attempt} of 3)");
+    }
+    panic!("{topic}: no end in 20 s, three times");
+}
+
+/// One read of `topic` from the beginning; `None` if no end came in 20 s.
+fn read_once(topic: &str) -> Option<Vec<Raw>> {
     let consumer: BaseConsumer = client()
         .set("group.id", "e2e")
         .set("enable.auto.commit", "false")
@@ -44,7 +56,7 @@ pub fn raw(topic: &str) -> Vec<Raw> {
         Some(t) if t.error().is_none() && !t.partitions().is_empty() => {
             assert_eq!(t.partitions().len(), 1, "{topic}: one partition");
         }
-        _ => return vec![],
+        _ => return Some(vec![]),
     }
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, 0, Offset::Beginning)
@@ -53,13 +65,8 @@ pub fn raw(topic: &str) -> Vec<Raw> {
     let mut out = vec![];
     loop {
         match consumer.poll(Duration::from_secs(20)) {
-            // No end in time: what was read so far, which a caller inside `eventually` reads
-            // again; a test that asserts on it fails on what is missing.
-            None => {
-                eprintln!("{topic}: no end in 20 s; {} messages so far", out.len());
-                return out;
-            }
-            Some(Err(KafkaError::PartitionEOF(_))) => return out,
+            None => return None,
+            Some(Err(KafkaError::PartitionEOF(_))) => return Some(out),
             Some(Err(e)) => panic!("{topic}: {e}"),
             Some(Ok(m)) => out.push((m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec))),
         }

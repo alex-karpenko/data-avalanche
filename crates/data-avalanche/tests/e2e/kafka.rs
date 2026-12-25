@@ -41,7 +41,7 @@ async fn ask(p: &Proc, e: &E2e, table: &str, truncate: bool) -> (u16, Value) {
 /// One transaction of 100 inserts, 33 updates and 10 deletes is appended in slices of 40; a
 /// crash after the first slice's commit leaves 40 events in the topic, and the restart appends
 /// the other 103 (143 in all); a row 101, inserted after the transaction, makes 144: every
-/// event once, in source order.
+/// event once, in source order, a tombstone after each delete.
 #[tokio::test]
 async fn a_kafka_pipeline_writes_each_event_once_across_a_crash() {
     require_it!();
