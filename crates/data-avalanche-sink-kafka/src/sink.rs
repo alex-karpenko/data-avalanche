@@ -130,7 +130,9 @@ pub struct KafkaSink {
     writes: bool,
     /// A reader's last markers read and when it ended. A call that asked before that end takes
     /// it, so calls made at once share one read (the table page's facts and columns, read
-    /// together); a later call reads again.
+    /// together); a later call reads again. A read that failed leaves nothing: the calls queued
+    /// behind it (the lock is held while it reads) each read again in turn, so a reader's two
+    /// calls wait at most twice `markers_timeout`.
     last_read: tokio::sync::Mutex<Option<(Instant, Arc<Markers>)>>,
     source: Mutex<Option<DebeziumSource>>,
     /// The writer's registry client, with [`MessageEncoding::Avro`] and
