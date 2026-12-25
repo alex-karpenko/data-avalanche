@@ -70,7 +70,7 @@ which sequence committed. A reposition writes no file and keeps the sequence.
 
 ## Kafka topics
 
-The Kafka sink ([The Kafka sink](/data-avalanche/configuration/kafka/)) commits each table's
+The Kafka sink ([its page](/data-avalanche/configuration/kafka/)) commits each table's
 messages and its marker record in one Kafka transaction, so a consumer that reads
 `read_committed` sees both or neither. The marker records the source position the messages cover,
 and a replay skips what it covers, as for a changelog table, in mirror mode too (an upsert topic

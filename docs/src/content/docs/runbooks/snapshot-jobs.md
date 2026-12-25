@@ -45,9 +45,10 @@ In a changelog (Delta's changelog mode, the object store, a Kafka topic in chang
 nothing is emptied: `"truncate": true` appends a truncate event (`T`; Kafka's `op` `t`) before the
 copy's rows, which a reader that replays the log takes as the table emptied. A compacted Kafka
 topic takes no truncate event: it is left out, with a warning. A Kafka pipeline in mirror mode
-refuses a truncating job, a retry with truncate included (`422`): to clear an upsert topic, delete
-it and create it again, compacted, then ask the job without truncate (see
-[The Kafka sink](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)).
+refuses a truncating job, a retry with truncate included (`422`): to clear an upsert topic, pause
+the pipeline, delete the topic and create it again, compacted, resume, then ask the job without
+truncate (see [The Kafka sink](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)
+and [Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)).
 
 ## Follow it
 
