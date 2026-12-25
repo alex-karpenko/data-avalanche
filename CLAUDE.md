@@ -217,7 +217,10 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   opened; `release.yml` doesn't re-run it at the tag. The release also drops every
   `.cargo/audit.toml` exception nothing matches any more and re-checks the rest
   (`cargo xtask audit`); `release.yml` refuses a tag while `cargo xtask audit --check` fails.
-  The checklist is `doc/v1.0/README.md` (Releases).
+  The release also triages the open Dependabot alerts: it closes every one a dependency move can
+  close, and records each one left open with its reason (no fix yet, or a dependency that needs
+  the old version). An open alert is not a release blocker. The checklist is `doc/v1.0/README.md`
+  (Releases).
 - **Every release checks its docs for consistency.** Before a release's version bump, check
   `README.md`, `CLAUDE.md`, the docs site (`docs/`) and the `doc/` indexes (the newest
   `doc/v1.<n>/README.md`, the gap tracker's counts) against the repository as it is: the
