@@ -1494,6 +1494,12 @@ mod tests {
         let retried = |body: &'static str| post(format!("/v1/snapshots/{job}/retry"), body);
         let (code, v) = retried(r#"{"tables": "all", "truncate": true}"#).await;
         assert_eq!(code, 422, "{v}");
+        assert_eq!(v["error"], super::NO_TRUNCATE, "{v}");
+        assert_eq!(
+            docs.snapshot_jobs().await.unwrap().len(),
+            1,
+            "no retry recorded"
+        );
         let (code, v) = ask(
             "events",
             r#"{"tables": ["public.orders"], "truncate": true}"#,
@@ -1502,6 +1508,15 @@ mod tests {
         assert_eq!(
             code, 202,
             "a changelog topic takes a truncate's message: {v}"
+        );
+        let events = (lone.node.docs)(&config.pipelines["events"]).unwrap();
+        let recorded = events.snapshot_jobs().await.unwrap();
+        let job = v["job_id"].as_str().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|j| j.doc.job_id == job && j.doc.truncate),
+            "the job records its truncate: {recorded:?}"
         );
     }
 
