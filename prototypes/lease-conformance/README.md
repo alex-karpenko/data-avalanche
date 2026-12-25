@@ -154,3 +154,11 @@ matches that wording.
 
 Per-backend wiring: **S3** = OpenDAL (Route A); **GCS** = official `google-cloud-storage` 1.x
 (`--features gcs`); **Azure** = raw Blob REST + SAS over `reqwest` (`--features azure`).
+
+## Lockfile updates
+
+- 2026-12-25 (1.4.0's release, `doc/v1.4/v1.4.0-release.md` R-1.4.0.4): `rustls` 0.23.40 → 0.23.49
+  (with what it requires: `rustls-webpki` 0.103.17, `aws-lc-rs` 1.20.0) and `quinn-proto` 0.11.14 →
+  0.11.19 in `Cargo.lock`, for Dependabot's security advisories; `cargo check --all-targets
+  --all-features --locked` builds. The probe wasn't re-run: the results above are the versions they
+  measured.

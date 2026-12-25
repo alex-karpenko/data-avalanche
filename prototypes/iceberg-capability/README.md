@@ -166,3 +166,9 @@ When a delete-commit action lands, implement G1 for real:
 - MSRV: iceberg 0.10.1 is `rust-version 1.94` (main: 1.95). This probe compiles on 1.98.1.
 - Do **not** pin `arrow-*` independently — iceberg 0.10.x builds against **arrow 58**; use iceberg's
   re-exported arrow to avoid a version clash.
+
+## Lockfile updates
+
+- 2026-12-25 (1.4.0's release, `doc/v1.4/v1.4.0-release.md` R-1.4.0.4): `rustls` 0.23.45 → 0.23.49
+  in `Cargo.lock`, for Dependabot's security advisories; `cargo check --all-targets --all-features
+  --locked` builds. The probe wasn't re-run: the results above are the versions they measured.

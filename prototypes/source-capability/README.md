@@ -219,3 +219,9 @@ docker compose down -v
 
 Without `SRC_PROBE` set (non-empty) every probe prints "skipped" and passes, so the crate stays green
 in environments without Docker.
+
+## Lockfile updates
+
+- 2026-12-25 (1.4.0's release, `doc/v1.4/v1.4.0-release.md` R-1.4.0.4): `rustls` 0.23.45 → 0.23.49
+  in `Cargo.lock`, for Dependabot's security advisories; `cargo check --all-targets --all-features
+  --locked` builds. The probe wasn't re-run: the results above are the versions they measured.

@@ -78,3 +78,10 @@ The memberlist node (`src/memberlist_node.rs`): `NetTransport` over TCP/UDP on l
 (`src/foca_node.rs`): one actor per node owning `Foca`, fed with received packets, timer events
 (a `tokio::time::sleep` per scheduled timer) and commands; its wire is a UDP socket or the
 in-memory hub; `Config::new_lan(3)` with announces to down members every 5 s.
+
+## Lockfile updates
+
+- 2026-12-25 (1.4.0's release, `doc/v1.4/v1.4.0-release.md` R-1.4.0.4): `tokio` 1.54.0 → 1.55.0
+  (with `mio` 1.2.6) in `Cargo.lock`, for Dependabot's security advisories; `cargo check
+  --all-targets --all-features --locked` builds. The probe wasn't re-run: the results above are the
+  versions they measured.

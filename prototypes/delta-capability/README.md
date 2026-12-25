@@ -188,3 +188,9 @@ this crate's 1.0.0): copy `p12/probe_p12.rs` to that crate's `tests/` and run
 cargo test                                                     # default: no delta deps, instant
 cargo test --release --features probe -- --nocapture --test-threads=1   # ~18 min cold build (DataFusion)
 ```
+
+## Lockfile updates
+
+- 2026-12-25 (1.4.0's release, `doc/v1.4/v1.4.0-release.md` R-1.4.0.4): `rustls` 0.23.45 → 0.23.49
+  in `Cargo.lock`, for Dependabot's security advisories; `cargo check --all-targets --all-features
+  --locked` builds. The probe wasn't re-run: the results above are the versions they measured.
