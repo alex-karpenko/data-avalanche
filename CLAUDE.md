@@ -327,6 +327,9 @@ infra: <topic>                                # CLAUDE.md, repo structure, doc/v
 Code commits (as each plan task specifies): `build:`, `ci:`, `feat(<crate>):`, `fix(<crate>):`,
 `test(<area>):`, `docs(<crate>):`.
 
-Doc-only commits and PRs carry `[skip ci]` in both the commit message and the PR title.
+Doc-only commits and PRs carry `[skip ci]` in both the commit message and the PR title. So do
+commits and PRs that change only `test-infra/manual/` (the manual-test setup): no CI job or test
+reads it. A PR with any other change never has `[skip ci]` in its title or on its head commit, even
+when that commit is doc-only: a skipped head leaves the PR's changes untested.
 PR titles: a milestone's is `<release> M<n>: <summary>` (e.g. `1.2.0 M18d: …`); a release's is
 `<release>: the release — <summary>`.
