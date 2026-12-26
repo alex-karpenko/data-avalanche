@@ -18,6 +18,7 @@ mod debezium_avro;
 mod debezium_json;
 mod debezium_protobuf;
 mod debezium_upsert;
+pub mod decode;
 mod encoding;
 mod error;
 mod json;

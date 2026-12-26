@@ -1,0 +1,503 @@
+//! Messages read back (1.5.0 M21c, JSON): Debezium's captured messages beside ours, the upsert
+//! topics, and the semantic layer's rules.
+
+#[allow(dead_code)] // the helpers this test doesn't use
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use data_avalanche_codec::decode::{
+    Body, ChangeMessage, DecodeError, DecodeOptions, Envelope, NumericOverflow, UNAVAILABLE,
+    json_message, json_schema, row_columns,
+};
+use data_avalanche_codec::{Connector, DebeziumJson, DebeziumSource, debezium_json};
+use data_avalanche_core::{ColumnValue, ColumnValueType, Decimal, LogicalType as L, Op, Row};
+use serde_json::{Value, json};
+use support::change_log;
+
+fn golden(set: &str, server: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(set)
+        .join(server)
+}
+
+fn lines(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("json.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn bytes(v: &Value) -> Option<Vec<u8>> {
+    (!v.is_null()).then(|| v.to_string().into_bytes())
+}
+
+fn read(dir: &Path, opts: &DecodeOptions) -> Vec<ChangeMessage> {
+    lines(dir)
+        .iter()
+        .map(|m| {
+            json_message(
+                bytes(&m["key"]).as_deref(),
+                bytes(&m["value"]).as_deref(),
+                opts,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}: {m}", dir.display()))
+        })
+        .collect()
+}
+
+/// Our `debezium_json` of the capture's change log, read back.
+fn ours(server: &str) -> Vec<ChangeMessage> {
+    let dir = golden("debezium", server);
+    let (log, src) = change_log(&dir);
+    let version = lines(&dir)[0]["value"]["payload"]["source"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let source = DebeziumSource {
+        connector: match src.connector.as_str() {
+            "postgresql" => Connector::Postgresql,
+            _ => Connector::Mysql,
+        },
+        name: src.name.clone(),
+        version,
+        server_id: src.server_id,
+        binlog_base: src.binlog_base.clone(),
+    };
+    debezium_json(
+        &log,
+        &source,
+        &DebeziumJson {
+            schemas: true,
+            tombstones: true,
+            table_in_key: false,
+            now_micros: 0,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|m| {
+        json_message(
+            m.key.as_deref(),
+            m.value.as_deref(),
+            &DecodeOptions::default(),
+        )
+        .unwrap()
+    })
+    .collect()
+}
+
+fn same(a: &ColumnValue, b: &ColumnValue) -> bool {
+    match (a, b) {
+        (ColumnValue::Float64(x), ColumnValue::Float64(y)) => {
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        }
+        (ColumnValue::Float32(x), ColumnValue::Float32(y)) => {
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        }
+        _ => a == b,
+    }
+}
+
+/// The columns whose values differ between two images, as `(column, theirs, ours)`.
+fn differences(
+    theirs: &Option<Row>,
+    ours: &Option<Row>,
+) -> Vec<(String, ColumnValue, ColumnValue)> {
+    match (theirs, ours) {
+        (Some(a), Some(b)) => {
+            assert_eq!(
+                a.columns().collect::<Vec<_>>(),
+                b.columns().collect::<Vec<_>>()
+            );
+            a.0.iter()
+                .zip(&b.0)
+                .filter(|(x, y)| !same(&x.1, &y.1))
+                .map(|(x, y)| (x.0.clone(), x.1.clone(), y.1.clone()))
+                .collect()
+        }
+        (None, None) => vec![],
+        _ => panic!("one side has an image, the other none: {theirs:?} vs {ours:?}"),
+    }
+}
+
+fn change(m: &ChangeMessage) -> (Op, &Option<Row>, &Option<Row>) {
+    match &m.body {
+        Body::Change { op, before, after } => (*op, before, after),
+        other => panic!("not a change: {other:?}"),
+    }
+}
+
+#[test]
+fn debezium_json_reads_back_as_our_own() {
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let theirs = read(&golden("debezium", server), &DecodeOptions::default());
+        let ours = ours(server);
+        assert_eq!(theirs.len(), ours.len(), "{server}: the message count");
+        let mut found: Vec<String> = vec![];
+        for (i, (t, o)) in theirs.iter().zip(&ours).enumerate() {
+            let at = format!("{server} #{i}");
+            assert_eq!(t.key, o.key, "{at}: the key");
+            assert_eq!(
+                t.commit_ts_micros.is_some(),
+                o.commit_ts_micros.is_some(),
+                "{at}: the commit time"
+            );
+            let (Body::Change { .. }, Body::Change { .. }) = (&t.body, &o.body) else {
+                assert_eq!(t.body, o.body, "{at}");
+                continue;
+            };
+            let ((top, tb, ta), (oop, ob, oa)) = (change(t), change(o));
+            assert_eq!(top, oop, "{at}: the op");
+            for (side, d) in [
+                ("before", differences(tb, ob)),
+                ("after", differences(ta, oa)),
+            ] {
+                for (column, theirs, ours) in d {
+                    found.push(format!("{server} {side} {column}"));
+                    let known = match (server, side, column.as_str()) {
+                        ("mysql", _, "c_bool") => {
+                            matches!(
+                                (&theirs, &ours),
+                                (ColumnValue::Int16(_), ColumnValue::Bool(_))
+                            )
+                        }
+                        ("mysql", _, "c_ubigint") => {
+                            theirs == ColumnValue::Int64(-1)
+                                && matches!(ours, ColumnValue::Numeric(_))
+                        }
+                        ("mysql", _, "c_set") => matches!(
+                            (&theirs, &ours),
+                            (ColumnValue::Text(_), ColumnValue::Array { .. })
+                        ),
+                        ("pg-keyed", "before", _) => {
+                            op_is_delete(top)
+                                && ours == ColumnValue::Null
+                                && (theirs == ColumnValue::Int32(0)
+                                    || matches!(&theirs, ColumnValue::Array { values, .. } if values.is_empty()))
+                        }
+                        _ => false,
+                    };
+                    assert!(known, "{at}: {side} {column}: {theirs:?} vs {ours:?}");
+                }
+            }
+        }
+        // The divergences exist: the list is the whole difference, not a superset.
+        match server {
+            "pg" => assert!(
+                found.is_empty(),
+                "every PostgreSQL type is identical: {found:?}"
+            ),
+            "mysql" => {
+                for c in ["c_bool", "c_ubigint", "c_set"] {
+                    assert!(
+                        found.iter().any(|f| f.ends_with(c)),
+                        "{server}: {c} is expected to differ"
+                    );
+                }
+            }
+            _ => {
+                assert!(found.iter().all(|f| f.contains("before")));
+                assert!(!found.is_empty(), "the keyed delete's before-image differs");
+            }
+        }
+    }
+}
+
+fn op_is_delete(op: Op) -> bool {
+    op == Op::Delete
+}
+
+#[test]
+fn json_upserts_read_back() {
+    let opts = DecodeOptions {
+        envelope: Envelope::Upsert,
+        ..DecodeOptions::default()
+    };
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let dir = golden("debezium-unwrap", server);
+        let messages = read(&dir, &opts);
+        assert!(!messages.is_empty(), "{server}");
+        let (mut rows, mut deletes) = (0, 0);
+        for (raw, m) in lines(&dir).iter().zip(&messages) {
+            assert_eq!(m.key.as_deref(), Some(&["id".to_owned()][..]), "{server}");
+            let (op, before, after) = change(m);
+            if raw["value"]["payload"].is_null() {
+                // A tombstone: the key's fields as the before-image.
+                assert_eq!(op, Op::Delete);
+                assert!(after.is_none());
+                let before = before.as_ref().unwrap();
+                assert_eq!(before.columns().collect::<Vec<_>>(), ["id"], "{server}");
+                deletes += 1;
+            } else {
+                assert_eq!(op, Op::Update, "{server}");
+                assert!(before.is_none());
+                assert!(after.is_some());
+                rows += 1;
+            }
+        }
+        assert!(
+            rows > 0 && deletes > 0,
+            "{server}: {rows} rows, {deletes} deletes"
+        );
+    }
+}
+
+fn err(key: Option<Value>, value: Option<Value>) -> DecodeError {
+    json_message(
+        key.map(|v| v.to_string().into_bytes()).as_deref(),
+        value.map(|v| v.to_string().into_bytes()).as_deref(),
+        &DecodeOptions::default(),
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn schemaless_json_is_refused() {
+    for e in [
+        err(None, Some(json!({"id": 1}))),
+        err(None, Some(json!({"schema": null, "payload": {"id": 1}}))),
+        err(Some(json!(1)), Some(json!({"id": 1}))),
+    ] {
+        let DecodeError::Malformed(text) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(text.contains("schemas.enable"), "{text}");
+    }
+    let tombstone = json_message(
+        None,
+        Some(br#"{"schema": {"type": "struct", "fields": []}, "payload": null}"#),
+        &DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(tombstone.body, Body::Tombstone);
+}
+
+/// An upsert topic's value with the given `(schema field, payload)` pairs.
+fn upsert_row(fields: &[(Value, Value)]) -> Vec<u8> {
+    let schema: Vec<Value> = fields.iter().map(|(f, _)| f.clone()).collect();
+    let payload: serde_json::Map<String, Value> = fields
+        .iter()
+        .map(|(f, p)| (f["field"].as_str().unwrap().to_owned(), p.clone()))
+        .collect();
+    json!({
+        "schema": {"type": "struct", "optional": false, "name": "t.Value", "fields": schema},
+        "payload": payload,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn upsert_opts() -> DecodeOptions {
+    DecodeOptions {
+        envelope: Envelope::Upsert,
+        ..DecodeOptions::default()
+    }
+}
+
+fn after(m: &ChangeMessage) -> &Row {
+    change(m).2.as_ref().unwrap()
+}
+
+#[test]
+fn a_placeholder_is_unchanged() {
+    use base64::Engine;
+    let text = |t: &str| json!({"type": "string", "optional": true, "field": t});
+    let b64 = base64::engine::general_purpose::STANDARD.encode(UNAVAILABLE);
+    let bytes_field = json!({"type": "bytes", "optional": true, "field": "b"});
+    let strings = json!({
+        "type": "array", "optional": true, "field": "s",
+        "items": {"type": "string", "optional": true},
+    });
+    let ints = json!({
+        "type": "array", "optional": true, "field": "i",
+        "items": {"type": "int8", "optional": false},
+    });
+    let value = upsert_row(&[
+        (text("t"), json!(UNAVAILABLE)),
+        (bytes_field, json!(b64)),
+        (strings, json!([UNAVAILABLE])),
+        (
+            ints,
+            json!(
+                UNAVAILABLE
+                    .as_bytes()
+                    .iter()
+                    .map(|b| *b as i8)
+                    .collect::<Vec<_>>()
+            ),
+        ),
+    ]);
+    let m = json_message(None, Some(&value), &upsert_opts()).unwrap();
+    for c in ["t", "b", "s", "i"] {
+        assert_eq!(after(&m).get(c), Some(&ColumnValue::Unchanged), "{c}");
+    }
+}
+
+fn decimal(precision: Option<&str>) -> Vec<u8> {
+    let mut parameters = json!({"scale": "0"});
+    if let Some(p) = precision {
+        parameters["connect.decimal.precision"] = json!(p);
+    }
+    upsert_row(&[(
+        json!({
+            "type": "bytes", "optional": true, "field": "d",
+            "name": "org.apache.kafka.connect.data.Decimal", "version": 1,
+            "parameters": parameters,
+        }),
+        json!("AQ=="),
+    )])
+}
+
+#[test]
+fn a_decimal_beyond_38_digits_follows_the_overflow_action() {
+    let read = |p: Option<&str>, action| {
+        let opts = DecodeOptions {
+            numeric_overflow: action,
+            ..upsert_opts()
+        };
+        json_message(None, Some(&decimal(p)), &opts)
+    };
+    let m = read(Some("40"), NumericOverflow::String).unwrap();
+    assert_eq!(after(&m).get("d"), Some(&ColumnValue::Text("1".into())));
+    assert_eq!(m.columns.unwrap()[0].value_type, ColumnValueType::Text);
+    assert_eq!(
+        read(Some("40"), NumericOverflow::Error).unwrap_err(),
+        DecodeError::Overflow { column: "d".into() }
+    );
+    // No precision: 38.
+    for action in [NumericOverflow::String, NumericOverflow::Error] {
+        let m = read(None, action).unwrap();
+        assert_eq!(
+            after(&m).get("d"),
+            Some(&ColumnValue::Numeric(Decimal::parse("1").unwrap()))
+        );
+        assert!(matches!(
+            m.columns.unwrap()[0].value_type,
+            ColumnValueType::Numeric {
+                precision: 38,
+                scale: 0
+            }
+        ));
+    }
+}
+
+#[test]
+fn column_type_overrides_apply() {
+    let line = &lines(&golden("debezium", "pg"))[0];
+    let value = bytes(&line["value"]).unwrap();
+    let read = |over: &[(&str, L)]| {
+        let opts = DecodeOptions {
+            column_types: over
+                .iter()
+                .map(|(c, l)| ((*c).to_owned(), l.clone()))
+                .collect(),
+            ..DecodeOptions::default()
+        };
+        json_message(None, Some(&value), &opts)
+    };
+    let m = read(&[
+        ("c_smallint", L::Int64),
+        ("c_numeric", L::String),
+        ("c_date", L::TimestampNtz),
+        ("c_timestamptz", L::String),
+        ("c_int_array", L::String),
+    ])
+    .unwrap();
+    let image = after(&m);
+    assert_eq!(image.get("c_smallint"), Some(&ColumnValue::Int64(-32768)));
+    assert_eq!(
+        image.get("c_numeric"),
+        Some(&ColumnValue::Text("123456789.125".into()))
+    );
+    assert_eq!(
+        image.get("c_date"),
+        Some(&ColumnValue::Timestamp {
+            micros: 1_797_984_000_000_000,
+            with_tz: false
+        })
+    );
+    assert_eq!(
+        image.get("c_timestamptz"),
+        Some(&ColumnValue::Text("2026-12-23T08:11:12.123456Z".into()))
+    );
+    assert_eq!(
+        image.get("c_int_array"),
+        Some(&ColumnValue::Text("[1,null,3]".into()))
+    );
+    let types: Vec<_> = m
+        .columns
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.name, c.value_type))
+        .collect();
+    let ty = |n: &str| types.iter().find(|(c, _)| c == n).unwrap().1.clone();
+    assert_eq!(ty("c_smallint"), ColumnValueType::Int64);
+    assert_eq!(ty("c_numeric"), ColumnValueType::Text);
+    assert_eq!(ty("c_date"), ColumnValueType::Timestamp { with_tz: false });
+
+    let value_err = |over: &[(&str, L)]| match read(over).unwrap_err() {
+        DecodeError::Value { column, detail } => (column, detail),
+        other => panic!("{other:?}"),
+    };
+    let (column, detail) = value_err(&[("c_bytea", L::String)]);
+    assert_eq!(column, "c_bytea");
+    assert_eq!(
+        detail,
+        "column_type_overrides string: a byte column has no text form"
+    );
+    for (c, l, t) in [
+        ("c_text", L::Uuid, ColumnValueType::Text),
+        ("c_bigint", L::Int32, ColumnValueType::Int64),
+    ] {
+        let (column, detail) = value_err(&[(c, l.clone())]);
+        assert_eq!(column, c);
+        assert_eq!(
+            detail,
+            format!(
+                "column_type_overrides {l} doesn't fit values of {t:?}; use string, a compatible type or a lossless conversion"
+            )
+        );
+    }
+}
+
+#[test]
+fn an_upsert_row_rewritten_as_deleted_is_a_delete() {
+    let value = |deleted: &str| {
+        json!({
+            "schema": {"type": "struct", "optional": false, "name": "t.Value", "fields": [
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": "string", "optional": true, "field": "v"},
+                {"type": "string", "optional": true, "field": "__deleted"},
+            ]},
+            "payload": {"id": 1, "v": "a", "__deleted": deleted},
+        })
+    };
+    for (deleted, op) in [("true", Op::Delete), ("false", Op::Update)] {
+        let bytes = value(deleted).to_string().into_bytes();
+        let m = json_message(None, Some(&bytes), &upsert_opts()).unwrap();
+        let columns: Vec<_> = m
+            .columns
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(columns, ["id", "v"]);
+        let (got, before, after) = change(&m);
+        assert_eq!(got, op);
+        let image = before.as_ref().or(after.as_ref()).unwrap();
+        assert_eq!(image.columns().collect::<Vec<_>>(), ["id", "v"]);
+        // A delete has its image before, an update after.
+        assert_eq!(before.is_some(), op == Op::Delete);
+    }
+    let schema = json_schema(&value("true")["schema"]).unwrap();
+    let names: Vec<_> = row_columns(&schema, &upsert_opts())
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["id", "v"]);
+}

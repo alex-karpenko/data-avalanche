@@ -1901,6 +1901,7 @@ dependencies = [
  "csv",
  "data-avalanche-core",
  "data-avalanche-pipeline",
+ "jiff",
  "parquet",
  "prost-reflect",
  "protox",

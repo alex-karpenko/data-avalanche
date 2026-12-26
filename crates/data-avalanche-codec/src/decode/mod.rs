@@ -1,0 +1,327 @@
+//! Change messages read back (1.5.0 M21c, the Kafka source; `Type_Mapping.md` Hop 1 for a Kafka
+//! source, the inverse of Hop 3c): a topic's messages, Debezium's change events or an upsert
+//! topic's rows, in JSON (`JsonConverter` with its schemas), Avro or Protobuf (Confluent's wire
+//! format, the writer's schema from the registry), become a table's changes and the columns the
+//! writer's schema gives them. Each converter's schema is read into one model,
+//! [`ConnectSchema`]; the values into a [`Datum`]; and one layer gives both their meaning.
+
+mod connect;
+mod json;
+
+pub use connect::{ConnectField, ConnectSchema, ConnectType, Datum, UNAVAILABLE};
+pub use json::{json_message, json_schema};
+
+use std::collections::BTreeMap;
+
+use data_avalanche_core::{ColumnSchema, ColumnValue, LogicalType, Op, Row};
+
+use connect::{Conv, column, convert};
+
+/// The key field Debezium's topic router adds on a shared topic: not a column.
+pub const PHYSICAL_TABLE_FIELD: &str = "__dbz__physicalTableIdentifier";
+
+/// The field `ExtractNewRecordState`'s `rewrite` delete handling adds to an upsert topic's row:
+/// `"true"` for a delete. Not a column.
+pub const DELETED_FIELD: &str = "__deleted";
+
+/// Which shape a topic's messages have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Envelope {
+    /// Debezium's change event: `before`, `after`, `source`, `op`, `ts_ms`.
+    #[default]
+    Debezium,
+    /// An upsert topic's row, as Debezium's `ExtractNewRecordState` writes it: the row alone, a
+    /// tombstone for a delete.
+    Upsert,
+}
+
+/// `tables.numeric_overflow_action`: a decimal beyond 38 digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumericOverflow {
+    /// Its text.
+    #[default]
+    String,
+    /// The table halts (`NUMERIC_OVERFLOW`).
+    Error,
+}
+
+/// How messages are read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DecodeOptions {
+    pub envelope: Envelope,
+    pub numeric_overflow: NumericOverflow,
+    /// The table's `tables.column_type_overrides`, by column name.
+    pub column_types: BTreeMap<String, LogicalType>,
+}
+
+/// Why a message can't be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    /// The bytes aren't the topic's format or envelope.
+    #[error("{0}")]
+    Malformed(String),
+    /// A value doesn't fit its column.
+    #[error("column {column:?}: {detail}")]
+    Value { column: String, detail: String },
+    /// A decimal beyond 38 digits under `numeric_overflow_action: error`.
+    #[error("column {column:?}: a decimal beyond 38 digits")]
+    Overflow { column: String },
+}
+
+/// A message read back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeMessage {
+    pub body: Body,
+    /// The row's columns, as the writer's schema gives them; `None` when the message has no row
+    /// schema (a tombstone, a truncate).
+    pub columns: Option<Vec<ColumnSchema>>,
+    /// The key's fields, as the writer's key schema names them; `None` without a key schema
+    /// (a keyless table, a truncate).
+    pub key: Option<Vec<String>>,
+    /// The source's commit time (`source.ts_us`, else `source.ts_ms`), microseconds.
+    pub commit_ts_micros: Option<i64>,
+}
+
+/// What a message says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    /// A row change.
+    Change {
+        op: Op,
+        before: Option<Row>,
+        after: Option<Row>,
+    },
+    /// Every row of the table removed (op `t`).
+    Truncate,
+    /// A Debezium envelope's tombstone, after a delete: nothing for the table.
+    Tombstone,
+}
+
+/// The columns a writer's value schema gives its table: Debezium's `after` (else `before`), or an
+/// upsert topic's row.
+///
+/// # Errors
+/// [`DecodeError::Malformed`] for a schema that isn't the envelope's; [`DecodeError::Overflow`]
+/// for a decimal beyond 38 digits under `numeric_overflow_action: error`.
+pub fn row_columns(
+    value: &ConnectSchema,
+    opts: &DecodeOptions,
+) -> Result<Vec<ColumnSchema>, DecodeError> {
+    let row = match opts.envelope {
+        Envelope::Debezium => value
+            .field("after")
+            .or_else(|| value.field("before"))
+            .map(|(_, f)| &f.schema)
+            .ok_or_else(|| malformed("a Debezium value schema without before and after"))?,
+        Envelope::Upsert => value,
+    };
+    let upsert = opts.envelope == Envelope::Upsert;
+    Ok(columns(row, opts)?
+        .into_iter()
+        .map(|(c, _)| c)
+        .filter(|c| !(upsert && c.name == DELETED_FIELD))
+        .collect())
+}
+
+/// The key schema's fields: the table's identifier (without the topic router's
+/// [`PHYSICAL_TABLE_FIELD`]).
+pub fn key_fields(key: &ConnectSchema) -> Vec<String> {
+    key.fields()
+        .iter()
+        .filter(|f| f.name != PHYSICAL_TABLE_FIELD)
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// One side of a message: its schema and its value, `None` for a null.
+pub(crate) type Side = Option<(ConnectSchema, Datum)>;
+
+/// A message whose key and value have been read: its meaning in `opts.envelope`.
+pub(crate) fn message(
+    key: Side,
+    value: Side,
+    opts: &DecodeOptions,
+) -> Result<ChangeMessage, DecodeError> {
+    let key_fields = key.as_ref().map(|(s, _)| {
+        s.fields()
+            .iter()
+            .filter(|f| f.name != PHYSICAL_TABLE_FIELD)
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>()
+    });
+    match opts.envelope {
+        Envelope::Debezium => debezium(key_fields, value, opts),
+        Envelope::Upsert => upsert(key, key_fields, value, opts),
+    }
+}
+
+fn debezium(
+    key: Option<Vec<String>>,
+    value: Side,
+    opts: &DecodeOptions,
+) -> Result<ChangeMessage, DecodeError> {
+    let Some((schema, Datum::Struct(values))) = value else {
+        return Ok(ChangeMessage {
+            body: Body::Tombstone,
+            columns: None,
+            key,
+            commit_ts_micros: None,
+        });
+    };
+    let get = |name: &str| schema.field(name).map(|(i, f)| (f, &values[i]));
+    let op = match get("op") {
+        Some((_, Datum::String(op))) => op.clone(),
+        _ => return Err(malformed("a Debezium change event without its op")),
+    };
+    let commit_ts_micros = get("source").and_then(|(f, d)| source_time(&f.schema, d));
+    let row_schema = get("after")
+        .or_else(|| get("before"))
+        .map(|(f, _)| f.schema.clone());
+    let op = match op.as_str() {
+        "c" => Op::Insert,
+        "u" => Op::Update,
+        "d" => Op::Delete,
+        "r" => Op::Snapshot,
+        "t" => {
+            let columns = match &row_schema {
+                Some(s) => Some(columns(s, opts)?.into_iter().map(|(c, _)| c).collect()),
+                None => None,
+            };
+            return Ok(ChangeMessage {
+                body: Body::Truncate,
+                columns,
+                key,
+                commit_ts_micros,
+            });
+        }
+        other => return Err(malformed(&format!("a Debezium op {other:?}"))),
+    };
+    let Some(row_schema) = row_schema else {
+        return Err(malformed(
+            "a Debezium change event without before and after",
+        ));
+    };
+    let columns = columns(&row_schema, opts)?;
+    let image = |name: &str| -> Result<Option<Row>, DecodeError> {
+        match get(name) {
+            None | Some((_, Datum::Null)) => Ok(None),
+            Some((_, Datum::Struct(v))) => row(&columns, v.clone()).map(Some),
+            Some(_) => Err(malformed(&format!("{name} isn't a row"))),
+        }
+    };
+    let (before, after) = (image("before")?, image("after")?);
+    Ok(ChangeMessage {
+        body: Body::Change { op, before, after },
+        columns: Some(columns.into_iter().map(|(c, _)| c).collect()),
+        key,
+        commit_ts_micros,
+    })
+}
+
+fn upsert(
+    key: Side,
+    key_fields: Option<Vec<String>>,
+    value: Side,
+    opts: &DecodeOptions,
+) -> Result<ChangeMessage, DecodeError> {
+    match value {
+        Some((schema, Datum::Struct(mut values))) => {
+            // `rewrite`'s marker: read, then left out of the row.
+            let deleted = match schema.field(DELETED_FIELD) {
+                Some((i, _)) => {
+                    let d = values.remove(i);
+                    let mut s = schema.clone();
+                    if let ConnectType::Struct(fields) = &mut s.kind {
+                        fields.remove(i);
+                    }
+                    (d == Datum::String("true".into()), s)
+                }
+                None => (false, schema),
+            };
+            let (deleted, schema) = deleted;
+            let columns = columns(&schema, opts)?;
+            let image = row(&columns, values)?;
+            let (op, before, after) = if deleted {
+                (Op::Delete, Some(image), None)
+            } else {
+                (Op::Update, None, Some(image))
+            };
+            Ok(ChangeMessage {
+                body: Body::Change { op, before, after },
+                columns: Some(columns.into_iter().map(|(c, _)| c).collect()),
+                key: key_fields,
+                commit_ts_micros: None,
+            })
+        }
+        Some(_) => Err(malformed("an upsert topic's value isn't a row")),
+        None => {
+            let Some((schema, Datum::Struct(values))) = key else {
+                return Err(malformed("a tombstone without a key"));
+            };
+            let pairs: Vec<_> = schema
+                .fields()
+                .iter()
+                .zip(values)
+                .filter(|(f, _)| f.name != PHYSICAL_TABLE_FIELD)
+                .collect();
+            let mut out = Vec::with_capacity(pairs.len());
+            for (f, d) in pairs {
+                let (_, conv) = column(&f.name, &f.schema, opts)?;
+                out.push((f.name.clone(), convert(&f.name, &conv, d)?));
+            }
+            Ok(ChangeMessage {
+                body: Body::Change {
+                    op: Op::Delete,
+                    before: Some(Row(out)),
+                    after: None,
+                },
+                columns: None,
+                key: key_fields,
+                commit_ts_micros: None,
+            })
+        }
+    }
+}
+
+fn columns(
+    row: &ConnectSchema,
+    opts: &DecodeOptions,
+) -> Result<Vec<(ColumnSchema, Conv)>, DecodeError> {
+    let ConnectType::Struct(fields) = &row.kind else {
+        return Err(malformed("a row schema that isn't a struct"));
+    };
+    fields
+        .iter()
+        .map(|f| column(&f.name, &f.schema, opts))
+        .collect()
+}
+
+fn row(columns: &[(ColumnSchema, Conv)], values: Vec<Datum>) -> Result<Row, DecodeError> {
+    if values.len() != columns.len() {
+        return Err(malformed(
+            "a row with another number of fields than its schema",
+        ));
+    }
+    columns
+        .iter()
+        .zip(values)
+        .map(|((c, conv), d)| Ok((c.name.clone(), convert(&c.name, conv, d)?)))
+        .collect::<Result<Vec<(String, ColumnValue)>, _>>()
+        .map(Row)
+}
+
+/// `source.ts_us`, else `source.ts_ms` × 1000.
+fn source_time(s: &ConnectSchema, d: &Datum) -> Option<i64> {
+    let Datum::Struct(values) = d else {
+        return None;
+    };
+    let at = |name: &str| match s.field(name).map(|(i, _)| &values[i]) {
+        Some(Datum::Int(v)) => Some(*v),
+        _ => None,
+    };
+    at("ts_us").or_else(|| at("ts_ms").and_then(|ms| ms.checked_mul(1000)))
+}
+
+pub(crate) fn malformed(what: &str) -> DecodeError {
+    DecodeError::Malformed(what.to_owned())
+}
