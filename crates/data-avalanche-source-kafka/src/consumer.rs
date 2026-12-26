@@ -1,0 +1,222 @@
+//! The consumer's settings and the broker reads around it (probe K8): metadata, watermarks, the
+//! cluster id, the message at an offset. librdkafka's calls block, so they run on tokio's
+//! blocking pool.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use data_avalanche_core::SourceError;
+use data_avalanche_kafka::KafkaClient;
+use rdkafka::client::ClientContext;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::statistics::Statistics;
+use rdkafka::{Message, Offset, TopicPartitionList};
+
+/// A partition's offsets as the broker last reported them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Marks {
+    /// The oldest offset the log holds.
+    pub low: u64,
+    /// The end of the log.
+    pub high: u64,
+    /// The end a `read_committed` reader may read to.
+    pub stable: u64,
+}
+
+/// The statistics librdkafka reports (`statistics.interval.ms`): each partition's [`Marks`].
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    pub marks: BTreeMap<(String, u32), Marks>,
+}
+
+/// The stream consumer's context: it keeps the last statistics for the source's detail.
+#[derive(Clone, Default)]
+pub(crate) struct StatsContext(pub Arc<Mutex<Stats>>);
+
+impl ClientContext for StatsContext {
+    fn stats(&self, s: Statistics) {
+        let mut marks = BTreeMap::new();
+        for (topic, t) in &s.topics {
+            for (p, part) in &t.partitions {
+                // librdkafka's internal partition is -1; offsets it doesn't know are negative.
+                let (Ok(p), Ok(low), Ok(high), Ok(stable)) = (
+                    u32::try_from(*p),
+                    u64::try_from(part.lo_offset),
+                    u64::try_from(part.hi_offset),
+                    u64::try_from(part.ls_offset),
+                ) else {
+                    continue;
+                };
+                marks.insert((topic.clone(), p), Marks { low, high, stable });
+            }
+        }
+        if let Ok(mut st) = self.0.lock() {
+            st.marks = marks;
+        }
+    }
+}
+
+impl ConsumerContext for StatsContext {}
+
+/// The consumer's settings: the client's, then the source's own (config V-166 refuses these in
+/// `properties`). The group is never joined (manual `assign`; librdkafka needs one for `assign`
+/// at all, probe K8a); offsets are committed to it only when asked. `auto.offset.reset=error`
+/// makes a lost position an error, never a jump (K8b).
+pub(crate) fn config(client: &KafkaClient, group: &str, stats: Option<Duration>) -> ClientConfig {
+    let mut c = client.config();
+    c.set("group.id", group)
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("auto.offset.reset", "error")
+        .set("isolation.level", "read_committed")
+        .set("enable.partition.eof", "false");
+    if let Some(every) = stats {
+        c.set("statistics.interval.ms", every.as_millis().to_string());
+    }
+    c
+}
+
+/// A broker failure as the pipeline handles it: an authentication or authorization failure
+/// halts (`Permanent`); a lost position is `PositionUnreachable` (K8b's `AutoOffsetReset`);
+/// anything else is retried (`Transient`).
+pub(crate) fn classify(e: &KafkaError, what: &str) -> SourceError {
+    match e.rdkafka_error_code() {
+        Some(
+            RDKafkaErrorCode::Authentication
+            | RDKafkaErrorCode::SaslAuthenticationFailed
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::GroupAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed,
+        ) => SourceError::Permanent(format!("{what}: {e}")),
+        Some(RDKafkaErrorCode::AutoOffsetReset) => SourceError::PositionUnreachable {
+            position: what.to_owned(),
+            detail: e.to_string(),
+        },
+        _ => SourceError::Transient(format!("{what}: {e}")),
+    }
+}
+
+/// Runs a blocking broker call on tokio's blocking pool.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SourceError::Transient(format!("a broker call ended: {e}")))?
+}
+
+/// The broker-side facts of a control consumer: topics, partitions, watermarks, the cluster id.
+#[derive(Clone)]
+pub(crate) struct Control {
+    pub consumer: Arc<BaseConsumer>,
+    pub timeout: Duration,
+}
+
+impl Control {
+    pub fn new(cfg: &ClientConfig, timeout: Duration) -> Result<Self, SourceError> {
+        let consumer: BaseConsumer = cfg
+            .create()
+            .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
+        Ok(Self {
+            consumer: Arc::new(consumer),
+            timeout,
+        })
+    }
+
+    /// Every topic the cluster has, each with its partitions; `only` asks for one topic.
+    pub async fn topics(
+        &self,
+        only: Option<String>,
+    ) -> Result<BTreeMap<String, Vec<u32>>, SourceError> {
+        let (c, t) = (Arc::clone(&self.consumer), self.timeout);
+        blocking(move || {
+            let md = c
+                .fetch_metadata(only.as_deref(), t)
+                .map_err(|e| classify(&e, "read the cluster's topics"))?;
+            Ok(md
+                .topics()
+                .iter()
+                .filter(|t| t.error().is_none())
+                .map(|t| {
+                    let ps = t
+                        .partitions()
+                        .iter()
+                        .filter_map(|p| u32::try_from(p.id()).ok())
+                        .collect();
+                    (t.name().to_owned(), ps)
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// The cluster's id (`None` when it doesn't say).
+    pub async fn cluster_id(&self) -> Result<Option<String>, SourceError> {
+        let (c, t) = (Arc::clone(&self.consumer), self.timeout);
+        blocking(move || Ok(c.client().fetch_cluster_id(t))).await
+    }
+
+    /// `(low, end)` of each `(topic, partition)`: the oldest offset kept, and the end a
+    /// `read_committed` reader reads to (its high watermark is the last stable offset, K8e).
+    pub async fn watermarks(
+        &self,
+        partitions: Vec<(String, u32)>,
+    ) -> Result<BTreeMap<(String, u32), (u64, u64)>, SourceError> {
+        let (c, t) = (Arc::clone(&self.consumer), self.timeout);
+        blocking(move || {
+            let mut out = BTreeMap::new();
+            for (topic, p) in partitions {
+                let (lo, hi) = c
+                    .fetch_watermarks(&topic, p as i32, t)
+                    .map_err(|e| classify(&e, &format!("read {topic}/{p}'s offsets")))?;
+                out.insert(
+                    (topic, p),
+                    (
+                        u64::try_from(lo).unwrap_or(0),
+                        u64::try_from(hi).unwrap_or(0),
+                    ),
+                );
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+/// The first message at or after `offset` of `(topic, partition)`, read by a consumer of its own
+/// (`cfg`): `(offset, timestamp)`; `None` when none comes before `wait` (the log ends sooner).
+pub(crate) async fn message_at(
+    cfg: ClientConfig,
+    topic: String,
+    partition: u32,
+    offset: u64,
+    wait: Duration,
+) -> Result<Option<(u64, Option<i64>)>, SourceError> {
+    blocking(move || {
+        let c: BaseConsumer = cfg
+            .create()
+            .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset(&topic, partition as i32, Offset::Offset(offset as i64))
+            .map_err(|e| classify(&e, "assign"))?;
+        c.assign(&tpl).map_err(|e| classify(&e, "assign"))?;
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            match c.poll(Duration::from_millis(100)) {
+                Some(Ok(m)) => {
+                    return Ok(Some((
+                        u64::try_from(m.offset()).unwrap_or(0),
+                        m.timestamp().to_millis(),
+                    )));
+                }
+                Some(Err(e)) => return Err(classify(&e, &format!("read {topic}/{partition}"))),
+                None => {}
+            }
+        }
+        Ok(None)
+    })
+    .await
+}
