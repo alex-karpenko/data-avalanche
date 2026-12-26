@@ -1,7 +1,13 @@
 name: ci
 
 # Pull requests only: opening a PR and every push to its head branch run CI. A push to a branch
-# with no open PR, and a merge to main, run nothing.
+# with no open PR runs nothing; a merge to main runs cache.yml, which only builds.
+#
+# The Rust build cache: a pull request's own caches are visible to that pull request only, and
+# main's to every one. cache.yml builds on main what the jobs below build and saves it under the
+# shared key `ci`; every job here restores it and saves nothing (cache-save-if), so a new pull
+# request starts from main's compiled dependencies and pull requests don't fill the repository's
+# 10 GB of caches. The jobs don't wait for `check`: each one runs on its own runner from the start.
 on:
   pull_request:
 
@@ -35,8 +41,11 @@ jobs:
           npm run check
           npm test
           npm run build
-      # Reads rust-toolchain.toml (channel + components) and caches the build.
+      # Reads rust-toolchain.toml (channel + components) and restores main's build (cache.yml).
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -98,7 +107,8 @@ jobs:
         run: |
           cargo audit || { echo "::warning::cargo audit reported RustSec advisories (non-blocking) - see this step's log"; exit 1; }
 
-  # Integration tests: DB containers + S3/Azure emulators (test-infra/compose.yaml) + a REAL GCS bucket.
+  # Integration tests, the workspace's (the slice-1 E2E suite on PostgreSQL is e2e-postgres): DB
+  # containers + S3/Azure emulators (test-infra/compose.yaml) + a REAL GCS bucket.
   # Requirements (documented in test-infra/README.md, "CI requirements"):
   #   secrets.GCP_SA_KEY           service-account key JSON with roles/storage.objectAdmin on the bucket
   #   vars.DATA_AVALANCHE_GCS_BUCKET    CI bucket name (versioning off, lifecycle rule on data-avalanche-it/)
@@ -106,33 +116,27 @@ jobs:
   # On a same-repository PR, a missing secret/variable fails the job.
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    needs: check
+    timeout-minutes: 90
     env:
       DATA_AVALANCHE_IT: "1"
       DATA_AVALANCHE_GCS_BUCKET: ${{ vars.DATA_AVALANCHE_GCS_BUCKET }}
-      # The console's app built into the binary, and its flows in a browser (M15).
+      # The console's app built into the binary (M15).
       DATA_AVALANCHE_UI: required
-      DATA_AVALANCHE_BROWSER: "1"
     steps:
-      # The workspace's test build and then the E2E build don't fit on the runner's disk beside
-      # its preinstalled SDKs, which nothing here uses.
+      # The workspace's test build doesn't fit on the runner's disk beside its preinstalled SDKs,
+      # which nothing here uses.
       - name: Free runner disk
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      # The replica pairs start after the tests, whose thousands of connections take local ports
-      # from the kernel's ephemeral range (32768-60999); one still held, or in TIME_WAIT, on a pair's
-      # host port fails its bind. Reserving compose.yaml's host ports in that range keeps the
-      # kernel from handing them out (an explicit bind still gets them).
-      - name: Reserve the test ports
-        run: |
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53398,54318,55414-55425,56443,56686,58080-58081,59000,59092-59095
       - uses: actions/checkout@v7
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
       - name: GCS credentials
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
@@ -153,8 +157,78 @@ jobs:
           fi
       # uv runs the DuckDB cross-read of the Delta sink (R-12, crates/data-avalanche-sink-delta).
       - uses: astral-sh/setup-uv@v10.4.2
-      # The console's app, built before the first cargo build embeds it, and Playwright's
-      # Chromium for its flows (crates/data-avalanche/tests/e2e/console_app.rs).
+      # The console's app, built before the first cargo build embeds it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ui/.nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Console app
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Start test infrastructure
+        run: test-infra/up.sh
+      - name: Integration tests
+        run: cargo test --locked --workspace -- --test-threads=1
+      # The MySQL source on its other per-change targets (P-8; the run above reads mysql-97):
+      # file/position mode on MySQL 9.7, MariaDB 12.3 in GTID and file/position mode, and
+      # MariaDB 12.3's InnoDB-based binlog (binlog_storage_engine = innodb, GTID mode only).
+      - name: MySQL source, other targets
+        run: |
+          for target in mysql-97-nogtid mariadb-123 mariadb-123-binlog mariadb-123-innodb; do
+            DATA_AVALANCHE_MYSQL=$target cargo test --locked -p data-avalanche-source-mysql --tests
+          done
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose -f test-infra/compose.yaml logs --no-color
+      - name: Stop test infrastructure
+        if: always()
+        run: test-infra/down.sh
+      - name: Remove GCS key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gcs-key.json"
+
+  # The slice-1 E2E suite on PostgreSQL 19 (roadmap §5.3): the binary as a process, built with its
+  # crash points, against test-infra's servers and the replica pairs, the console's flows in a
+  # browser. The store is RustFS; the GCS subset is e2e-gcs. No secrets.
+  e2e-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      DATA_AVALANCHE_IT: "1"
+      DATA_AVALANCHE_SKIP_GCS: "1"
+      # The console's app built into the binary, and its flows in a browser (M15).
+      DATA_AVALANCHE_UI: required
+      DATA_AVALANCHE_BROWSER: "1"
+    steps:
+      # The E2E build doesn't fit on the runner's disk beside its preinstalled SDKs, which nothing
+      # here uses.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      # The replica pairs start after test-infra's servers, and the suite opens thousands of
+      # connections that take local ports from the kernel's ephemeral range (32768-60999); one
+      # still held, or in TIME_WAIT, on a pair's host port fails its bind. Reserving compose.yaml's
+      # host ports in that range keeps the kernel from handing them out (an explicit bind still
+      # gets them). This runs before the checkout, reserve-ports.sh right after it.
+      - name: Reserve the test ports
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53398,54318,55414-55425,56443,56686,58080-58081,59000,59092-59095
+      - uses: actions/checkout@v7
+      - name: Keep the test ports out of the ephemeral range
+        run: test-infra/reserve-ports.sh
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
+      # uv runs the type scenario's DuckDB read.
+      - uses: astral-sh/setup-uv@v10.4.2
+      # The console's app, built before the cargo build embeds it, and Playwright's Chromium for
+      # its flows (crates/data-avalanche/tests/e2e/console_app.rs).
       - uses: actions/setup-node@v7
         with:
           node-version-file: ui/.nvmrc
@@ -168,16 +242,6 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Start test infrastructure
         run: test-infra/up.sh
-      - name: Integration tests
-        run: cargo test --locked --workspace -- --test-threads=1
-      # The MySQL source on its other per-change targets (P-8; the run above reads mysql-97):
-      # file/position mode on MySQL 9.7, MariaDB 12.3 in GTID and file/position mode, and
-      # MariaDB 12.3's InnoDB-based binlog (binlog_storage_engine = innodb, GTID mode only).
-      - name: MySQL source, other targets
-        run: |
-          for target in mysql-97-nogtid mariadb-123 mariadb-123-binlog mariadb-123-innodb; do
-            DATA_AVALANCHE_MYSQL=$target cargo test --locked -p data-avalanche-source-mysql --tests
-          done
       # The PostgreSQL failover scenarios' primaries and standbys (profile replica): M12a's pair,
       # and M12d's, whose standby synchronizes the failover slots (DA-SRC-33).
       - name: Start the replica pairs
@@ -197,19 +261,15 @@ jobs:
       - name: Stop test infrastructure
         if: always()
         run: test-infra/down.sh
-      - name: Remove GCS key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/gcs-key.json"
 
   # The slice-1 E2E suite on MySQL and MariaDB (Q-M7b-1, Q-M7b-2), one job per target beside the
-  # integration job: MySQL 9.7 in GTID and file/position mode, MariaDB 12.3 in GTID mode (MySQL 8.4,
+  # e2e-postgres job: MySQL 9.7 in GTID and file/position mode, MariaDB 12.3 in GTID mode (MySQL 8.4,
   # MariaDB 12.3's file/position mode, 11.8, 11.4 and 10.11 run in weekly.yml). The failover
   # scenario on mysql-97-nogtid fails over to mysql-97, so mysql-97 runs in every job. The Kafka
   # scenarios (kafka.rs) need the broker and the schema registry. No secrets.
   e2e-mysql:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    needs: check
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -226,6 +286,9 @@ jobs:
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
       # uv runs the type scenario's DuckDB read.
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Start ${{ matrix.target }}, mysql-97, RustFS, Jaeger, Kafka and its registry
@@ -248,8 +311,7 @@ jobs:
   # (cloud.yml). The GCS credentials as the integration job's; a fork PR skips it with a notice.
   e2e-gcs:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    needs: check
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -266,6 +328,9 @@ jobs:
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
       - name: GCS credentials
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
@@ -308,7 +373,6 @@ jobs:
   k3s:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    needs: check
     env:
       DATA_AVALANCHE_IT: "1"
       DATA_AVALANCHE_SKIP_GCS: "1"
@@ -321,6 +385,9 @@ jobs:
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
       - uses: azure/setup-helm@v5
         with:
           version: v4.3.3

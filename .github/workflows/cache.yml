@@ -1,0 +1,52 @@
+name: cache
+
+# The Rust build cache ci.yml restores. A pull request's own caches are visible to that pull request
+# only, and main's to every one, so a merge to main builds what ci.yml's jobs build (their clippy
+# runs, the workspace's tests, the E2E binary with its crash points, the MySQL source's tests) and
+# runs nothing. rust-cache saves the dependencies' build, and ~/.cargo's registry, under the shared
+# key `ci`; ci.yml's jobs restore it and save nothing. The Rust flags, the toolchain and the
+# runner image are the setup action's defaults here and there, so the builds match.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Only the newest merge's build is worth saving.
+concurrency:
+  group: cache-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # The builds below don't fit on the runner's disk beside its preinstalled SDKs.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          # Saved from main only: a manual run on another branch would fill the cache for nothing.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: The workspace's tests
+        run: cargo test --locked --workspace --no-run
+      - name: Clippy (e2e-hooks)
+        run: cargo clippy --locked -p data-avalanche --features e2e-hooks --all-targets -- -D warnings
+      - name: The E2E binary and the e2e-hooks unit tests
+        run: cargo test --locked -p data-avalanche --features e2e-hooks --lib --test load --test e2e --no-run
+      - name: The MySQL source's tests
+        run: cargo test --locked -p data-avalanche-source-mysql --tests --no-run
+      - run: df -h /

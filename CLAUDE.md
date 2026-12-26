@@ -55,8 +55,9 @@ what is where. What the tree doesn't say:
   and `.cargo/audit.toml` are the release gates' holds.
 - `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Kafka and
   its schema registry, Jaeger),
-  `up.sh`/`down.sh`, `k3s.sh`, `manual/`. `.github/workflows/`: `ci.yml` (PRs), `cloud.yml` (real
-  clouds), `weekly.yml` (older servers), `docs.yml`, `release.yml` (tags `v*`).
+  `up.sh`/`down.sh`, `k3s.sh`, `manual/`. `.github/workflows/`: `ci.yml` (PRs), `cache.yml`
+  (main: the Rust build cache `ci.yml` restores), `cloud.yml` (real clouds), `weekly.yml` (older
+  servers), `docs.yml`, `release.yml` (tags `v*`).
 - `doc/`: `specs/` (source of truth), `research/`, `v1.<n>/` (one folder per release: plans,
   index, release record; `v1.0/README.md` holds the conventions), `analysis/` (the gap trackers),
   `sources/` (read-only). Authority per folder is the table below.
