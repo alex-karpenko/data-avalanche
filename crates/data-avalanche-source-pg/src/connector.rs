@@ -12,8 +12,9 @@ use data_avalanche_config::{
 };
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, HaltReason, InFlightTxn, KeysetCursor, Preflight, Prepared,
-    RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SourceConnector,
-    SourceDetail, SourceEngine, SourceError, SourceOrigin, SourcePosition, TableRef, TableSchema,
+    RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SnapshotRead,
+    SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin,
+    SourcePosition, TableRef, TableSchema,
 };
 use tokio::sync::Mutex;
 
@@ -450,6 +451,15 @@ fn standby(in_recovery: bool) -> Result<(), String> {
 /// (the lifecycle), `snapshot`, `stream`, `schema` (channels C and D).
 #[async_trait]
 impl SourceConnector for PgConnector {
+    /// Keyset chunks; `re_query` reads the rows an UPDATE left TOASTed values unchanged in.
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            snapshot: SnapshotRead::Keyset,
+            fetch_rows: true,
+            unchanged_values: true,
+        }
+    }
+
     async fn preflight(&self) -> Result<Preflight, SourceError> {
         PgConnector::preflight(self).await
     }

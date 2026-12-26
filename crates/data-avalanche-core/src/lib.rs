@@ -47,8 +47,9 @@ pub use sink::{
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,
     PgDetail, Preflight, Prepared, PublicationDetail, RescanReport, ResolvedTables, RetainedLog,
-    SchemaHint, ServerIdentity, SlotDetail, SnapshotReason, SourceConnector, SourceDetail,
-    SourceEngine, SourceError, SourceOrigin, StartPlan, StreamItem, XidSnapshot, identifier_values,
+    SchemaHint, ServerIdentity, SlotDetail, SnapshotRead, SnapshotReason, SourceCapabilities,
+    SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin, StartPlan, StreamItem,
+    XidSnapshot, identifier_values,
 };
 pub use table::{
     INTERNAL_COLUMN_PREFIX, LINEAGE_COLUMNS, TableRef, differ_by_case_alone,

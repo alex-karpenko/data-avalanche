@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, KeysetCursor, Preflight, Prepared, RescanReport,
-    ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SourceConnector, SourceDetail,
-    SourceError, SourcePosition, TableRef, TableSchema,
+    ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SnapshotRead, SourceCapabilities,
+    SourceConnector, SourceDetail, SourceError, SourcePosition, TableRef, TableSchema,
 };
 use mysql_async::prelude::Queryable;
 use tokio::sync::OnceCell;
@@ -488,6 +488,16 @@ impl MySqlConnector {
 /// position and the dump watch), `position`, `snapshot`, `stream`, `schema` (channels C and D).
 #[async_trait]
 impl SourceConnector for MySqlConnector {
+    /// Keyset chunks; the binlog's full row images leave no value unchanged, so `re_query` has
+    /// nothing to read (config §5: ignored for MySQL).
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            snapshot: SnapshotRead::Keyset,
+            fetch_rows: false,
+            unchanged_values: false,
+        }
+    }
+
     fn column_names_fold(&self) -> bool {
         true
     }

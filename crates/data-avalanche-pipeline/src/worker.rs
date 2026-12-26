@@ -569,6 +569,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             s.sink_kind
         )));
     }
+    // The source's capability assertion (Phase 0 step 4), before anything is written.
+    if let Some(why) = core.source.capabilities().refusal(s.re_query) {
+        return Err(WorkerError::Refused(why));
+    }
     let sink_type = s.sink_kind.as_str();
     core.may_write()?;
     match core.docs.open(&s.pipeline_id, sink_type).await {
@@ -2265,6 +2269,28 @@ mod tests {
             Err(WorkerError::Refused(why)) => assert!(why.contains("sink type"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Phase 0 step 4 (D-M21a.1): `toast_strategy: re_query` on a source that can send an
+    /// unchanged value but can't read a row back by key is refused before anything is written.
+    #[tokio::test]
+    async fn re_query_on_a_source_that_can_t_read_rows_back_is_refused() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        let p = Yaml {
+            source: "\n      toast_strategy: re_query",
+            ..Yaml::default()
+        }
+        .build();
+        let (mut core, _control, _status) = w.core(&p, &[]);
+        match start(&mut core, None).await {
+            Err(WorkerError::Refused(why)) => assert_eq!(
+                why,
+                "toast_strategy re_query isn't supported by this source: it can't read rows back by key"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.docs.slot().await.unwrap().is_none(), "nothing written");
     }
 
     #[tokio::test]

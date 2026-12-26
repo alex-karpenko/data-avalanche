@@ -35,9 +35,10 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ChangeStream, Checkpoint, Chunk, ChunkVisibility, ColumnSchema, ColumnValue,
     HaltReason, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, RescanReport, ResolvedTables,
-    RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotReason,
-    SourceConnector, SourceDetail, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan,
-    StreamItem, TableRef, TableSchema, TransactionBoundary, XidSnapshot, identifier_values,
+    RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead,
+    SnapshotReason, SourceCapabilities, SourceConnector, SourceDetail, SourceError, SourceOrigin,
+    SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef, TableSchema, TransactionBoundary,
+    XidSnapshot, identifier_values,
 };
 use tokio::sync::Notify;
 
@@ -302,6 +303,8 @@ struct Db {
     fold: bool,
     /// [`FakeSource::set_row_estimates`].
     estimates: BTreeMap<TableRef, u64>,
+    /// [`FakeSource::replaying`].
+    capabilities: SourceCapabilities,
 }
 
 /// The scripted source. Cloning shares the database.
@@ -392,6 +395,11 @@ impl FakeSource {
             marks: vec![],
             fold: false,
             estimates: BTreeMap::new(),
+            capabilities: SourceCapabilities {
+                snapshot: SnapshotRead::Keyset,
+                fetch_rows: true,
+                unchanged_values: true,
+            },
         };
         for t in tables {
             db.create(t);
@@ -406,6 +414,16 @@ impl FakeSource {
         self.db
             .lock()
             .expect("no test panics while holding the lock")
+    }
+
+    /// A log source from now on: its snapshot replays the log (Task 2 builds the replay), and it
+    /// can't read rows back by key.
+    pub fn replaying(&self) {
+        self.db().capabilities = SourceCapabilities {
+            snapshot: SnapshotRead::Replay,
+            fetch_rows: false,
+            unchanged_values: true,
+        };
     }
 
     /// Rows present before the pipeline starts: in the table, not in the log.
@@ -1150,6 +1168,10 @@ fn diff(cached: &TableSchema, now: &TableSchema) -> Vec<SchemaChange> {
 
 #[async_trait]
 impl SourceConnector for FakeSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        self.db().capabilities
+    }
+
     fn column_names_fold(&self) -> bool {
         self.db().fold
     }

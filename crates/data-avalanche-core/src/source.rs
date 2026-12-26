@@ -250,6 +250,42 @@ pub struct Chunk {
     pub visibility: Option<ChunkVisibility>,
 }
 
+/// What a source can do (Data-Flow Phase 0 step 4), as [`crate::SinkCapabilities`] says what a
+/// sink can: a pipeline that needs what its source can't do is refused at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCapabilities {
+    /// How a table's snapshot reads it.
+    pub snapshot: SnapshotRead,
+    /// [`SourceConnector::fetch_rows`] reads current rows back by key (`toast_strategy:
+    /// re_query`).
+    pub fetch_rows: bool,
+    /// The stream may carry [`ColumnValue::Unchanged`] (PostgreSQL's unchanged TOAST values).
+    pub unchanged_values: bool,
+}
+
+impl SourceCapabilities {
+    /// The start's assertion: `None` when the source supports what the pipeline asks, else what
+    /// it can't do, named. `re_query` is `toast_strategy: re_query`: a source whose stream never
+    /// leaves a value unchanged ignores it (MySQL, config §5).
+    pub fn refusal(&self, re_query: bool) -> Option<String> {
+        (re_query && self.unchanged_values && !self.fetch_rows).then(|| {
+            "toast_strategy re_query isn't supported by this source: it can't read rows back by \
+             key"
+            .to_owned()
+        })
+    }
+}
+
+/// How a source's snapshot reads a table (Data-Flow Phase 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotRead {
+    /// Keyset chunks ([`SourceConnector::read_chunk`]), reconciled with the stream: a database.
+    Keyset,
+    /// The table's log replayed from its start inside the stream: a source whose log is the
+    /// table's history (a Kafka topic).
+    Replay,
+}
+
 /// What a chunk's rows reflect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkVisibility {
@@ -448,6 +484,9 @@ pub struct RescanReport {
 /// [`Self::open_stream`].
 #[async_trait]
 pub trait SourceConnector: Send + Sync {
+    /// What the source can do, checked at start (Data-Flow Phase 0 step 4).
+    fn capabilities(&self) -> SourceCapabilities;
+
     /// Whether the source compares column names without case (MySQL: `note` and `Note` are one
     /// column), so a cached schema and the catalog's may spell a column differently and still
     /// agree (DA-SRC-25). PostgreSQL's names are case-sensitive.
@@ -744,6 +783,13 @@ mod tests {
 
     #[async_trait]
     impl SourceConnector for OneTxn {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities {
+                snapshot: SnapshotRead::Keyset,
+                fetch_rows: true,
+                unchanged_values: true,
+            }
+        }
         async fn preflight(&self) -> Result<Preflight, SourceError> {
             Ok(Preflight::default())
         }
@@ -854,6 +900,26 @@ mod tests {
         async fn teardown(&self) -> Result<(), SourceError> {
             Ok(())
         }
+    }
+
+    /// Phase 0 step 4 (D-M21a.1): `re_query` is refused only by a source that may send an
+    /// unchanged value and can't read the row back; MySQL's stream sends none, so it ignores it.
+    #[test]
+    fn re_query_is_refused_by_a_source_that_can_t_read_rows_back() {
+        let caps = |fetch_rows, unchanged_values| SourceCapabilities {
+            snapshot: SnapshotRead::Replay,
+            fetch_rows,
+            unchanged_values,
+        };
+        assert_eq!(caps(true, true).refusal(true), None, "PostgreSQL");
+        assert_eq!(caps(false, false).refusal(true), None, "MySQL");
+        assert_eq!(caps(false, true).refusal(false), None, "carry_forward");
+        assert_eq!(
+            caps(false, true).refusal(true).as_deref(),
+            Some(
+                "toast_strategy re_query isn't supported by this source: it can't read rows back by key"
+            )
+        );
     }
 
     #[test]
