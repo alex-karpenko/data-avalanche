@@ -412,6 +412,10 @@ pub struct SourceKafka {
     pub offset_reset_action: OffsetResetAction,
     #[serde(serialize_with = "ser_duration")]
     pub heartbeat: Duration,
+    pub envelope: KafkaEnvelope,
+    pub encoding: KafkaEncoding,
+    /// Set iff `encoding` is `avro` or `protobuf` (V-156): where the writers' schemas are read.
+    pub schema_registry: Option<SchemaRegistry>,
 }
 
 /// The default `source.kafka.topic`: Debezium's topic names.

@@ -108,6 +108,14 @@ const BLOCKS: &[(&str, &str)] = &[
         "TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.",
     ),
     (
+        "pipelines.*.source.kafka.schema_registry",
+        "The schema registry the messages' schemas are read from, for `encoding: avro` or `protobuf`.",
+    ),
+    (
+        "pipelines.*.source.kafka.schema_registry.tls",
+        "TLS material (PEM) for an `https://` registry.",
+    ),
+    (
         "pipelines.*.tables",
         "Which tables replicate, and per-table settings. Per-table keys name the table exactly: `schema.table` on PostgreSQL, the bare name on MySQL.",
     ),
@@ -154,7 +162,7 @@ const BLOCKS: &[(&str, &str)] = &[
     ),
     (
         "pipelines.*.sink.kafka.schema_registry",
-        "The schema registry, for `encoding: avro`.",
+        "The schema registry, for `encoding: avro` or `protobuf`.",
     ),
     (
         "pipelines.*.sink.kafka.schema_registry.tls",

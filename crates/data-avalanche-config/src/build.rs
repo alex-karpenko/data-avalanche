@@ -1008,6 +1008,16 @@ fn source_kafka(
         OffsetResetAction::Error,
     );
     let heartbeat = or(ctx, &k.heartbeat, at, "heartbeat", Duration::from_secs(60));
+    let envelope = or(ctx, &k.envelope, at, "envelope", KafkaEnvelope::Debezium);
+    let encoding = or(ctx, &k.encoding, at, "encoding", KafkaEncoding::Json);
+    let raw_registry = k.schema_registry.clone().unwrap_or_default();
+    let registry_at = at.key("schema_registry");
+    let schema_registry = if encoding.is_some_and(KafkaEncoding::registered) {
+        schema_registry(&raw_registry, &registry_at, ctx).map(Some)
+    } else {
+        touch_registry(&raw_registry, &registry_at, ctx);
+        Some(None)
+    };
     Some(SourceKafka {
         client: client?,
         topic: topic?,
@@ -1016,6 +1026,9 @@ fn source_kafka(
         commit_offsets: commit_offsets?,
         offset_reset_action: offset_reset_action?,
         heartbeat: heartbeat?,
+        envelope: envelope?,
+        encoding: encoding?,
+        schema_registry: schema_registry?,
     })
 }
 

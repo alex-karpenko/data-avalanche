@@ -274,6 +274,9 @@ pub(crate) struct RawSourceKafka {
     pub commit_offsets: L<bool>,
     pub offset_reset_action: L<OffsetResetAction>,
     pub heartbeat: L<Duration>,
+    pub envelope: L<KafkaEnvelope>,
+    pub encoding: L<KafkaEncoding>,
+    pub schema_registry: Option<RawSchemaRegistry>,
     pub properties: Option<BTreeMap<String, Leaf<String>>>,
 }
 

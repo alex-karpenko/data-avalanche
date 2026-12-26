@@ -1233,8 +1233,8 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy / source.kafka.security_protocol, sasl.mechanism"#,
-        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}."#,
+        r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy / source.kafka.security_protocol, sasl.mechanism, envelope, encoding, schema_registry.subject_strategy"#,
+        r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}; the source's envelope ∈ {debezium, upsert}."#,
     ),
     rule(
         "V-149",
@@ -1297,7 +1297,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.schema_registry"#,
+        r#"{sink,source}.kafka.schema_registry"#,
         r#"Required with encoding avro or protobuf; not allowed with encoding json (the default)."#,
     ),
     rule(
@@ -1305,7 +1305,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.schema_registry.url, user, password, credentials_file, tls"#,
+        r#"sink.kafka.schema_registry.url, user, password, credentials_file, tls / source.kafka.schema_registry.url, user, password, credentials_file, tls"#,
         r#"url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together."#,
     ),
     rule(
@@ -1313,7 +1313,7 @@ pub const RULES: &[RuleMeta] = &[
         Warning,
         L::Pipeline,
         Config,
-        r#"sink.kafka.schema_registry credentials with an http:// url"#,
+        r#"{sink,source}.kafka.schema_registry credentials with an http:// url"#,
         r#"Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted."#,
     ),
     rule(

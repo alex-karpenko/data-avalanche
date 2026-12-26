@@ -227,6 +227,9 @@ merge_struct!(RawSourceKafka {
     commit_offsets,
     offset_reset_action,
     heartbeat,
+    envelope,
+    encoding,
+    schema_registry,
     properties
 });
 merge_struct!(RawSchemaRegistry {

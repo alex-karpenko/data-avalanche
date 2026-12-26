@@ -134,29 +134,35 @@ fn pipeline(name: &str, p: &RawPipeline, ctx: &mut Ctx) {
 
 /// V-156, V-157 and V-158: a registry iff the messages are Avro or Protobuf; its URL,
 /// credentials and TLS material consistent; basic credentials not sent in clear.
-fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
+fn schema_registry(
+    block: &str,
+    leaves: (&Option<Leaf<KafkaEncoding>>, &Option<RawSchemaRegistry>),
+    at: &At,
+    ctx: &mut Ctx,
+) {
+    let (encoding_leaf, registry) = leaves;
     let r_at = at.key("schema_registry");
-    let encoding = ctx.peek(&k.encoding);
+    let encoding = ctx.peek(encoding_leaf);
     let registered = encoding.is_some_and(KafkaEncoding::registered);
-    let Some(r) = &k.schema_registry else {
+    let Some(r) = registry else {
         if let Some(e) = encoding.filter(|e| e.registered()) {
             ctx.error(
                 "V-156",
                 &r_at,
                 None,
-                format!("sink.kafka.encoding {} needs a schema_registry (its url): the messages carry their schemas' registry ids", e.as_str()),
+                format!("{block}.encoding {} needs a schema_registry (its url): the messages carry their schemas' registry ids", e.as_str()),
             );
         }
         return;
     };
     if !registered {
         // An unknown encoding is V-148's.
-        if k.encoding.is_none() || ctx.peek(&k.encoding) == Some(KafkaEncoding::Json) {
+        if encoding_leaf.is_none() || ctx.peek(encoding_leaf) == Some(KafkaEncoding::Json) {
             ctx.error(
                 "V-156",
                 &r_at,
                 None,
-                "sink.kafka.schema_registry applies only to encoding avro or protobuf (the default is json, whose messages carry their schemas)",
+                format!("{block}.schema_registry applies only to encoding avro or protobuf (the default is json, whose messages carry their schemas)"),
             );
         }
         return;
@@ -166,7 +172,9 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-157",
             &r_at.key("url"),
             None,
-            "sink.kafka.schema_registry.url is required: the registry's http:// or https:// URL",
+            format!(
+                "{block}.schema_registry.url is required: the registry's http:// or https:// URL"
+            ),
         );
     }
     let pair = r.user.is_some() || r.password.is_some();
@@ -175,13 +183,15 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-157",
             &r_at,
             None,
-            "sink.kafka.schema_registry takes user and password, or credentials_file, not both",
+            format!(
+                "{block}.schema_registry takes user and password, or credentials_file, not both"
+            ),
         ),
         (true, false) if r.user.is_none() || r.password.is_none() => ctx.error(
             "V-157",
             &r_at,
             None,
-            "sink.kafka.schema_registry needs both user and password",
+            format!("{block}.schema_registry needs both user and password"),
         ),
         _ => {}
     }
@@ -195,7 +205,7 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
                 "V-157",
                 &r_at.key("tls"),
                 None,
-                "sink.kafka.schema_registry.tls applies only to an https:// url",
+                format!("{block}.schema_registry.tls applies only to an https:// url"),
             );
         }
         if tls.cert.is_some() != tls.key.is_some() {
@@ -203,7 +213,7 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
                 "V-157",
                 &r_at.key("tls"),
                 None,
-                "sink.kafka.schema_registry.tls.cert and key go together: a client certificate needs its key",
+                format!("{block}.schema_registry.tls.cert and key go together: a client certificate needs its key"),
             );
         }
     }
@@ -213,14 +223,14 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-158",
             &r_at.key("url"),
             r.url.as_ref().and_then(|l| l.loc()),
-            "sink.kafka.schema_registry's credentials over an http:// url cross the network unencrypted: use https://",
+            format!("{block}.schema_registry's credentials over an http:// url cross the network unencrypted: use https://"),
         );
     }
 }
 
 /// The sink's registry, then its client (V-144, V-149, V-152).
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
-    schema_registry(k, at, ctx);
+    schema_registry("sink.kafka", (&k.encoding, &k.schema_registry), at, ctx);
     kafka_client(
         "sink.kafka",
         Client {
@@ -524,6 +534,12 @@ fn kafka_source(s: &RawSource, at: &At, ctx: &mut Ctx) {
         return;
     };
     let k_at = at.key("kafka");
+    schema_registry(
+        "source.kafka",
+        (&k.encoding, &k.schema_registry),
+        &k_at,
+        ctx,
+    );
     kafka_client(
         "source.kafka",
         Client {

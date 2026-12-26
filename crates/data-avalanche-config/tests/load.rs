@@ -1806,3 +1806,41 @@ fn v155_waits_for_a_templated_prefix_then_judges_it() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn a_kafka_source_resolves_its_envelope_encoding_and_registry() {
+    let yaml = |kafka: &str| {
+        format!(
+            "config_version: 1\nglobals:\n  state: {{ bucket: app-state }}\npipelines:\n  orders:\n    id: orders\n    source:\n      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        security_protocol: plaintext\n        prefix: dbz\n{kafka}    tables:\n      include: [public.orders]\n    sink:\n      type: delta\n      bucket: lake\n      delta: {{}}\n"
+        )
+    };
+    let source = |kafka: &str| {
+        let loaded = load_str(&yaml(kafka), &env(&[("SR", "sr-secret")]), &fp_key())
+            .unwrap_or_else(|r| panic!("{r:#?}"));
+        assert!(loaded.warnings.is_empty(), "{:#?}", loaded.warnings);
+        loaded.config.pipelines["orders"]
+            .source
+            .kafka
+            .clone()
+            .unwrap()
+    };
+    let d = source("");
+    assert_eq!(
+        (d.envelope, d.encoding),
+        (KafkaEnvelope::Debezium, KafkaEncoding::Json)
+    );
+    assert!(d.schema_registry.is_none());
+    let k = source(
+        "        envelope: upsert\n        encoding: avro\n        schema_registry: { url: \"https://registry:8081\", user: sr, password: \"${SR}\", subject_strategy: record }\n",
+    );
+    assert_eq!(
+        (k.envelope, k.encoding),
+        (KafkaEnvelope::Upsert, KafkaEncoding::Avro)
+    );
+    let r = k.schema_registry.unwrap();
+    assert_eq!(r.url, "https://registry:8081");
+    assert_eq!(r.subject_strategy, SubjectStrategy::Record);
+    let credentials = r.credentials.unwrap();
+    assert_eq!(credentials.user(), "sr");
+    assert_eq!(credentials.password().expose(), "sr-secret");
+}
