@@ -12,9 +12,9 @@ use data_avalanche_config::{
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, KafkaDetail, KafkaPartitionDetail, KafkaTopicDetail,
-    KeysetCursor, Preflight, Prepared, RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta,
-    SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities, SourceConnector,
-    SourceDetail, SourceError, SourcePosition, StartPlan, TableRef, TableSchema,
+    KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables, RetainedLog, Row,
+    SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities,
+    SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
 use rdkafka::config::ClientConfig;
@@ -591,14 +591,30 @@ impl SourceConnector for KafkaConnector {
         from: &Checkpoint,
         tables: &[TableSchema],
     ) -> Result<Box<dyn ChangeStream>, SourceError> {
+        self.open_replaying(from, tables, &[]).await
+    }
+
+    /// The replays run in the stream: each table's topic from its start (or after its cursor) up
+    /// to the checkpoint's offsets, or for a topic the checkpoint doesn't name, the last stable
+    /// offsets now (D-M21b.12).
+    async fn open_replaying(
+        &self,
+        from: &Checkpoint,
+        tables: &[TableSchema],
+        replays: &[Replay],
+    ) -> Result<Box<dyn ChangeStream>, SourceError> {
         let SourcePosition::Kafka(position) = &from.position else {
             return Err(SourceError::Permanent(format!(
                 "checkpoint {} isn't a Kafka position",
                 from.position
             )));
         };
-        let refs: Vec<TableRef> = tables.iter().map(|s| s.table().clone()).collect();
-        let (partitions, _) = self.ends(&refs).await?;
+        let refs: Vec<TableRef> = tables
+            .iter()
+            .map(|s| s.table().clone())
+            .chain(replays.iter().map(|r| r.schema.table().clone()))
+            .collect();
+        let (partitions, marks) = self.ends(&refs).await?;
         {
             let mut progress = self.progress.lock().expect("progress");
             progress.tables = refs.iter().map(|t| (self.topic(t), t.clone())).collect();
@@ -610,8 +626,10 @@ impl SourceConnector for KafkaConnector {
             template: self.template.clone(),
             decoder: Arc::clone(&self.decoder),
             live_tables: tables.to_vec(),
+            replays: replays.to_vec(),
             from: position.clone(),
             partitions,
+            marks,
             heartbeat,
             live: Arc::clone(&self.live),
             progress: Arc::clone(&self.progress),

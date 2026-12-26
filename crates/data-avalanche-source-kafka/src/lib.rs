@@ -4,8 +4,10 @@
 //! The pipeline's lease assigns the partitions: the consumer assigns them by hand (`assign`,
 //! never `subscribe`, so no group rebalances) and reads `read_committed` (probe K8). A position is
 //! each partition's next offset ([`KafkaOffsets`](data_avalanche_core::position::KafkaOffsets)),
-//! each message one transaction. A message becomes a change through a [`Decoder`]: Debezium's
-//! envelope and the registry are 1.5.0 M21c's.
+//! each message one transaction. A table's snapshot is its topic replayed from its start inside
+//! the stream (`SnapshotRead::Replay`, D-M21a.2), up to where the stream opens, its live changes
+//! after it (D-M21b.12). A message becomes a change through a [`Decoder`]: Debezium's envelope
+//! and the registry are 1.5.0 M21c's.
 
 mod connector;
 mod consumer;

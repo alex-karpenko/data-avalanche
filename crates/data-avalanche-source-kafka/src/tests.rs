@@ -11,7 +11,7 @@ use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, load_st
 use data_avalanche_core::position::KafkaOffsets;
 use data_avalanche_core::{
     ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
-    Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceError,
+    Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceError,
     SourcePosition, StartPlan, StreamItem, TableRef, TableSchema,
 };
 use data_avalanche_testkit::require_it;
@@ -215,8 +215,8 @@ async fn send(p: &FutureProducer, topic: &str, partition: i32, value: Value) {
     .unwrap();
 }
 
-/// Items until `n` of them are changes, and through the `Commit` of the last change's
-/// transaction; a 30 s deadline that passes first fails.
+/// Items until `n` of them are changes or replay chunks, and through the `Commit` of the last
+/// change's transaction; a 30 s deadline that passes first fails.
 async fn take(s: &mut Box<dyn ChangeStream>, n: usize) -> Vec<StreamItem> {
     let mut out = Vec::new();
     let mut seen = 0;
@@ -229,6 +229,7 @@ async fn take(s: &mut Box<dyn ChangeStream>, n: usize) -> Vec<StreamItem> {
             .unwrap();
         match &item {
             StreamItem::Change(_) => seen += 1,
+            StreamItem::Replay(_) => seen += 1,
             StreamItem::Begin { .. } => open = true,
             StreamItem::Commit(_) => open = false,
             _ => {}
@@ -338,6 +339,68 @@ async fn the_preflight_names_the_cluster_and_resolve_finds_the_template_s_topics
         delete(t).await;
     }
     delete(&format!("{prefix}._data_avalanche_markers")).await;
+}
+
+#[tokio::test]
+async fn a_first_start_replays_the_topic_then_streams_it() {
+    require_it!();
+    let prefix = unique("kfirst");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 2).await;
+    let p = producer();
+    for i in 0..5 {
+        send(&p, &topic, i % 2, json!({"op": "c", "id": i, "v": "a"})).await;
+    }
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let prepared = c.prepare(None, std::slice::from_ref(&table)).await.unwrap();
+    let StartPlan::Snapshot { from, reason } = prepared.plan else {
+        panic!("{prepared:?}")
+    };
+    assert_eq!(reason, SnapshotReason::FirstStart);
+    let SourcePosition::Kafka(ends) = &from else {
+        panic!()
+    };
+    assert_eq!((ends.next(&topic, 0), ends.next(&topic, 1)), (3, 2));
+    let replay = Replay {
+        schema: schema_of(&table),
+        after: None,
+        then_stream: true,
+        limit: 2,
+    };
+    let mut s = c
+        .open_replaying(&Checkpoint::from(from.clone()), &[], &[replay])
+        .await
+        .unwrap();
+    // 5 events in chunks of at most 2, then the empty last one.
+    let mut got = Vec::new();
+    loop {
+        let item = take(&mut s, 1).await.pop().unwrap();
+        let StreamItem::Replay(chunk) = item else {
+            panic!("{item:?} before the last chunk")
+        };
+        assert!(chunk.events.len() <= 2);
+        if chunk.next.is_none() {
+            assert!(chunk.events.is_empty());
+            break;
+        }
+        got.extend(chunk.events.iter().map(|e| e.after.clone().unwrap()));
+    }
+    assert_eq!(got.len(), 5);
+    // Then the live changes, each one transaction, at the whole position.
+    send(&p, &topic, 1, json!({"op": "u", "id": 1, "v": "b"})).await;
+    let items = take(&mut s, 1).await;
+    assert!(
+        matches!(&items[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)] if e.op == Op::Update),
+        "{items:#?}"
+    );
+    let SourcePosition::Kafka(at) = last_commit(&items) else {
+        panic!()
+    };
+    assert_eq!((at.next(&topic, 0), at.next(&topic, 1)), (3, 3));
+    assert!(at.get(&topic, 1).unwrap().fingerprint.is_some());
+    s.close().await.unwrap();
+    delete(&topic).await;
 }
 
 #[tokio::test]
@@ -521,6 +584,171 @@ async fn an_offset_retention_deleted_is_out_of_range() {
         panic!("{reset:?}")
     };
     assert_eq!(at.next(&topic, 0), 6);
+    delete(&topic).await;
+}
+
+#[tokio::test]
+async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
+    require_it!();
+    let prefix = unique("kmix");
+    let (live, replayed) = (
+        format!("{prefix}.public.live"),
+        format!("{prefix}.public.replayed"),
+    );
+    create(&live, 1).await;
+    create(&replayed, 2).await;
+    let p = producer();
+    for i in 0..40 {
+        send(&p, &replayed, i % 2, json!({"op": "c", "id": i})).await;
+    }
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let (lt, rt) = (
+        TableRef::new("public", "live"),
+        TableRef::new("public", "replayed"),
+    );
+    let prepared = c.prepare(None, &[lt.clone(), rt.clone()]).await.unwrap();
+    let StartPlan::Snapshot { from, .. } = prepared.plan else {
+        panic!()
+    };
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(from),
+            &[schema_of(&lt)],
+            &[Replay {
+                schema: schema_of(&rt),
+                after: None,
+                then_stream: true,
+                limit: 4,
+            }],
+        )
+        .await
+        .unwrap();
+    // While it replays: a live change of each table.
+    send(&p, &live, 0, json!({"op": "c", "id": 100})).await;
+    send(&p, &replayed, 0, json!({"op": "u", "id": 0, "v": "after"})).await;
+    let mut saw_last = false;
+    let mut live_ids = Vec::new();
+    let mut replayed_live = Vec::new();
+    let deadline = tokio::time::Instant::now() + T;
+    while !(saw_last && replayed_live.len() == 1 && live_ids.len() == 1) {
+        let item = tokio::time::timeout_at(deadline, s.next())
+            .await
+            .unwrap()
+            .unwrap();
+        match item {
+            StreamItem::Replay(c) => {
+                assert!(!saw_last, "a chunk after the last");
+                saw_last = c.next.is_none();
+            }
+            StreamItem::Change(e) if e.table == lt => live_ids.push(e.xid),
+            StreamItem::Change(e) => {
+                assert!(
+                    saw_last,
+                    "a live change of the replaying table before its last chunk"
+                );
+                replayed_live.push(e.op);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(replayed_live, [Op::Update]);
+    s.close().await.unwrap();
+    delete(&live).await;
+    delete(&replayed).await;
+}
+
+#[tokio::test]
+async fn a_dump_replays_and_isn_t_streamed_after() {
+    require_it!();
+    let prefix = unique("kdump");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    for i in 0..3 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let prepared = c.prepare(None, std::slice::from_ref(&table)).await.unwrap();
+    let StartPlan::Snapshot { from, .. } = prepared.plan else {
+        panic!()
+    };
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(from),
+            &[],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: false,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap();
+    let items = take(&mut s, 2).await;
+    assert!(
+        matches!(&items[..], [StreamItem::Replay(a), StreamItem::Replay(b)] if a.events.len() == 3 && b.next.is_none()),
+        "{items:#?}"
+    );
+    send(&p, &topic, 0, json!({"op": "c", "id": 9})).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), s.next())
+            .await
+            .is_err(),
+        "nothing after a dump's replay"
+    );
+    delete(&topic).await;
+}
+
+#[tokio::test]
+async fn a_restarted_replay_resumes_after_its_cursor() {
+    require_it!();
+    let prefix = unique("kcursor");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    for i in 0..6 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!()
+    };
+    let replay = |after: Option<String>| Replay {
+        schema: schema_of(&table),
+        after,
+        then_stream: true,
+        limit: 2,
+    };
+    let from = Checkpoint::from(from);
+    let mut s = c.open_replaying(&from, &[], &[replay(None)]).await.unwrap();
+    let StreamItem::Replay(first) = take(&mut s, 1).await.pop().unwrap() else {
+        panic!()
+    };
+    s.close().await.unwrap();
+    assert_eq!(first.next.as_deref(), Some("0=2"));
+    let mut s = c
+        .open_replaying(&from, &[], &[replay(first.next)])
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    loop {
+        let StreamItem::Replay(chunk) = take(&mut s, 1).await.pop().unwrap() else {
+            panic!()
+        };
+        if chunk.next.is_none() {
+            break;
+        }
+        rest.extend(chunk.events);
+    }
+    assert_eq!(rest.len(), 4, "after the cursor");
     delete(&topic).await;
 }
 
