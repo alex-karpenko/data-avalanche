@@ -964,7 +964,8 @@ mod tests {
     use data_avalanche_config::Pipeline;
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError, SourceSeq, StreamItem,
+        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SchemaHint, SinkError, SourceSeq,
+        StreamItem,
     };
     use data_avalanche_state::{CursorKey, SnapshotCursor};
     use data_avalanche_testkit::{FakeSource, FakeTxn, MemorySink, Method, SinkOp};
@@ -2743,6 +2744,31 @@ mod tests {
         let why = fails(core).await;
         assert!(
             why.contains("a live truncate of public.a before its replay's last chunk"),
+            "{why}"
+        );
+    }
+
+    /// A schema signal of a replaying table before its last chunk: the replay reads its rows into
+    /// the table's schema as it resolved, so the signal is refused (D-M21c.7).
+    #[tokio::test]
+    async fn a_schema_signal_before_the_replay_s_last_chunk_is_a_protocol_error() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        w.source.inject_item(
+            0,
+            StreamItem::SchemaSignal {
+                table: t("a"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                hint: SchemaHint::Columns(vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ]),
+            },
+        );
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a schema signal of public.a before its replay's last chunk"),
             "{why}"
         );
     }

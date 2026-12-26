@@ -1847,6 +1847,63 @@ async fn a_retry_ends_the_stream_and_the_message_is_read_again() {
     delete(&topic).await;
 }
 
+/// [`Json`]'s readings with the test tables' columns, and a skip (a tombstone) carrying other
+/// columns: what a [`Decoder`] may give, though [`crate::KafkaDecoder`]'s tombstones have none.
+struct SkipWithColumns;
+
+#[async_trait]
+impl Decoder for SkipWithColumns {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        let mut r = Json.decode(s, m).await?;
+        let columns = schema_of(s.table()).columns().to_vec();
+        r.columns = Some(if r.decoded == Decoded::Skip {
+            Arc::from(&columns[..1])
+        } else {
+            Arc::from(columns)
+        });
+        Ok(r)
+    }
+}
+
+/// A skip changes no schema: only a change's or a truncate's writer columns are compared, so the
+/// next change of the table's columns carries no signal.
+#[tokio::test]
+async fn a_skip_moves_no_schema() {
+    require_it!();
+    let prefix = unique("kskipcols");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(SkipWithColumns),
+    )
+    .unwrap();
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let p = producer();
+    send_tombstone(&p, &topic, 0).await;
+    send(&p, &topic, 0, json!({"op": "c", "id": 1, "v": "a"})).await;
+    let got = take(&mut s, 1).await;
+    assert!(
+        !got.iter()
+            .any(|i| matches!(i, StreamItem::SchemaSignal { .. })),
+        "{got:#?}"
+    );
+    assert_eq!(ids(&got), [1]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
 /// D-M21c.5: a topic with no message and no registry to ask gives no schema: its table is
 /// skipped, the text saying why.
 #[tokio::test]
@@ -2269,6 +2326,56 @@ mod debezium_json {
             panic!("{got:#?}")
         };
         assert_eq!(*commit_ts_micros, 1_700_000_000_000_000);
+        assert_eq!(tables, std::slice::from_ref(schema.table()));
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.6 for a truncate: one whose writer's columns differ from the table's is preceded,
+    /// in its transaction, by a schema signal of them (the spec's "a message").
+    #[tokio::test]
+    async fn a_truncate_of_new_columns_is_signalled_before_it() {
+        require_it!();
+        let prefix = unique("kdbztruncnew");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let StartPlan::Snapshot { from, .. } = c
+            .prepare(None, std::slice::from_ref(schema.table()))
+            .await
+            .unwrap()
+            .plan
+        else {
+            panic!("a first start snapshots")
+        };
+        let mut s = c
+            .open_stream(&Checkpoint::from(from), std::slice::from_ref(&schema))
+            .await
+            .unwrap();
+        send_event(
+            &p,
+            &topic,
+            event(&topic, "t", NEW, Value::Null, Value::Null),
+        )
+        .await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::SchemaSignal {
+                hint: SchemaHint::Columns(columns),
+                ..
+            },
+            StreamItem::Truncate { tables, .. },
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "v", "w"]);
         assert_eq!(tables, std::slice::from_ref(schema.table()));
         s.close().await.unwrap();
         delete(&topic).await;

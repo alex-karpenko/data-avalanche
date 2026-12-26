@@ -147,6 +147,9 @@ pub(crate) struct KafkaStream {
     decoder: Arc<dyn Decoder>,
     /// The tables read, by topic: streamed, or replaying.
     schemas: BTreeMap<String, TableSchema>,
+    /// The writer columns last found the same as the table's, by topic: a registry message's
+    /// columns are shared per schema id, so the same `Arc` again needs no comparison.
+    compared: BTreeMap<String, Arc<[ColumnSchema]>>,
     /// A message received and not decoded yet (D-M21c.9): kept until its decode returns, so a
     /// `next` cancelled while the decoder waits (for the registry) leaves it for the next call.
     undecoded: Option<OwnedMessage>,
@@ -284,6 +287,7 @@ impl KafkaStream {
             control: s.control,
             decoder: s.decoder,
             schemas,
+            compared: BTreeMap::new(),
             undecoded: None,
             streamed,
             replays,
@@ -334,10 +338,12 @@ impl KafkaStream {
             offset: h.offset,
         };
         let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
+        // A change's or a truncate's writer columns are compared; a skip's change no schema, as
+        // a skip sends no signal.
         let mut signal = None;
         let decoded = match h.decoded {
             Ok(Reading {
-                decoded,
+                decoded: decoded @ (Decoded::Change { .. } | Decoded::Truncate { .. }),
                 columns: Some(columns),
             }) => match self.writer_changed(topic, &table, &columns) {
                 Ok(changed) => {
@@ -422,21 +428,31 @@ impl KafkaStream {
         &mut self,
         topic: &str,
         table: &TableRef,
-        columns: &[ColumnSchema],
+        columns: &Arc<[ColumnSchema]>,
     ) -> Result<Option<SchemaHint>, HaltReason> {
         let Some(current) = self.schemas.get(topic) else {
             return Ok(None);
         };
-        if same_columns(current.columns(), columns) {
+        if self
+            .compared
+            .get(topic)
+            .is_some_and(|c| Arc::ptr_eq(c, columns))
+        {
             return Ok(None);
         }
-        let new = TableSchema::new(
-            table.clone(),
-            columns.to_vec(),
-            current.identifier().to_vec(),
-        )?;
-        self.schemas.insert(topic.to_owned(), new);
-        Ok(Some(SchemaHint::Columns(columns.to_vec())))
+        if !same_columns(current.columns(), columns) {
+            let new = TableSchema::new(
+                table.clone(),
+                columns.to_vec(),
+                current.identifier().to_vec(),
+            )?;
+            let hint = SchemaHint::Columns(new.columns().to_vec());
+            self.schemas.insert(topic.to_owned(), new);
+            self.compared.insert(topic.to_owned(), Arc::clone(columns));
+            return Ok(Some(hint));
+        }
+        self.compared.insert(topic.to_owned(), Arc::clone(columns));
+        Ok(None)
     }
 
     /// A message of a replaying table: before its partition's end it is replayed, after it held.
@@ -473,7 +489,9 @@ impl KafkaStream {
         };
         let decoded = match h.decoded {
             Ok(Reading { decoded, columns }) => {
+                // A change's or a truncate's writer columns, as the live path compares them.
                 if let Some(columns) = columns
+                    && matches!(decoded, Decoded::Change { .. } | Decoded::Truncate { .. })
                     && rep
                         .last_writer
                         .as_ref()
@@ -709,6 +727,7 @@ impl KafkaStream {
                     .tables
                     .remove(&topic);
                 self.schemas.remove(&topic);
+                self.compared.remove(&topic);
                 self.assigned.remove(&topic);
                 let mut tpl = TopicPartitionList::new();
                 for p in &partitions {
@@ -855,12 +874,16 @@ fn same_columns(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
 /// integer or of `float32` is widened; a value another type gives halts the table
 /// (`SCHEMA_MISMATCH`).
 fn project(schema: &TableSchema, row: Row) -> Result<Row, HaltReason> {
-    let mut values: BTreeMap<String, ColumnValue> = row.0.into_iter().collect();
+    // A row has few columns: each is found by a scan, and taken out.
+    let mut values = row.0;
     schema
         .columns()
         .iter()
         .map(|c| {
-            let v = values.remove(&c.name).unwrap_or(ColumnValue::Null);
+            let v = values
+                .iter()
+                .position(|(name, _)| *name == c.name)
+                .map_or(ColumnValue::Null, |i| values.swap_remove(i).1);
             let v = match (v, &c.value_type) {
                 (ColumnValue::Int16(i), ColumnValueType::Int32) => ColumnValue::Int32(i.into()),
                 (ColumnValue::Int16(i), ColumnValueType::Int64) => ColumnValue::Int64(i.into()),
