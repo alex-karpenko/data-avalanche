@@ -97,8 +97,9 @@ then a Kafka pipeline's config validates, and its start is refused with one clea
 - `doc/specs/Data-Flow.md`: a new Phase 2c, and the CdcEvent, Phase 3, Phase 5, state layout and
   lineage lines (S-M21b.5–6).
 
-  These patches are **proposed** (below) and applied only with Oleksii's approval, in their own
-  spec commit before Task 1.
+  These patches are **approved and applied** (Oleksii, 2026-12-26, with the plan), in their own
+  spec commit before Task 1. One addition beyond the patch text: Configuration's change list
+  gains its item 39 for them, as every milestone's spec patches add one.
 - Design records:
   - `doc/research/Sources_and_Sinks_Expansion.md` §7 (the Kafka source), §7.1 (the replay),
     §11 (probe K8);
@@ -349,7 +350,7 @@ then a Kafka pipeline's config validates, and its start is refused with one clea
   - Not planned: a cross-flush KS-P1 check, and cloning the position once per message (a
     measured cost first).
 
-## Spec patches (proposed; applied only on approval)
+## Spec patches (approved and applied 2026-12-26)
 
 **S-M21b.1 — Configuration §9.2.** The first paragraph becomes:
 
@@ -558,7 +559,7 @@ arrival wins.
 | `xtask/src/config.rs`, `xtask/src/rules.rs` | the `source.kafka` blocks; the V-148 expectation | 4 |
 | `docs/src/content/docs/reference/configuration.md`, `validation-rules.md` | regenerated (`cargo xtask docs`) | 4 |
 | `crates/data-avalanche-source-kafka/` (new: `Cargo.toml`, `src/lib.rs`, `template.rs`, `decode.rs`, `consumer.rs`, `connector.rs`, `stream.rs`, `tests.rs`) | the source | 5, 6 |
-| `doc/specs/Configuration_Specification.md`, `doc/specs/Data-Flow.md` | S-M21b.1–6 (on approval) | spec commit |
+| `doc/specs/Configuration_Specification.md`, `doc/specs/Data-Flow.md` | S-M21b.1–6 (applied) | spec commit |
 | `prototypes/stream-capability/` (`tests/probe_k8.rs`, `README.md`, `Cargo.toml`, `Cargo.lock`) | probe K8 | probe commit |
 | `doc/research/Sources_and_Sinks_Expansion.md` | §7 as built (positions, the fingerprint, KS-P1); §11.2's K8 row | probe commit, 7 |
 | `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | §111; DA-SRC-43 🔄 | 7 |
