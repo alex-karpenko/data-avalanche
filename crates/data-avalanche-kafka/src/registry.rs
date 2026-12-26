@@ -111,6 +111,10 @@ pub enum RegistryError {
     /// The registry holds no schema of this id (a 404 on `/schemas/ids/<id>`).
     #[error("the schema registry holds no schema with id {id}")]
     NoSchema { id: u32 },
+    /// A schema's references can't be read as a set: too many, or one import name for two
+    /// schemas. Permanent.
+    #[error("the schema registry: schema id {id}'s references: {detail}")]
+    References { id: u32, detail: String },
     /// A read the registry refused (a 4xx, a redirect, a schema type that isn't Avro or Protobuf).
     #[error("the schema registry refused {what} ({status}): {message}")]
     ReadRefused {
@@ -360,10 +364,9 @@ impl SchemaRegistry {
         &self,
         schema: &RegisteredSchema,
     ) -> Result<Vec<(String, String)>, RegistryError> {
-        let refused = |r: &SchemaReference, message: String| RegistryError::ReadRefused {
-            what: format!("the references of schema id {}", schema.id),
-            status: 200,
-            message: format!("{}: {message}", r.name),
+        let refused = |r: &SchemaReference, message: String| RegistryError::References {
+            id: schema.id,
+            detail: format!("{}: {message}", r.name),
         };
         let mut out: Vec<(String, String)> = vec![];
         let mut seen: HashMap<String, (String, u32)> = HashMap::new();
@@ -405,10 +408,10 @@ impl SchemaRegistry {
         let s = self
             .version(&r.subject, &r.version.to_string())
             .await?
-            .ok_or_else(|| RegistryError::Refused {
-                subject: r.subject.clone(),
+            .ok_or_else(|| RegistryError::ReadRefused {
+                what: format!("{} (subject {:?} version {})", r.name, r.subject, r.version),
                 status: 404,
-                message: format!("no version {} of the reference {}", r.version, r.name),
+                message: "the registry holds no such version".into(),
             })?;
         self.by_version
             .lock()
@@ -1115,8 +1118,12 @@ mod tests {
             reference("a.proto", "b", 1),
         ]);
         let e = r.references(&t).await.unwrap_err();
-        assert!(matches!(e, RegistryError::ReadRefused { .. }), "{e:?}");
+        assert!(
+            matches!(e, RegistryError::References { id: 1, .. }),
+            "{e:?}"
+        );
         assert!(e.to_string().contains("imported as both"), "{e}");
+        assert!(!e.is_transient());
     }
 
     #[tokio::test]
@@ -1127,7 +1134,27 @@ mod tests {
             .map(|i| reference(&format!("{i}.proto"), &format!("s{i}"), 1))
             .collect();
         let e = r.references(&top(many)).await.unwrap_err();
-        assert!(matches!(e, RegistryError::ReadRefused { .. }), "{e:?}");
+        assert!(
+            matches!(e, RegistryError::References { id: 1, .. }),
+            "{e:?}"
+        );
         assert!(e.to_string().contains("more than 256"), "{e}");
+        assert!(!e.is_transient());
+    }
+
+    #[tokio::test]
+    async fn a_reference_the_registry_doesn_t_hold_is_a_permanent_read_refusal() {
+        let (url, _requests) = answering(404, r#"{"message":"Version not found"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r
+            .references(&top(vec![reference("a.proto", "a", 2)]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, RegistryError::ReadRefused { status: 404, .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("a.proto"), "{e}");
+        assert!(!e.is_transient());
     }
 }
