@@ -233,9 +233,13 @@ fn json_text(values: Vec<ColumnValue>) -> serde_json::Value {
                 C::Int16(i) => i.into(),
                 C::Int32(i) => i.into(),
                 C::Int64(i) => i.into(),
-                C::Float32(f) => {
-                    serde_json::Number::from_f64(f64::from(f)).map_or(J::Null, J::Number)
-                }
+                // The f32's own shortest digits, not its widening (1.1, not 1.100000023841858).
+                C::Float32(f) => f
+                    .to_string()
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or(J::Null, J::Number),
                 C::Float64(f) => serde_json::Number::from_f64(f).map_or(J::Null, J::Number),
                 C::Array { values, .. } => json_text(values),
                 C::Json(j) => j,

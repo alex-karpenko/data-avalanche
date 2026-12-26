@@ -657,3 +657,23 @@ fn an_array_of_decimals_carries_the_columns_precision() {
         Some(ColumnValue::Array { element_type, .. }) if *element_type == want
     ));
 }
+
+#[test]
+fn a_float32_element_prints_its_own_digits() {
+    let value = upsert_row(&[(
+        json!({
+            "type": "array", "optional": true, "field": "a",
+            "items": {"type": "float", "optional": true},
+        }),
+        json!([1.1, 2.5, null]),
+    )]);
+    let opts = DecodeOptions {
+        column_types: [("a".to_owned(), L::String)].into(),
+        ..upsert_opts()
+    };
+    let m = json_message(None, Some(&value), &opts).unwrap();
+    assert_eq!(
+        after(&m).get("a"),
+        Some(&ColumnValue::Text("[1.1,2.5,null]".into()))
+    );
+}
