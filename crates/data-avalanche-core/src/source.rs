@@ -1184,6 +1184,19 @@ mod tests {
             serde_json::from_str::<ServerIdentity>(r#"{"engine":"mysql","server_id":7}"#).is_err(),
             "a field of the other engine is refused"
         );
+        let kafka = ServerIdentity::Kafka {
+            cluster_id: "MkU3OEVBNTcwNTJENDM2Qk".into(),
+        };
+        assert_eq!(kafka.to_string(), "Kafka cluster MkU3OEVBNTcwNTJENDM2Qk");
+        let json = serde_json::to_string(&kafka).unwrap();
+        assert_eq!(
+            json,
+            r#"{"engine":"kafka","cluster_id":"MkU3OEVBNTcwNTJENDM2Qk"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerIdentity>(&json).unwrap(),
+            kafka
+        );
     }
 
     #[test]

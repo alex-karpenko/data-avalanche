@@ -14,8 +14,10 @@ pub const TOPIC_NAME_MAX: usize = 249;
 /// One partition's place: the offset of the next message to read, and the timestamp of the
 /// message before it, the last one the stream read. A start reads that message again to tell the
 /// topic is still the one the stream read (probe K8g): a topic deleted and created again restarts
-/// its offsets, and a timestamp that differs, or no message there, says so. `None` when the
-/// stream has read nothing from the partition.
+/// its offsets, and a timestamp that differs says so. `None` when the stream has read no message
+/// of the partition since it stood there (a start at the partition's end). Past a transaction's
+/// commit marker the offset moves on and the fingerprint stays the last message's: the start's
+/// read then finds the marker, which decides nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionOffset {
     pub next: u64,
@@ -105,11 +107,20 @@ impl KafkaOffsets {
         other.iter().all(|(t, p, o)| self.next(t, p) >= o.next)
     }
 
-    /// Each partition at the later of the two places (a fingerprint goes with its offset).
+    /// Each partition at the later of the two places (a fingerprint goes with its offset). At
+    /// the same offset a fingerprint only `other` has is taken: the stream learned the message's
+    /// timestamp after it reached the offset (a replay's last message).
     pub fn union(&self, other: &Self) -> Self {
         let mut out = self.clone();
         for (t, p, o) in other.iter() {
-            if out.next(t, p) < o.next || out.get(t, p).is_none() {
+            let take = match out.get(t, p) {
+                None => true,
+                Some(a) => {
+                    a.next < o.next
+                        || (a.next == o.next && a.fingerprint.is_none() && o.fingerprint.is_some())
+                }
+            };
+            if take {
                 out.set(t, p, *o);
             }
         }
@@ -131,7 +142,7 @@ impl KafkaOffsets {
 
 /// Why `name` can't be a Kafka topic's name: longer than [`TOPIC_NAME_MAX`], empty, `.` or `..`,
 /// or with a character other than ASCII letters, digits, `.`, `_` and `-`. No character is
-/// replaced, unlike Debezium does: two names would become one.
+/// replaced, as Debezium's are: two names would become one.
 pub fn topic_name_error(name: &str) -> Option<String> {
     if name.is_empty() || name == "." || name == ".." {
         return Some(format!("{name:?} isn't a Kafka topic name"));
@@ -263,6 +274,19 @@ mod tests {
     fn union_takes_the_later_place_and_its_fingerprint() {
         let u = pos("t/0=5@50,t/1=3@30").union(&pos("t/0=4@40,t/1=9@90,u/0=1"));
         assert_eq!(u, pos("t/0=5@50,t/1=9@90,u/0=1"));
+        // A partition at offset 0 that only the other side names joins it.
+        assert_eq!(pos("t/0=5").union(&pos("t/1=0")), pos("t/0=5,t/1=0"));
+    }
+
+    /// At the same offset, a fingerprint the position lacks is taken; one it has stays.
+    #[test]
+    fn union_takes_a_fingerprint_at_the_same_offset() {
+        assert_eq!(
+            pos("t/0=5,t/1=3").union(&pos("t/0=5@50")),
+            pos("t/0=5@50,t/1=3")
+        );
+        assert_eq!(pos("t/0=5@50").union(&pos("t/0=5@60")), pos("t/0=5@50"));
+        assert_eq!(pos("t/0=5@50").union(&pos("t/0=5")), pos("t/0=5@50"));
     }
 
     #[test]
