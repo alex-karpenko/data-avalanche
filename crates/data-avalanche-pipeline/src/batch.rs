@@ -871,6 +871,7 @@ mod tests {
             offset: 2,
         };
         assert_eq!(made_order(&kafka, Some(last)), (kafka.clone(), last));
+        assert_eq!(made_order(&kafka, None).0, kafka);
         assert_eq!(
             made_order(&kafka, None).1.lineage_text(),
             "0000000000:00000000000000000000"

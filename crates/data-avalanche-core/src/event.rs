@@ -98,6 +98,22 @@ impl PartialOrd for SourceSeq {
 }
 
 impl SourceSeq {
+    /// A total order, for sorting: [`PartialOrd`]'s where that is defined; otherwise by dialect,
+    /// then a Kafka seq by partition. Keep-last never uses it: it decides nothing between two
+    /// partitions.
+    pub fn total_cmp(&self, other: &Self) -> Ordering {
+        let key = |s: &Self| match *s {
+            Self::Pg(lsn) => (0u8, lsn.0, 0, 0),
+            Self::Binlog {
+                file_index,
+                end_log_pos,
+                index,
+            } => (1, file_index, end_log_pos, u64::from(index)),
+            Self::Kafka { partition, offset } => (2, u64::from(partition), offset, 0),
+        };
+        key(self).cmp(&key(other))
+    }
+
     /// The `_seq` lineage text (Q-M3-2): fixed width, so text order is source order.
     /// PG `{:08X}/{:08X}` (`00000000/0000000A`), binlog `{:010}:{:020}:{:010}` (file index,
     /// offset, index, DA-FLOW-9), Kafka `{:010}:{:020}` (partition, offset: text order is offset
@@ -284,6 +300,30 @@ mod tests {
         );
         assert_eq!(k(3, 42).to_string(), "3@42");
         assert!(k(0, 9).lineage_text() < k(0, 10).lineage_text());
+    }
+
+    /// `total_cmp` agrees with `partial_cmp` where that is defined, and orders the rest.
+    #[test]
+    fn total_cmp_extends_the_partial_order() {
+        let k = |partition, offset| SourceSeq::Kafka { partition, offset };
+        let b = SourceSeq::binlog("mysql-bin.000009", 900).unwrap();
+        let seqs = [
+            k(0, 9),
+            k(1, 0),
+            k(0, 10),
+            SourceSeq::Pg(Lsn(3)),
+            b,
+            k(1, 7),
+        ];
+        for x in &seqs {
+            for y in &seqs {
+                if let Some(o) = x.partial_cmp(y) {
+                    assert_eq!(x.total_cmp(y), o, "{x} {y}");
+                }
+            }
+        }
+        assert_eq!(k(0, 10).total_cmp(&k(1, 0)), Ordering::Less);
+        assert_eq!(k(1, 0).total_cmp(&k(0, 10)), Ordering::Greater);
     }
 
     #[test]

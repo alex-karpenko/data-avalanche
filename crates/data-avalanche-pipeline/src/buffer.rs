@@ -447,13 +447,14 @@ impl TableBuffer {
 
     /// A key's buffered image and `event` must be ordered by `_seq` for keep-last to pick the
     /// newer: a Kafka key read from two partitions of the topic within one flush isn't (KS-P1).
-    /// The table halts rather than guess which change came last.
+    /// The table halts rather than guess which change came last. A re-snapshot doesn't help: a
+    /// replayed message keeps its own `_seq` (D-M21b.7).
     fn ordered(&self, key: &Key, event: &CdcEvent) -> Result<(), AccumulatorError> {
         match self.latest(key) {
             Some(stored) if stored.seq.partial_cmp(&event.change_seq).is_none() => {
                 Err(self.halt(HaltReason::NotReplicable {
                     reason: format!(
-                        "a key's changes came at {} and {}, whose order is unknown (a Kafka key in two partitions of its topic, after the topic's partitions were added or its key changed); re-snapshot the table",
+                        "a key's changes came at {} and {}, whose order is unknown: the key is in two partitions of its topic (its partitions were added, or its key changed upstream); a re-snapshot replays the same messages, so the table can't be mirrored from this topic as it is",
                         stored.seq, event.change_seq
                     ),
                 }))
@@ -587,14 +588,16 @@ impl TableBuffer {
         self.open_events = 0;
     }
 
-    /// Takes the committed layer in `_seq` order; a key change's delete (same `_seq` as its upsert)
-    /// comes first.
+    /// Takes the committed layer in `_seq` order ([`SourceSeq::total_cmp`]: a Kafka table's
+    /// partitions one after the other); a key change's delete (same `_seq` as its upsert) comes
+    /// first.
     pub fn take_committed(&mut self) -> Vec<CollapsedRow> {
         let mut rows: Vec<CollapsedRow> =
             std::mem::take(&mut self.committed).into_values().collect();
         rows.sort_by(|a, b| {
-            let seq = a.seq.partial_cmp(&b.seq).unwrap_or(Ordering::Equal);
-            seq.then_with(|| (a.kind == RowKind::Upsert).cmp(&(b.kind == RowKind::Upsert)))
+            a.seq
+                .total_cmp(&b.seq)
+                .then_with(|| (a.kind == RowKind::Upsert).cmp(&(b.kind == RowKind::Upsert)))
         });
         self.committed_bytes = 0;
         self.committed_events = 0;
@@ -760,10 +763,6 @@ mod tests {
     /// one partition the later offset wins, across the two layers too.
     #[test]
     fn a_kafka_key_from_two_partitions_halts_the_table() {
-        let kafka = |partition, offset, e: CdcEvent| CdcEvent {
-            change_seq: SourceSeq::Kafka { partition, offset },
-            ..e
-        };
         let mut b = buffer();
         b.apply(&kafka(0, 5, insert(0, 1, "a"))).unwrap();
         b.commit_txn();
@@ -781,6 +780,86 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let one = rows.iter().find(|r| r.values[0] == ColumnValue::Int64(1));
         assert_eq!(one.unwrap().values[1], text("b"), "{rows:?}");
+    }
+
+    fn kafka(partition: u32, offset: u64, e: CdcEvent) -> CdcEvent {
+        CdcEvent {
+            change_seq: SourceSeq::Kafka { partition, offset },
+            ..e
+        }
+    }
+
+    /// KS-P1 against the committed layer alone: the open layer holds nothing for the key.
+    #[test]
+    fn a_kafka_key_halts_against_the_committed_layer_alone() {
+        let mut b = buffer();
+        b.apply(&kafka(0, 5, insert(0, 1, "a"))).unwrap();
+        b.commit_txn();
+        match b.apply(&kafka(1, 0, update(0, 1, text("b")))) {
+            Err(AccumulatorError::Halt {
+                reason: HaltReason::NotReplicable { reason },
+                ..
+            }) => assert_eq!(
+                reason,
+                "a key's changes came at 0@5 and 1@0, whose order is unknown: the key is in two \
+                 partitions of its topic (its partitions were added, or its key changed upstream); \
+                 a re-snapshot replays the same messages, so the table can't be mirrored from this \
+                 topic as it is"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let rows = flush(&mut b);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[1], text("a"));
+    }
+
+    /// KS-P1 on a moved row's old key: the new key is free, the old one was buffered from another
+    /// partition.
+    #[test]
+    fn a_kafka_key_move_halts_on_the_old_keys_order() {
+        let mut b = buffer();
+        b.apply(&kafka(0, 5, insert(0, 1, "a"))).unwrap();
+        let moved = event(
+            Op::Update,
+            0,
+            Some(row(1, text("a"))),
+            Some(row(2, text("b"))),
+        );
+        assert_eq!(
+            halt_code(b.apply(&kafka(1, 0, moved.clone()))),
+            "TABLE_NOT_REPLICABLE"
+        );
+        // From the key's own partition the move applies.
+        b.apply(&kafka(0, 6, moved)).unwrap();
+        let rows = flush(&mut b);
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// The committed layer of a Kafka table spans partitions, whose `_seq`s don't compare: the
+    /// flush still sorts them (a total order) and keeps each partition's rows in offset order.
+    #[test]
+    fn a_flush_orders_kafka_rows_of_two_partitions() {
+        for round in 0..50u64 {
+            let mut b = buffer();
+            for k in 0..40i64 {
+                let partition = u32::try_from(k % 2).unwrap();
+                let offset = u64::try_from(k).unwrap().wrapping_mul(7919 + round) % 1009;
+                b.apply(&kafka(partition, offset, insert(0, k, "a")))
+                    .unwrap();
+            }
+            let rows = flush(&mut b);
+            assert_eq!(rows.len(), 40);
+            let seqs: Vec<(u32, u64)> = rows
+                .iter()
+                .map(|r| match r.seq {
+                    SourceSeq::Kafka { partition, offset } => (partition, offset),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let mut sorted = seqs.clone();
+            sorted.sort_unstable();
+            assert_eq!(seqs, sorted, "round {round}");
+        }
     }
 
     #[test]
