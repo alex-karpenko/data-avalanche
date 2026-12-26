@@ -22,15 +22,17 @@ use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 
 use crate::batch;
-use crate::decide::{Decision, Facts, KEYLESS_HALT_CLEARED, KEYLESS_NOT_COPIED, Plan, decide};
+use crate::decide::{
+    Decision, Facts, KEYLESS_HALT_CLEARED, KEYLESS_NOT_COPIED, Plan, decide, is_gap,
+};
 use crate::jobs::{Jobs, Taken};
 use crate::schema_change::{Planned, missing_columns, soft_dropped};
 use crate::session::{Core, End, Session};
 use crate::settings::Settings;
 use crate::status::Streak;
 use crate::{
-    Command, CommitGuard, Exit, HookAction, HookPoint, Hooks, NoHooks, NoObserver, Observer, Phase,
-    RowsRead, Tuning, Unguarded, WorkerError, WorkerStatus,
+    Command, CommitGuard, Exit, HookAction, HookPoint, Hooks, NoHooks, NoObserver, NoTimeline,
+    Observer, Phase, RowsRead, Timeline, Tuning, Unguarded, WorkerError, WorkerStatus,
 };
 
 /// What a worker runs against.
@@ -49,6 +51,8 @@ pub struct WorkerDeps {
     /// Whether this lease term already ended the stream position's other reader (DA-SRC-28):
     /// every worker run of the term shares it.
     pub reader_ended: Arc<AtomicBool>,
+    /// Where a start records the gaps it warns of (`table.gap`, Data-Flow Phase 0 step 2 §).
+    pub timeline: Arc<dyn Timeline>,
 }
 
 impl std::fmt::Debug for WorkerDeps {
@@ -71,6 +75,7 @@ impl WorkerDeps {
             hooks: Arc::new(NoHooks),
             observer: Arc::new(NoObserver),
             reader_ended: Arc::new(AtomicBool::new(false)),
+            timeline: Arc::new(NoTimeline),
         }
     }
 }
@@ -110,6 +115,7 @@ impl PipelineWorker {
             guard: deps.guard,
             hooks: deps.hooks,
             observer: deps.observer,
+            timeline: deps.timeline,
             tuning,
             control: control_rx,
             status: status_tx,
@@ -808,6 +814,9 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let mut requests = vec![];
     let mut abandoned = vec![];
     let mut schemas = vec![];
+    // The warnings that a table's changes before now are missing: each recorded in the
+    // timeline before the start persists what it decided (Data-Flow Phase 0 step 2 §).
+    let mut gaps: Vec<(TableRef, String)> = vec![];
     // What this start does to `dumps.json`: a table a dump mode dumps or stops goes in, one that
     // streams from here goes out. A halted table, and one not resolved now, keeps its entry.
     let mut dumped_now = BTreeSet::new();
@@ -857,6 +866,9 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         };
         if let Some(w) = warning {
             warnings.push(format!("table {table}: {w}"));
+            if is_gap(&w) {
+                gaps.push((table.clone(), w));
+            }
         }
         // A request is pushed once the table passed the checks below that can halt it: a table
         // halted in this pass gets no `in_progress` document (final review M5).
@@ -1133,7 +1145,13 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         }
     }
 
-    // Persist, in this order: a restart in between redoes what follows.
+    // Persist, in this order: a restart in between redoes what follows. The gaps first: once
+    // `dumps.json` drops a table or the checkpoint moves, no later start warns of its gap again,
+    // so a crash after their write records them again, and one before it loses none.
+    for (table, warning) in &gaps {
+        core.may_write()?;
+        core.timeline.gap(table, warning).await?;
+    }
     for (table, reason) in &halts {
         core.may_write()?;
         core.docs
@@ -1536,12 +1554,7 @@ mod tests {
         p: &Pipeline,
         drive: impl FnOnce(watch::Receiver<WorkerStatus>) -> F,
     ) -> (Result<Exit, WorkerError>, WorkerStatus) {
-        let deps = WorkerDeps::new(
-            Arc::new(w.source.clone()),
-            Arc::new(w.sink.clone()),
-            w.docs.clone(),
-        );
-        let (worker, handle) = PipelineWorker::new(p, deps, fast());
+        let (worker, handle) = PipelineWorker::new(p, deps(w), fast());
         let status = handle.status.clone();
         let driver = async move {
             drive(handle.status.clone()).await;
@@ -1675,6 +1688,11 @@ mod tests {
         assert_eq!(w.source.reads(&t("b")), 0);
         assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
         assert!(st.warnings[0].contains("public.b") && st.warnings[0].contains("lost"));
+        // Data-Flow Phase 0 step 2 §: the gap is in the timeline too, `a`'s snapshot isn't.
+        let gaps = w.gaps.recorded();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].0, "public.b");
+        assert_eq!(format!("table public.b: {}", gaps[0].1), st.warnings[0]);
     }
 
     /// The sink learns the source's origin from the preflight before it creates a table (the
@@ -2923,6 +2941,7 @@ mod tests {
         assert!(w.source.reads(&t("a")) > reads, "snapshotted again");
         assert_eq!(w.ids("a"), [1, 2, 7, 8]);
         assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+        assert!(w.gaps.recorded().is_empty(), "copied again: no gap");
     }
 
     /// S-M20a.6: switched to `never`, the dumped table streams, and the start warns that its
@@ -2947,6 +2966,65 @@ mod tests {
               snapshot mode never takes no snapshot: changes before now are missing; snapshot \
               the table on demand"
             ]
+        );
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+        assert_eq!(
+            w.gaps.recorded(),
+            [("public.a".to_owned(), NEVER_DUMPED_A.to_owned())],
+            "the gap is in the timeline"
+        );
+    }
+
+    /// `a`'s gap under `never` after [`dump_a_beside_b`], as the timeline records it.
+    const NEVER_DUMPED_A: &str = "the table was copied by a dump mode and not streamed since, and snapshot mode \
+              never takes no snapshot: changes before now are missing; snapshot the table on \
+              demand";
+
+    /// DA-SNAP-26 (Data-Flow Phase 0 step 2 §): a start that records `a`'s gap and dies at its
+    /// `dumps.json` write leaves `a` in the file, so the next start warns and records it again:
+    /// the warning repeats, and isn't lost.
+    #[tokio::test]
+    async fn a_crash_after_the_gap_is_recorded_records_it_again() {
+        let w = World::new(&["a", "b"]);
+        dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        w.store.fail_writes(data_avalanche_state::DUMPS_KEY, 1);
+        let (end, _) = run(&w, &mode("mode: never"), async |_| {}).await;
+        assert!(end.is_err(), "the start fails at the dumps write");
+        assert_eq!(w.gaps.recorded().len(), 1, "recorded before the write");
+        assert_eq!(w.docs.dumps().await.unwrap().tables, [t("a")]);
+        let (end, st) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(st.warnings, [format!("table public.a: {NEVER_DUMPED_A}")]);
+        let a = ("public.a".to_owned(), NEVER_DUMPED_A.to_owned());
+        assert_eq!(w.gaps.recorded(), [a.clone(), a], "recorded again");
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+    }
+
+    /// DA-SNAP-26: a gap the timeline can't record fails the start before it persists anything
+    /// it decided: `a` stays in `dumps.json`, and the start after it records the gap.
+    #[tokio::test]
+    async fn a_gap_the_timeline_refuses_fails_the_start_before_its_writes() {
+        let w = World::new(&["a", "b"]);
+        dump_a_beside_b(&w, &mode(DUMPED_A)).await;
+        w.gaps.fail(1);
+        let (end, _) = run(&w, &mode("mode: never"), async |_| {}).await;
+        assert!(
+            matches!(end, Err(WorkerError::State(_))),
+            "a state error, retried: {end:?}"
+        );
+        assert!(w.gaps.recorded().is_empty());
+        assert_eq!(w.docs.dumps().await.unwrap().tables, [t("a")], "kept");
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(
+            w.gaps.recorded(),
+            [("public.a".to_owned(), NEVER_DUMPED_A.to_owned())]
         );
         assert!(w.docs.dumps().await.unwrap().tables.is_empty());
     }
@@ -2977,6 +3055,11 @@ mod tests {
                     st.warnings,
                     [format!("table public.a: {KEYLESS_GAP}")],
                     "{snapshots}"
+                );
+                assert_eq!(
+                    w.gaps.recorded(),
+                    [("public.a".to_owned(), KEYLESS_GAP.to_owned())],
+                    "the gap is in the timeline"
                 );
                 assert!(w.docs.dumps().await.unwrap().tables.is_empty());
             } else {
@@ -3622,6 +3705,7 @@ mod tests {
             docs: fresh_docs,
             store,
             ears: Arc::default(),
+            gaps: Arc::default(),
         };
         let (end, st) = run(&wiped, &mode("mode: initial"), async |status| {
             streamed(&status, &wiped).await;
@@ -3929,11 +4013,14 @@ mod tests {
     }
 
     fn deps(w: &World) -> WorkerDeps {
-        WorkerDeps::new(
-            Arc::new(w.source.clone()),
-            Arc::new(w.sink.clone()),
-            w.docs.clone(),
-        )
+        WorkerDeps {
+            timeline: w.gaps.clone(),
+            ..WorkerDeps::new(
+                Arc::new(w.source.clone()),
+                Arc::new(w.sink.clone()),
+                w.docs.clone(),
+            )
+        }
     }
 
     /// The source's rows of `table`, as the sink's `id`s and `doc`s.

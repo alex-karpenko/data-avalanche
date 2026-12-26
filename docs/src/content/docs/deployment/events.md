@@ -49,6 +49,7 @@ its pipeline only when it names one the cluster runs.
 | `pipeline.degraded`, `pipeline.recovered` | warning, info | sink commits or state writes start failing and being retried; succeed again |
 | `pipeline.removed` | info, warning | a pipeline gone from the config is drained and its source's slot and publication torn down; a warning when that waits for its lease to expire |
 | `table.halted`, `table.resumed` | error, info | a table halts, with its reason; runs again after a snapshot job brought it back |
+| `table.gap` | warning | a pipeline starts streaming a table whose changes before now are missing, with the reason: under `snapshots.mode: never` after a lost position, a source change, a dump mode or the table's addition; or a table without a primary key, which is never copied. Recorded before the start goes on, so a crash may record it twice but never loses it. Snapshot the table on demand to fill the gap (a table without a key can't be) |
 | `schema.applied`, `schema.degraded` | info, warning | a source schema change is evolved into the sink, fully or in part (a change the sink refuses halts the table) |
 | `job.completed`, `job.failed`, `job.cancelled` | info, error, warning | a snapshot job ends; a cancelled one names who cancelled it and how many of its tables were copied |
 | `member.joined`, `member.restarted`, `member.draining`, `member.left` | info | a node joins, restarts, starts handing its pipelines off, leaves |

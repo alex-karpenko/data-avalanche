@@ -522,6 +522,17 @@ pub(crate) fn recorded_node(
     docs: &data_avalanche_state::PipelineDocs,
     factory: &TestFactory,
 ) -> (Node, Arc<data_avalanche_state::Events>) {
+    recorded_node_of(name, store, docs, factory, pipeline())
+}
+
+/// [`recorded_node`], running pipeline `p`.
+pub(crate) fn recorded_node_of(
+    name: &str,
+    store: &Arc<ScriptedStore>,
+    docs: &data_avalanche_state::PipelineDocs,
+    factory: &TestFactory,
+    p: data_avalanche_config::Pipeline,
+) -> (Node, Arc<data_avalanche_state::Events>) {
     let events = Arc::new(data_avalanche_state::Events::new(DocStore::new(Arc::new(
         ObjectStoreVersioned::new(Arc::new(InMemory::new()), "state").unwrap(),
     ))));
@@ -533,7 +544,7 @@ pub(crate) fn recorded_node(
         &crate::Feed::new(),
     )
     .0;
-    (node_of(deps, docs), events)
+    (node_running(p, deps, docs), events)
 }
 
 /// The kinds and objects recorded so far, oldest first, once `cond` holds of them (on the test
@@ -568,7 +579,15 @@ pub(crate) async fn events_until(
 }
 
 fn node_of(deps: crate::ControllerDeps, docs: &data_avalanche_state::PipelineDocs) -> Node {
-    let (controller, status) = crate::PipelineController::new(pipeline(), docs.clone(), &deps);
+    node_running(pipeline(), deps, docs)
+}
+
+fn node_running(
+    p: data_avalanche_config::Pipeline,
+    deps: crate::ControllerDeps,
+    docs: &data_avalanche_state::PipelineDocs,
+) -> Node {
+    let (controller, status) = crate::PipelineController::new(p, docs.clone(), &deps);
     let (target, rx) = tokio::sync::watch::channel(crate::Target::Own);
     Node {
         status,

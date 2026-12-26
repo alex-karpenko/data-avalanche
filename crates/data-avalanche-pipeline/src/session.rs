@@ -33,7 +33,7 @@ use crate::watchdog::Watchdog;
 use crate::writer::{self, Job, WriterCtx, WriterEvent};
 use crate::{
     Accumulator, AccumulatorError, Command, CommitGuard, Exit, FlushReason, Hooks, Observer, Phase,
-    RowsRead, Tuning, WorkerError, WorkerStatus,
+    RowsRead, Timeline, Tuning, WorkerError, WorkerStatus,
 };
 
 /// What every session of one worker shares.
@@ -46,6 +46,8 @@ pub(crate) struct Core {
     pub guard: Arc<dyn CommitGuard>,
     pub hooks: Arc<dyn Hooks>,
     pub observer: Arc<dyn Observer>,
+    /// [`crate::WorkerDeps::timeline`].
+    pub timeline: Arc<dyn Timeline>,
     pub tuning: Tuning,
     pub control: mpsc::Receiver<Command>,
     pub status: watch::Sender<WorkerStatus>,

@@ -25,6 +25,7 @@ mod settings;
 pub mod status;
 #[cfg(test)]
 mod test_support;
+pub mod timeline;
 mod watchdog;
 pub mod worker;
 mod writer;
@@ -42,4 +43,5 @@ pub use status::{
     CHANGES_WINDOW, Command, Exit, LeftPending, Phase, ReconcileLog, RowsRead, SnapshotProgress,
     TableCommit, TableFigures, Tuning, WorkerStatus,
 };
+pub use timeline::{NoTimeline, Timeline};
 pub use worker::{PipelineWorker, WorkerDeps, WorkerHandle};

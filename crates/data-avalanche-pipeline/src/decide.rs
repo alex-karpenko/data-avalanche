@@ -43,6 +43,13 @@ pub(crate) const KEYLESS_NOT_COPIED: &str = "it has no primary key, so it isn't 
 pub(crate) const KEYLESS_GAP: &str = "it has no primary key, so it isn't copied: its changelog \
      lacks the changes made before this start that the stream didn't bring";
 
+/// A warning [`decide`] returns says that the table's changes before now are missing (Data-Flow
+/// Phase 0 step 2 §): every one but [`KEYLESS_NOT_COPIED`], which says the table's log starts
+/// where the pipeline first tracked it.
+pub(crate) fn is_gap(warning: &str) -> bool {
+    warning != KEYLESS_NOT_COPIED
+}
+
 /// Why a job's halted keyless table isn't copied: the job clears its halt, and it streams on.
 pub(crate) const KEYLESS_HALT_CLEARED: &str = "it has no primary key, so it isn't copied: its \
      halt is cleared, and its changelog lacks the changes made while it was halted";
@@ -172,6 +179,54 @@ mod tests {
             keyless: false,
             dumped: false,
         }
+    }
+
+    /// Data-Flow Phase 0 step 2 §: every warning `decide` returns is a gap (`never`'s "changes
+    /// before now are missing", a keyless table's [`KEYLESS_GAP`]) but [`KEYLESS_NOT_COPIED`],
+    /// over every mode, plan and fact.
+    #[test]
+    fn every_warning_but_not_copied_is_a_gap() {
+        let plans = [RESUME, FIRST, LOST, ADOPTED, CHANGED];
+        let modes = [
+            M::Initial,
+            M::Always,
+            M::Never,
+            M::DumpAlways,
+            M::DumpInitial,
+        ];
+        let (mut gaps, mut notes) = (0, 0);
+        for bits in 0u8..64 {
+            let bit = |n: u8| bits & (1 << n) != 0;
+            let f = Facts {
+                tracked_before: bit(0),
+                in_progress: bit(1),
+                sink_has_table: bit(2),
+                added: bit(3),
+                keyless: bit(4),
+                dumped: bit(5),
+            };
+            for mode in modes {
+                for plan in plans {
+                    let Some(w) = decide(mode, plan, f).1 else {
+                        continue;
+                    };
+                    if is_gap(&w) {
+                        gaps += 1;
+                        assert!(
+                            w == KEYLESS_GAP || w.contains("changes before now are missing"),
+                            "{mode:?} {plan:?} {f:?}: {w}"
+                        );
+                    } else {
+                        notes += 1;
+                        assert_eq!(w, KEYLESS_NOT_COPIED, "{mode:?} {plan:?} {f:?}");
+                    }
+                }
+            }
+        }
+        assert!(
+            gaps > 0 && notes > 0,
+            "both kinds met: {gaps} gaps, {notes} notes"
+        );
     }
 
     /// M20a: a keyless table streams wherever a keyed one would snapshot, with the warning; a dump
