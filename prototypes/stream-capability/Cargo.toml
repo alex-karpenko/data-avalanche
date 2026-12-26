@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_Expansion.md §11): K9 replay order, O2 writer type coverage, K11 PostgreSQL transaction identity, O1, O3; and for 1.4.0's Kafka sink (§5): K1-K7 transactions, fencing, markers, timeouts, sizes, the registry, the debezium envelope"
+description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_Expansion.md §11): K9 replay order, O2 writer type coverage, K11 PostgreSQL transaction identity, O1, O3; and for 1.4.0's Kafka sink (§5): K1-K7 transactions, fencing, markers, timeouts, sizes, the registry, the debezium envelope; and for 1.5.0's Kafka source (§7): K8 the consumer"
 
 # Same convention as the other prototypes: the probe code is gated behind features and OFF by
 # default, so a plain `cargo test` stays instant and green.
@@ -24,6 +24,7 @@ description = "Capability probes for 1.3.0's changelog path (Sources_and_Sinks_E
 #   cargo test --features k7 --test probe_k7 k7_jdbc_sink -- --nocapture --test-threads=1  # + the JDBC sink
 #   cargo test --features k12 --test probe_k12 -- --nocapture --test-threads=1   # + the Protobuf converter
 #   cargo test --features k13 --test probe_k13 -- --nocapture --test-threads=1   # + ExtractNewRecordState
+#   cargo test --features kafka --test probe_k8 -- --nocapture --test-threads=1   # Kafka 4.4, 3.9, Redpanda; about 3 minutes
 #
 # The arrow line is the workspace's (59, as deltalake 1.1 resolves it): a writer that needs
 # another arrow major can't go into the workspace (Multi_Sink §6.6).

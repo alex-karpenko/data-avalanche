@@ -248,7 +248,7 @@ Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What
 | Topic ids (KIP-516) | yes (2.8+) | yes | `ServerIdentity::Kafka`'s topic ids work on both |
 | 2PC (KIP-939) | no | 4.1+, opt-in | not needed: our marker lives in the same Kafka transaction |
 
-**Testing:** 4.x on every change, 3.9 weekly, as the source versions are tested (`Source_Version_Support.md`). Probes K1–K4 and K8 run on both (K1–K4 ran on both, and on Redpanda, 2026-12-23).
+**Testing:** 4.x on every change, 3.9 weekly, as the source versions are tested (`Source_Version_Support.md`). Probes K1–K4 and K8 run on both (K1–K4 ran on both, and on Redpanda, 2026-12-23; K8 on both and on Redpanda, 2026-12-26).
 
 **Decision Q-SS-11** (Oleksii, 2026-12-13): 3.9 is tested in KRaft mode only. ZooKeeper clusters are documented as "should work, untested": the client's protocol is the same in both modes.
 
@@ -454,7 +454,7 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | K5 | Message-size limits and compression; oversize error surfaced |
 | K6 | Schema Registry: register, compatibility (BACKWARD add/drop/widen), Confluent framing via `arrow-avro` |
 | K7 | **Debezium parity:** our encoder vs real Debezium 3.x output for every type in the compose PG/MySQL fixtures; a Kafka Connect JDBC sink rebuilds the table from our topic |
-| K8 | Consumer: assign+seek, `OffsetOutOfRange`, topic re-create (topic id), partition added; the §7.1 re-read job beside the live stream |
+| K8 | Consumer: assign+seek, `OffsetOutOfRange`, topic re-create (topic id), partition added, an open transaction's last stable offset, the cluster id, a stored offset's fingerprint |
 | K9 | Replay determinism of a transaction's event order (pgoutput, binlog), the basis of the split-slice skip |
 | K10 | MSK IAM / OAUTHBEARER callback; Event Hubs transactions (cloud, weekly) |
 | O1 | Object sink: deterministic overwrite + marker CAS under crash, on RustFS/Azurite/GCS |
@@ -472,12 +472,12 @@ The probes go in `prototypes/stream-capability/`, run against compose services, 
 | O1 (2026-12-18) | ✅ on RustFS 1.0.7 and Azurite 3.38.0 (`object_store` 0.14.2): overwrites atomic for readers (one PUT and multipart; on RustFS a read cut by an overwrite fails, never splices); create-only and version-checked updates refuse the loser, one of 8 racers wins; listings consistent at once; a crash before the CAS and its replay land every transaction once. ❌ **A file named by its first transaction alone loses data to a zombie** whose PUT lands after the new owner's commit; with the owner epoch in the name nothing is lost (§6 step 1 amended). Real GCS and S3 not in the table (cloud gates) |
 | O3 (2026-12-18) | DuckDB 2.0.1 reads all four encodings (Parquet, JSON lines, CSV, Avro) by name across an added column; Spark 4.3.0 reads Parquet (`mergeSchema`) and JSON lines, ❌ CSV by position (silently wrong), ⚠️ Avro with one file's schema (the new column hidden). ❌ Spark refuses a Parquet file with a `UUID` column, and by default any file with a `time` column. ❌ `time` beyond a day is refused by every reader. ❌ DuckDB's `avro` refuses `local-timestamp-micros`. The clamped `±infinity` dates and timestamps read without an error, as extreme values. M19e's choices: `uuid` in Parquet, long `time`, CSV and Avro across schema changes |
 
-### 11.2 Kafka probes K1–K7, K12, K13 (2026-12-23 to 25, `prototypes/stream-capability/`, M20b, M20e, M20f)
+### 11.2 Kafka probes K1–K8, K12, K13 (2026-12-23 to 26, `prototypes/stream-capability/`, M20b, M20e, M20f, M21b)
 
 Measured with `rdkafka` 0.40.0 (librdkafka 2.16.0) on Kafka 4.4.0, Kafka 3.9.2 (KRaft) and Redpanda
 v26.3.2, from the probe's own `compose.yaml` (Schema Registry 8.4.1, Debezium Connect 3.8.0.Final).
-The three brokers answered the same on every probe except where a row says so. K8 and K10 remain
-for M20c and later.
+The three brokers answered the same on every probe except where a row says so. K10 remains
+(it needs the clouds).
 
 | Probe | Result |
 |---|---|
@@ -491,10 +491,11 @@ for M20c and later.
 | K6 (README "K6") | ✅ Registry 8.4.1, BACKWARD: a column added as `["null","string"]` with default `null` is compatible, without a default `READER_FIELD_MISSING_DEFAULT_VALUE`; a dropped column is compatible; `long` to `int` and `string` to `int` are `TYPE_MISMATCH`; `int` to `long` is compatible. ✅ `arrow-avro`'s `FingerprintStrategy::Id` rows start `00` and the big-endian id, and the registry's own `kafka-avro-console-consumer` reads all 3 rows (`i64::MAX` exact). Not measured: whether `arrow-avro`'s own schema for a nullable column carries `default: null` (M20d checks) |
 | K7 capture (README "K7, the capture") | ✅ Debezium 3.8.0.Final (JSON with schemas, and Confluent's `AvroConverter`) and our own source on the same changes to PostgreSQL 19 and MySQL 9.7 are checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium/`): 8 events and 3 tombstones on PostgreSQL, 5 and 2 on MySQL. The `debezium` envelope matches every field of them except the divergences in `Type_Mapping.md`'s Hop 3c. An update that changes the key is three Debezium messages (a `d`, its tombstone, a `c`); a default-identity delete's before-image is the key alone, with `NOT NULL` columns at their type's fallback; the unchanged-TOAST placeholder is written in each type's own form |
 | K7 consumers (README "K7, the consumers") | ✅ Debezium's JDBC sink (3.8.0.Final) rebuilt each server's `types` table from a topic our envelope wrote, in JSON and in Avro (read through Confluent's `AvroConverter`), with the differences listed in the README (PostgreSQL's infinities land as 0 in JSON; MySQL's negative `time` can't go to PostgreSQL's `time`). **Tombstones** (D-M20b.7): without them all four runs rebuilt; with them PostgreSQL rebuilt in both encodings, and MySQL's two runs failed at about 121 s with `Cannot invoke "org.apache.kafka.connect.data.Struct.schema()" because "data" is null` and created no table. The sink creates a missing table from the first record of the batch it writes, which on MySQL was a tombstone (key 1's last record after the key change). Inferred, not measured: the sink's default deduplicating buffer keeps each key's last record in the order the keys first came |
+| K8 (README "K8", M21b, 2026-12-26) | ✅ A consumer assigned by hand reads exactly from stored offsets and resumes past transaction markers; ⚠️ librdkafka refuses `assign` without a `group.id`, so the source names a group it never joins (a commit to it works, for lag tools). With `auto.offset.reset=error` a stored offset below the log's start or past its end is `AutoOffsetReset`, never a jump. ⚠️ **A topic deleted and created again** reads on silently from a stored offset inside the new log; the cluster id doesn't change and topic ids aren't in `rdkafka`'s safe API, so the position keeps each partition's last message timestamp (a fingerprint), which differs after the re-creation on all three brokers. ⚠️ Two default `apache/kafka` deployments report the same cluster id (Redpanda: `redpanda.<uuid>`). Added partitions reach a manually assigned consumer only once assigned (the metadata shows them in about 0.4 s). A `read_committed` client's watermarks end at the last stable offset; the statistics give both ends |
 | K12 (README "K12", M20e, 2026-12-24) | ✅ Debezium 3.8.0.Final through Confluent's `ProtobufConverter` 8.4.1 (`optional.for.nullables=true`) on K7's workloads, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium-protobuf/`): the `.proto` text the registry keys ids by, the framing (`0x00`, the id, the message index `[0]`), a decimal's `precision` the value's digit count; a null array element fails the converter (the task `FAILED`, `NullPointerException`) |
 | K13 (README "K13", M20f, 2026-12-25) | ✅ Debezium 3.8.0.Final with `ExtractNewRecordState` at its defaults, in JSON, Avro and Protobuf, on K12's workloads, checked in as golden files (`crates/data-avalanche-codec/tests/golden/debezium-unwrap/`): the value is the row as a required `<topic>.Value`; a delete is one message, a key change the old key's delete then the new row. ⚠️ **JSON's delete isn't a tombstone**: `JsonConverter` writes the value's schema with a null payload, which compaction keeps; Avro's and Protobuf's are null values. Ours is a tombstone in all three (D-M20f.1) |
 
-The Kafka probes still to run: K8 (consumer) and K10 (cloud) in 1.4.0 and later.
+The Kafka probe still to run: K10 (cloud).
 
 ## 12. Proposed rollout (each release by `doc/v1.0/README.md`, a milestone per PR)
 
