@@ -17,6 +17,7 @@ async-trait.workspace = true
 base64.workspace = true
 data-avalanche-codec.workspace = true
 data-avalanche-core.workspace = true
+data-avalanche-kafka.workspace = true
 rdkafka.workspace = true
 reqwest.workspace = true
 serde.workspace = true

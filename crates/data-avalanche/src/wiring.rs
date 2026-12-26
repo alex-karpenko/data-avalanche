@@ -118,37 +118,12 @@ fn registry_config(
     }
 }
 
-/// A Kafka client's settings (the config's `KafkaClient`): the sink's now, the 1.5 source's too.
+/// A Kafka client's settings (the config's `KafkaClient`): the sink's and the source's.
 #[cfg(feature = "kafka")]
 pub fn kafka_client(
     c: &data_avalanche_config::KafkaClient,
 ) -> data_avalanche_sink_kafka::KafkaClient {
-    use data_avalanche_config::{KafkaSecurity, SaslMechanism};
-    use data_avalanche_sink_kafka as k;
-    k::KafkaClient {
-        brokers: c.brokers.iter().map(ToString::to_string).collect(),
-        security: match c.security_protocol {
-            KafkaSecurity::Plaintext => k::Security::Plaintext,
-            KafkaSecurity::Ssl => k::Security::Ssl,
-            KafkaSecurity::SaslPlaintext => k::Security::SaslPlaintext,
-            KafkaSecurity::SaslSsl => k::Security::SaslSsl,
-        },
-        sasl: c.sasl.as_ref().map(|s| k::Sasl {
-            mechanism: match s.mechanism {
-                SaslMechanism::Plain => k::SaslMechanism::Plain,
-                SaslMechanism::ScramSha256 => k::SaslMechanism::ScramSha256,
-                SaslMechanism::ScramSha512 => k::SaslMechanism::ScramSha512,
-            },
-            user: s.credentials.user().to_owned(),
-            password: s.credentials.password().expose().to_owned(),
-        }),
-        tls: k::Tls {
-            ca: pem(&c.tls.ca),
-            cert: pem(&c.tls.cert),
-            key: pem(&c.tls.key),
-        },
-        properties: c.properties.clone(),
-    }
+    data_avalanche_sink_kafka::KafkaClient::from_config(c)
 }
 
 /// The Delta sink of `p` (`sink.delta`, config §9.4.3): tables at `<bucket>/<prefix>/…`.

@@ -1,0 +1,16 @@
+[package]
+name = "data-avalanche-kafka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What the Kafka sink and the Kafka source share: the client's settings (brokers, security, librdkafka properties) and Kafka's names."
+
+[lints]
+workspace = true
+
+[dependencies]
+data-avalanche-config.workspace = true
+data-avalanche-core.workspace = true
+rdkafka.workspace = true

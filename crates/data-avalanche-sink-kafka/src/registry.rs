@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::client::Tls;
+use data_avalanche_kafka::Tls;
 
 /// How long one registry request may take.
 pub const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
