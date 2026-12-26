@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use data_avalanche_config::{
-    OffsetResetAction, Pipeline, SourceKafka, SourceType, Tables, glob_match,
+    OffsetResetAction, Pipeline, SnapshotMode, Snapshots, SourceKafka, SourceType, Tables,
+    glob_match,
 };
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
@@ -51,6 +52,12 @@ pub(crate) enum Verdict {
     Changed(String),
     /// Nothing there to compare (compacted away, a transaction's marker): a warning.
     Unchecked(String),
+    /// No message at the offset: the message before it may be the fingerprinted one, past a
+    /// commit marker the stream's position passed (R9), and is read next ([`walked_back`]).
+    /// `decides`: only when the consumer read past the offset with no message after it (only
+    /// markers there); with a later message, the offset may as well be compacted away, so only
+    /// the same timestamp decides. `why` is the warning when nothing does.
+    Behind { why: String, decides: bool },
     /// The broker gave no answer in time: the start is retried.
     NoAnswer,
 }
@@ -69,13 +76,49 @@ pub(crate) fn verdict(topic: &str, p: u32, last: u64, ts: i64, found: Option<&Fo
                 "{topic}/{p}: the message at offset {last} has timestamp {t}, not {ts}: the topic was deleted and created again"
             ))
         }
-        Some(Found::Message { offset, .. }) => Verdict::Unchecked(format!(
-            "{topic}/{p}: the message at offset {last} is gone (compacted?), the next is at {offset}: the topic's identity isn't checked"
-        )),
-        Some(Found::Passed) => Verdict::Unchecked(format!(
-            "{topic}/{p}: offset {last} holds no message (a transaction's marker, or compacted away): the topic's identity isn't checked"
-        )),
+        Some(Found::Message { offset, .. }) => Verdict::Behind {
+            why: format!(
+                "{topic}/{p}: the message at offset {last} is gone (compacted?), the next is at {offset}: the topic's identity isn't checked"
+            ),
+            decides: false,
+        },
+        Some(Found::Passed) => Verdict::Behind {
+            why: format!(
+                "{topic}/{p}: offset {last} holds no message (a transaction's marker, or compacted away): the topic's identity isn't checked"
+            ),
+            decides: true,
+        },
         None => Verdict::NoAnswer,
+    }
+}
+
+/// What reading `topic/p` again at `last − 1` found, after [`Verdict::Behind`] at `last`. Every
+/// offset between the fingerprinted message and the position was passed without a message (the
+/// stream's position proves it), so a message exactly at `last − 1` is the fingerprinted one:
+/// its timestamp is the same, or (when `decides`) another source's. Anything else is `why`, the
+/// warning: a marker or an aborted transaction there too.
+pub(crate) fn walked_back(
+    topic: &str,
+    p: u32,
+    last: u64,
+    ts: i64,
+    (why, decides): (String, bool),
+    found: Option<&Found>,
+) -> Verdict {
+    let before = last - 1;
+    match found {
+        Some(Found::Message {
+            offset,
+            timestamp: Some(t),
+        }) if *offset == before && *t == ts => Verdict::Same,
+        Some(Found::Message { offset, timestamp }) if *offset == before && decides => {
+            let t = timestamp.map_or_else(|| "none".to_owned(), |t| t.to_string());
+            Verdict::Changed(format!(
+                "{topic}/{p}: the message at offset {before} has timestamp {t}, not {ts}: the topic was deleted and created again"
+            ))
+        }
+        None => Verdict::NoAnswer,
+        _ => Verdict::Unchecked(why),
     }
 }
 
@@ -141,6 +184,8 @@ pub struct KafkaConnector {
     stats: Arc<Mutex<Stats>>,
     /// How often an open stream's replays look at their partitions' positions.
     pub(crate) replay_poll: Duration,
+    /// `tables.snapshots`, as built: which tables are `dump_*`, never resumed.
+    snapshots: Snapshots,
 }
 
 impl std::fmt::Debug for KafkaConnector {
@@ -185,8 +230,20 @@ impl KafkaConnector {
             progress: Arc::default(),
             stats: Arc::default(),
             replay_poll: REPLAY_POLL,
+            snapshots: pipeline.tables.snapshots.clone(),
             kafka,
         })
+    }
+
+    /// A `dump_*` table: its replay is a copy, and the stream never resumes it.
+    fn is_dump(&self, t: &TableRef) -> bool {
+        let mode = self
+            .snapshots
+            .overrides
+            .get(&format!("{}.{}", t.schema, t.name))
+            .copied()
+            .unwrap_or(self.snapshots.mode);
+        matches!(mode, SnapshotMode::DumpAlways | SnapshotMode::DumpInitial)
     }
 
     /// The reloadable settings in force.
@@ -208,6 +265,15 @@ impl KafkaConnector {
     /// The topic of `t`.
     pub(crate) fn topic(&self, t: &TableRef) -> String {
         self.template.topic(t)
+    }
+
+    /// The topics of `tables`' `dump_*` tables.
+    fn dump_topics(&self, tables: &[TableRef]) -> BTreeSet<String> {
+        tables
+            .iter()
+            .filter(|t| self.is_dump(t))
+            .map(|t| self.topic(t))
+            .collect()
     }
 
     /// The table a topic is, or why it's none of the pipeline's: `None` when the name doesn't
@@ -240,9 +306,10 @@ impl KafkaConnector {
     /// The partitions of `topics` the cluster has, and each one's `(low, end)`.
     async fn ends_of(&self, topics: BTreeSet<String>) -> Result<Ends, SourceError> {
         let all = self.control.topics(None).await?;
+        all.readable(topics.iter().map(String::as_str))?;
         let mut partitions = BTreeMap::new();
         for topic in topics {
-            if let Some(ps) = all.get(&topic) {
+            if let Some(ps) = all.partitions.get(&topic) {
                 partitions.insert(topic, ps.clone());
             }
         }
@@ -287,14 +354,17 @@ impl KafkaConnector {
     ///   again (`changed`), as it was when a partition it had is gone;
     /// - an offset before the log's start: retention deleted messages not yet read (`range`);
     /// - the fingerprint: the message at `next − 1`, read again by one consumer for every
-    ///   partition, has another timestamp (`changed`); one that can't decide, and a partition
-    ///   without a fingerprint, are warnings. A read the broker doesn't answer within the
-    ///   command timeout is `Transient`: the watermarks put the offset inside the log.
+    ///   partition, has another timestamp (`changed`). Where that offset holds no message (a
+    ///   commit marker the stream's position passed), the message before it is read once more
+    ///   (R15). One that can't decide, and a partition without a fingerprint (but a dump's,
+    ///   `unread`), are warnings. A read the broker doesn't answer within the command timeout
+    ///   is `Transient`: the watermarks put the offset inside the log.
     async fn check(
         &self,
         stored: &KafkaOffsets,
         partitions: &BTreeMap<String, Vec<u32>>,
         marks: &BTreeMap<(String, u32), (u64, u64)>,
+        unread: &BTreeSet<String>,
     ) -> Result<Findings, SourceError> {
         let mut out = Findings::default();
         let mut reads = Vec::new();
@@ -315,7 +385,7 @@ impl KafkaConnector {
                 });
                 if at.next > end {
                     out.changed.push(format!(
-                        "{topic}/{p}: no message at offset {} (the log ends at {end}): the topic was deleted and created again",
+                        "{topic}/{p}: no message at offset {} (the log ends at {end}): the topic was deleted and created again, or its log truncated",
                         at.next - 1
                     ));
                     continue;
@@ -331,10 +401,12 @@ impl KafkaConnector {
                     continue; // the message is gone, the position still in the log
                 };
                 match at.fingerprint {
-                    Some(ts) => reads.push((topic.clone(), *p, last, ts)),
-                    None => out.warnings.push(format!(
+                    Some(ts) => reads.push((topic.clone(), *p, last, ts, low)),
+                    // A dump's topic stays in the position, unread: nothing to warn of.
+                    None if !unread.contains(topic) => out.warnings.push(format!(
                         "{topic}/{p} has no fingerprint: the topic's identity isn't checked"
                     )),
+                    None => {}
                 }
             }
         }
@@ -343,18 +415,41 @@ impl KafkaConnector {
             self.config(None),
             reads
                 .iter()
-                .map(|(t, p, o, _)| (t.clone(), *p, *o))
+                .map(|(t, p, o, ..)| (t.clone(), *p, *o))
                 .collect(),
             wait,
         )
         .await?;
         let mut silent = Vec::new();
-        for (topic, p, last, ts) in reads {
+        let mut behind = Vec::new();
+        for (topic, p, last, ts, low) in reads {
             match verdict(&topic, p, last, ts, found.get(&(topic.clone(), p))) {
                 Verdict::Same => {}
                 Verdict::Changed(why) => out.changed.push(why),
                 Verdict::Unchecked(why) => out.warnings.push(why),
+                Verdict::Behind { why, decides } if last > low => {
+                    behind.push((topic, p, last, ts, (why, decides)));
+                }
+                Verdict::Behind { why, .. } => out.warnings.push(why),
                 Verdict::NoAnswer => silent.push(format!("{topic}/{p} at offset {last}")),
+            }
+        }
+        // The message before each offset that held none: once more, one consumer for all.
+        let found = consumer::first_messages(
+            self.config(None),
+            behind
+                .iter()
+                .map(|(t, p, last, ..)| (t.clone(), *p, last - 1))
+                .collect(),
+            wait,
+        )
+        .await?;
+        for (topic, p, last, ts, why) in behind {
+            match walked_back(&topic, p, last, ts, why, found.get(&(topic.clone(), p))) {
+                Verdict::Same => {}
+                Verdict::Changed(why) => out.changed.push(why),
+                Verdict::NoAnswer => silent.push(format!("{topic}/{p} at offset {}", last - 1)),
+                Verdict::Unchecked(why) | Verdict::Behind { why, .. } => out.warnings.push(why),
             }
         }
         if !silent.is_empty() {
@@ -397,9 +492,12 @@ impl SourceConnector for KafkaConnector {
         Ok(Preflight {
             server_version: match &server {
                 Some(ServerIdentity::Kafka { cluster_id }) => {
-                    format!("Kafka cluster {cluster_id}, {} topics", topics.len())
+                    format!(
+                        "Kafka cluster {cluster_id}, {} topics",
+                        topics.partitions.len()
+                    )
                 }
-                _ => format!("Kafka, {} topics", topics.len()),
+                _ => format!("Kafka, {} topics", topics.partitions.len()),
             },
             warnings,
             server,
@@ -409,10 +507,12 @@ impl SourceConnector for KafkaConnector {
 
     async fn resolve_tables(&self) -> Result<ResolvedTables, SourceError> {
         let topics = self.control.topics(None).await?;
+        // A topic of the template the broker can't describe now: the tables wait for it.
+        topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
         let live = self.live();
         let mut out = ResolvedTables::default();
         let mut found = Vec::new();
-        for topic in topics.keys() {
+        for topic in topics.partitions.keys() {
             match self.table_of(topic) {
                 None => {}
                 Some(Err(why)) => out.warnings.push(why),
@@ -442,10 +542,12 @@ impl SourceConnector for KafkaConnector {
 
     async fn describe_tables(&self, tables: &[TableRef]) -> Result<ResolvedTables, SourceError> {
         let topics = self.control.topics(None).await?;
+        let wanted: Vec<String> = tables.iter().map(|t| self.topic(t)).collect();
+        topics.readable(wanted.iter().map(String::as_str))?;
         let mut out = ResolvedTables::default();
         for t in tables {
             let topic = self.topic(t);
-            if !topics.contains_key(&topic) {
+            if !topics.partitions.contains_key(&topic) {
                 out.skipped.push((t.clone(), format!("no topic {topic}")));
                 continue;
             }
@@ -516,7 +618,9 @@ impl SourceConnector for KafkaConnector {
             range,
             changed,
             warnings,
-        } = self.check(stored, &partitions, &marks).await?;
+        } = self
+            .check(stored, &partitions, &marks, &self.dump_topics(tables))
+            .await?;
         if !changed.is_empty() {
             return recover(SnapshotReason::SourceChanged, SOURCE_CHANGED, changed);
         }
@@ -567,7 +671,10 @@ impl SourceConnector for KafkaConnector {
             .ends_of(stored.topics().map(str::to_owned).collect())
             .await?;
         if action == OffsetResetAction::Error {
-            let Findings { range, changed, .. } = self.check(stored, &partitions, &marks).await?;
+            // Its warnings aren't shown: nothing to leave out.
+            let Findings { range, changed, .. } = self
+                .check(stored, &partitions, &marks, &BTreeSet::new())
+                .await?;
             return Err(if !changed.is_empty() {
                 unresumable(SOURCE_CHANGED, &changed)
             } else if !range.is_empty() {
@@ -587,7 +694,7 @@ impl SourceConnector for KafkaConnector {
 
     /// Nothing is retained for the pipeline: the topics keep their messages by their own
     /// retention. The read asks the cluster for its topics, so the session's watchdog hears
-    /// whether it answers.
+    /// whether it answers (a topic it can't describe is an answer).
     async fn retained(&self) -> Result<Option<RetainedLog>, SourceError> {
         self.control.topics(None).await?;
         Ok(None)
@@ -750,9 +857,11 @@ impl SourceConnector for KafkaConnector {
 
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError> {
         let topics = self.control.topics(None).await?;
+        let wanted: Vec<String> = known.iter().map(|s| self.topic(s.table())).collect();
+        topics.readable(wanted.iter().map(String::as_str))?;
         let mut out = RescanReport::default();
         for s in known {
-            if !topics.contains_key(&self.topic(s.table())) {
+            if !topics.partitions.contains_key(&self.topic(s.table())) {
                 out.dropped.push(s.table().clone());
             }
         }
@@ -801,12 +910,48 @@ mod tests {
         );
         assert_eq!(
             v(Some(at(44, Some(1000)))),
-            Verdict::Unchecked(
-                "t/3: the message at offset 41 is gone (compacted?), the next is at 44: the topic's identity isn't checked"
+            Verdict::Behind {
+                why: "t/3: the message at offset 41 is gone (compacted?), the next is at 44: the topic's identity isn't checked"
+                    .into(),
+                decides: false
+            }
+        );
+        assert!(
+            matches!(v(Some(Found::Passed)), Verdict::Behind { why, decides: true } if why.contains("marker"))
+        );
+        assert_eq!(v(None), Verdict::NoAnswer);
+    }
+
+    /// Read again at `last − 1` after nothing at `last`: only a message exactly there decides,
+    /// and another timestamp only when the consumer had read past `last` with no message after
+    /// it (a commit marker; a later message leaves compaction possible) (R15).
+    #[test]
+    fn the_message_before_a_marker_is_the_fingerprinted_one() {
+        let at = |offset, timestamp| Found::Message { offset, timestamp };
+        let back = |decides: bool, found: Option<Found>| {
+            walked_back("t", 3, 41, 1000, ("warned".into(), decides), found.as_ref())
+        };
+        for decides in [true, false] {
+            assert_eq!(back(decides, Some(at(40, Some(1000)))), Verdict::Same);
+            assert_eq!(back(decides, None), Verdict::NoAnswer);
+            for other in [
+                Some(at(41, Some(1000))),
+                Some(at(43, Some(7))),
+                Some(Found::Passed),
+            ] {
+                assert_eq!(back(decides, other), Verdict::Unchecked("warned".into()));
+            }
+        }
+        assert_eq!(
+            back(true, Some(at(40, Some(7)))),
+            Verdict::Changed(
+                "t/3: the message at offset 40 has timestamp 7, not 1000: the topic was deleted and created again"
                     .into()
             )
         );
-        assert!(matches!(v(Some(Found::Passed)), Verdict::Unchecked(m) if m.contains("marker")));
-        assert_eq!(v(None), Verdict::NoAnswer);
+        assert_eq!(
+            back(false, Some(at(40, Some(7)))),
+            Verdict::Unchecked("warned".into())
+        );
     }
 }

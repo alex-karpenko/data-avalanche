@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, load_str};
+use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, SnapshotMode, load_str};
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
@@ -1157,7 +1157,7 @@ async fn a_topic_created_again_shorter_is_another_source() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{SOURCE_CHANGED}: {topic}/0: no message at offset 4"))),
+        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{SOURCE_CHANGED}: {topic}/0: no message at offset 4 (the log ends at 2): the topic was deleted and created again, or its log truncated"))),
         "{e:?}"
     );
     let again = connector(&pipeline(
@@ -1260,46 +1260,76 @@ async fn a_checkpoint_of_another_cluster_is_another_source() {
             "{topic}/0 has no fingerprint: the topic's identity isn't checked"
         )]
     );
+    // A dump's topic stays in the position, and the stream never resumes it: no warning (R17).
+    let mut dumped = pipeline(&prefix, "public.*", "");
+    dumped
+        .tables
+        .snapshots
+        .overrides
+        .insert("public.orders".into(), SnapshotMode::DumpInitial);
+    let prepared = connector(&dumped)
+        .prepare(Some(&same), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
     delete(&topic).await;
 }
 
-/// A fingerprint whose offset holds a transaction's commit marker decides nothing: the start
-/// resumes with a warning, whether the consumer only reads past the marker or a message follows
-/// it.
+/// A fingerprint whose offset holds a transaction's commit marker: the stream's position passed
+/// the marker, so the message before it is the fingerprinted one, and the start reads that one
+/// (R15). The same timestamp resumes; another is another source. Once a message follows the
+/// marker, a wrong timestamp can't be told from compaction: a warning.
 #[tokio::test]
-async fn a_fingerprint_on_a_commit_marker_decides_nothing() {
+async fn a_fingerprint_behind_a_commit_marker_is_checked() {
     require_it!();
     let prefix = unique("kfpmark");
     let topic = format!("{prefix}.public.orders");
     create(&topic, 1).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
     let tx = transactional_producer(&prefix);
     tx.begin_transaction().unwrap();
     send(&tx, &topic, 0, json!({"op": "c", "id": 0})).await;
     tx.commit_transaction(T).unwrap();
-    let c = connector(&pipeline(&prefix, "public.*", ""));
-    let table = TableRef::new("public", "orders");
-    let mut stored = KafkaOffsets::new();
-    stored.set(&topic, 0, at(2, Some(1_798_274_027_656)));
-    let cp = Checkpoint {
-        position: SourcePosition::Kafka(stored),
-        server: c.preflight().await.unwrap().server,
-    };
-    let prepared = c
-        .prepare(Some(&cp), std::slice::from_ref(&table))
-        .await
+    let ts = kafka(&last_commit(&take(&mut s, 1).await))
+        .get(&topic, 0)
+        .unwrap()
+        .fingerprint
         .unwrap();
+    s.close().await.unwrap();
+    let server = c.preflight().await.unwrap().server;
+    // Past the marker at offset 1, as the stream's position stands after it (R9).
+    let cp = |fingerprint: i64| {
+        let mut stored = KafkaOffsets::new();
+        stored.set(&topic, 0, at(2, Some(fingerprint)));
+        Checkpoint {
+            position: SourcePosition::Kafka(stored),
+            server: server.clone(),
+        }
+    };
+    let prepare = |cp: Checkpoint| {
+        let (c, table) = (&c, table.clone());
+        async move { c.prepare(Some(&cp), &[table]).await }
+    };
+    let prepared = prepare(cp(ts)).await.unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
-    assert_eq!(
-        prepared.warnings,
-        [format!(
-            "{topic}/0: offset 1 holds no message (a transaction's marker, or compacted away): the topic's identity isn't checked"
-        )]
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    let e = prepare(cp(ts + 1)).await.unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!(
+            "{SOURCE_CHANGED}: {topic}/0: the message at offset 0 has timestamp {ts}, not {}",
+            ts + 1
+        ))),
+        "{e:?}"
     );
     send(&producer(), &topic, 0, json!({"op": "c", "id": 1})).await;
-    let prepared = c
-        .prepare(Some(&cp), std::slice::from_ref(&table))
-        .await
-        .unwrap();
+    let prepared = prepare(cp(ts)).await.unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    let prepared = prepare(cp(ts + 1)).await.unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
     assert_eq!(
         prepared.warnings,
@@ -1307,6 +1337,72 @@ async fn a_fingerprint_on_a_commit_marker_decides_nothing() {
             "{topic}/0: the message at offset 1 is gone (compacted?), the next is at 2: the topic's identity isn't checked"
         )]
     );
+    delete(&topic).await;
+}
+
+/// A first start's replay of a transactional topic ends at its position tick (only the commit
+/// marker is left past the last message), and the position takes the last replayed message's
+/// timestamp: the next start checks it (R15).
+#[tokio::test]
+async fn a_replay_of_a_transactional_topic_leaves_a_fingerprint() {
+    require_it!();
+    let prefix = unique("kreptx");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let tx = transactional_producer(&prefix);
+    tx.begin_transaction().unwrap();
+    for i in 0..3 {
+        send(&tx, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    tx.commit_transaction(T).unwrap();
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!()
+    };
+    assert_eq!(kafka(&from).next(&topic, 0), 4);
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(from),
+            &[schema_of(&table)],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: true,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap();
+    let got = items(&mut s, 3).await;
+    let [
+        StreamItem::Replay(chunk),
+        StreamItem::Replay(last),
+        StreamItem::KeepAlive(fingerprinted),
+    ] = &got[..]
+    else {
+        panic!("{got:#?}")
+    };
+    assert_eq!((chunk.events.len(), last.next.as_deref()), (3, None));
+    let place = kafka(fingerprinted).get(&topic, 0).copied().unwrap();
+    assert_eq!(place.next, 4);
+    assert!(place.fingerprint.is_some(), "{fingerprinted}");
+    let cp = Checkpoint {
+        position: fingerprinted.clone(),
+        server: c.preflight().await.unwrap().server,
+    };
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    s.close().await.unwrap();
     delete(&topic).await;
 }
 

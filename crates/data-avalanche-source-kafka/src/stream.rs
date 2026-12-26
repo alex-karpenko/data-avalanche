@@ -82,8 +82,10 @@ struct Replaying {
     events: Vec<CdcEvent>,
     /// Messages past a partition's end, emitted after the last chunk.
     held: Vec<Held>,
-    /// A partition's replay ended on its message at the end − 1, whose timestamp the position
-    /// took as its fingerprint: a `KeepAlive` after the last chunk carries it.
+    /// Each partition's last message replayed in this stream: `(offset, timestamp)`.
+    last: BTreeMap<u32, (u64, Option<i64>)>,
+    /// A partition's replay ended on its last message, whose timestamp the position took as
+    /// its fingerprint: a `KeepAlive` after the last chunk carries it.
     fingerprinted: bool,
 }
 
@@ -196,6 +198,7 @@ impl KafkaStream {
                 done: BTreeSet::new(),
                 events: Vec::new(),
                 held: Vec::new(),
+                last: BTreeMap::new(),
                 fingerprinted: false,
             };
             for p in s.partitions.get(&topic).into_iter().flatten() {
@@ -374,6 +377,7 @@ impl KafkaStream {
             return Ok(());
         }
         rep.next.insert(h.partition, h.offset + 1);
+        rep.last.insert(h.partition, (h.offset, h.timestamp_ms));
         // The replay's last message is the one before the position: a streamed table's position
         // without a fingerprint takes its timestamp, which the next start checks (R12).
         let fingerprint = (rep.then_stream
@@ -465,7 +469,10 @@ impl KafkaStream {
 
     /// Marks done the replaying partitions whose position reached their end (only transaction
     /// markers were left). On the replay's tick only: `position()` is a round trip to
-    /// librdkafka's thread, too dear for every message.
+    /// librdkafka's thread, too dear for every message. Every offset from the partition's last
+    /// replayed message to the end was passed without a message, so a streamed table's position
+    /// without a fingerprint takes that message's timestamp: a start finds the marker before the
+    /// position and reads the message before it (R15).
     fn poll_positions(&mut self) -> Result<(), SourceError> {
         if self.replays.is_empty() {
             return Ok(());
@@ -474,6 +481,7 @@ impl KafkaStream {
             .consumer
             .position()
             .map_err(|e| classify(&e, "read the positions"))?;
+        let mut fingerprints = Vec::new();
         for e in positions.elements() {
             let (topic, Ok(p)) = (e.topic(), u32::try_from(e.partition())) else {
                 continue;
@@ -487,7 +495,26 @@ impl KafkaStream {
             {
                 rep.next.insert(p, end);
                 pause(&self.consumer, topic, &BTreeSet::from([p]))?;
+                if let (true, Some((_, Some(ts)))) = (rep.then_stream, rep.last.get(&p).copied())
+                    && self
+                        .position
+                        .get(topic, p)
+                        .is_some_and(|o| o.next == end && o.fingerprint.is_none())
+                {
+                    rep.fingerprinted = true;
+                    fingerprints.push((topic.to_owned(), p, end, ts));
+                }
             }
+        }
+        for (topic, p, next, ts) in fingerprints {
+            self.place(
+                &topic,
+                p,
+                PartitionOffset {
+                    next,
+                    fingerprint: Some(ts),
+                },
+            );
         }
         Ok(())
     }
@@ -562,7 +589,8 @@ impl KafkaStream {
         let mut paused: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for topic in self.schemas.keys() {
             let have = self.assigned.entry(topic.clone()).or_default();
-            for p in topics.get(topic).into_iter().flatten() {
+            // A topic the broker can't describe now: its partitions wait for the next tick.
+            for p in topics.partitions.get(topic).into_iter().flatten() {
                 if have.insert(*p) {
                     let at = self.position.next(topic, *p);
                     tpl.add_partition_offset(topic, *p as i32, Offset::Offset(at as i64))

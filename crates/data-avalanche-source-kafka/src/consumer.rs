@@ -225,27 +225,60 @@ pub(crate) struct Control {
 /// At most this many watermark reads at once: each is a round trip of its own.
 const WATERMARK_READS: usize = 16;
 
-/// A topic's partitions, or the read fails: a topic-level metadata error (a leader being elected,
-/// a topic being created) is `Transient`, so a topic is never taken for gone while the broker
-/// can't say; only "unknown topic" leaves it out.
+/// The cluster's topics as its metadata lists them: each one's partitions, and the topics it
+/// couldn't describe (a topic-level error: a leader being elected, a topic being created). A
+/// caller that reads such a topic fails for now ([`Self::readable`]), so a topic is never taken
+/// for gone while the broker can't say; another topic's error stops nothing. An unknown topic
+/// is left out.
+#[derive(Debug, Default)]
+pub(crate) struct Topics {
+    pub partitions: BTreeMap<String, Vec<u32>>,
+    errors: BTreeMap<String, RDKafkaErrorCode>,
+}
+
+impl Topics {
+    /// The topics the metadata couldn't describe.
+    pub fn failures(&self) -> impl Iterator<Item = &str> {
+        self.errors.keys().map(String::as_str)
+    }
+
+    /// `Transient` when the metadata couldn't describe one of `topics`.
+    pub fn readable<'a>(
+        &self,
+        topics: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), SourceError> {
+        let failed: Vec<String> = topics
+            .into_iter()
+            .filter_map(|t| self.errors.get(t).map(|code| format!("topic {t}: {code}")))
+            .collect();
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(SourceError::Transient(format!(
+                "read the cluster's topics: {}",
+                failed.join("; ")
+            )))
+        }
+    }
+}
+
+/// [`Topics`] from the metadata's `(name, topic-level error, partitions)`.
 pub(crate) fn listed(
     topics: impl IntoIterator<Item = (String, Option<RDKafkaErrorCode>, Vec<u32>)>,
-) -> Result<BTreeMap<String, Vec<u32>>, SourceError> {
-    let mut out = BTreeMap::new();
+) -> Topics {
+    let mut out = Topics::default();
     for (name, error, partitions) in topics {
         match error {
             None => {
-                out.insert(name, partitions);
+                out.partitions.insert(name, partitions);
             }
             Some(RDKafkaErrorCode::UnknownTopicOrPartition) => {}
             Some(code) => {
-                return Err(SourceError::Transient(format!(
-                    "read the cluster's topics: topic {name}: {code}"
-                )));
+                out.errors.insert(name, code);
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Serves the events queued on a consumer nobody polls (librdkafka's errors, logged and then
@@ -272,17 +305,14 @@ impl Control {
     }
 
     /// Every topic the cluster has, each with its partitions; `only` asks for one topic.
-    pub async fn topics(
-        &self,
-        only: Option<String>,
-    ) -> Result<BTreeMap<String, Vec<u32>>, SourceError> {
+    pub async fn topics(&self, only: Option<String>) -> Result<Topics, SourceError> {
         let (c, t) = (Arc::clone(&self.consumer), self.timeout);
         blocking(move || {
             drain(&c);
             let md = c
                 .fetch_metadata(only.as_deref(), t)
                 .map_err(|e| classify(&e, "read the cluster's topics"))?;
-            listed(md.topics().iter().map(|t| {
+            Ok(listed(md.topics().iter().map(|t| {
                 let ps = t
                     .partitions()
                     .iter()
@@ -293,7 +323,7 @@ impl Control {
                     t.error().map(RDKafkaErrorCode::from),
                     ps,
                 )
-            }))
+            })))
         })
         .await
     }
@@ -521,23 +551,22 @@ mod tests {
         ));
     }
 
-    /// A topic-level metadata error makes the read fail for now, so a topic is never taken for
-    /// gone while the broker can't say; an unknown topic is left out (M3).
+    /// A topic-level metadata error fails only a read of that topic, so a topic is never taken
+    /// for gone while the broker can't say, and another topic's error stops nothing; an unknown
+    /// topic is left out (M3, R16).
     #[test]
-    fn a_topic_the_broker_can_t_describe_fails_the_read() {
+    fn a_topic_the_broker_can_t_describe_fails_only_its_own_read() {
         use RDKafkaErrorCode as C;
-        let ok = listed([
+        let t = listed([
             ("a".to_owned(), None, vec![0, 1]),
             ("gone".to_owned(), Some(C::UnknownTopicOrPartition), vec![]),
-        ])
-        .unwrap();
-        assert_eq!(ok, BTreeMap::from([("a".to_owned(), vec![0, 1])]));
-        let e = listed([
-            ("a".to_owned(), None, vec![0]),
             ("b".to_owned(), Some(C::LeaderNotAvailable), vec![]),
-        ])
-        .unwrap_err();
+        ]);
+        assert_eq!(t.partitions, BTreeMap::from([("a".to_owned(), vec![0, 1])]));
+        assert!(t.readable(["a", "gone"]).is_ok());
+        let e = t.readable(["a", "b"]).unwrap_err();
         assert!(e.is_transient() && e.to_string().contains("topic b"), "{e}");
+        assert_eq!(t.failures().collect::<Vec<_>>(), ["b"]);
     }
 
     /// Where a [`Probe`] was dropped, and whether its signal came.
