@@ -7,6 +7,6 @@ mod registry;
 pub use client::{KafkaClient, RESERVED, Sasl, SaslMechanism, Security, Tls};
 pub use data_avalanche_core::position::{TOPIC_NAME_MAX, topic_name_error};
 pub use registry::{
-    BasicAuth, REGISTRY_TIMEOUT, RegisteredSchema, RegistryConfig, RegistryError, SchemaReference,
-    SchemaRegistry, SchemaType, SubjectStrategy,
+    BasicAuth, MAX_REFERENCES, REGISTRY_TIMEOUT, RegisteredSchema, RegistryConfig, RegistryError,
+    SchemaReference, SchemaRegistry, SchemaType, SubjectStrategy,
 };

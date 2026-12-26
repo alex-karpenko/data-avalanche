@@ -2034,7 +2034,6 @@ dependencies = [
  "proptest",
  "prost-reflect",
  "protox",
- "rcgen",
  "rdkafka",
  "reqwest 0.13.5",
  "serde",
