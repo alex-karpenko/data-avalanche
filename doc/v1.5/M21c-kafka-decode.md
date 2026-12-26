@@ -67,8 +67,8 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   change list (S-M21c.1–3).
 - `doc/specs/Data-Flow.md` Phase 2c (S-M21c.4).
 
-  These are **proposed** below (Spec patches), for approval with the plan. On approval they land
-  in their own spec commit before Task 1.
+  These patches are **approved and applied** (Oleksii, 2026-12-26, with the plan), in their own
+  spec commit before Task 1.
 - Design records:
   - `doc/research/Sources_and_Sinks_Expansion.md` §7 (KS-P1, KS-P3, KS-P4, KS-P5);
   - `doc/research/Type_Mapping.md` Hop 3c, its Debezium envelope and its upsert topics
@@ -360,7 +360,7 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   `kafka` feature, as it does on the sink. Without the feature, a Kafka source is refused with
   one sentence, as the sink is.
 
-## Spec patches (proposed, for approval)
+## Spec patches (approved and applied 2026-12-26)
 
 **S-M21c.1 — Configuration §9.2.3.**
 - **The first paragraph** gains, after "and treats each message as one transaction.":
