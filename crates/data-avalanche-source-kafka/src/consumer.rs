@@ -275,3 +275,111 @@ pub(crate) async fn message_at(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+
+    use super::*;
+
+    #[test]
+    fn only_what_librdkafka_recovers_from_is_read_past() {
+        use KafkaError::{MessageConsumption, MessageConsumptionFatal, MetadataFetch};
+        use RDKafkaErrorCode as C;
+        for code in [
+            C::BrokerTransportFailure,
+            C::Resolve,
+            C::AllBrokersDown,
+            C::UnknownTopicOrPartition,
+        ] {
+            assert!(recovers(&MessageConsumption(code)), "{code:?}");
+        }
+        assert!(!recovers(&MessageConsumption(C::AutoOffsetReset)));
+        for code in [
+            C::Authentication,
+            C::SaslAuthenticationFailed,
+            C::TopicAuthorizationFailed,
+            C::GroupAuthorizationFailed,
+            C::ClusterAuthorizationFailed,
+        ] {
+            assert!(!recovers(&MessageConsumption(code)), "{code:?}");
+        }
+        assert!(!recovers(&MessageConsumptionFatal(
+            C::BrokerTransportFailure
+        )));
+        assert!(!recovers(&MetadataFetch(C::BrokerTransportFailure)));
+    }
+
+    /// Where a [`Probe`] was dropped, and whether its signal came.
+    type Dropped = Arc<Mutex<Option<(ThreadId, bool)>>>;
+
+    /// A value whose drop blocks until a signal comes (5 s at most), recording the thread it
+    /// was dropped on and whether the signal came.
+    struct Probe {
+        signal: mpsc::Receiver<()>,
+        dropped: Dropped,
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let came = self.signal.recv_timeout(Duration::from_secs(5)).is_ok();
+            *self.dropped.lock().unwrap() = Some((thread::current().id(), came));
+        }
+    }
+
+    fn probe() -> (Detached<Probe>, mpsc::Sender<()>, Dropped) {
+        let (tx, rx) = mpsc::channel();
+        let dropped = Arc::default();
+        let p = Probe {
+            signal: rx,
+            dropped: Arc::clone(&dropped),
+        };
+        (Detached::new(p), tx, dropped)
+    }
+
+    async fn dropped(at: &Mutex<Option<(ThreadId, bool)>>) -> (ThreadId, bool) {
+        for _ in 0..600 {
+            if let Some(d) = *at.lock().unwrap() {
+                return d;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never dropped");
+    }
+
+    /// On a current-thread runtime the signal comes from a task of the same runtime: it runs
+    /// only while the drop (or the close) blocks another thread, not the runtime's.
+    #[tokio::test]
+    async fn a_consumer_is_dropped_off_the_runtime_s_thread() {
+        let here = thread::current().id();
+        let (d, tx, at) = probe();
+        let signal = tokio::spawn(async move { tx.send(()).is_ok() });
+        drop(d);
+        signal.await.unwrap();
+        let (on, came) = dropped(&at).await;
+        assert!(came, "the runtime's task ran while the drop blocked");
+        assert_ne!(on, here);
+
+        let (d, tx, at) = probe();
+        let signal = tokio::spawn(async move { tx.send(()).is_ok() });
+        d.close().await;
+        signal.await.unwrap();
+        let (on, came) = *at
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("closed when close returns");
+        assert!(came, "the runtime's task ran while the close blocked");
+        assert_ne!(on, here);
+    }
+
+    /// Without a runtime the drop runs where it is.
+    #[test]
+    fn without_a_runtime_a_consumer_is_dropped_in_place() {
+        let (d, tx, at) = probe();
+        tx.send(()).unwrap();
+        drop(d);
+        assert_eq!(*at.lock().unwrap(), Some((thread::current().id(), true)));
+    }
+}
