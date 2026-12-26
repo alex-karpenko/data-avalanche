@@ -304,9 +304,12 @@ pub struct Replay {
 
 /// A run of a table's replayed log ([`StreamItem::Replay`]): row events in log order, at most
 /// [`Replay::limit`]. The pipeline places them at its frontier as snapshot output, whatever
-/// positions and `_seq` they carry.
+/// positions and `_seq` they carry. The same positional contract as
+/// [`SourceConnector::open_replaying`] holds: chunks of a table interleaved with another table's
+/// commits are for a source that compares positions per log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayChunk {
+    /// The replayed table; every event in `events` is its own.
     pub table: TableRef,
     /// The table's events; never a truncate.
     pub events: Vec<CdcEvent>,
@@ -632,6 +635,13 @@ pub trait SourceConnector: Send + Sync {
     /// start (or after its cursor) up to where the stream opens, as [`StreamItem::Replay`]
     /// chunks. Called with replays only on a source whose snapshot is
     /// [`SnapshotRead::Replay`]; a keyset source refuses them.
+    ///
+    /// A table's live changes come only after its last chunk (the session refuses one before).
+    /// While one table replays, the source keeps the others streaming only if it compares its
+    /// positions per log (Kafka's per-partition offsets): a commit of another table delivered
+    /// during a replay must not move the stream's position past what the replaying table's later
+    /// chunks would need. A source with one linear position (a database's WAL) delivers its
+    /// replays before any live entry, as the fake does.
     async fn open_replaying(
         &self,
         from: &Checkpoint,

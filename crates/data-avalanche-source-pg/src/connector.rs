@@ -612,6 +612,20 @@ mod tests {
         assert!(!e.contains("  "), "no run of spaces: {e}");
     }
 
+    /// The declared capabilities (M21a): keyset chunks, rows read back, TOAST's unchanged values.
+    #[test]
+    fn a_connector_declares_keyset_chunks_and_re_query() {
+        let c = PgConnector::new(&pipeline("public.t")).unwrap();
+        assert_eq!(
+            c.capabilities(),
+            SourceCapabilities {
+                snapshot: SnapshotRead::Keyset,
+                fetch_rows: true,
+                unchanged_values: true,
+            }
+        );
+    }
+
     #[test]
     fn a_connector_is_a_source_connector() {
         let c: Box<dyn SourceConnector> =

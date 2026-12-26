@@ -313,6 +313,12 @@ struct Db {
     capabilities: SourceCapabilities,
     /// What each `open_replaying` with replays was asked.
     replays: Vec<Vec<Replay>>,
+    /// The tables each stream was opened to read live, in order.
+    opened_tables: Vec<Vec<TableRef>>,
+    /// [`FakeSource::interleave_live_first`].
+    interleave_live: bool,
+    /// [`FakeSource::inject_item`].
+    injected: Vec<(usize, StreamItem)>,
 }
 
 /// The scripted source. Cloning shares the database.
@@ -409,6 +415,9 @@ impl FakeSource {
                 unchanged_values: true,
             },
             replays: vec![],
+            opened_tables: vec![],
+            interleave_live: false,
+            injected: vec![],
         };
         for t in tables {
             db.create(t);
@@ -426,6 +435,8 @@ impl FakeSource {
             let mut db = self.db();
             db.source_change(from, false)?;
             db.opened.push(from.clone());
+            db.opened_tables
+                .push(tables.iter().map(|t| t.table().clone()).collect());
         }
         Ok(FakeStream {
             source: self.clone(),
@@ -438,6 +449,21 @@ impl FakeSource {
                 .map(|t| (t.table().clone(), shape(t.columns(), false)))
                 .collect(),
         })
+    }
+
+    /// `chunks` with the injected items placed at their indices.
+    fn splice(&self, chunks: Vec<StreamItem>) -> Vec<StreamItem> {
+        let injected = self.db().injected.clone();
+        let mut out = chunks;
+        // Later indices first, so an earlier insertion doesn't move a later one; equal indices
+        // keep their order.
+        let mut order: Vec<usize> = (0..injected.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(injected[i].0), std::cmp::Reverse(i)));
+        for i in order {
+            let (at, item) = injected[i].clone();
+            out.insert(at.min(out.len()), item);
+        }
+        out
     }
 
     fn db(&self) -> MutexGuard<'_, Db> {
@@ -458,6 +484,26 @@ impl FakeSource {
     /// The replays each stream opened with, in order (only those that had some).
     pub fn replays(&self) -> Vec<Vec<Replay>> {
         self.db().replays.clone()
+    }
+
+    /// The tables each stream was opened to read live (`open_stream`'s and `open_replaying`'s
+    /// `tables`), in order.
+    pub fn opened_tables(&self) -> Vec<Vec<TableRef>> {
+        self.db().opened_tables.clone()
+    }
+
+    /// A misbehaving log source: a replaying stream delivers the log's first transaction, a live
+    /// one, before its replay chunks. For testing the session's refusal of a live change of a
+    /// table before its replay's last chunk.
+    pub fn interleave_live_first(&self) {
+        self.db().interleave_live = true;
+    }
+
+    /// A misbehaving or interleaving source: every stream a session opens from now on delivers
+    /// `item` after its first `at` replay chunks (`usize::MAX`: after them all; a stream without
+    /// replays: first). Several at one index keep their order.
+    pub fn inject_item(&self, at: usize, item: StreamItem) {
+        self.db().injected.push((at, item));
     }
 
     /// Rows present before the pipeline starts: in the table, not in the log.
@@ -1530,7 +1576,10 @@ impl SourceConnector for FakeSource {
         from: &Checkpoint,
         tables: &[TableSchema],
     ) -> Result<Box<dyn ChangeStream>, SourceError> {
-        Ok(Box::new(self.stream(from, tables)?))
+        let mut stream = self.stream(from, tables)?;
+        let injected = self.splice(vec![]);
+        stream.pending.extend(injected);
+        Ok(Box::new(stream))
     }
 
     async fn open_replaying(
@@ -1556,6 +1605,15 @@ impl SourceConnector for FakeSource {
                 .collect::<Vec<_>>()
         };
         let mut stream = self.stream(from, tables)?;
+        if self.db().interleave_live {
+            // The log's first transaction, as a live one, ahead of the chunks.
+            let to = stream.after;
+            stream.after = Lsn(0);
+            let db = self.db();
+            stream.fill(&db);
+            stream.after = to;
+        }
+        let chunks = self.splice(chunks);
         stream.pending.extend(chunks);
         Ok(Box::new(stream))
     }

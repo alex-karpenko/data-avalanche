@@ -187,7 +187,10 @@ impl TableChangeSet {
             }
         }
         // A replayed log's set carries its deletes (D-M21a.2); a keyset chunk's, upserts only.
-        if self.snapshot && (self.split.is_some() || (self.truncate && self.upsert_rows() > 0)) {
+        if self.snapshot
+            && (self.split.is_some()
+                || (self.truncate && self.upsert_rows() + self.delete_rows() > 0))
+        {
             return Err(err(
                 "a snapshot set is no slice, and carries a truncate only without rows".into(),
             ));
@@ -410,6 +413,12 @@ mod tests {
                     slice: 1,
                 });
             }),
+            {
+                let mut c = cs(vec![], vec![deletes(&[Some(2)])]);
+                c.snapshot = true;
+                c.truncate = true;
+                detail(c)
+            },
         ] {
             assert!(d.contains("a snapshot set is no slice"), "{d}");
         }

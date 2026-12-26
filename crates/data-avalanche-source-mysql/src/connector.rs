@@ -639,6 +639,20 @@ pipelines:
             .unwrap()
     }
 
+    /// The declared capabilities (M21a): keyset chunks, no row read back, no unchanged values.
+    #[test]
+    fn a_connector_declares_keyset_chunks_and_no_re_query() {
+        let c = MySqlConnector::new(&pipeline()).unwrap();
+        assert_eq!(
+            c.capabilities(),
+            SourceCapabilities {
+                snapshot: SnapshotRead::Keyset,
+                fetch_rows: false,
+                unchanged_values: false,
+            }
+        );
+    }
+
     /// A reload's purge action, heartbeat and table patterns reach the running connector and
     /// the stream's catalog connector beside it; the replica id, restart-only, stays, and what
     /// isn't a pipeline is ignored.

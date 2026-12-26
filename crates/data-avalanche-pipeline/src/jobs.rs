@@ -512,6 +512,12 @@ mod tests {
             "a copy isn't streamed"
         );
         assert!(!w.source.replays()[0][0].then_stream);
+        // The copy isn't opened for its live changes.
+        let opened = w.source.opened_tables();
+        assert!(
+            opened.iter().all(|o| !o.contains(&t("x"))),
+            "x isn't streamed: {opened:?}"
+        );
     }
 
     /// DA-SRC-32: a source change repositions every table the lake holds, a job's copy too,

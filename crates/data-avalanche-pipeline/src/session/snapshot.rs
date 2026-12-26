@@ -104,6 +104,9 @@ pub(super) struct Snapshots {
     /// The source's snapshot replays its log: no chunk is read, the stream brings the tables'
     /// replays (D-M21a.2).
     pub(super) replay: bool,
+    /// The tables this session's stream was opened to replay, each with whether its last chunk
+    /// came ([`Self::opened`]).
+    opened: BTreeMap<TableRef, bool>,
 }
 
 impl std::fmt::Debug for Snapshots {
@@ -220,6 +223,20 @@ impl Snapshots {
                 })
             })
             .collect()
+    }
+
+    /// Records the replays the stream was opened with: its chunks come for these tables only.
+    pub(super) fn opened(&mut self, replays: &[Replay]) {
+        self.opened = replays
+            .iter()
+            .map(|r| (r.schema.table().clone(), false))
+            .collect();
+    }
+
+    /// The table's replay is running: its snapshot is, and its last chunk hasn't come. Its live
+    /// changes must wait for that chunk.
+    pub(super) fn replaying(&self, table: &TableRef) -> bool {
+        self.replay && self.tables.get(table).is_some_and(|s| !s.done)
     }
 
     /// Reads the transactions in flight now (session start); a replay has none to wait for.
@@ -691,6 +708,11 @@ impl Session<'_> {
             events,
             next,
         } = chunk;
+        if !self.snaps.replay {
+            return Err(protocol(format!(
+                "a replay chunk of {table} from a source whose snapshot reads keyset chunks"
+            )));
+        }
         if self.acc.in_transaction() {
             return Err(protocol(format!(
                 "a replay chunk of {table} inside a transaction"
@@ -707,14 +729,23 @@ impl Session<'_> {
                 "the last replay chunk of {table} isn't empty"
             )));
         }
+        match self.snaps.opened.get_mut(&table) {
+            None => {
+                return Err(protocol(format!(
+                    "a replay chunk of {table} the stream wasn't opened to replay"
+                )));
+            }
+            Some(true) => {
+                return Err(protocol(format!(
+                    "a replay chunk of {table} after its last"
+                )));
+            }
+            Some(last) => *last = next.is_none(),
+        }
+        // A table halted meanwhile: its snapshot stopped, and its chunks are dropped.
         let Some(snap) = self.snaps.tables.get(&table) else {
             return Ok(None);
         };
-        if snap.done {
-            return Err(protocol(format!(
-                "a replay chunk of {table} after its last"
-            )));
-        }
         let read = events.len() as u64;
         self.core.rows_read.count(Op::Snapshot, read);
         let rows_done = snap.doc.cursor.as_ref().map_or(0, |c| c.rows_done) + read;
@@ -927,7 +958,10 @@ mod tests {
     use std::time::Duration;
 
     use data_avalanche_config::Pipeline;
-    use data_avalanche_core::{ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError};
+    use data_avalanche_core::position::Lsn;
+    use data_avalanche_core::{
+        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError, SourceSeq, StreamItem,
+    };
     use data_avalanche_state::{CursorKey, SnapshotCursor};
     use data_avalanche_testkit::{FakeSource, FakeTxn, MemorySink, Method, SinkOp};
     use tokio::sync::watch;
@@ -2604,5 +2638,196 @@ mod tests {
         assert!(matches!(end.unwrap(), End::Exit(Exit::Dumped)));
         assert_eq!(w.ids("a"), [1, 2]);
         assert!(!w.source.replays()[0][0].then_stream);
+        let opened = w.source.opened_tables();
+        assert!(
+            opened.iter().all(|o| !o.contains(&t("a"))),
+            "a dump isn't opened for its live changes: {opened:?}"
+        );
+    }
+
+    /// Runs a session over `core` to its end, which is a failure.
+    async fn fails(mut core: Core) -> String {
+        let session = Session::open(&mut core).await.unwrap().unwrap();
+        match tokio::time::timeout(Duration::from_secs(10), session.run()).await {
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(end)) => panic!("the session should fail: {end:?}"),
+            Err(_) => panic!("the session ran on instead of failing"),
+        }
+    }
+
+    fn chunk(table: &str, next: Option<&str>) -> StreamItem {
+        StreamItem::Replay(ReplayChunk {
+            table: t(table),
+            events: vec![],
+            next: next.map(str::to_owned),
+        })
+    }
+
+    /// A log source that delivers a live change of a replaying table before its last chunk is
+    /// broken: applying it would put it before the replayed events of older keys (I1).
+    #[tokio::test]
+    async fn a_live_change_before_the_replay_s_last_chunk_is_a_protocol_error() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        w.source.interleave_live_first();
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a live change of public.a before its replay's last chunk"),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_truncate_before_the_replay_s_last_chunk_is_a_protocol_error() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        w.source.commit(FakeTxn::new().truncate(&[t("a")]));
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        w.source.interleave_live_first();
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a live truncate of public.a before its replay's last chunk"),
+            "{why}"
+        );
+    }
+
+    /// A chunk of a table the stream wasn't opened to replay (M4).
+    #[tokio::test]
+    async fn a_chunk_of_a_table_not_opened_to_replay_is_a_protocol_error() {
+        let w = World::new(&["a", "b"]);
+        w.source.replaying();
+        w.started(&["a", "b"]).await;
+        w.request(&["a"]).await;
+        w.source.inject_item(0, chunk("b", Some("1")));
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a", "b"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a replay chunk of public.b the stream wasn't opened to replay"),
+            "{why}"
+        );
+    }
+
+    /// A chunk after the table's last, even once its completion is durable (M4).
+    #[tokio::test]
+    async fn a_chunk_after_the_last_is_a_protocol_error() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        w.source.inject_item(usize::MAX, chunk("a", Some("9")));
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a replay chunk of public.a after its last"),
+            "{why}"
+        );
+    }
+
+    /// A keyset source's stream never carries a replay chunk (M2).
+    #[tokio::test]
+    async fn a_replay_chunk_from_a_keyset_source_is_a_protocol_error() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=3));
+        w.request(&["a"]).await;
+        w.source.inject_item(0, chunk("a", Some("1")));
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("from a source whose snapshot reads keyset chunks"),
+            "{why}"
+        );
+    }
+
+    /// A table halted mid-replay: its later chunks are dropped and its live changes ignored.
+    #[tokio::test]
+    async fn a_table_halted_mid_replay_drops_its_later_chunks() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        // After the first chunk (inserts 1 and 2).
+        w.source.inject_item(
+            1,
+            StreamItem::TableHalt {
+                table: t("a"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                reason: HaltReason::TableDropped,
+            },
+        );
+        let (core, control, status) = w.core(&chunks_of(2), &["a"]);
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the table is halted", || {
+                status.borrow().halted.contains_key(&t("a"))
+            })
+            .await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "x")));
+            let end = w.source.wal_end();
+            wait_until("the stream passes the live change", || {
+                status.borrow().checkpoint.as_ref() == Some(&end)
+            })
+            .await;
+        })
+        .await;
+        assert!(st.halted.contains_key(&t("a")));
+        assert!(!st.snapshots.contains_key(&t("a")));
+        let ids = w.ids("a");
+        assert!(
+            ids.iter().all(|id| *id <= 2),
+            "no row from after the halt: {ids:?}"
+        );
+    }
+
+    /// A keyset cursor under a replay source starts the snapshot over, with a warning, a new
+    /// run in changelog mode, and a replay from the log's start.
+    #[tokio::test]
+    async fn a_keyset_cursor_under_a_replay_source_starts_over() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        let keyset = TableSnapshotDoc {
+            table: t("a"),
+            status: SnapshotStatus::InProgress,
+            start_position: None,
+            cursor: Some(SnapshotCursor {
+                key: vec![CursorKey {
+                    col: "id".into(),
+                    val: 2.into(),
+                    ty: "bigint".into(),
+                }],
+                chunk_size: 2,
+                rows_done: 2,
+                collation: None,
+                replay: None,
+            }),
+            row_count: Some(2),
+            completed_at: None,
+            run: Some("old-run".into()),
+        };
+        w.docs.save_table_snapshot(&keyset).await.unwrap();
+        let (mut core, control, status) = w.core(&chunks_of(2), &["a"]);
+        core.settings.write_mode = WriteMode::Changelog;
+        let (_, st) = run(core, control, status, async |status| {
+            snapshot_done(&w, &status, "a").await;
+        })
+        .await;
+        assert!(
+            st.warnings.iter().any(|m| m.contains(
+                "table public.a: the snapshot starts over, its cursor doesn't fit: it isn't a replay's"
+            )),
+            "{:?}",
+            st.warnings
+        );
+        assert_eq!(w.source.replays()[0][0].after, None);
+        let d = doc(&w, "a").await;
+        assert_eq!(d.status, SnapshotStatus::Completed);
+        assert_eq!(d.row_count, Some(5), "the count starts over");
+        assert!(
+            d.run.as_deref().is_some_and(|r| r != "old-run"),
+            "a new run: {:?}",
+            d.run
+        );
+        assert_eq!(logged_ops(&w, "a"), ["I", "I", "I", "U", "D"]);
     }
 }

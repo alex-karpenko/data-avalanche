@@ -370,6 +370,7 @@ impl<'c> Session<'c> {
             })
             .cloned()
             .collect();
+        snaps.opened(&replays);
         let opened = if replays.is_empty() {
             core.source.open_stream(&from, &live).await
         } else {
@@ -736,6 +737,12 @@ impl<'c> Session<'c> {
                 self.last_seq = None;
             }
             StreamItem::Change(e) => {
+                if self.snaps.replaying(&e.table) {
+                    return Err(protocol(format!(
+                        "a live change of {} before its replay's last chunk",
+                        e.table
+                    )));
+                }
                 if self.core.settings.re_query {
                     self.note_unchanged(&e);
                 }
@@ -747,6 +754,11 @@ impl<'c> Session<'c> {
                 self.apply(&e, now)?;
             }
             StreamItem::Truncate { tables, seq } => loop {
+                if let Some(t) = tables.iter().find(|t| self.snaps.replaying(t)) {
+                    return Err(protocol(format!(
+                        "a live truncate of {t} before its replay's last chunk"
+                    )));
+                }
                 self.snaps.truncated(&tables);
                 match self
                     .acc
