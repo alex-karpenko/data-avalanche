@@ -414,7 +414,7 @@ Iceberg is in this research as one more sink (Oleksii, 2026-12-13), not deferred
 - **api / console:**
   - Table facts per sink (topic: partitions and end offsets; object: files and bytes).
   - Source detail for Kafka (lag per partition).
-  - Snapshot endpoints refused by capability.
+  - A log source's snapshot endpoints run the replay (D-M21a.6, Q-SS-7 in full); only `re_query` is refused by capability.
   - `openapi.json` (BLESS).
   - Console pages for the new kinds.
 - **telemetry:** produce latency, transaction commits and aborts, message bytes, registry calls and errors, consumer lag, LSO stalls, files written and bytes.

@@ -198,7 +198,11 @@ steps. M21b's Kafka consumer then implements the contract; a fake log source pro
   - after every change applied before it, before every later one;
   - its events share the chunk's `_seq`, in log order, as a keyset chunk's rows do;
   - its events keep their commit times (the message's time is the change's);
-  - a keyset row's time is its read's, as before.
+  - a keyset row's time is its read's, as before;
+  - known limit: events of one chunk share one `_seq`, so a changelog reader's keep-last by
+    `_seq` can't order a key's I/U/D inside a chunk (the log's row order keeps it). M21b's
+    `SourceSeq::Kafka` (DA-SRC-43) must give replayed events a per-event order; no source
+    replays before M21b.
 - **D-M21a.6 — Q-SS-7 for 1.5.0** (Oleksii, 2026-12-26): the full re-read. The 1.5.0 index
   wrongly said Q-SS-7 refused the on-demand snapshot; Task 4 corrects it.
 - **D-M21a.7 — left to the Kafka milestones:**
@@ -606,4 +610,18 @@ PR `1.5.0 M21a: source capabilities and the replayed snapshot` against `main`.
 
 ## Deviations during execution
 
-None yet.
+The whole-branch review's fix wave (2026-12-26):
+
+- **I1 / M4 / M2:** the session refuses, as protocol errors, a live change or truncate of a table
+  before its replay's last chunk, a chunk of a table the stream wasn't opened to replay, a chunk
+  after a table's last (even once its completion is durable), and a replay chunk from a keyset
+  source. A halted table's chunks are still dropped. Fake knobs: `interleave_live_first`,
+  `inject_item`, `opened_tables`.
+- **M3:** a snapshot set with a truncate carries no rows at all (deletes included).
+- **M5:** both connectors' declarations are pinned by unit tests (PG and MySQL).
+- **M6:** the `live` filter is tested (`opened_tables`) for a dump and a copy.
+- **M7, M8:** the contract's positional requirement and `ReplayChunk.table` documented.
+- **Tests added** for a table halted mid-replay and for the start-over of a keyset cursor under a
+  replay source.
+- **I2 (handed to M21b):** a replayed chunk's events share one `_seq` (D-M21a.5); DA-SRC-43.
+- **To M21c:** the held-table and `Unchanged`-in-replay notes.

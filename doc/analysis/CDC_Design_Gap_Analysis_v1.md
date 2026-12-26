@@ -1419,8 +1419,8 @@ beginning, and transfers it all to the sink (the doc's §7.1). Two scope rulings
 | DA-SINK-17 | Kafka sink: transactions, the fence, the marker topic, consumers' isolation, message size | 🟡 | 🆕 🟥 | `transactional.id` per pipeline (a new owner's `init_transactions` fences the old one), markers in a compacted topic in the same transaction, `read_committed` consumers, transaction timeout and LSO stalls, `max.message.bytes`, the murmur2 partitioner; on 3.x no KIP-890 epoch bump, so the marker's `owner_epoch` stays a second fence. Probes K1–K6 on 4.x and 3.9 (§5, §5.1) |
 | DA-SINK-18 | Object-store sink: the commit protocol, and files visible before their marker | 🟢 | 🆕 🟥 | A deterministic name (the first transaction after the marker) overwritten by a replay, then a marker CAS in state. A reader may list a file a retry will replace (Q-SS-4); small files vs checkpoint lag. Probe O1 (§6) |
 | DA-SINK-19 | Serialization: Debezium compatibility and the Hop 3c type mapping | 🟢 | 🆕 🟥 | A `data-avalanche-codec` crate (envelopes `debezium`, `row` × encodings json/jsonl/jsona/cbor/msgpack/avro/protobuf/parquet/csv). JSON can't carry NaN, 64-bit unsigned or exact decimals as numbers. Consumer compatibility needs golden tests against real Debezium 3.x (Q-SS-3, probe K7) (§4) |
-| DA-SRC-42 | Kafka source: no keyset snapshot, row fetch or catalog | 🟢 | 🔄 | `SourceConnector` is database-shaped. Proposed: `SourceCapabilities`, with snapshot jobs and `re_query` refused; the snapshot is the topic read from its earliest offset; schemas from the registry or declared (§7, Q-SS-7). **🔄 2026-12-26 (§110):** the capabilities and the engine's replayed snapshot landed in M21a; the Kafka source's realization is M21b's |
-| DA-SRC-43 | Kafka source: the offsets position dialect, and `_seq` across partitions | 🟢 | 🆕 🟥 | `SourcePosition::Kafka` (per-partition offsets, pointwise covers / union / intersect), `ServerIdentity::Kafka` (cluster id, topic ids). (partition, offset) orders only within a partition: use the Debezium `source` block's order, or halt a key seen in two partitions (§7, probe K8) |
+| DA-SRC-42 | Kafka source: no keyset snapshot, row fetch or catalog | 🟢 | 🔄 | `SourceConnector` is database-shaped. Proposed: `SourceCapabilities`, with snapshot jobs and `re_query` refused; the snapshot is the topic read from its earliest offset; schemas from the registry or declared (§7, Q-SS-7). **🔄 2026-12-26 (§110):** the capabilities and the engine's replayed snapshot landed in M21a; the Kafka source's realization is M21b's (the proposal's "snapshot jobs refused" is superseded: Q-SS-7 kept in full, D-M21a.6; only `re_query` is refused by capability) |
+| DA-SRC-43 | Kafka source: the offsets position dialect, and `_seq` across partitions | 🟢 | 🆕 🟥 | `SourcePosition::Kafka` (per-partition offsets, pointwise covers / union / intersect), `ServerIdentity::Kafka` (cluster id, topic ids). (partition, offset) orders only within a partition: use the Debezium `source` block's order, or halt a key seen in two partitions (§7, probe K8) **2026-12-26 (§110):** a replayed chunk's events share one `_seq` (M21a, D-M21a.5): Kafka's `SourceSeq` must order them per event |
 | DA-DEP-7 | librdkafka: a C build in the image and CI, and a second TLS stack | 🟢 | 🆕 🟥 | A static librdkafka (cmake, zstd/lz4, OpenSSL) in the distroless image; OpenSSL beside rustls in `cargo audit`; GSSAPI left out of the default image (§10, Q-SS-2) |
 | DA-CFG-11 | Config shape for bucketless sinks and a non-database source | 🟢 | 🆕 🟥 | `sink.bucket` is required and state co-locates under it; a Kafka sink has no bucket, so it needs an explicit `state.bucket`. A Kafka source has brokers, topics and a registry, not `host`/`port`/`db` (§2, §10) |
 
@@ -2170,6 +2170,15 @@ branch, not yet merged. Spec patches S-M21a.1–3 are approved and applied to `D
   job included. The 1.5.0 index had misquoted Q-SS-7 as refusing the on-demand snapshot; corrected.
 - **DA-SRC-42 🔄.** The contract, the engine and a fake log source's tests are done. The Kafka
   source's realization (consumer, positions, decode) is M21b and M21c's.
+
+- **The whole-branch review's hand-offs to M21b** (2026-12-26). A replayed chunk's events share the
+  chunk's `_seq`, as a keyset chunk's rows do, so a changelog reader's keep-last by `_seq` can't
+  order one key's I/U/D inside a chunk; the order is the log's row order. Known limit of M21a;
+  DA-SRC-43's `SourceSeq::Kafka` must give replayed events a per-event order (no source replays
+  before M21b).
+- **The positional contract** (M21b): while a table replays, a source keeps the other tables
+  streaming only if it compares positions per log (Kafka's per-partition offsets); a database's
+  linear WAL delivers its replays first. M21b needs an interleaving test with the real consumer.
 
 Open (v1): 0. The 1.5.0 rows (DA-API-25, DA-OPS-16, DA-SRC-42) aren't counted.
 
