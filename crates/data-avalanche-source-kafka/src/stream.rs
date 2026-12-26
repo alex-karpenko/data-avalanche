@@ -30,11 +30,12 @@ use data_avalanche_core::{
 };
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::message::OwnedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 
 use crate::connector::{Live, Progress};
 use crate::consumer::{Control, Detached, Stats, StatsContext, classify, is_lost, lost, recovers};
-use crate::decode::{Decoded, Decoder, RawMessage};
+use crate::decode::{DecodeFailure, Decoded, Decoder, RawMessage, Reading};
 use crate::template::TopicTemplate;
 
 /// How often a replay looks at its partitions' positions: past a partition's last message there
@@ -66,7 +67,7 @@ struct Held {
     partition: u32,
     offset: u64,
     timestamp_ms: Option<i64>,
-    decoded: Result<Decoded, HaltReason>,
+    decoded: Result<Reading, HaltReason>,
 }
 
 /// One table's replay.
@@ -133,6 +134,9 @@ pub(crate) struct KafkaStream {
     decoder: Arc<dyn Decoder>,
     /// The tables read, by topic: streamed, or replaying.
     schemas: BTreeMap<String, TableSchema>,
+    /// A message received and not decoded yet (D-M21c.9): kept until its decode returns, so a
+    /// `next` cancelled while the decoder waits (for the registry) leaves it for the next call.
+    undecoded: Option<OwnedMessage>,
     /// The topics whose changes the stream delivers live now.
     streamed: BTreeSet<String>,
     replays: BTreeMap<String, Replaying>,
@@ -266,6 +270,7 @@ impl KafkaStream {
             control: s.control,
             decoder: s.decoder,
             schemas,
+            undecoded: None,
             streamed,
             replays,
             assigned,
@@ -297,7 +302,8 @@ impl KafkaStream {
             .set(topic, partition, at);
     }
 
-    /// A live message's transaction: its change, a skip, or its table's halt.
+    /// A live message's transaction: its change, its table's truncate, a skip, or its table's
+    /// halt.
     fn emit(&mut self, topic: &str, h: Held) {
         let Some(table) = self.schemas.get(topic).map(|s| s.table().clone()) else {
             return;
@@ -312,7 +318,14 @@ impl KafkaStream {
             offset: h.offset,
         };
         let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
-        let (body, commit_ts) = match h.decoded {
+        let (body, commit_ts) = match h.decoded.map(|r| r.decoded) {
+            Ok(Decoded::Truncate { commit_ts_micros }) => (
+                StreamItem::Truncate {
+                    tables: vec![table],
+                    seq,
+                },
+                ts(commit_ts_micros),
+            ),
             Ok(Decoded::Skip) => {
                 self.pending
                     .push_back(StreamItem::KeepAlive(SourcePosition::Kafka(
@@ -393,7 +406,18 @@ impl KafkaStream {
             self.place(topic, h.partition, at);
         }
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
-        match h.decoded {
+        // A replay's chunks carry rows only: a truncate can't be applied inside one, so the
+        // table halts (D-M21c.8).
+        let decoded = h.decoded.and_then(|r| match r.decoded {
+            Decoded::Truncate { .. } => Err(HaltReason::NotReplicable {
+                reason: format!(
+                    "its topic holds a truncate (partition {}, offset {}), which a replay can't apply; the table can be replayed once the topic's retention has passed it",
+                    h.partition, h.offset
+                ),
+            }),
+            d => Ok(d),
+        });
+        match decoded {
             Ok(Decoded::Change {
                 op,
                 before,
@@ -423,6 +447,7 @@ impl KafkaStream {
                 });
             }
             Ok(Decoded::Skip) => {}
+            Ok(Decoded::Truncate { .. }) => unreachable!("a truncate in a replay halts it"),
             Err(reason) => {
                 // The table halts; the session drops its later chunks.
                 let table = rep.schema.table().clone();
@@ -702,6 +727,12 @@ impl ChangeStream for KafkaStream {
             if let Some(item) = self.pending.pop_front() {
                 return Ok(item);
             }
+            // A message received and not decoded yet: decoded before anything else, so no tick
+            // moves the position past it.
+            if self.undecoded.is_some() {
+                self.message_owned().await?;
+                continue;
+            }
             // The ticks first: each is ready once per interval, so a steady flow of messages
             // can't starve the partition discovery or a replay's end.
             tokio::select! {
@@ -725,10 +756,7 @@ impl ChangeStream for KafkaStream {
                 }
                 m = self.consumer.recv() => {
                     match m {
-                        Ok(m) => {
-                            let m = m.detach();
-                            self.message_owned(&m)?;
-                        }
+                        Ok(m) => self.undecoded = Some(m.detach()),
                         Err(e) if recovers(&e) => {
                             tracing::warn!("reading the stream: {e}: librdkafka retries");
                         }
@@ -784,13 +812,21 @@ impl ChangeStream for KafkaStream {
 }
 
 impl KafkaStream {
-    fn message_owned(&mut self, m: &rdkafka::message::OwnedMessage) -> Result<(), SourceError> {
-        let topic = m.topic().to_owned();
-        let (Ok(partition), Ok(offset)) = (u32::try_from(m.partition()), u64::try_from(m.offset()))
-        else {
+    /// Decodes the [`undecoded`](Self::undecoded) message, then replays, holds or emits it.
+    /// Nothing changes before the decode returns: a cancelled call leaves the message where it
+    /// was, and a [`DecodeFailure::Retry`] ends the stream with the message still undecoded
+    /// (the session reopens the stream from the durable position, before it).
+    async fn message_owned(&mut self) -> Result<(), SourceError> {
+        let Some(m) = &self.undecoded else {
             return Ok(());
         };
-        let Some(schema) = self.schemas.get(&topic) else {
+        let topic = m.topic().to_owned();
+        let (Ok(partition), Ok(offset), Some(schema)) = (
+            u32::try_from(m.partition()),
+            u64::try_from(m.offset()),
+            self.schemas.get(&topic),
+        ) else {
+            self.undecoded = None;
             return Ok(());
         };
         let raw = RawMessage {
@@ -801,12 +837,18 @@ impl KafkaStream {
             key: m.key(),
             value: m.payload(),
         };
+        let decoded = match self.decoder.decode(schema, &raw).await {
+            Ok(r) => Ok(r),
+            Err(DecodeFailure::Halt(reason)) => Err(reason),
+            Err(DecodeFailure::Retry(e)) => return Err(e),
+        };
         let held = Held {
             partition,
             offset,
             timestamp_ms: raw.timestamp_ms,
-            decoded: self.decoder.decode(schema, &raw),
+            decoded,
         };
+        self.undecoded = None;
         if self.replays.contains_key(&topic) {
             self.replayed(&topic, held)?;
             self.end_finished()

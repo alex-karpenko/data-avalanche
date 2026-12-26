@@ -2076,6 +2076,8 @@ name = "data-avalanche-source-kafka"
 version = "1.4.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "data-avalanche-codec",
  "data-avalanche-config",
  "data-avalanche-core",
  "data-avalanche-kafka",

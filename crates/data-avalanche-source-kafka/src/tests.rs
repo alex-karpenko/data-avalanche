@@ -24,7 +24,10 @@ use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Value, json};
 
 use crate::connector::Live;
-use crate::{Decoded, Decoder, KafkaConnector, OFFSET_OUT_OF_RANGE, RawMessage, SOURCE_CHANGED};
+use crate::{
+    DecodeFailure, Decoded, Decoder, KafkaConnector, OFFSET_OUT_OF_RANGE, RawMessage, Reading,
+    SOURCE_CHANGED,
+};
 
 const BROKER: &str = "localhost:59092";
 const T: Duration = Duration::from_secs(30);
@@ -46,7 +49,12 @@ fn schema_of(table: &TableRef) -> TableSchema {
 
 #[async_trait]
 impl Decoder for Json {
-    async fn schema(&self, table: &TableRef, _topic: &str) -> Result<TableSchema, SourceError> {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        _topic: &str,
+        _newest: Option<RawMessage<'_>>,
+    ) -> Result<Option<TableSchema>, SourceError> {
         if table.name.starts_with("unknown") {
             return Err(SourceError::TableHalt {
                 table: table.clone(),
@@ -55,15 +63,17 @@ impl Decoder for Json {
                 },
             });
         }
-        Ok(schema_of(table))
+        Ok(Some(schema_of(table)))
     }
 
-    fn decode(&self, _s: &TableSchema, m: &RawMessage<'_>) -> Result<Decoded, HaltReason> {
+    async fn decode(&self, _s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
         let Some(value) = m.value else {
-            return Ok(Decoded::Skip);
+            return Ok(Reading::of(Decoded::Skip));
         };
-        let v: Value = serde_json::from_slice(value).map_err(|e| HaltReason::NotReplicable {
-            reason: format!("not JSON: {e}"),
+        let v: Value = serde_json::from_slice(value).map_err(|e| {
+            DecodeFailure::Halt(HaltReason::NotReplicable {
+                reason: format!("not JSON: {e}"),
+            })
         })?;
         let row = |with_v: bool| {
             let mut r = vec![("id".to_owned(), C::Int64(v["id"].as_i64().unwrap_or(0)))];
@@ -75,7 +85,7 @@ impl Decoder for Json {
             }
             Row(r)
         };
-        Ok(match v["op"].as_str() {
+        Ok(Reading::of(match v["op"].as_str() {
             Some("c") => Decoded::Change {
                 op: Op::Insert,
                 before: None,
@@ -94,12 +104,15 @@ impl Decoder for Json {
                 after: None,
                 commit_ts_micros: None,
             },
+            Some("t") => Decoded::Truncate {
+                commit_ts_micros: None,
+            },
             _ => {
-                return Err(HaltReason::NotReplicable {
+                return Err(DecodeFailure::Halt(HaltReason::NotReplicable {
                     reason: "no op".into(),
-                });
+                }));
             }
-        })
+        }))
     }
 }
 
@@ -1747,5 +1760,104 @@ async fn a_dump_s_stale_offset_isn_t_out_of_range() {
         .unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
     assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    delete(&topic).await;
+}
+
+/// A decoder whose first `decode` can't reach its registry: a retry, then [`Json`]'s answers.
+struct Flaky(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl Decoder for Flaky {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Option<RawMessage<'_>>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(DecodeFailure::Retry(SourceError::Transient(
+                "the schema registry doesn't answer".into(),
+            )));
+        }
+        Json.decode(s, m).await
+    }
+}
+
+/// D-M21c.9: a retry ends the stream with its error, and the message isn't skipped: the stream
+/// reopened at the same position delivers it.
+#[tokio::test]
+async fn a_retry_ends_the_stream_and_the_message_is_read_again() {
+    require_it!();
+    let prefix = unique("kretry");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(Flaky(std::sync::atomic::AtomicBool::new(false))),
+    )
+    .unwrap();
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    send(&producer(), &topic, 0, json!({"op": "c", "id": 1})).await;
+    let deadline = tokio::time::Instant::now() + T;
+    let e = loop {
+        match tokio::time::timeout_at(deadline, s.next())
+            .await
+            .expect("an answer")
+        {
+            Ok(StreamItem::KeepAlive(_)) => {}
+            Ok(other) => panic!("{other:?} before the retry"),
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, SourceError::Transient(_)), "{e:?}");
+    s.close().await.unwrap();
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    assert_eq!(ids(&take(&mut s, 1).await), [1]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// D-M21c.5: a topic with no message and no registry to ask gives no schema: its table is
+/// skipped, the text saying why.
+#[tokio::test]
+async fn a_topic_without_messages_or_a_registry_is_skipped() {
+    require_it!();
+    let prefix = unique("kempty");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let decoder = crate::KafkaDecoder::new(crate::DecoderConfig {
+        encoding: crate::Encoding::Json,
+        options: data_avalanche_codec::decode::DecodeOptions::default(),
+        primary_key: BTreeMap::new(),
+        column_types: BTreeMap::new(),
+        keyless: false,
+    })
+    .unwrap();
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), Arc::new(decoder)).unwrap();
+    let resolved = c.resolve_tables().await.unwrap();
+    assert!(
+        resolved.tables.is_empty() && resolved.halted.is_empty(),
+        "{resolved:?}"
+    );
+    assert_eq!(
+        resolved.skipped,
+        [(
+            TableRef::new("public", "orders"),
+            format!(
+                "its topic {topic} gives no schema: no message with a value, and no registered one"
+            ),
+        )]
+    );
+    let described = c
+        .describe_tables(&[TableRef::new("public", "orders")])
+        .await
+        .unwrap();
+    assert_eq!(described.skipped, resolved.skipped);
     delete(&topic).await;
 }

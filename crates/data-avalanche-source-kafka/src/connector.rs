@@ -18,10 +18,11 @@ use data_avalanche_core::{
     SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
+use rdkafka::Message;
 use rdkafka::config::ClientConfig;
 
 use crate::consumer::{self, Control, Found, Stats};
-use crate::decode::Decoder;
+use crate::decode::{Decoder, RawMessage};
 use crate::stream::{KafkaStream, REPLAY_POLL, StreamSetup};
 use crate::template::TopicTemplate;
 
@@ -345,6 +346,56 @@ impl KafkaConnector {
         Ok((partitions, marks))
     }
 
+    /// Each table's schema at start, from its topic's newest message with a value, else the
+    /// registry (D-M21c.5): a table whose topic gives neither is skipped, one that can't be
+    /// replicated halted.
+    async fn schemas(
+        &self,
+        found: Vec<(TableRef, String)>,
+        out: &mut ResolvedTables,
+    ) -> Result<(), SourceError> {
+        if found.is_empty() {
+            return Ok(());
+        }
+        let (_, marks) = self
+            .ends_of(found.iter().map(|(_, topic)| topic.clone()).collect())
+            .await?;
+        let newest = consumer::newest_messages(
+            self.config(None),
+            marks
+                .iter()
+                .map(|((t, p), (low, end))| (t.clone(), *p, *low, *end))
+                .collect(),
+            self.control.timeout,
+        )
+        .await?;
+        for (t, topic) in found {
+            let raw = newest.get(&topic).and_then(|m| {
+                Some(RawMessage {
+                    topic: &topic,
+                    partition: u32::try_from(m.partition()).ok()?,
+                    offset: u64::try_from(m.offset()).ok()?,
+                    timestamp_ms: m.timestamp().to_millis(),
+                    key: m.key(),
+                    value: m.payload(),
+                })
+            });
+            match self.decoder.schema(&t, &topic, raw).await {
+                Ok(Some(s)) => out.tables.push(s),
+                Ok(None) => {
+                    let why = format!(
+                        "its topic {topic} gives no schema: no message with a value, and no registered one"
+                    );
+                    tracing::warn!("table {t} is skipped: {why}");
+                    out.skipped.push((t, why));
+                }
+                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Each partition at its end: where a first start, or a recovery, streams from.
     fn at_ends(marks: &BTreeMap<(String, u32), (u64, u64)>) -> KafkaOffsets {
         let mut at = KafkaOffsets::new();
@@ -578,18 +629,14 @@ impl SourceConnector for KafkaConnector {
                     .push(format!("tables.include {p} matches no topic"));
             }
         }
-        for (t, topic) in found {
-            if !live.include.iter().any(|p| pattern_matches(p, &t))
-                || live.exclude.iter().any(|p| pattern_matches(p, &t))
-            {
-                continue;
-            }
-            match self.decoder.schema(&t, &topic).await {
-                Ok(s) => out.tables.push(s),
-                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
-                Err(e) => return Err(e),
-            }
-        }
+        let found: Vec<_> = found
+            .into_iter()
+            .filter(|(t, _)| {
+                live.include.iter().any(|p| pattern_matches(p, t))
+                    && !live.exclude.iter().any(|p| pattern_matches(p, t))
+            })
+            .collect();
+        self.schemas(found, &mut out).await?;
         Ok(out)
     }
 
@@ -598,18 +645,16 @@ impl SourceConnector for KafkaConnector {
         let wanted: Vec<String> = tables.iter().map(|t| self.topic(t)).collect();
         topics.readable(wanted.iter().map(String::as_str))?;
         let mut out = ResolvedTables::default();
+        let mut found = Vec::new();
         for t in tables {
             let topic = self.topic(t);
             if !topics.partitions.contains_key(&topic) {
                 out.skipped.push((t.clone(), format!("no topic {topic}")));
                 continue;
             }
-            match self.decoder.schema(t, &topic).await {
-                Ok(s) => out.tables.push(s),
-                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
-                Err(e) => return Err(e),
-            }
+            found.push((t.clone(), topic));
         }
+        self.schemas(found, &mut out).await?;
         Ok(out)
     }
 
