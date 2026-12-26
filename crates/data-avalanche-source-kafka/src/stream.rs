@@ -13,6 +13,10 @@
 //! held messages and resumes its partitions, and a dump unassigns them. Offsets compare per
 //! partition, so the other tables stream on meanwhile (the contract of
 //! `SourceConnector::open_replaying`).
+//!
+//! At each heartbeat the stream looks for partitions added to its topics, and moves a streamed
+//! partition's position past the transaction markers its consumer read past (a `KeepAlive`), so
+//! the position reaches the log's end, as the source's current position reads it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,13 +33,13 @@ use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::{Message, Offset, TopicPartitionList};
 
 use crate::connector::{Live, Progress};
-use crate::consumer::{Control, Detached, Stats, StatsContext, classify, recovers};
+use crate::consumer::{Control, Detached, Stats, StatsContext, classify, is_lost, lost, recovers};
 use crate::decode::{Decoded, Decoder, RawMessage};
 use crate::template::TopicTemplate;
 
 /// How often a replay looks at its partitions' positions: past a partition's last message there
 /// can be only transaction markers, which the consumer reads without returning (probe K8a).
-const REPLAY_POLL: Duration = Duration::from_millis(200);
+pub(crate) const REPLAY_POLL: Duration = Duration::from_millis(200);
 
 pub(crate) struct StreamSetup {
     pub config: ClientConfig,
@@ -49,6 +53,8 @@ pub(crate) struct StreamSetup {
     /// Each partition's `(low, end)` when the stream opened.
     pub marks: BTreeMap<(String, u32), (u64, u64)>,
     pub heartbeat: Duration,
+    /// [`REPLAY_POLL`], but for a test.
+    pub replay_poll: Duration,
     /// The connector's reloadable settings: `commit_offsets` is read at each `acknowledge`.
     pub live: Arc<Mutex<Live>>,
     pub progress: Arc<Mutex<Progress>>,
@@ -76,6 +82,9 @@ struct Replaying {
     events: Vec<CdcEvent>,
     /// Messages past a partition's end, emitted after the last chunk.
     held: Vec<Held>,
+    /// A partition's replay ended on its message at the end − 1, whose timestamp the position
+    /// took as its fingerprint: a `KeepAlive` after the last chunk carries it.
+    fingerprinted: bool,
 }
 
 impl Replaying {
@@ -153,7 +162,9 @@ impl KafkaStream {
                 .map_err(|e| classify(&e, "assign"))
         };
         // A table streamed after its replay comes in `live_tables` too (the session's call): its
-        // replay assigns its partitions, once, and streams it after its last chunk.
+        // replay assigns its partitions, once, and streams it after its last chunk. A dump's
+        // table given here too is skipped as well, and unassigned at the dump's end: the session
+        // never gives one.
         let replayed: BTreeSet<String> = s
             .replays
             .iter()
@@ -185,6 +196,7 @@ impl KafkaStream {
                 done: BTreeSet::new(),
                 events: Vec::new(),
                 held: Vec::new(),
+                fingerprinted: false,
             };
             for p in s.partitions.get(&topic).into_iter().flatten() {
                 let (low, end_now) = s
@@ -240,9 +252,12 @@ impl KafkaStream {
         }
         let mut heartbeat = tokio::time::interval(s.heartbeat);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut replay_poll = tokio::time::interval(REPLAY_POLL);
+        let mut replay_poll = tokio::time::interval(s.replay_poll);
         replay_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        s.progress.lock().expect("progress").position = Some(position.clone());
+        s.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .position = Some(position.clone());
         let mut stream = Self {
             consumer,
             control: s.control,
@@ -268,16 +283,24 @@ impl KafkaStream {
         self.xid
     }
 
+    /// Sets a partition's place in the position, and in the detail's copy of it.
+    fn place(&mut self, topic: &str, partition: u32, at: PartitionOffset) {
+        self.position.set(topic, partition, at);
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .position
+            .get_or_insert_with(KafkaOffsets::new)
+            .set(topic, partition, at);
+    }
+
     /// A live message's transaction: its change, a skip, or its table's halt.
     fn emit(&mut self, topic: &str, h: Held) {
         let Some(table) = self.schemas.get(topic).map(|s| s.table().clone()) else {
             return;
         };
         let at = PartitionOffset::after(h.offset, h.timestamp_ms);
-        self.position.set(topic, h.partition, at);
-        if let Ok(mut progress) = self.progress.lock() {
-            progress.position = Some(self.position.clone());
-        }
+        self.place(topic, h.partition, at);
         let mut one = KafkaOffsets::new();
         one.set(topic, h.partition, at);
         let txn = SourcePosition::Kafka(one);
@@ -351,6 +374,21 @@ impl KafkaStream {
             return Ok(());
         }
         rep.next.insert(h.partition, h.offset + 1);
+        // The replay's last message is the one before the position: a streamed table's position
+        // without a fingerprint takes its timestamp, which the next start checks (R12).
+        let fingerprint = (rep.then_stream
+            && h.offset + 1 == end
+            && h.timestamp_ms.is_some()
+            && self
+                .position
+                .get(topic, h.partition)
+                .is_some_and(|at| at.next == end && at.fingerprint.is_none()))
+        .then(|| PartitionOffset::after(h.offset, h.timestamp_ms));
+        if let Some(at) = fingerprint {
+            rep.fingerprinted = true;
+            self.place(topic, h.partition, at);
+        }
+        let rep = self.replays.get_mut(topic).expect("a replaying topic");
         match h.decoded {
             Ok(Decoded::Change {
                 op,
@@ -386,9 +424,10 @@ impl KafkaStream {
                 let table = rep.schema.table().clone();
                 let xid = self.next_xid();
                 let position = SourcePosition::Kafka(self.position.clone());
+                let commit_ts = h.timestamp_ms.map_or(0, |m| m * 1000);
                 self.pending.push_back(StreamItem::Begin {
                     xid,
-                    commit_ts_micros: 0,
+                    commit_ts_micros: commit_ts,
                     txn: position.clone(),
                 });
                 self.pending.push_back(StreamItem::TableHalt {
@@ -403,7 +442,7 @@ impl KafkaStream {
                     .push_back(StreamItem::Commit(TransactionBoundary {
                         xid,
                         commit_pos: position,
-                        commit_ts_micros: 0,
+                        commit_ts_micros: commit_ts,
                         commit_seq: None,
                     }));
                 return Ok(());
@@ -481,12 +520,24 @@ impl KafkaStream {
             }));
             let partitions: BTreeSet<u32> = rep.ends.keys().copied().collect();
             if rep.then_stream {
+                if rep.fingerprinted {
+                    self.pending
+                        .push_back(StreamItem::KeepAlive(SourcePosition::Kafka(
+                            self.position.clone(),
+                        )));
+                }
                 self.streamed.insert(topic.clone());
                 for h in std::mem::take(&mut rep.held) {
                     self.emit(&topic, h);
                 }
                 resume(&self.consumer, &topic, &partitions)?;
             } else {
+                // Not read any more: the source's current position leaves it out.
+                self.progress
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .tables
+                    .remove(&topic);
                 self.schemas.remove(&topic);
                 self.assigned.remove(&topic);
                 let mut tpl = TopicPartitionList::new();
@@ -502,22 +553,25 @@ impl KafkaStream {
     }
 
     /// The partitions added to the stream's topics since it opened, each assigned from its start
-    /// (a manually assigned consumer is told of none, K8d).
+    /// (a manually assigned consumer is told of none, K8d). Every table's topic is looked at,
+    /// one with no partition assigned yet too. A partition added to a replaying topic is all
+    /// live: it is paused, its messages held from the start, until the replay's last chunk.
     async fn discover(&mut self) -> Result<(), SourceError> {
         let topics = self.control.topics(None).await?;
         let mut tpl = TopicPartitionList::new();
-        for (topic, have) in &mut self.assigned {
+        let mut paused: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for topic in self.schemas.keys() {
+            let have = self.assigned.entry(topic.clone()).or_default();
             for p in topics.get(topic).into_iter().flatten() {
                 if have.insert(*p) {
                     let at = self.position.next(topic, *p);
                     tpl.add_partition_offset(topic, *p as i32, Offset::Offset(at as i64))
                         .map_err(|e| classify(&e, "assign"))?;
                     if let Some(rep) = self.replays.get_mut(topic) {
-                        // Added after the replay's end: all of it is live, held until the last
-                        // chunk.
                         rep.ends.insert(*p, 0);
                         rep.next.insert(*p, 0);
                         rep.done.insert(*p);
+                        paused.entry(topic.clone()).or_default().insert(*p);
                     }
                 }
             }
@@ -527,6 +581,57 @@ impl KafkaStream {
             self.consumer
                 .incremental_assign(&tpl)
                 .map_err(|e| classify(&e, "assign"))?;
+            for (topic, ps) in &paused {
+                pause(&self.consumer, topic, ps)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves each streamed partition's position to its consumer's, where the consumer read past
+    /// transaction markers (which it doesn't return, K8a): the position then reaches the log's
+    /// end (R9). A replaying topic's partitions aren't moved: their replays end at their own
+    /// tick. Every message the consumer returned is emitted by then (the stream emits each as it
+    /// comes), so nothing past the old place is lost. The fingerprint stays the last message's.
+    fn pass_markers(&mut self) -> Result<(), SourceError> {
+        if self.streamed.is_empty() {
+            return Ok(());
+        }
+        let positions = self
+            .consumer
+            .position()
+            .map_err(|e| classify(&e, "read the positions"))?;
+        let mut moved = false;
+        for e in positions.elements() {
+            let (topic, Ok(p), Offset::Offset(at)) =
+                (e.topic(), u32::try_from(e.partition()), e.offset())
+            else {
+                continue;
+            };
+            let at = u64::try_from(at).unwrap_or(0);
+            if !self.streamed.contains(topic)
+                || self.replays.contains_key(topic)
+                || at <= self.position.next(topic, p)
+            {
+                continue;
+            }
+            let fingerprint = self.position.get(topic, p).and_then(|o| o.fingerprint);
+            let topic = topic.to_owned();
+            self.place(
+                &topic,
+                p,
+                PartitionOffset {
+                    next: at,
+                    fingerprint,
+                },
+            );
+            moved = true;
+        }
+        if moved {
+            self.pending
+                .push_back(StreamItem::KeepAlive(SourcePosition::Kafka(
+                    self.position.clone(),
+                )));
         }
         Ok(())
     }
@@ -578,7 +683,17 @@ impl ChangeStream for KafkaStream {
                     self.end_finished()?;
                 }
                 _ = self.heartbeat.tick() => {
-                    self.discover().await?;
+                    // Synchronous, before the await: a cancelled `next` keeps its keep-alive.
+                    self.pass_markers()?;
+                    // The next tick tries again; whether the cluster answers is the watchdog's
+                    // (`retained`).
+                    match self.discover().await {
+                        Ok(()) => {}
+                        Err(e) if e.is_transient() => {
+                            tracing::warn!("looking for partitions added to the topics: {e}");
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 m = self.consumer.recv() => {
                     match m {
@@ -588,6 +703,12 @@ impl ChangeStream for KafkaStream {
                         }
                         Err(e) if recovers(&e) => {
                             tracing::warn!("reading the stream: {e}: librdkafka retries");
+                        }
+                        Err(e) if is_lost(&e) => {
+                            return Err(lost(
+                                &e,
+                                SourcePosition::Kafka(self.position.clone()).to_string(),
+                            ));
                         }
                         Err(e) => return Err(classify(&e, "read the stream")),
                     }
@@ -605,26 +726,30 @@ impl ChangeStream for KafkaStream {
         let (true, SourcePosition::Kafka(at)) = (commit, durable) else {
             return Ok(());
         };
+        // For lag tools only: a failure is logged, and the pipeline's state holds the position
+        // it resumes from. The commit's own result comes to the context's callback.
         let mut tpl = TopicPartitionList::new();
         for (topic, p, o) in at.iter() {
-            if self.assigned.get(topic).is_some_and(|ps| ps.contains(&p)) {
-                tpl.add_partition_offset(topic, p as i32, Offset::Offset(o.next as i64))
-                    .map_err(|e| classify(&e, "commit"))?;
+            if self.assigned.get(topic).is_some_and(|ps| ps.contains(&p))
+                && let Err(e) =
+                    tpl.add_partition_offset(topic, p as i32, Offset::Offset(o.next as i64))
+            {
+                tracing::warn!("committing {topic}/{p} to the consumer group: {e}");
             }
         }
         if tpl.count() > 0
             && let Err(e) = self.consumer.commit(&tpl, CommitMode::Async)
         {
-            // For lag tools only: the pipeline's state holds the position it resumes from.
             tracing::warn!("committing the offsets to the consumer group failed: {e}");
         }
         Ok(())
     }
 
     async fn close(self: Box<Self>) -> Result<(), SourceError> {
-        if let Ok(mut progress) = self.progress.lock() {
-            progress.position = None;
-        }
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .position = None;
         self.consumer.close().await;
         Ok(())
     }

@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, load_str};
-use data_avalanche_core::position::KafkaOffsets;
+use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
     Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceError,
-    SourcePosition, StartPlan, StreamItem, TableRef, TableSchema,
+    SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef, TableSchema,
 };
 use data_avalanche_testkit::require_it;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
@@ -275,6 +275,58 @@ fn last_commit(items: &[StreamItem]) -> SourcePosition {
         .expect("a commit")
 }
 
+/// The next `n` items, whatever they are; a 30 s deadline that passes first fails.
+async fn items(s: &mut Box<dyn ChangeStream>, n: usize) -> Vec<StreamItem> {
+    let deadline = tokio::time::Instant::now() + T;
+    let mut out = Vec::new();
+    while out.len() < n {
+        let item = tokio::time::timeout_at(deadline, s.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {out:#?}"))
+            .unwrap();
+        out.push(item);
+    }
+    out
+}
+
+fn kafka(p: &SourcePosition) -> &KafkaOffsets {
+    match p {
+        SourcePosition::Kafka(k) => k,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn at(next: u64, fingerprint: Option<i64>) -> PartitionOffset {
+    PartitionOffset { next, fingerprint }
+}
+
+/// A message without a value: a tombstone.
+async fn send_tombstone(p: &FutureProducer, topic: &str, partition: i32) {
+    p.send(
+        FutureRecord::<str, str>::to(topic)
+            .partition(partition)
+            .key("1"),
+        T,
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
+}
+
+/// A message whose value isn't JSON: the test decoder halts its table.
+async fn send_garbage(p: &FutureProducer, topic: &str, partition: i32) {
+    p.send(
+        FutureRecord::to(topic)
+            .partition(partition)
+            .key("1")
+            .payload("not json"),
+        T,
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
+}
+
 /// The heartbeat's read (`retained`) asks the cluster: one that doesn't answer is a transient
 /// failure, which the session's watchdog counts (hermetic: nothing listens on the port).
 #[tokio::test]
@@ -403,6 +455,21 @@ async fn a_first_start_replays_the_topic_then_streams_it() {
         got.extend(chunk.events.iter().map(|e| e.after.clone().unwrap()));
     }
     assert_eq!(got.len(), 5);
+    // Each partition's replay ended on its message before the position, whose timestamp the
+    // position takes (R12).
+    let [StreamItem::KeepAlive(fingerprinted)] = &items(&mut s, 1).await[..] else {
+        panic!("no keep-alive after the replay")
+    };
+    for p in 0..2 {
+        assert!(
+            kafka(fingerprinted)
+                .get(&topic, p)
+                .unwrap()
+                .fingerprint
+                .is_some(),
+            "{fingerprinted}"
+        );
+    }
     // Then the live changes, each one transaction, at the whole position.
     send(&p, &topic, 1, json!({"op": "u", "id": 1, "v": "b"})).await;
     let items = take(&mut s, 1).await;
@@ -576,16 +643,17 @@ async fn an_offset_retention_deleted_is_out_of_range() {
             .any(|w| w.ends_with("the topics are read again from their start")),
         "{prepared:?}"
     );
-    // A stream opened there anyway loses its position.
+    // A stream opened there anyway loses its position, which the error names.
     let mut s = c.open_stream(&cp, &[schema_of(&table)]).await.unwrap();
     let e = tokio::time::timeout(T, s.next())
         .await
         .unwrap()
         .unwrap_err();
     assert!(
-        matches!(e, SourceError::PositionUnreachable { .. }),
+        matches!(&e, SourceError::PositionUnreachable { position, .. } if *position == cp.position.to_string()),
         "{e:?}"
     );
+    s.close().await.unwrap();
     // The position lost mid-stream: under error the reset halts, as the start does; under
     // re_snapshot the stored topics are at their ends.
     let e = c.reset_position(&cp).await.unwrap_err();
@@ -743,6 +811,11 @@ async fn a_dump_replays_and_isn_t_streamed_after() {
             .is_err(),
         "nothing after a dump's replay"
     );
+    // The stream no longer reads the dumped topic: the source's current position leaves it out,
+    // so a frontier that doesn't move on it still passes it (I1).
+    let current = c.current_position().await.unwrap();
+    assert!(kafka(&current).topic(&topic).is_none(), "{current}");
+    s.close().await.unwrap();
     delete(&topic).await;
 }
 
@@ -794,6 +867,7 @@ async fn a_restarted_replay_resumes_after_its_cursor() {
         rest.extend(chunk.events);
     }
     assert_eq!(rest.len(), 4, "after the cursor");
+    s.close().await.unwrap();
     delete(&topic).await;
 }
 
@@ -823,6 +897,7 @@ async fn a_partition_added_is_streamed_from_its_start() {
         panic!()
     };
     assert_eq!(at.next(&topic, 1), 1);
+    s.close().await.unwrap();
     delete(&topic).await;
 }
 
@@ -857,12 +932,8 @@ async fn the_detail_shows_each_partition_and_the_offsets_are_committed_for_lag_t
         }
         assert!(tokio::time::Instant::now() < deadline, "no detail");
     };
-    assert_eq!(
-        d.group.as_deref(),
-        Some(prefix.as_str())
-            .map(|p| format!("data-avalanche.{p}"))
-            .as_deref()
-    );
+    let group = format!("data-avalanche.{prefix}");
+    assert_eq!(d.group.as_deref(), Some(group.as_str()));
     let part = &d.topics[0].partitions[0];
     assert_eq!(
         (part.position, part.high_watermark, part.lag),
@@ -870,15 +941,32 @@ async fn the_detail_shows_each_partition_and_the_offsets_are_committed_for_lag_t
         "{d:?}"
     );
     // The group holds the durable offset, though the stream never joined it.
-    let g: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", BROKER)
-        .set("group.id", format!("data-avalanche.{prefix}"))
-        .create()
-        .unwrap();
-    let mut tpl = TopicPartitionList::new();
-    tpl.add_partition(&topic, 0);
-    let committed = g.committed_offsets(tpl, T).unwrap();
-    assert_eq!(committed.elements()[0].offset(), Offset::Offset(2));
+    let committed = || {
+        let g: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", BROKER)
+            .set("group.id", &group)
+            .create()
+            .unwrap();
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(&topic, 0);
+        g.committed_offsets(tpl, T).unwrap().elements()[0].offset()
+    };
+    assert_eq!(committed(), Offset::Offset(2));
+    // commit_offsets turned off by a reload: the open stream's next acknowledge commits nothing
+    // (R6), and the detail names no group.
+    let mut off = pl.clone();
+    off.source.kafka.as_mut().unwrap().commit_offsets = false;
+    c.reconfigure(&off);
+    send(&p, &topic, 0, json!({"op": "c", "id": 2})).await;
+    let at = last_commit(&take(&mut s, 1).await);
+    assert_eq!(kafka(&at).next(&topic, 0), 3);
+    s.acknowledge(&at).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(committed(), Offset::Offset(2), "nothing committed");
+    let Some(SourceDetail::Kafka(d)) = c.detail().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(d.group, None);
     s.close().await.unwrap();
     delete(&topic).await;
 }
@@ -967,5 +1055,527 @@ async fn the_consumers_close_off_the_runtime() {
         gap < Duration::from_millis(250),
         "the runtime stalled {gap:?}"
     );
+    delete(&topic).await;
+}
+
+/// A transactional producer's commit marker stands past the last message, where the stream's
+/// position stops. At the next heartbeat the position moves past it (a `KeepAlive`), keeping the
+/// last message's fingerprint: it then covers the source's current position, and the detail's
+/// lag is 0 (R9).
+#[tokio::test]
+async fn the_stream_s_position_moves_past_a_commit_marker() {
+    require_it!();
+    let prefix = unique("kmarker");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let tx = transactional_producer(&prefix);
+    tx.begin_transaction().unwrap();
+    for i in 0..2 {
+        send(&tx, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    tx.commit_transaction(T).unwrap();
+    let items = take(&mut s, 2).await;
+    let last = last_commit(&items);
+    assert_eq!(kafka(&last).next(&topic, 0), 2);
+    let fingerprint = kafka(&last).get(&topic, 0).unwrap().fingerprint;
+    assert!(fingerprint.is_some());
+    // The marker is at offset 2: the log ends at 3.
+    let current = c.current_position().await.unwrap();
+    assert_eq!(kafka(&current).next(&topic, 0), 3);
+    let deadline = tokio::time::Instant::now() + T;
+    let moved = loop {
+        let item = tokio::time::timeout_at(deadline, s.next())
+            .await
+            .expect("no keep-alive past the marker")
+            .unwrap();
+        match item {
+            StreamItem::KeepAlive(p) if kafka(&p).next(&topic, 0) == 3 => break p,
+            StreamItem::KeepAlive(_) => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        kafka(&moved).get(&topic, 0).unwrap().fingerprint,
+        fingerprint
+    );
+    assert!(moved.covers(&current).unwrap(), "{moved} {current}");
+    let d = loop {
+        tokio::select! {
+            _ = s.next() => {}
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        if let Some(SourceDetail::Kafka(d)) = c.detail().await.unwrap()
+            && d.topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .is_some_and(|p| p.last_stable == Some(3))
+        {
+            break d;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no detail");
+    };
+    let part = &d.topics[0].partitions[0];
+    assert_eq!((part.position, part.lag), (Some(3), Some(0)), "{d:?}");
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// A stored offset past the log's end can't be retention's (it never shortens a log): the topic
+/// was created again with fewer messages, another source (R10).
+#[tokio::test]
+async fn a_topic_created_again_shorter_is_another_source() {
+    require_it!();
+    let prefix = unique("kshort");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let table = TableRef::new("public", "orders");
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let p = producer();
+    for i in 0..5 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let cp = Checkpoint {
+        position: last_commit(&take(&mut s, 5).await),
+        server: c.preflight().await.unwrap().server,
+    };
+    s.close().await.unwrap();
+    delete(&topic).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    create(&topic, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for i in 10..12 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let e = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{SOURCE_CHANGED}: {topic}/0: no message at offset 4"))),
+        "{e:?}"
+    );
+    let again = connector(&pipeline(
+        &prefix,
+        "public.*",
+        "        offset_reset_action: re_snapshot",
+    ));
+    let prepared = again
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prepared.plan,
+            StartPlan::Snapshot {
+                reason: SnapshotReason::SourceChanged,
+                ..
+            }
+        ),
+        "{prepared:?}"
+    );
+    delete(&topic).await;
+}
+
+/// A checkpoint read on another cluster: the start halts as another source (under re_snapshot
+/// it recovers), and a position lost mid-stream isn't reset onto the other cluster's ends
+/// (DA-SRC-20: under re_snapshot the start runs again). On the same cluster, a partition with
+/// no fingerprint resumes with a warning (R12).
+#[tokio::test]
+async fn a_checkpoint_of_another_cluster_is_another_source() {
+    require_it!();
+    let prefix = unique("kcluster");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    for i in 0..2 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let table = TableRef::new("public", "orders");
+    let mut stored = KafkaOffsets::new();
+    stored.set(&topic, 0, at(1, None));
+    let other = Checkpoint {
+        position: SourcePosition::Kafka(stored.clone()),
+        server: Some(ServerIdentity::Kafka {
+            cluster_id: "another".into(),
+        }),
+    };
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let now = c.preflight().await.unwrap().server.unwrap();
+    let what = format!("the checkpoint was read on Kafka cluster another, the brokers are {now}");
+    let e = c
+        .prepare(Some(&other), std::slice::from_ref(&table))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Permanent(m) if *m == format!("{SOURCE_CHANGED}: {what}; set source.kafka.offset_reset_action: re_snapshot to read the topics again from their start")),
+        "{e:?}"
+    );
+    let again = connector(&pipeline(
+        &prefix,
+        "public.*",
+        "        offset_reset_action: re_snapshot",
+    ));
+    let prepared = again
+        .prepare(Some(&other), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prepared.plan,
+            StartPlan::Snapshot {
+                reason: SnapshotReason::SourceChanged,
+                ..
+            }
+        ),
+        "{prepared:?}"
+    );
+    let e = c.reset_position(&other).await.unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{SOURCE_CHANGED}: {what}"))),
+        "{e:?}"
+    );
+    let e = again.reset_position(&other).await.unwrap_err();
+    assert!(
+        matches!(&e, SourceError::SourceChanged(m) if m.contains(&what)),
+        "{e:?}"
+    );
+    let same = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: Some(now),
+    };
+    let prepared = c
+        .prepare(Some(&same), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert_eq!(
+        prepared.warnings,
+        [format!(
+            "{topic}/0 has no fingerprint: the topic's identity isn't checked"
+        )]
+    );
+    delete(&topic).await;
+}
+
+/// A fingerprint whose offset holds a transaction's commit marker decides nothing: the start
+/// resumes with a warning, whether the consumer only reads past the marker or a message follows
+/// it.
+#[tokio::test]
+async fn a_fingerprint_on_a_commit_marker_decides_nothing() {
+    require_it!();
+    let prefix = unique("kfpmark");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let tx = transactional_producer(&prefix);
+    tx.begin_transaction().unwrap();
+    send(&tx, &topic, 0, json!({"op": "c", "id": 0})).await;
+    tx.commit_transaction(T).unwrap();
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let mut stored = KafkaOffsets::new();
+    stored.set(&topic, 0, at(2, Some(1_798_274_027_656)));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert_eq!(
+        prepared.warnings,
+        [format!(
+            "{topic}/0: offset 1 holds no message (a transaction's marker, or compacted away): the topic's identity isn't checked"
+        )]
+    );
+    send(&producer(), &topic, 0, json!({"op": "c", "id": 1})).await;
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert_eq!(
+        prepared.warnings,
+        [format!(
+            "{topic}/0: the message at offset 1 is gone (compacted?), the next is at 2: the topic's identity isn't checked"
+        )]
+    );
+    delete(&topic).await;
+}
+
+/// A tombstone moves the position (a `KeepAlive`); a message that doesn't decode is its own
+/// transaction, the table's halt at the message's `_seq`.
+#[tokio::test]
+async fn a_tombstone_moves_the_position_and_a_message_that_doesn_t_decode_halts_its_table() {
+    require_it!();
+    let prefix = unique("kskip");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let p = producer();
+    send_tombstone(&p, &topic, 0).await;
+    send_garbage(&p, &topic, 0).await;
+    let got = items(&mut s, 4).await;
+    let [
+        StreamItem::KeepAlive(skipped),
+        StreamItem::Begin { xid, txn, .. },
+        StreamItem::TableHalt {
+            table: halted,
+            seq,
+            reason: HaltReason::NotReplicable { .. },
+        },
+        StreamItem::Commit(commit),
+    ] = &got[..]
+    else {
+        panic!("{got:#?}")
+    };
+    assert_eq!(kafka(skipped).next(&topic, 0), 1);
+    assert_eq!(kafka(txn).next(&topic, 0), 2);
+    assert_eq!(*halted, table);
+    assert_eq!(
+        *seq,
+        SourceSeq::Kafka {
+            partition: 0,
+            offset: 1
+        }
+    );
+    assert_eq!(commit.xid, *xid);
+    assert_eq!(kafka(&commit.commit_pos).next(&topic, 0), 2);
+    assert_eq!(commit.commit_seq, Some(*seq));
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// A replayed table whose topic the checkpoint doesn't name replays to its last stable offset
+/// when the stream opened, which enters the position at once (a `KeepAlive` at open); a message
+/// sent after the open is live, after the replay's last chunk (D-M21b.12).
+#[tokio::test]
+async fn a_table_the_checkpoint_doesn_t_name_replays_to_its_end_at_open() {
+    require_it!();
+    let prefix = unique("knew");
+    let (named, new) = (
+        format!("{prefix}.public.named"),
+        format!("{prefix}.public.new"),
+    );
+    create(&named, 1).await;
+    create(&new, 1).await;
+    let p = producer();
+    send(&p, &named, 0, json!({"op": "c", "id": 0})).await;
+    for i in 0..3 {
+        send(&p, &new, 0, json!({"op": "c", "id": i})).await;
+    }
+    let (nt, wt) = (
+        TableRef::new("public", "named"),
+        TableRef::new("public", "new"),
+    );
+    let mut stored = KafkaOffsets::new();
+    stored.set(&named, 0, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(stored)),
+            &[schema_of(&nt), schema_of(&wt)],
+            &[Replay {
+                schema: schema_of(&wt),
+                after: None,
+                then_stream: true,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap();
+    let [StreamItem::KeepAlive(opened)] = &items(&mut s, 1).await[..] else {
+        panic!("no keep-alive at open")
+    };
+    assert_eq!(
+        (kafka(opened).next(&named, 0), kafka(opened).next(&new, 0)),
+        (1, 3)
+    );
+    send(&p, &new, 0, json!({"op": "c", "id": 9})).await;
+    let mut replayed = 0;
+    let mut last = false;
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let item = tokio::time::timeout_at(deadline, s.next())
+            .await
+            .unwrap()
+            .unwrap();
+        match item {
+            StreamItem::Replay(chunk) => {
+                assert!(!last);
+                replayed += chunk.events.len();
+                last = chunk.next.is_none();
+            }
+            StreamItem::Change(e) => {
+                assert!(last, "a live change before the replay's last chunk");
+                assert_eq!(ids(&[StreamItem::Change(e)]), [9]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(replayed, 3);
+    s.close().await.unwrap();
+    delete(&named).await;
+    delete(&new).await;
+}
+
+/// A message that doesn't decode mid-replay halts the table in a transaction of its own, at the
+/// message's timestamp; the replay goes on to its end.
+#[tokio::test]
+async fn a_message_that_doesn_t_decode_mid_replay_halts_the_table_and_the_replay_ends() {
+    require_it!();
+    let prefix = unique("kbadreplay");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    send(&p, &topic, 0, json!({"op": "c", "id": 0})).await;
+    send_garbage(&p, &topic, 0).await;
+    send(&p, &topic, 0, json!({"op": "c", "id": 2})).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!()
+    };
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(from),
+            &[schema_of(&table)],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: true,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    loop {
+        let item = items(&mut s, 1).await.pop().unwrap();
+        let done = matches!(&item, StreamItem::Replay(c) if c.next.is_none());
+        got.push(item);
+        if done {
+            break;
+        }
+    }
+    let halt = got
+        .iter()
+        .position(|i| matches!(i, StreamItem::TableHalt { .. }))
+        .unwrap_or_else(|| panic!("no halt: {got:#?}"));
+    let (
+        StreamItem::Begin {
+            xid,
+            commit_ts_micros,
+            ..
+        },
+        StreamItem::TableHalt { seq, .. },
+        StreamItem::Commit(commit),
+    ) = (&got[halt - 1], &got[halt], &got[halt + 1])
+    else {
+        panic!("{got:#?}")
+    };
+    assert_eq!(
+        *seq,
+        SourceSeq::Kafka {
+            partition: 0,
+            offset: 1
+        }
+    );
+    assert!(*commit_ts_micros > 0, "the message's timestamp");
+    assert_eq!(
+        (commit.xid, commit.commit_ts_micros),
+        (*xid, *commit_ts_micros)
+    );
+    let replayed: usize = got
+        .iter()
+        .map(|i| match i {
+            StreamItem::Replay(c) => c.events.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(replayed, 2, "the replay went on: {got:#?}");
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// A replay ends on its last message, not only at its position tick: with the tick an hour
+/// away, the last chunk still comes. That message is the one before the position, which takes
+/// its timestamp as the partition's fingerprint, in a `KeepAlive` after the last chunk (R12).
+#[tokio::test]
+async fn a_replay_ends_on_its_last_message_and_keeps_its_fingerprint() {
+    require_it!();
+    let prefix = unique("klastmsg");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    for i in 0..3 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let mut c = connector(&pipeline(&prefix, "public.*", ""));
+    c.replay_poll = Duration::from_secs(3600);
+    let table = TableRef::new("public", "orders");
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!()
+    };
+    assert_eq!(kafka(&from).get(&topic, 0), Some(&at(3, None)));
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(from),
+            &[schema_of(&table)],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: true,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap();
+    let got = items(&mut s, 3).await;
+    let [
+        StreamItem::Replay(chunk),
+        StreamItem::Replay(last),
+        StreamItem::KeepAlive(fingerprinted),
+    ] = &got[..]
+    else {
+        panic!("{got:#?}")
+    };
+    assert_eq!((chunk.events.len(), last.next.as_deref()), (3, None));
+    let place = kafka(fingerprinted).get(&topic, 0).copied().unwrap();
+    assert_eq!(place.next, 3);
+    assert!(place.fingerprint.is_some(), "{fingerprinted}");
+    // The next start checks it: the same topic resumes without a warning.
+    let cp = Checkpoint {
+        position: fingerprinted.clone(),
+        server: c.preflight().await.unwrap().server,
+    };
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    s.close().await.unwrap();
     delete(&topic).await;
 }

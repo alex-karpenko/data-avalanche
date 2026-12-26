@@ -1,10 +1,10 @@
 //! The consumer's settings and the broker reads around it (probe K8): metadata, watermarks, the
-//! cluster id, the message at an offset. librdkafka's calls block, so they run on tokio's
+//! cluster id, the messages at offsets. librdkafka's calls block, so they run on tokio's
 //! blocking pool.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use data_avalanche_core::SourceError;
@@ -12,7 +12,7 @@ use data_avalanche_kafka::KafkaClient;
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
-use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::statistics::Statistics;
 use rdkafka::{Message, Offset, TopicPartitionList};
 
@@ -54,22 +54,37 @@ impl ClientContext for StatsContext {
                 marks.insert((topic.clone(), p), Marks { low, high, stable });
             }
         }
-        if let Ok(mut st) = self.0.lock() {
-            st.marks = marks;
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).marks = marks;
+    }
+}
+
+impl ConsumerContext for StatsContext {
+    /// The offsets are committed for lag tools only (D-M21b.10): a failure is logged.
+    fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
+        if let Err(e) = result {
+            tracing::warn!(
+                "committing the offsets to the consumer group failed ({e}): {offsets:?}; the pipeline's state holds the position it resumes from"
+            );
         }
     }
 }
 
-impl ConsumerContext for StatsContext {}
-
 /// The consumer's settings: the client's, then the source's own (config V-166 refuses these in
 /// `properties`). The group is never joined (manual `assign`; librdkafka needs one for `assign`
-/// at all, probe K8a); offsets are committed to it only when asked. `auto.offset.reset=error`
-/// makes a lost position an error, never a jump (K8b).
-pub(crate) fn config(client: &KafkaClient, group: &str, stats: Option<Duration>) -> ClientConfig {
+/// at all, probe K8a); offsets are committed to it only when asked. A consumer that assigns
+/// nothing (the control consumer: metadata, watermarks, the cluster id) has no `group`, so
+/// librdkafka never looks for the group's coordinator for it. `auto.offset.reset=error` makes a
+/// lost position an error, never a jump (K8b).
+pub(crate) fn config(
+    client: &KafkaClient,
+    group: Option<&str>,
+    stats: Option<Duration>,
+) -> ClientConfig {
     let mut c = client.config();
-    c.set("group.id", group)
-        .set("enable.auto.commit", "false")
+    if let Some(group) = group {
+        c.set("group.id", group);
+    }
+    c.set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "error")
         .set("isolation.level", "read_committed")
@@ -92,27 +107,65 @@ fn denied(code: RDKafkaErrorCode) -> bool {
     )
 }
 
+/// A failure of the consumer group's coordinator, or of the group's authorization. The reads
+/// never need the group (offsets are committed to it for lag tools only, D-M21b.10), but
+/// librdkafka looks for its coordinator for any consumer with a `group.id`, and puts a failure
+/// that it doesn't retry on the consumer's queue (`rdkafka_cgrp.c`, FindCoordinator).
+fn group_failure(code: RDKafkaErrorCode) -> bool {
+    matches!(
+        code,
+        RDKafkaErrorCode::GroupAuthorizationFailed
+            | RDKafkaErrorCode::CoordinatorNotAvailable
+            | RDKafkaErrorCode::NotCoordinator
+            | RDKafkaErrorCode::CoordinatorLoadInProgress
+            | RDKafkaErrorCode::WaitingForCoordinator
+    )
+}
+
 /// A broker failure as the pipeline handles it: an authentication or authorization failure
-/// halts (`Permanent`); a lost position is `PositionUnreachable` (K8b's `AutoOffsetReset`);
-/// anything else is retried (`Transient`).
+/// halts (`Permanent`), and so does a call librdkafka refuses as given (an invalid argument or
+/// configuration, an assignment or a pause it can't make: retrying changes nothing); anything
+/// else is retried (`Transient`). A read's lost position (K8b's `AutoOffsetReset`) is the
+/// reader's to name ([`lost`]).
 pub(crate) fn classify(e: &KafkaError, what: &str) -> SourceError {
+    let refused = matches!(e, KafkaError::Subscription(_) | KafkaError::PauseResume(_))
+        || matches!(
+            e.rdkafka_error_code(),
+            Some(
+                RDKafkaErrorCode::InvalidArgument
+                    | RDKafkaErrorCode::InvalidConfig
+                    | RDKafkaErrorCode::Conflict
+            )
+        );
     match e.rdkafka_error_code() {
         Some(code) if denied(code) => SourceError::Permanent(format!("{what}: {e}")),
-        Some(RDKafkaErrorCode::AutoOffsetReset) => SourceError::PositionUnreachable {
-            position: what.to_owned(),
-            detail: e.to_string(),
-        },
+        _ if refused => SourceError::Permanent(format!("{what}: {e}")),
         _ => SourceError::Transient(format!("{what}: {e}")),
+    }
+}
+
+/// Whether `e` is a read's lost position: `auto.offset.reset=error` (K8b).
+pub(crate) fn is_lost(e: &KafkaError) -> bool {
+    e.rdkafka_error_code() == Some(RDKafkaErrorCode::AutoOffsetReset)
+}
+
+/// A read's lost position: the stream's `position` (its text) is outside the log.
+pub(crate) fn lost(e: &KafkaError, position: String) -> SourceError {
+    SourceError::PositionUnreachable {
+        position,
+        detail: e.to_string(),
     }
 }
 
 /// Whether a read's error is one librdkafka recovers from by itself: a non-fatal error event
 /// (a broker down, `_TRANSPORT`; a name that doesn't resolve, `_RESOLVE`), which a poll returns
-/// as any other. The read goes on; whether the cluster answers is the heartbeat's read to tell
-/// (`retained`). A lost position, a denial and a fatal error aren't.
+/// as any other, and a failure of the consumer group the read doesn't need
+/// ([`group_failure`]). The read goes on; whether the cluster answers is the heartbeat's read to
+/// tell (`retained`). A lost position, another denial and a fatal error aren't.
 pub(crate) fn recovers(e: &KafkaError) -> bool {
     matches!(e, KafkaError::MessageConsumption(code)
-        if *code != RDKafkaErrorCode::AutoOffsetReset && !denied(*code))
+        if *code != RDKafkaErrorCode::AutoOffsetReset
+            && (!denied(*code) || group_failure(*code)))
 }
 
 /// A consumer that is dropped on tokio's blocking pool. rdkafka's `Drop` of a consumer with a
@@ -161,10 +214,50 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 /// The broker-side facts of a control consumer: topics, partitions, watermarks, the cluster id.
+/// It has no group ([`config`]), so its drop doesn't wait for one to close; it is [`Detached`]
+/// all the same.
 #[derive(Clone)]
 pub(crate) struct Control {
     pub consumer: Arc<Detached<BaseConsumer>>,
     pub timeout: Duration,
+}
+
+/// At most this many watermark reads at once: each is a round trip of its own.
+const WATERMARK_READS: usize = 16;
+
+/// A topic's partitions, or the read fails: a topic-level metadata error (a leader being elected,
+/// a topic being created) is `Transient`, so a topic is never taken for gone while the broker
+/// can't say; only "unknown topic" leaves it out.
+pub(crate) fn listed(
+    topics: impl IntoIterator<Item = (String, Option<RDKafkaErrorCode>, Vec<u32>)>,
+) -> Result<BTreeMap<String, Vec<u32>>, SourceError> {
+    let mut out = BTreeMap::new();
+    for (name, error, partitions) in topics {
+        match error {
+            None => {
+                out.insert(name, partitions);
+            }
+            Some(RDKafkaErrorCode::UnknownTopicOrPartition) => {}
+            Some(code) => {
+                return Err(SourceError::Transient(format!(
+                    "read the cluster's topics: topic {name}: {code}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Serves the events queued on a consumer nobody polls (librdkafka's errors, logged and then
+/// retried by it), so they don't pile up.
+fn drain(c: &BaseConsumer) {
+    for _ in 0..1000 {
+        match c.poll(Duration::ZERO) {
+            None => return,
+            Some(Err(e)) => tracing::debug!("the Kafka control client: {e}"),
+            Some(Ok(_)) => {}
+        }
+    }
 }
 
 impl Control {
@@ -185,22 +278,22 @@ impl Control {
     ) -> Result<BTreeMap<String, Vec<u32>>, SourceError> {
         let (c, t) = (Arc::clone(&self.consumer), self.timeout);
         blocking(move || {
+            drain(&c);
             let md = c
                 .fetch_metadata(only.as_deref(), t)
                 .map_err(|e| classify(&e, "read the cluster's topics"))?;
-            Ok(md
-                .topics()
-                .iter()
-                .filter(|t| t.error().is_none())
-                .map(|t| {
-                    let ps = t
-                        .partitions()
-                        .iter()
-                        .filter_map(|p| u32::try_from(p.id()).ok())
-                        .collect();
-                    (t.name().to_owned(), ps)
-                })
-                .collect())
+            listed(md.topics().iter().map(|t| {
+                let ps = t
+                    .partitions()
+                    .iter()
+                    .filter_map(|p| u32::try_from(p.id()).ok())
+                    .collect();
+                (
+                    t.name().to_owned(),
+                    t.error().map(RDKafkaErrorCode::from),
+                    ps,
+                )
+            }))
         })
         .await
     }
@@ -208,29 +301,56 @@ impl Control {
     /// The cluster's id (`None` when it doesn't say).
     pub async fn cluster_id(&self) -> Result<Option<String>, SourceError> {
         let (c, t) = (Arc::clone(&self.consumer), self.timeout);
-        blocking(move || Ok(c.client().fetch_cluster_id(t))).await
+        blocking(move || {
+            drain(&c);
+            Ok(c.client().fetch_cluster_id(t))
+        })
+        .await
     }
 
     /// `(low, end)` of each `(topic, partition)`: the oldest offset kept, and the end a
     /// `read_committed` reader reads to (its high watermark is the last stable offset, K8e).
+    /// [`WATERMARK_READS`] at a time.
     pub async fn watermarks(
         &self,
         partitions: Vec<(String, u32)>,
     ) -> Result<BTreeMap<(String, u32), (u64, u64)>, SourceError> {
         let (c, t) = (Arc::clone(&self.consumer), self.timeout);
         blocking(move || {
+            drain(&c);
             let mut out = BTreeMap::new();
-            for (topic, p) in partitions {
-                let (lo, hi) = c
-                    .fetch_watermarks(&topic, p as i32, t)
-                    .map_err(|e| classify(&e, &format!("read {topic}/{p}'s offsets")))?;
-                out.insert(
-                    (topic, p),
-                    (
-                        u64::try_from(lo).unwrap_or(0),
-                        u64::try_from(hi).unwrap_or(0),
-                    ),
-                );
+            for batch in partitions.chunks(WATERMARK_READS) {
+                let read = std::thread::scope(|scope| {
+                    let reads: Vec<_> = batch
+                        .iter()
+                        .map(|(topic, p)| {
+                            let c = &c;
+                            scope.spawn(move || {
+                                c.fetch_watermarks(topic, *p as i32, t).map_err(|e| {
+                                    classify(&e, &format!("read {topic}/{p}'s offsets"))
+                                })
+                            })
+                        })
+                        .collect();
+                    reads
+                        .into_iter()
+                        .map(|r| {
+                            r.join().unwrap_or_else(|_| {
+                                Err(SourceError::Transient("a watermark read panicked".into()))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for ((topic, p), r) in batch.iter().zip(read) {
+                    let (lo, hi) = r?;
+                    out.insert(
+                        (topic.clone(), *p),
+                        (
+                            u64::try_from(lo).unwrap_or(0),
+                            u64::try_from(hi).unwrap_or(0),
+                        ),
+                    );
+                }
             }
             Ok(out)
         })
@@ -238,40 +358,87 @@ impl Control {
     }
 }
 
-/// The first message at or after `offset` of `(topic, partition)`, read by a consumer of its own
-/// (`cfg`): `(offset, timestamp)`; `None` when none comes before `wait` (the log ends sooner).
-pub(crate) async fn message_at(
+/// What a read from an offset found first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// A message, at `offset` (the one asked for, or a later one when that is gone), with its
+    /// timestamp.
+    Message { offset: u64, timestamp: Option<i64> },
+    /// No message, but the consumer read past the offset: it holds a transaction's marker (or a
+    /// message compacted away or aborted), and nothing follows yet.
+    Passed,
+}
+
+/// The first message at or after each `(topic, partition, offset)`, read by one consumer of its
+/// own (`cfg`), or [`Found::Passed`]. A partition that gives no answer within `wait` is left out.
+pub(crate) async fn first_messages(
     cfg: ClientConfig,
-    topic: String,
-    partition: u32,
-    offset: u64,
+    reads: Vec<(String, u32, u64)>,
     wait: Duration,
-) -> Result<Option<(u64, Option<i64>)>, SourceError> {
+) -> Result<BTreeMap<(String, u32), Found>, SourceError> {
+    if reads.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     blocking(move || {
         let c: BaseConsumer = cfg
             .create()
             .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
         let mut tpl = TopicPartitionList::new();
-        tpl.add_partition_offset(&topic, partition as i32, Offset::Offset(offset as i64))
-            .map_err(|e| classify(&e, "assign"))?;
+        for (topic, p, offset) in &reads {
+            tpl.add_partition_offset(topic, *p as i32, Offset::Offset(*offset as i64))
+                .map_err(|e| classify(&e, "assign"))?;
+        }
         c.assign(&tpl).map_err(|e| classify(&e, "assign"))?;
+        let want: BTreeMap<(String, u32), u64> = reads
+            .into_iter()
+            .map(|(topic, p, offset)| ((topic, p), offset))
+            .collect();
+        let mut out = BTreeMap::new();
         let end = Instant::now() + wait;
-        while Instant::now() < end {
+        while out.len() < want.len() && Instant::now() < end {
             match c.poll(Duration::from_millis(100)) {
                 Some(Ok(m)) => {
-                    return Ok(Some((
-                        u64::try_from(m.offset()).unwrap_or(0),
-                        m.timestamp().to_millis(),
-                    )));
+                    if let Ok(p) = u32::try_from(m.partition()) {
+                        let key = (m.topic().to_owned(), p);
+                        if want.contains_key(&key) && !out.contains_key(&key) {
+                            let found = Found::Message {
+                                offset: u64::try_from(m.offset()).unwrap_or(0),
+                                timestamp: m.timestamp().to_millis(),
+                            };
+                            out.insert(key, found);
+                        }
+                    }
                 }
                 Some(Err(e)) if recovers(&e) => {
-                    tracing::warn!("reading {topic}/{partition}: {e}: librdkafka retries");
+                    tracing::warn!("reading the fingerprints: {e}: librdkafka retries");
                 }
-                Some(Err(e)) => return Err(classify(&e, &format!("read {topic}/{partition}"))),
+                // Retention passed the offset since the watermarks were read: the start runs
+                // again and reads them anew.
+                Some(Err(e)) if is_lost(&e) => {
+                    return Err(SourceError::Transient(format!(
+                        "read the fingerprints: {e}: the log's start moved past them"
+                    )));
+                }
+                Some(Err(e)) => return Err(classify(&e, "read the fingerprints")),
                 None => {}
             }
+            // Only markers past an offset: the consumer's position moves without a message.
+            let positions = c
+                .position()
+                .map_err(|e| classify(&e, "read the positions"))?;
+            for e in positions.elements() {
+                let (Ok(p), Offset::Offset(at)) = (u32::try_from(e.partition()), e.offset()) else {
+                    continue;
+                };
+                let key = (e.topic().to_owned(), p);
+                if let Some(&offset) = want.get(&key)
+                    && u64::try_from(at).unwrap_or(0) > offset
+                {
+                    out.entry(key).or_insert(Found::Passed);
+                }
+            }
         }
-        Ok(None)
+        Ok(out)
     })
     .await
 }
@@ -300,15 +467,77 @@ mod tests {
             C::Authentication,
             C::SaslAuthenticationFailed,
             C::TopicAuthorizationFailed,
-            C::GroupAuthorizationFailed,
             C::ClusterAuthorizationFailed,
         ] {
             assert!(!recovers(&MessageConsumption(code)), "{code:?}");
+        }
+        // The group the read never needs (R11).
+        for code in [
+            C::GroupAuthorizationFailed,
+            C::CoordinatorNotAvailable,
+            C::NotCoordinator,
+            C::CoordinatorLoadInProgress,
+            C::WaitingForCoordinator,
+        ] {
+            assert!(recovers(&MessageConsumption(code)), "{code:?}");
         }
         assert!(!recovers(&MessageConsumptionFatal(
             C::BrokerTransportFailure
         )));
         assert!(!recovers(&MetadataFetch(C::BrokerTransportFailure)));
+    }
+
+    /// A call librdkafka refuses as given halts: retrying it changes nothing (M9). A denial
+    /// halts; the rest is retried.
+    #[test]
+    fn a_refused_call_and_a_denial_halt_the_rest_is_retried() {
+        use KafkaError::{MetadataFetch, PauseResume, SetPartitionOffset, Subscription};
+        use RDKafkaErrorCode as C;
+        for e in [
+            Subscription("Local: Invalid argument or configuration".into()),
+            PauseResume("Local: Invalid argument or configuration".into()),
+            SetPartitionOffset(C::InvalidArgument),
+            MetadataFetch(C::InvalidConfig),
+            MetadataFetch(C::Conflict),
+            MetadataFetch(C::TopicAuthorizationFailed),
+            MetadataFetch(C::GroupAuthorizationFailed),
+        ] {
+            assert!(
+                matches!(classify(&e, "assign"), SourceError::Permanent(m) if m.starts_with("assign: ")),
+                "{e:?}"
+            );
+        }
+        for e in [
+            MetadataFetch(C::BrokerTransportFailure),
+            MetadataFetch(C::OperationTimedOut),
+            MetadataFetch(C::AutoOffsetReset),
+        ] {
+            assert!(classify(&e, "read").is_transient(), "{e:?}");
+        }
+        assert!(is_lost(&KafkaError::MessageConsumption(C::AutoOffsetReset)));
+        assert!(matches!(
+            lost(&KafkaError::MessageConsumption(C::AutoOffsetReset), "kafka:t/0=2".into()),
+            SourceError::PositionUnreachable { position, .. } if position == "kafka:t/0=2"
+        ));
+    }
+
+    /// A topic-level metadata error makes the read fail for now, so a topic is never taken for
+    /// gone while the broker can't say; an unknown topic is left out (M3).
+    #[test]
+    fn a_topic_the_broker_can_t_describe_fails_the_read() {
+        use RDKafkaErrorCode as C;
+        let ok = listed([
+            ("a".to_owned(), None, vec![0, 1]),
+            ("gone".to_owned(), Some(C::UnknownTopicOrPartition), vec![]),
+        ])
+        .unwrap();
+        assert_eq!(ok, BTreeMap::from([("a".to_owned(), vec![0, 1])]));
+        let e = listed([
+            ("a".to_owned(), None, vec![0]),
+            ("b".to_owned(), Some(C::LeaderNotAvailable), vec![]),
+        ])
+        .unwrap_err();
+        assert!(e.is_transient() && e.to_string().contains("topic b"), "{e}");
     }
 
     /// Where a [`Probe`] was dropped, and whether its signal came.
