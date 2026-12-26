@@ -114,11 +114,22 @@ fn unique(name: &str) -> String {
 
 /// The pipeline of topic prefix `prefix`; `extra` lines go into `source.kafka`.
 fn pipeline(prefix: &str, include: &str, extra: &str) -> Pipeline {
-    pipeline_at(BROKER, "10s", prefix, include, extra)
+    pipeline_at(&[BROKER], "10s", prefix, include, extra)
 }
 
-/// [`pipeline`] on `broker`, its commands timed out after `command`.
-fn pipeline_at(broker: &str, command: &str, prefix: &str, include: &str, extra: &str) -> Pipeline {
+/// [`pipeline`] on `brokers`, its commands timed out after `command`.
+fn pipeline_at(
+    brokers: &[&str],
+    command: &str,
+    prefix: &str,
+    include: &str,
+    extra: &str,
+) -> Pipeline {
+    let brokers = brokers
+        .iter()
+        .map(|b| format!("{b:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let yaml = format!(
         r#"
 config_version: 1
@@ -131,7 +142,7 @@ pipelines:
       type: kafka
       timeouts: {{ command: {command} }}
       kafka:
-        brokers: ["{broker}"]
+        brokers: [{brokers}]
         security_protocol: plaintext
         prefix: {prefix}
         heartbeat: 1s
@@ -256,7 +267,13 @@ fn last_commit(items: &[StreamItem]) -> SourcePosition {
 /// failure, which the session's watchdog counts (hermetic: nothing listens on the port).
 #[tokio::test]
 async fn a_cluster_that_doesn_t_answer_fails_the_heartbeat_s_read() {
-    let c = connector(&pipeline_at("127.0.0.1:1", "2s", "kgone", "public.*", ""));
+    let c = connector(&pipeline_at(
+        &["127.0.0.1:1"],
+        "2s",
+        "kgone",
+        "public.*",
+        "",
+    ));
     let e = c.retained().await.unwrap_err();
     assert!(e.is_transient(), "{e}");
 }
@@ -490,6 +507,20 @@ async fn an_offset_retention_deleted_is_out_of_range() {
         matches!(e, SourceError::PositionUnreachable { .. }),
         "{e:?}"
     );
+    // The position lost mid-stream: under error the reset halts, as the start does; under
+    // re_snapshot the stored topics are at their ends.
+    let e = c.reset_position(&cp).await.unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{OFFSET_OUT_OF_RANGE}: "))
+            && m.contains(&format!("{topic}/0 at offset 2 is outside its log (4..6)"))
+            && m.ends_with("set source.kafka.offset_reset_action: re_snapshot to read the topics again from their start")),
+        "{e:?}"
+    );
+    let reset = again.reset_position(&cp).await.unwrap();
+    let SourcePosition::Kafka(at) = &reset.position else {
+        panic!("{reset:?}")
+    };
+    assert_eq!(at.next(&topic, 0), 6);
     delete(&topic).await;
 }
 
@@ -576,5 +607,91 @@ async fn the_detail_shows_each_partition_and_the_offsets_are_committed_for_lag_t
     let committed = g.committed_offsets(tpl, T).unwrap();
     assert_eq!(committed.elements()[0].offset(), Offset::Offset(2));
     s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// A bootstrap broker that is down is librdkafka's to retry (its `_TRANSPORT` errors): the
+/// stream, the preflight and a start's fingerprint read go on through the broker that answers.
+#[tokio::test]
+async fn a_broker_down_doesn_t_end_the_stream() {
+    require_it!();
+    let prefix = unique("kdown");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let pl = pipeline_at(&["127.0.0.1:1", BROKER], "10s", &prefix, "public.*", "");
+    let c = connector(&pl);
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let p = producer();
+    for i in 0..3 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let items = take(&mut s, 3).await;
+    assert_eq!(ids(&items), [0, 1, 2]);
+    s.close().await.unwrap();
+    let cp = Checkpoint {
+        position: last_commit(&items),
+        server: c.preflight().await.unwrap().server,
+    };
+    assert!(cp.server.is_some());
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
+    delete(&topic).await;
+}
+
+/// Dropping a consumer that has a group waits for librdkafka to close it (rdkafka polls in its
+/// `Drop`, about 100 ms against a live broker). The source drops its consumers on the blocking
+/// pool, so the runtime's thread goes on serving its other tasks meanwhile.
+#[tokio::test]
+async fn the_consumers_close_off_the_runtime() {
+    require_it!();
+    let prefix = unique("kclose");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let p = producer();
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let mut closed = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let mut dropped = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    send(&p, &topic, 0, json!({"op": "c", "id": 1})).await;
+    take(&mut closed, 1).await;
+    take(&mut dropped, 1).await;
+    // A ticker on the (current-thread) runtime: the longest gap between its ticks.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            let mut every = tokio::time::interval(Duration::from_millis(5));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last = tokio::time::Instant::now();
+            let mut gap = Duration::ZERO;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                every.tick().await;
+                let now = tokio::time::Instant::now();
+                gap = gap.max(now - last);
+                last = now;
+            }
+            gap
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    closed.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(dropped);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gap = ticker.await.unwrap();
+    assert!(
+        gap < Duration::from_millis(60),
+        "the runtime stalled {gap:?}"
+    );
     delete(&topic).await;
 }

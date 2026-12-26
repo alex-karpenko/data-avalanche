@@ -3,6 +3,7 @@
 //! blocking pool.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,23 +80,74 @@ pub(crate) fn config(client: &KafkaClient, group: &str, stats: Option<Duration>)
     c
 }
 
+/// An authentication or authorization failure: the pipeline halts.
+fn denied(code: RDKafkaErrorCode) -> bool {
+    matches!(
+        code,
+        RDKafkaErrorCode::Authentication
+            | RDKafkaErrorCode::SaslAuthenticationFailed
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::GroupAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed
+    )
+}
+
 /// A broker failure as the pipeline handles it: an authentication or authorization failure
 /// halts (`Permanent`); a lost position is `PositionUnreachable` (K8b's `AutoOffsetReset`);
 /// anything else is retried (`Transient`).
 pub(crate) fn classify(e: &KafkaError, what: &str) -> SourceError {
     match e.rdkafka_error_code() {
-        Some(
-            RDKafkaErrorCode::Authentication
-            | RDKafkaErrorCode::SaslAuthenticationFailed
-            | RDKafkaErrorCode::TopicAuthorizationFailed
-            | RDKafkaErrorCode::GroupAuthorizationFailed
-            | RDKafkaErrorCode::ClusterAuthorizationFailed,
-        ) => SourceError::Permanent(format!("{what}: {e}")),
+        Some(code) if denied(code) => SourceError::Permanent(format!("{what}: {e}")),
         Some(RDKafkaErrorCode::AutoOffsetReset) => SourceError::PositionUnreachable {
             position: what.to_owned(),
             detail: e.to_string(),
         },
         _ => SourceError::Transient(format!("{what}: {e}")),
+    }
+}
+
+/// Whether a read's error is one librdkafka recovers from by itself: a non-fatal error event
+/// (a broker down, `_TRANSPORT`; a name that doesn't resolve, `_RESOLVE`), which a poll returns
+/// as any other. The read goes on; whether the cluster answers is the heartbeat's read to tell
+/// (`retained`). A lost position, a denial and a fatal error aren't.
+pub(crate) fn recovers(e: &KafkaError) -> bool {
+    matches!(e, KafkaError::MessageConsumption(code)
+        if *code != RDKafkaErrorCode::AutoOffsetReset && !denied(*code))
+}
+
+/// A consumer that is dropped on tokio's blocking pool. rdkafka's `Drop` of a consumer with a
+/// group closes its queue and polls until it is closed (about 100 ms against a live broker),
+/// which would block the runtime's thread. Without a runtime it is dropped where it is.
+pub(crate) struct Detached<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Detached<T> {
+    pub fn new(inner: T) -> Self {
+        Self(Some(inner))
+    }
+
+    /// Drops the consumer on the blocking pool and waits for it to close.
+    pub async fn close(mut self) {
+        if let Some(inner) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(inner)).await;
+        }
+    }
+}
+
+impl<T: Send + 'static> Deref for Detached<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("a consumer not yet dropped")
+    }
+}
+
+impl<T: Send + 'static> Drop for Detached<T> {
+    fn drop(&mut self) {
+        let Some(inner) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(move || drop(inner))),
+            Err(_) => drop(inner),
+        }
     }
 }
 
@@ -111,7 +163,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// The broker-side facts of a control consumer: topics, partitions, watermarks, the cluster id.
 #[derive(Clone)]
 pub(crate) struct Control {
-    pub consumer: Arc<BaseConsumer>,
+    pub consumer: Arc<Detached<BaseConsumer>>,
     pub timeout: Duration,
 }
 
@@ -121,7 +173,7 @@ impl Control {
             .create()
             .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
         Ok(Self {
-            consumer: Arc::new(consumer),
+            consumer: Arc::new(Detached::new(consumer)),
             timeout,
         })
     }
@@ -211,6 +263,9 @@ pub(crate) async fn message_at(
                         u64::try_from(m.offset()).unwrap_or(0),
                         m.timestamp().to_millis(),
                     )));
+                }
+                Some(Err(e)) if recovers(&e) => {
+                    tracing::warn!("reading {topic}/{partition}: {e}: librdkafka retries");
                 }
                 Some(Err(e)) => return Err(classify(&e, &format!("read {topic}/{partition}"))),
                 None => {}

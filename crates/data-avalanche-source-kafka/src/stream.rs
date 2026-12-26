@@ -18,7 +18,7 @@ use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::{Message, Offset, TopicPartitionList};
 
 use crate::connector::{Live, Progress};
-use crate::consumer::{Control, Stats, StatsContext, classify};
+use crate::consumer::{Control, Detached, Stats, StatsContext, classify, recovers};
 use crate::decode::{Decoded, Decoder, RawMessage};
 use crate::template::TopicTemplate;
 
@@ -46,7 +46,8 @@ struct Held {
 }
 
 pub(crate) struct KafkaStream {
-    consumer: StreamConsumer<StatsContext>,
+    /// Dropped on the blocking pool, at `close` or when the stream is dropped.
+    consumer: Detached<StreamConsumer<StatsContext>>,
     control: Control,
     decoder: Arc<dyn Decoder>,
     /// The tables read, by topic.
@@ -87,7 +88,7 @@ impl KafkaStream {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         s.progress.lock().expect("progress").position = Some(s.from.clone());
         Ok(Self {
-            consumer,
+            consumer: Detached::new(consumer),
             control: s.control,
             decoder: s.decoder,
             schemas,
@@ -217,9 +218,16 @@ impl ChangeStream for KafkaStream {
                     self.discover().await?;
                 }
                 m = self.consumer.recv() => {
-                    let m = m.map_err(|e| classify(&e, "read the stream"))?;
-                    let m = m.detach();
-                    self.message_owned(&m)?;
+                    match m {
+                        Ok(m) => {
+                            let m = m.detach();
+                            self.message_owned(&m)?;
+                        }
+                        Err(e) if recovers(&e) => {
+                            tracing::warn!("reading the stream: {e}: librdkafka retries");
+                        }
+                        Err(e) => return Err(classify(&e, "read the stream")),
+                    }
                 }
             }
         }
@@ -254,6 +262,7 @@ impl ChangeStream for KafkaStream {
         if let Ok(mut progress) = self.progress.lock() {
             progress.position = None;
         }
+        self.consumer.close().await;
         Ok(())
     }
 }

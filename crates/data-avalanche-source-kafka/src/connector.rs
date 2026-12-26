@@ -33,6 +33,15 @@ pub const OFFSET_OUT_OF_RANGE: &str = "KAFKA_OFFSET_OUT_OF_RANGE";
 /// `error`.
 pub const SOURCE_CHANGED: &str = "KAFKA_SOURCE_CHANGED";
 
+/// The halt of a position that can't be resumed under `offset_reset_action: error`: `code`, then
+/// what can't be resumed.
+fn unresumable(code: &str, what: &[String]) -> SourceError {
+    SourceError::Permanent(format!(
+        "{code}: {}; set source.kafka.offset_reset_action: re_snapshot to read the topics again from their start",
+        what.join("; ")
+    ))
+}
+
 /// How long a start waits for the message a fingerprint names.
 const FINGERPRINT_WAIT: Duration = Duration::from_secs(10);
 
@@ -395,9 +404,7 @@ impl SourceConnector for KafkaConnector {
         let recover = |reason: SnapshotReason, code: &str, what: Vec<String>| {
             let text = what.join("; ");
             match action {
-                OffsetResetAction::Error => Err(SourceError::Permanent(format!(
-                    "{code}: {text}; set source.kafka.offset_reset_action: re_snapshot to read the topics again from their start"
-                ))),
+                OffsetResetAction::Error => Err(unresumable(code, &what)),
                 OffsetResetAction::ReSnapshot => Ok(Prepared {
                     plan: StartPlan::Snapshot {
                         from: ends.clone(),
@@ -442,6 +449,9 @@ impl SourceConnector for KafkaConnector {
         })
     }
 
+    /// The stream lost its position (retention overtook it): under `offset_reset_action:
+    /// error` this halts as the start's check does, with what the check finds; under
+    /// `re_snapshot` the stored topics are at their ends, and the tables are snapshotted again.
     async fn reset_position(&self, lost: &Checkpoint) -> Result<Checkpoint, SourceError> {
         let SourcePosition::Kafka(stored) = &lost.position else {
             return Err(SourceError::Permanent(format!(
@@ -453,7 +463,20 @@ impl SourceConnector for KafkaConnector {
             .topics()
             .filter_map(|t| self.table_of(t).and_then(Result::ok))
             .collect();
-        let (_, marks) = self.ends(&tables).await?;
+        let (partitions, marks) = self.ends(&tables).await?;
+        if self.live().offset_reset_action == OffsetResetAction::Error {
+            let (range, changed, _) = self.check(stored, &partitions, &marks).await?;
+            return Err(if !changed.is_empty() {
+                unresumable(SOURCE_CHANGED, &changed)
+            } else if !range.is_empty() {
+                unresumable(OFFSET_OUT_OF_RANGE, &range)
+            } else {
+                unresumable(
+                    OFFSET_OUT_OF_RANGE,
+                    &[format!("the stream lost its position {}", lost.position)],
+                )
+            });
+        }
         Ok(Checkpoint {
             position: SourcePosition::Kafka(Self::at_ends(&marks)),
             server: self.server().await?,
