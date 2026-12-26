@@ -415,9 +415,63 @@ no buffer holds changes from two connections.
 
 ---
 
+## Phase 2c — Streaming: Kafka
+
+```
+Consumer (source.kafka; one per stream, its partitions assigned by hand)
+│
+├─► group.id = source.kafka.group_id, never joined (librdkafka needs one to assign); no
+│   subscribe, no rebalance: the pipeline's lease is the assignment
+├─► isolation.level=read_committed (aborted transactions are never read; an open one holds
+│   the partition at its last stable offset), auto.offset.reset=error (a lost position is an
+│   error, never a jump), no auto-commit
+│
+├─► assign each table's partitions at the checkpoint's next offsets (a partition the position
+│   doesn't name: offset 0); a table to snapshot is replayed from the earliest offset
+│   (Phase 1)
+│
+├─► each message is one transaction:
+│   Begin   (txn = its partition at offset + 1)
+│   Change  (the decoder's: op, before, after, commit time — the source's, else the message's
+│            timestamp), or a skip (a tombstone, a heartbeat: the position advances), or the
+│            table's halt (a message that can't be decoded)
+│   Commit  (the stream's position: every partition's next offset)
+│
+├─► each heartbeat: the cluster's metadata; a partition added to a topic is assigned from
+│   offset 0 (a manually assigned consumer is told of none)
+│
+└─► acknowledge: with commit_offsets, the durable position is committed to the group, for
+    lag tools only
+```
+
+**Position.** For each partition of each topic: the next offset, and the timestamp of the
+message before it (the last read), its **fingerprint**: `kafka:orders/0=42@1798274027656,…`. An
+absent partition is at offset 0; one position covers another pointwise. The checkpoint is
+`replication/position.json` with the cluster id.
+
+**At start**, the stored position is checked, in order:
+1. the cluster id against the recorded one;
+2. each partition's fingerprint: the message at `next − 1` is read again, and another
+   timestamp, or no message, means the topic was deleted and created again (its offsets started
+   over);
+3. each offset against the partition's log.
+
+The first two are `KAFKA_SOURCE_CHANGED` and the third `KAFKA_OFFSET_OUT_OF_RANGE`: a halt, or
+with `offset_reset_action: re_snapshot` a recovery from each partition's end, the tables
+replayed. A fingerprint whose message is gone (compacted) can't decide: a warning, and the start
+resumes.
+
+**Order.** `_seq` is `(partition, offset)` and orders only within a partition. The collapse
+needs a key's changes ordered: a key whose buffered image and next change come from two partitions
+of its topic (partitions added, or a key changed upstream) halts the table
+(`TABLE_NOT_REPLICABLE`) rather than keep whichever arrived last. Across flushes the later
+arrival wins.
+
+---
+
 ## CdcEvent Structure
 
-Both sources produce the same intermediate type. This is the boundary between source-specific and source-agnostic code:
+Every source produces the same intermediate type. This is the boundary between source-specific and source-agnostic code:
 
 ```
 CdcEvent {
@@ -427,8 +481,10 @@ CdcEvent {
                                 // the columns the source sent (a PG key-only old tuple: the identity columns)
     after:     Option<Row>,     // new image: present for Insert, Update, Snapshot
     source_pos: SourcePosition, // the transaction's position: PG commit LSN; MySQL its GTID
-                                // (gtid mode) or its start file:pos (binlog mode)
-    change_seq: SourceSeq,      // PER-CHANGE order: PG change-LSN / MySQL (file index, end offset).
+                                // (gtid mode) or its start file:pos (binlog mode); Kafka its
+                                // partition at offset + 1
+    change_seq: SourceSeq,      // PER-CHANGE order: PG change-LSN / MySQL (file index, end offset)
+                                // / Kafka (partition, offset).
                                 // Finer than source_pos; the keep-last key for dedup (Ghost_Row §4).
     xid:       u64,             // transaction ID (xid in PG, seq-no in GTID for MySQL)
     commit_ts: DateTime<Utc>,   // server commit timestamp
@@ -516,8 +572,9 @@ If schema change was detected during batch accumulation, it forces flush of all 
 
 **Collapse (sink-neutral, at flush).** Before a table's batch leaves the accumulator it is collapsed
 per identifier tuple (inferred source PK, or `tables.primary_key`), keep-last by `change_seq`
-(`_seq`) — `research/Ghost_Row_Dedup_and_Primary_Keys.md` §4. The result is the boundary type handed
-to the sink:
+(`_seq`) — `research/Ghost_Row_Dedup_and_Primary_Keys.md` §4. A Kafka source's `_seq` orders only
+within a partition: a key whose two images can't be ordered halts the table (Phase 2c). The result
+is the boundary type handed to the sink:
 
 ```
 TableChangeSet {
@@ -953,6 +1010,15 @@ start treats the position as lost (`Postgres_Slot…` §1: re-snapshot under `ma
    (the binlog has no server-side acknowledgment — the persisted position is the resume point)
 ```
 
+**Kafka:**
+```
+1. Update the local position to the flush frontier (each partition's next offset and
+   fingerprint)
+2. Persist it to state storage (replication/position.json)
+3. With source.kafka.commit_offsets, commit it to the consumer group (for lag tools; the
+   persisted position is the resume point)
+```
+
 **Checkpoint rule (all sources).** The resume checkpoint is the **flush frontier**: the stream
 position up to which every complete transaction was part of this flush. It is persisted only after
 **every table in the flush** reports `Committed` or `SkippedCovered`; each table's
@@ -960,7 +1026,7 @@ position up to which every complete transaction was part of this flush. It is pe
 only the positions of transactions that touched a table would let an idle table pin the resume
 point forever and block PG WAL release.)
 
-The state storage write (step 2 for both sources) is the crash-safe checkpoint. On restart, the pipeline resumes streaming from the last persisted position, replaying any events not yet flushed. Idempotent sink commits (and the Phase 4 position guard) absorb the resulting duplicates.
+The state storage write (step 2 for every source) is the crash-safe checkpoint. On restart, the pipeline resumes streaming from the last persisted position, replaying any events not yet flushed. Idempotent sink commits (and the Phase 4 position guard) absorb the resulting duplicates.
 
 ---
 
@@ -988,7 +1054,9 @@ membership, the lease registry) lives separately under `globals.state` per
 │   │                                              create the slot, written before a managed first start)
 │   └── position.json                            — MySQL/MariaDB: tagged position (`mysql-gtid:…` /
 │                                                  `mariadb-gtid:…` / `binlog:<file>:<pos>`) + the
-│                                                  source server identity (file/position mode)
+│                                                  source server identity (file/position mode);
+│                                                  Kafka: `kafka:<topic>/<partition>=<next>@<ms>,…`
+│                                                  + the cluster id
 ├── schemas/
 │   └── <schema>.<table>.json                    — the table's schema as of the checkpoint (columns, identifier,
 │                                                  source id); written after the checkpoint that covers a
@@ -1228,15 +1296,16 @@ Every row written to the sink carries these metadata columns in addition to the 
 |---|---|---|
 | `_op` | `CHAR(1)` | `I` insert, `U` update, `r` snapshot; in `changelog` mode also `D` delete (its values the before-image) and `T` truncate (no values). In mirror mode a delete removes the row. |
 | `_ts` | `TIMESTAMP WITH TIME ZONE` | source database commit timestamp |
-| `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode; an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it) |
-| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>:<index, 10 digits>` (the change's index among those at the offset) (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only); an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it; MySQL/MariaDB: the last commit's); keep-last dedup key (G-13) |
-| `_source_db` | `VARCHAR` | `host/database` from pipeline source config |
+| `_lsn` | `VARCHAR` | the transaction: commit LSN (PG); its GTID in `gtid` mode (MySQL `uuid:n`, MariaDB `domain-server-seq`); its start position `file:pos` in `binlog` mode; Kafka: the message's partition and next offset (`<topic>/<p>=<o>`); an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it) |
+| `_seq` | `VARCHAR` | per-change source order as fixed-width text that sorts like the source order: PostgreSQL `XXXXXXXX/XXXXXXXX` (upper-case hex, 8 + 8 digits), MySQL/MariaDB `<file index, 10 digits>:<end offset, 20 digits>:<index, 10 digits>` (the change's index among those at the offset) (Phase 2b; on MariaDB's InnoDB binlog it sorts within one connection only), Kafka `<partition, 10 digits>:<offset, 20 digits>` (it sorts within a partition only); an `r` row's and a job's `T`'s: the frontier's (PostgreSQL: the LSN just before it; MySQL/MariaDB: the last commit's); keep-last dedup key (G-13) |
+| `_source_db` | `VARCHAR` | `host/database` from pipeline source config; Kafka: the first broker and the prefix |
 | `_pipeline` | `VARCHAR` | pipeline name from config |
 
 **Order.** MySQL and MariaDB: `_seq` orders every event. PostgreSQL: `_lsn`, then `_seq`,
 compared as LSNs; `_seq` alone orders each key's stream events, but a transaction open across a
 chunk's read or a job's start commits after it with changes below it. At an equal place a job's
-`T` comes before its `r` rows.
+`T` comes before its `r` rows. Kafka: `_seq` orders each partition's events; events of two
+partitions have no order.
 
 These columns enable downstream consumers to reconstruct point-in-time state, detect duplicates (via `_lsn`), and audit change provenance.
 

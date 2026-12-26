@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-26
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -732,9 +732,11 @@ names from `id`, hyphens will be translated to underscores (PG slot names forbid
 
 ### 9.2 `source`
 
-Common fields plus exactly one engine block (`postgres` xor `mysql`), selected by `type`. Every
-`mysql` field has a default, so an absent `mysql` block means all defaults; `postgres` has required
-fields (`publication`, `slot`), so its block must be present (V-001).
+Common fields plus exactly one engine block (`postgres`, `mysql` or `kafka`), selected by
+`type`. Every `mysql` field has a default, so an absent `mysql` block means all defaults;
+`postgres` and `kafka` have required fields (`publication`, `slot`; `brokers`), so their blocks
+must be present (V-001). A Kafka source reads brokers, not a database: `host`, `port`, `db`,
+the credentials and the `ssl_*` keys are refused with it (V-162).
 
 ```yaml
 source:
@@ -751,23 +753,24 @@ source:
   timeouts: { connect: 10s, command: 30s, snapshot: 6h }
   postgres: { ... }     # iff type=postgres
   mysql:    { ... }     # iff type=mysql
+  kafka:    { ... }     # iff type=kafka
 ```
 
 | Field | Type | Required | Default | Mutability | Notes |
 |---|---|---|---|---|---|
-| `type` | enum `postgres`\|`mysql` | no | `postgres` | PR | Selects the engine block. |
-| `host` | string | yes (resolvable) | — | PR | |
+| `type` | enum `postgres`\|`mysql`\|`kafka` | no | `postgres` | PR | Selects the engine block. `kafka` reads change topics (Debezium's, or a Kafka sink's): §9.2.3. |
+| `host` | string | yes (resolvable); not with `kafka` (V-162) | — | PR | |
 | `port` | integer | no | `5432` (pg) / `3306` (mysql) | PR | Default depends on `type`. |
-| `db` | string | yes (resolvable) | — | PR | Database name. **PostgreSQL:** the single database this pipeline replicates (slot/publication are database-scoped); table patterns are `schema.table` within it. **MySQL:** the single database the pipeline replicates; table patterns are bare names relative to it (one MySQL database per pipeline). |
-| `user` | string | yes (resolvable) | — | PR | Required unless `credentials_file` is given (V-010); mutually exclusive with it (V-065). |
-| `password` | string | yes (resolvable) | — | PR | Required unless `credentials_file` is given (V-010); mutually exclusive with it (V-065). Use `${ENV}`. Re-read on reconnect to support rotation. |
-| `credentials_file` | path | yes (resolvable) | — | PR | Alternative to `user`/`password` (§4.6): path to JSON `{user, password}`. Mutually exclusive with them (V-065). Rotating the file's contents + reload rotates the DB credentials without a process restart. |
+| `db` | string | yes (resolvable); not with `kafka` (V-162) | — | PR | Database name. **PostgreSQL:** the single database this pipeline replicates (slot/publication are database-scoped); table patterns are `schema.table` within it. **MySQL:** the single database the pipeline replicates; table patterns are bare names relative to it (one MySQL database per pipeline). |
+| `user` | string | yes (resolvable) | — | PR | Required unless `credentials_file` is given (V-010); mutually exclusive with it (V-065). Not with `kafka` (V-162). |
+| `password` | string | yes (resolvable) | — | PR | Required unless `credentials_file` is given (V-010); mutually exclusive with it (V-065). Use `${ENV}`. Re-read on reconnect to support rotation. Not with `kafka` (V-162). |
+| `credentials_file` | path | yes (resolvable) | — | PR | Alternative to `user`/`password` (§4.6): path to JSON `{user, password}`. Mutually exclusive with them (V-065). Rotating the file's contents + reload rotates the DB credentials without a process restart. Not with `kafka` (V-162). |
 | `ssl_mode` | enum | no | `require` | PR | `disable`\|`allow`\|`prefer`\|`require`\|`verify-ca`\|`verify-full`. `allow` is **invalid for MySQL** (V-030). With MySQL and MariaDB, `verify-ca` also checks the host name, as `verify-full` does: the pinned client can't skip the name check alone (DA-SRC-22), so it fails closed (V-124). |
 | `ssl_cert` / `ssl_key` / `ssl_ca` | PEM/path | no | — | PR | §4.4. |
 | `timeouts.connect` | Duration | no | `10s` | PR | The whole connection setup: TCP, TLS, startup and authentication. |
 | `timeouts.command` | Duration | no | `30s` | PR | |
 | `timeouts.snapshot` | Duration | no | `6h` | PR | **Per-table** snapshot timeout. At least `10s` (V-118). |
-| `toast_strategy` | enum `carry_forward`\|`re_query` | no | `carry_forward` | PR | **PostgreSQL only.** Handling of unchanged TOAST(out-of-line) columns in UPDATE events: `carry_forward` reuses the last known value; `re_query` re-fetches the row over the control connection. `re_query` on high-volume snapshots may saturate the control pool (V-077 warning). Ignored for MySQL. See `research/Type_Mapping.md`. |
+| `toast_strategy` | enum `carry_forward`\|`re_query` | no | `carry_forward` | PR | **PostgreSQL only.** Handling of unchanged TOAST(out-of-line) columns in UPDATE events: `carry_forward` reuses the last known value; `re_query` re-fetches the row over the control connection. `re_query` on high-volume snapshots may saturate the control pool (V-077 warning). Ignored for MySQL; refused with `kafka` (V-168), which can't read a row back. See `research/Type_Mapping.md`. |
 
 > **CHANGE (vs draft):** `ssl-mode`/`ssl-cert`/`ssl-key`/`ssl-ca` renamed to snake_case
 > (`ssl_mode`, …) for consistency with the rest of the schema.
@@ -795,6 +798,31 @@ source:
 | `binlog_purge_action` | enum `error`\|`re_snapshot` | no | `error` | R | Resume position purged on the server (G-26), or, with `replication_type: binlog`, recorded on another server. `error`: halt with an error (operator decides). `re_snapshot`: automatic recovery from the server's current position (after a server change, every table's position marker is reset to it), the tables snapshotted as `snapshots.mode` says for a recovery (`initial`/`always` incrementally re-snapshot; under `never` none is, a warning naming the gap — Q-M6a-1). GTID `replication_type` remains recommended. |
 | `server_id` | integer | no | derived from `id` | PR | The replica server id the binlog dump registers with. The source server ends any other dump registered under the same id (measured, S-MY10), so each pipeline needs its own (V-120). Default: derived from the pipeline `id` — the first four bytes of its BLAKE3 hash, little-endian, with the top bit set (2147483648…4294967295, away from the small ids replicas usually take). Set it when that range collides with the server's own replicas. |
 | `heartbeat` | Duration | no | `60s` | R | The binlog heartbeat period (`@master_heartbeat_period`): an idle server sends a heartbeat this often (V-121). Also paces the stream watchdog, as `postgres.heartbeat` does: a stream silent for 3 heartbeats while the heartbeat's checks fail or find no binlog dump of the stream's connection on the server (its connection id in `information_schema.PROCESSLIST`, which a user without `PROCESS` sees for its own connections) is reconnected (DA-SRC-16). |
+
+#### 9.2.3 `source.kafka` (iff `type = kafka`)
+
+Change topics as tables: Debezium's (`<topic.prefix>.<schema>.<table>`), or a Kafka sink's.
+Each topic whose name fills `topic` is the table it names, selected by `tables.include` and
+`exclude` as `schema.table` (V-117); a topic with `_data_avalanche_` in its name (a sink's
+markers) never is. The consumer assigns the partitions itself (the pipeline's lease is the
+assignment: no consumer-group rebalance), reads `read_committed`, and treats each message as
+one transaction. The position is each partition's next offset and the last message's timestamp
+(`Data-Flow.md` Phase 2c). A table's snapshot is its topic replayed from the earliest offset
+(Phase 1), so it holds what the topic's retention kept.
+
+| Field | Type | Required | Default | Mutability | Notes |
+|---|---|---|---|---|---|
+| `brokers` | list of `host:port` | **yes** | — | PR | The bootstrap brokers. ≥ 1 (V-144). |
+| `topic` | string | no | `{prefix}.{schema}.{table}` | PR | A template of `{prefix}`, `{schema}` and `{table}`, naming `{schema}` and `{table}` once each, the rest a topic name's characters, without `_data_avalanche_` (V-164). Debezium's MySQL topics name the database where the template says `{schema}`. A name that fills the template more than one way is left out, with a warning. |
+| `prefix` | string | with `{prefix}` in `topic` | — | PR | Debezium's `topic.prefix`, or a Kafka sink's `sink.prefix`. Required when `topic` names `{prefix}` and refused otherwise; 1–200 of a topic name's characters (V-165). |
+| `security_protocol` | enum `plaintext`\|`ssl`\|`sasl_plaintext`\|`sasl_ssl` | no | `sasl_ssl` | PR | As `sink.kafka`'s (V-148). A broker without authentication needs `plaintext` set. |
+| `sasl.mechanism` / `sasl.user` / `sasl.password` / `sasl.credentials_file` | as `sink.kafka`'s | with `sasl_*` | `scram-sha-512` | PR | V-148, V-149, V-152. The password is a secret. |
+| `tls.ca` / `tls.cert` / `tls.key` | PEM (§4.4) | no | the system's roots / none | PR | Only with `ssl` or `sasl_ssl`; `cert` and `key` together (V-149). |
+| `properties` | map<string,string> | no | `{}` | PR | librdkafka consumer settings. The ones the source sets (`bootstrap.servers`, `group.id`, `enable.auto.commit`, `enable.auto.offset.store`, `auto.offset.reset`, `isolation.level`, `enable.partition.eof`, `statistics.interval.ms`, `security.protocol`), their aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused (V-166). |
+| `group_id` | string | no | `data-avalanche.<id>` | PR | The consumer group the offsets are committed to, so that lag tools see the progress. Never joined: librdkafka needs a group for a manual assignment. |
+| `commit_offsets` | bool | no | `true` | R | Commit each durable position to `group_id`. The pipeline resumes from its own state either way; a failed commit is logged. |
+| `offset_reset_action` | enum `error`\|`re_snapshot` | no | `error` | R | The stored position can't be resumed: retention deleted messages the pipeline hadn't read (`KAFKA_OFFSET_OUT_OF_RANGE`), or the topics aren't the ones it read (another cluster, or a topic deleted and created again: `KAFKA_SOURCE_CHANGED`). `error` halts the pipeline with the code. `re_snapshot`: a recovery from each partition's end, the tables replayed as `snapshots.mode` says for a recovery (none under `never`, a warning naming the gap). V-163. |
+| `heartbeat` | Duration | no | `60s` | R | How often the stream looks for partitions added to its topics, reads the cluster for the stream watchdog, and refreshes the source's detail. 1 s – 10 m (V-167). |
 
 ### 9.3 `tables`
 
@@ -1263,7 +1291,7 @@ on.
 
 | Engine | Requirement | Severity (at start) | Rationale |
 |---|---|---|---|
-| Both | Configured source credentials hold **SELECT on `information_schema` / system catalogs** (over a regular, non-replication connection) | error → halt pipeline | Detection channels A/C/D query the source catalog; the replication credential is reused — no separate read role. |
+| PostgreSQL, MySQL | Configured source credentials hold **SELECT on `information_schema` / system catalogs** (over a regular, non-replication connection) | error → halt pipeline | Detection channels A/C/D query the source catalog; the replication credential is reused — no separate read role. |
 | PostgreSQL | The server **isn't a standby** (`pg_is_in_recovery()` is false) | error → halt pipeline | The source reads the primary's WAL position (`pg_current_wal_lsn()`, refused during recovery) and may change the publication, which a read-only standby can't: point the pipeline at the primary. Decoding on a standby (PostgreSQL 16+) is a later feature. |
 | PostgreSQL | **`wal_level = logical`**, or `replica` on PostgreSQL 19 and later | error → halt pipeline | Logical decoding reads the slot. On 19 and later the server turns it on while a logical slot exists (`effective_wal_level`), the pipeline's own included; `minimal` never allows a slot. |
 | PostgreSQL | **`REPLICA IDENTITY` ≠ `NOTHING`** on tracked tables | error → halt table | Delete/update keying (pre-existing requirement). |
@@ -1274,11 +1302,15 @@ on.
 | MySQL | **`binlog_row_metadata = FULL`** | error → halt pipeline; a table map without column names at run time (the setting turned back) → halt table | Column names and ENUM/SET strings in `TABLE_MAP`. A row is decoded by position against the schema as of its statement, which channel C builds partly from the catalog read later: the stream checks each table map's names, signedness, charsets and ENUM/SET strings against that schema and halts the table on a mismatch, instead of reading same-typed columns into each other (`Schema_Change…` §2.2). |
 | MySQL | **The source database's changes reach the binlog**: no binlog filter (`binlog_do_db` / `binlog_ignore_db` empty); a server that replicates from another logs what it applies (`log_replica_updates`, MariaDB `log_slave_updates` = ON) | error → halt pipeline; a server with the setting OFF whose replication status the user can't read → warning, naming the grant | Otherwise the snapshot copies the tables and the stream never sees a change to them, without an error. Even a filter that lets `source.db` through leaves out its DDL and `TRUNCATE` issued from another default database: the server filters a statement by the session's database, not its tables'. MariaDB's `log_slave_updates` default is OFF. |
 | MySQL | **`REPLICATION CLIENT` / `REPLICATION SLAVE`** privilege | error → halt pipeline | Binlog dump access. |
-| Both | Each table has an **identifier**: an inferred PK, or a `tables.primary_key` override whose columns exist and are top-level, primitive, NOT NULL, non-floating; on PostgreSQL no identifier column is `bit`, `varbit` or a hex-bytes type (PostGIS) unless `column_type_overrides` reads it as `string` (mirror; in `changelog` a table without one is tracked keyless) | error → halt table (explicit table; `IDENTIFIER_NOT_USABLE` for the bit/hex-bytes key) / warning + skip (glob-matched PK-less table) | Upsert/delete keying (G-13, G-30). A bit or hex-bytes key's text isn't valid input for its type, so the snapshot's keyset cursor can't resume past the first chunk. |
+| Kafka | The brokers answer; each table's topic exists | error → halt pipeline (unreachable) / a pattern of `tables.include` that no topic fills: warning | The cluster's metadata is the catalog. |
+| Kafka | The cluster's id is the one the checkpoint recorded | error → halt pipeline (`KAFKA_SOURCE_CHANGED`) / with `offset_reset_action: re_snapshot` a recovery | Offsets mean something only in their cluster. Two default deployments can report the same id, so this is a second check. |
+| Kafka | The message before each stored offset still has the timestamp the position recorded | error → halt pipeline (`KAFKA_SOURCE_CHANGED`) / `re_snapshot` a recovery / the message gone (compacted) → warning, resumed | A topic deleted and created again restarts its offsets, and a stored offset inside the new log reads it silently (probe K8c). |
+| Kafka | Each stored offset is inside its partition's log (from its oldest offset to its end) | error → halt pipeline (`KAFKA_OFFSET_OUT_OF_RANGE`) / `re_snapshot` a recovery | Retention deleted messages the pipeline hadn't read. |
+| Every source | Each table has an **identifier**: an inferred PK, or a `tables.primary_key` override whose columns exist and are top-level, primitive, NOT NULL, non-floating; on PostgreSQL no identifier column is `bit`, `varbit` or a hex-bytes type (PostGIS) unless `column_type_overrides` reads it as `string` (mirror; in `changelog` a table without one is tracked keyless) | error → halt table (explicit table; `IDENTIFIER_NOT_USABLE` for the bit/hex-bytes key) / warning + skip (glob-matched PK-less table) | Upsert/delete keying (G-13, G-30). A bit or hex-bytes key's text isn't valid input for its type, so the snapshot's keyset cursor can't resume past the first chunk. |
 | PostgreSQL | Identifier columns ⊆ **REPLICA IDENTITY** columns | error → halt table, naming the missing columns | Before-image must carry the old key (`Ghost_Row…` §2). |
 | PostgreSQL | A keyless table (changelog) has **REPLICA IDENTITY FULL** or **USING INDEX** | error → halt table (explicit; `TABLE_NOT_REPLICABLE`) / warning + skip (glob-matched) | The default identity of a table without a primary key, and NOTHING, make its UPDATEs and DELETEs fail at the source once it is published; the table is never published (S-M20a.2). |
-| Both | `tables.partitioning` columns exist; temporal transforms target a date/time column | error → halt table | Partition spec validity (G-24). |
-| Both | No source column is named like a lineage column (`_op`, `_ts`, `_lsn`, `_seq`, `_source_db`, `_pipeline`) or prefixed `__data_avalanche_`, compared case-insensitively | error → halt table (`RESERVED_COLUMN_COLLISION`) | The accumulator injects these columns (§5, D-V1.1). |
+| Every source | `tables.partitioning` columns exist; temporal transforms target a date/time column | error → halt table | Partition spec validity (G-24). |
+| Every source | No source column is named like a lineage column (`_op`, `_ts`, `_lsn`, `_seq`, `_source_db`, `_pipeline`) or prefixed `__data_avalanche_`, compared case-insensitively | error → halt table (`RESERVED_COLUMN_COLLISION`) | The accumulator injects these columns (§5, D-V1.1). |
 
 Because these are runtime checks, they sit outside the all-or-nothing config-validation contract:
 a privilege or server-setting problem on one pipeline's source does not reject the config or stop
@@ -1389,17 +1421,18 @@ errors.
 
 | ID | Path / Scope | Rule | Severity | Locus |
 |---|---|---|---|---|
-| V-001 | `source` | After merge, the engine block matching `type` is present when that engine has required fields: `postgres` must be present; an absent `mysql` block means all defaults. (The foreign block: V-003.) | error | pipeline |
+| V-001 | `source` | After merge, the engine block matching `type` is present when that engine has required fields: `postgres` and `kafka` must be present; an absent `mysql` block means all defaults. (The foreign block: V-003.) | error | pipeline |
 | V-002 | `sink.iceberg.catalog` | Exactly one sub-block (`glue`/`hive`/`rest`); if `type` is set it must equal the present block. | error | pipeline |
 | V-084 | `sink.{iceberg,delta,object_store,kafka}` | After merge, the block matching `sink.type` is present when that sink has required fields: `iceberg` and `kafka` must be present; an absent `delta` or `object_store` block means all defaults. A foreign block is forbidden. | error | pipeline |
-| V-003 | `source.{postgres,mysql}` | Engine block present must match `type`; the foreign engine block is forbidden. | error | pipeline |
+| V-003 | `source.{postgres,mysql,kafka}` | Engine block present must match `type`; the foreign engine block is forbidden. | error | pipeline |
 | V-004 | top | `pipelines` key present (may be `{}`). | error | config |
 | V-005 | top | `globals` present. | error | config |
 | V-065 | `globals.api`, `source`, `sink.iceberg.catalog.hive` | `credentials_file` is mutually exclusive with `user`/`password` in the same block — providing both (any of `user`/`password` alongside `credentials_file`) is an error. | error | config / pipeline |
 | V-066 | `sink.iceberg.catalog.rest.oauth2` | `oauth2.credentials_file` is mutually exclusive with `oauth2.client_id`/`client_secret` — providing both is an error. | error | pipeline |
 | V-070 | `sink.iceberg.catalog.rest` | `token_file` is mutually exclusive with `token` — providing both is an error. | error | pipeline |
 | V-146 | `sink.bucket`, when `sink.type = kafka` | Not allowed: the sink writes topics. | error | pipeline |
-| V-149 | `sink.kafka.sasl`, `sink.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. | error | pipeline |
+| V-149 | `sink.kafka.sasl`, `sink.kafka.tls`, `source.kafka.sasl`, `source.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. | error | pipeline |
+| V-162 | `source.host`, `port`, `db`, `user`, `password`, `credentials_file`, `ssl_mode`, `ssl_cert`, `ssl_key`, `ssl_ca`, when `source.type = kafka` | Not allowed: a Kafka source reads brokers (`source.kafka`), not a database. | error | pipeline |
 
 ### 13.2 Requiredness / presence
 
@@ -1415,7 +1448,7 @@ errors.
 | V-013 | `sink.iceberg.catalog` | When `sink.type = iceberg`: a catalog block resolvable (pipeline or defaults). | error | pipeline |
 | V-091 | `sink.type` | Present after merge (pipeline or `defaults`). **No implicit default.** | error | pipeline |
 | V-014 | `config_version` | Present and supported by this binary. | error | config |
-| V-144 | `sink.kafka.brokers` | At least one host:port. | error | pipeline |
+| V-144 | `sink.kafka.brokers`, `source.kafka.brokers` | At least one host:port. | error | pipeline |
 | V-145 | `state.bucket`, when `sink.type = kafka` | Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under. | error | pipeline |
 | V-156 | `sink.kafka.schema_registry` | Required with encoding avro or protobuf; not allowed with encoding json (the default). | error | pipeline |
 
@@ -1427,7 +1460,7 @@ errors.
 | V-016 | `globals.api.auth` | ∈ {none, basic, jwt, oauth2}. | error | config |
 | V-017 | `globals.log.level` | Valid level / EnvFilter syntax. | error | config |
 | V-018 | `globals.log.format` | ∈ {json, compact, pretty}. | error | config |
-| V-019 | `source.type` | ∈ {postgres, mysql}. | error | pipeline |
+| V-019 | `source.type` | ∈ {postgres, mysql, kafka}. | error | pipeline |
 | V-020 | `source.ssl_mode` | ∈ {disable, allow, prefer, require, verify-ca, verify-full}. | error | pipeline |
 | V-021 | `source.mysql.replication_type` | ∈ {binlog, gtid}. | error | pipeline |
 | V-022 | `tables.snapshots.mode` (and overrides values) | ∈ {never, initial, always, dump_always, dump_initial}. | error | pipeline |
@@ -1470,10 +1503,15 @@ errors.
 | V-142 | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. | error | pipeline |
 | V-143 | `sink.object_store.compression` | ∈ {none, gzip, zstd}; `gzip` or `zstd` only with encoding `jsonl`, `jsona`, `cbor` or `csv`. | error | pipeline |
 | V-147 | `sink.prefix`, when `sink.type = kafka` | 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default <prefix>.<schema>.<table>) and starts the default markers topic's. | error | pipeline |
-| V-148 | `sink.kafka.security_protocol`, `sasl.mechanism`, `compression`, `encoding`, `schema_registry.subject_strategy` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}. | error | pipeline |
+| V-148 | `sink.kafka.security_protocol`, `sasl.mechanism`, `compression`, `encoding`, `schema_registry.subject_strategy` / `source.kafka.security_protocol`, `sasl.mechanism` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}. | error | pipeline |
 | V-151 | `sink.kafka.max_message_bytes`, `transaction_timeout`, `partitions`, `replication_factor` | max_message_bytes 1KiB – 1000000000 bytes (librdkafka's message.max.bytes range); transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set. | error | pipeline |
 | V-153 | `sink.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics). | error | pipeline |
 | V-154 | `sink.kafka.markers_topic` | 1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_". | error | pipeline |
+| V-163 | `source.kafka.offset_reset_action` | ∈ {error, re_snapshot}. | error | pipeline |
+| V-164 | `source.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-', naming {schema} and {table} once each (a topic's name gives its table); without "_data_avalanche_". | error | pipeline |
+| V-165 | `source.kafka.prefix` | Required when `source.kafka.topic` names {prefix} (the default does) and not allowed otherwise; 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-'. | error | pipeline |
+| V-166 | `source.kafka.properties` | No key the source sets (bootstrap.servers, group.id, enable.auto.commit, enable.auto.offset.store, auto.offset.reset, isolation.level, enable.partition.eof, statistics.interval.ms, security.protocol), none of their librdkafka aliases (metadata.broker.list, auto.commit.enable), no key with sasl or ssl in its name, and no plugin.library.paths. | error | pipeline |
+| V-167 | `source.kafka.heartbeat` | 1s – 10m. | error | pipeline |
 
 ### 13.4 Cross-field / conditional
 
@@ -1492,7 +1530,7 @@ errors.
 | V-036 | `sink.flush.seconds = null` | With at least one other trigger set (time-based disabled). | warning | pipeline |
 | V-037 | `sink.flush.seconds` | 0 < seconds < 5 (write amplification). | warning | pipeline |
 | V-038 | `tables.snapshots.parallelism` | > 4 (connection budget). | warning | pipeline |
-| V-117 | `tables.include`/`exclude` globs, when `source.type = postgres` | Must be `schema.table`: one `.` between a non-empty schema part and a non-empty table part (globs allowed within each part, e.g. `public.*`, `*.orders`). | error | pipeline |
+| V-117 | `tables.include`/`exclude` globs, when `source.type = postgres` or `kafka` | Must be `schema.table`: one `.` between a non-empty schema part and a non-empty table part (globs allowed within each part, e.g. `public.*`, `*.orders`). | error | pipeline |
 | V-064 | `tables.include`/`exclude` globs and `snapshots.overrides` keys, when `source.type = mysql` | Must be bare table names — no `.` namespace prefix (the database is fixed by `source.db`). | error | pipeline |
 | V-085 | `sink.iceberg.strategy` | Only meaningful with `write_mode: mirror`. | error | pipeline |
 | V-086 | `tables.partitioning` transforms | Each transform supported by the pipeline's sink (Delta v1: `identity` only; `object_store`: none, its files are by commit day). Active once `tables.partitioning` is promoted from §16. | error | pipeline |
@@ -1505,13 +1543,14 @@ errors.
 | V-113 | `sink.iceberg.catalog.glue.strip_schema = true` | Two resolved tables share a bare name across schemas. Evaluated when the table set is resolved (start / table-set change); refuses the pipeline naming the collision. | error | pipeline |
 | V-077 | `source.toast_strategy = re_query` with `tables.snapshots.mode = always` | `re_query` on high-volume snapshots may saturate the control connection pool. | warning | pipeline |
 | V-150 | `sink.kafka.properties` | No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id), none of their librdkafka aliases (metadata.broker.list, request.required.acks, auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification among them), and no plugin.library.paths. | error | pipeline |
-| V-152 | `sink.kafka.sasl.mechanism = plain` with `security_protocol = sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. | warning | pipeline |
+| V-152 | `sink.kafka.sasl.mechanism` / `source.kafka.sasl.mechanism` = plain with `security_protocol = sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. | warning | pipeline |
 | V-155 | `sink.kafka.markers_topic` across pipelines | Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. | error | pipeline |
 | V-157 | `sink.kafka.schema_registry.url`, `user`, `password`, `credentials_file`, `tls` | url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together. | error | pipeline |
 | V-158 | `sink.kafka.schema_registry` credentials with an `http://` url | Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted. | warning | pipeline |
 | V-159 | `sink.prefix`, when `sink.kafka.encoding` = avro or protobuf | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope, or .Value in mirror (an Avro record's full name, a Protobuf package). | error | pipeline |
 | V-160 | `sink.kafka.schema_registry.subject_strategy` with tables sharing a topic | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. | error | pipeline |
 | V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
+| V-168 | `source.toast_strategy = re_query`, when `source.type = kafka` | Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4). | error | pipeline |
 
 ### 13.5 Catalog authentication (the 9 rules from `Catalog_Auth_Research.md`)
 
@@ -1888,6 +1927,11 @@ Every deviation, so nothing is silent:
     upsert topics (§9.4, §9.4.5); `tombstones: false` with it is an error (**V-161**).
 38. **M20g planning (2026-12-25, S-M20g.4–6)** — a Kafka mirror's snapshot job that truncates is
     refused (§9.4.5); **V-159**'s text names mirror's `.Value`.
+39. **M21b planning (2026-12-26, S-M21b.1–4)** — `source.type: kafka` (§9.2, new §9.2.3
+    `source.kafka`): change topics as tables, read with manually assigned partitions; the start's
+    Kafka preconditions, `KAFKA_SOURCE_CHANGED` and `KAFKA_OFFSET_OUT_OF_RANGE` (§11.2);
+    **V-162**–**V-168**, and V-001, V-003, V-019, V-117, V-144, V-148, V-149 and V-152 extended
+    to the source.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
