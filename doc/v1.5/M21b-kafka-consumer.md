@@ -1102,6 +1102,13 @@ Fix wave 3 (2026-12-26; the wave-2 re-review, rulings R18, R19):
   tracker's partitions without a fingerprint name a first start under `snapshots.mode: never`
   and a replay that delivered no message again.
 
+Spec patch S-M21b.7 (approved and applied 2026-12-26, after the fix waves): `Data-Flow.md`
+Phase 2c's **Position** and **At start** text as built — the fingerprint past a commit marker,
+the log checked before the fingerprint (past its end or a partition gone: created again or
+truncated; before its start: out of range, not for a dump's table), the message before a
+marker read again and `cleanup.policy` deciding a mismatch behind later messages, what can't
+decide (a warning), a read without an answer retried, and a position lost mid-stream.
+
 ## Carried
 
 - **To M21c:**

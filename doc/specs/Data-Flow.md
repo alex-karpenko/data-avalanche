@@ -444,22 +444,33 @@ Consumer (source.kafka; one per stream, its partitions assigned by hand)
     lag tools only
 ```
 
-**Position.** For each partition of each topic: the next offset, and the timestamp of the
-message before it (the last read), its **fingerprint**: `kafka:orders/0=42@1798274027656,…`. An
-absent partition is at offset 0; one position covers another pointwise. The checkpoint is
+**Position.** For each partition of each topic: the next offset, and the timestamp of the last
+message read before it, its **fingerprint**: `kafka:orders/0=42@1798274027656,…`. Past a
+transaction's commit marker the offset moves on and the fingerprint stays the last message's; a
+partition read from its end has none until its next message (or its replay's last). An absent
+partition is at offset 0; one position covers another pointwise. The checkpoint is
 `replication/position.json` with the cluster id.
 
 **At start**, the stored position is checked, in order:
 1. the cluster id against the recorded one;
-2. each partition's fingerprint: the message at `next − 1` is read again, and another
-   timestamp, or no message, means the topic was deleted and created again (its offsets started
-   over);
-3. each offset against the partition's log.
+2. each partition against its log: an offset past the log's end, or a partition the topic no
+   longer has, means the topic was deleted and created again, or its log truncated (retention
+   never shortens a log, and partitions are never removed); an offset before the log's start
+   means retention deleted messages not yet read (not checked for a dump's table, which isn't
+   read again);
+3. each partition's fingerprint: the last message before `next` is read again — past a commit
+   marker, the message before it — and another timestamp means the topic was deleted and created
+   again (its offsets started over). Behind a marker with later messages after it, a mismatch
+   decides only on a topic whose `cleanup.policy` has no `compact` (a compacted log can lose a
+   message mid-log).
 
-The first two are `KAFKA_SOURCE_CHANGED` and the third `KAFKA_OFFSET_OUT_OF_RANGE`: a halt, or
-with `offset_reset_action: re_snapshot` a recovery from each partition's end, the tables
-replayed. A fingerprint whose message is gone (compacted) can't decide: a warning, and the start
-resumes.
+A topic created again is `KAFKA_SOURCE_CHANGED`, which wins over `KAFKA_OFFSET_OUT_OF_RANGE`: a
+halt, or with `offset_reset_action: re_snapshot` a recovery from each partition's end, the tables
+replayed. A fingerprint that can't decide (its message compacted away, more than one offset
+without a message before the position, a partition without one, the topic's policy unreadable) is
+a warning, and the start resumes. A read the brokers don't answer within `timeouts.command` is
+retried. A stream that loses its position mid-stream (retention passed it) is the same
+`KAFKA_OFFSET_OUT_OF_RANGE`: a halt, or under `re_snapshot` the recovery.
 
 **Order.** `_seq` is `(partition, offset)` and orders only within a partition. The collapse
 needs a key's changes ordered: a key whose buffered image and next change come from two partitions

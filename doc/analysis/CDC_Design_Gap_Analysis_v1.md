@@ -2186,9 +2186,10 @@ Open (v1): 0. The 1.5.0 rows (DA-API-25, DA-OPS-16, DA-SRC-42) aren't counted.
 
 ## 111. 1.5.0 M21b: the Kafka source's consumer, offsets and positions (2026-12-26)
 
-M21b (`doc/v1.5/M21b-kafka-consumer.md`) is on its branch, not yet merged. Spec patches S-M21b.1–6
+M21b (`doc/v1.5/M21b-kafka-consumer.md`) is in PR #123, not yet merged. Spec patches S-M21b.1–6
 (`Configuration_Specification.md` §9.2, §9.2.3, §11.2, §13; `Data-Flow.md` Phase 2c) were approved
-and applied before the code. Probe K8 (`prototypes/stream-capability/`) came first.
+and applied before the code; S-M21b.7 (`Data-Flow.md` Phase 2c's Position and start checks as
+built) after the review's fix waves. Probe K8 (`prototypes/stream-capability/`) came first.
 - **The seam** (D-M21b.1, Oleksii, 2026-12-26): M21b ends at a `Decoder` trait. A `type: kafka`
   config validates (V-162–V-168), and the factory refuses the start until M21c wires the decoders.
   The consumer, positions, replay and checks are tested against real Kafka with a JSON test decoder
