@@ -66,8 +66,8 @@ steps. M21b's Kafka consumer then implements the contract; a fake log source pro
 - No new `HaltReason` variant.
 
 **Spec:**
-- `doc/specs/Data-Flow.md` Phase 0 step 4, Phase 1 and the On-Demand Snapshot Flow: **patches
-  proposed**, S-M21a.1–3 (below). They need Oleksii's approval before Task 3.
+- `doc/specs/Data-Flow.md` Phase 0 step 4, Phase 1 and the On-Demand Snapshot Flow:
+  **patched**, S-M21a.1–3 (below), applied 2026-12-26 with Oleksii's approval of the plan.
 - Design records:
   - `doc/research/Sources_and_Sinks_Expansion.md` §7 and §7.1 (the snapshot as a re-read),
     amended by D-M21a.2;
@@ -211,7 +211,7 @@ steps. M21b's Kafka consumer then implements the contract; a fake log source pro
     but `decide` still streams it uncopied (M20a's rule, source-blind). M21b and M21c revisit
     that with the Kafka source's keys (KS-P5).
 
-## Spec patches (proposed; applied only on Oleksii's approval, before Task 3)
+## Spec patches (approved and applied 2026-12-26)
 
 **S-M21a.1 — Data-Flow Phase 0 step 4.** The heading `4. Sink preflight (per pipeline):` becomes
 `4. Source and sink preflight (per pipeline):`, and a first bullet goes before the sink's
@@ -269,7 +269,7 @@ the live stream exactly as at startup.":
 | `crates/data-avalanche-pipeline/src/session.rs` | `open` with replays; the `Replay` arm | 2, 3 |
 | `crates/data-avalanche-pipeline/src/session/snapshot.rs` | `Snapshots::replay`, `replays`, the load's cursor, `Image`, `emit_snapshot`, `replay_chunk`; tests | 3 |
 | `crates/data-avalanche-pipeline/src/jobs.rs` | tests | 3 |
-| `doc/specs/Data-Flow.md` | S-M21a.1–3 (on approval) | spec commit |
+| `doc/specs/Data-Flow.md` | S-M21a.1–3 (applied) | spec commit |
 | `doc/research/Sources_and_Sinks_Expansion.md` | §7 and §7.1: the rewind, D-M21a.2 | 4 |
 | `doc/analysis/CDC_Design_Gap_Analysis_v1.md` | §110; DA-SRC-42 🔄 | 4 |
 | `doc/v1.5/README.md` | the index row; item 1 corrected; the carried list | plan commit, 4 |

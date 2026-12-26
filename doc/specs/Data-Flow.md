@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-26
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -81,7 +81,12 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
    └── per resolved table: a source column named like a lineage column → halt that table
        (`RESERVED_COLUMN_COLLISION`, Configuration_Specification.md §5)
 
-4. Sink preflight (per pipeline):
+4. Source and sink preflight (per pipeline):
+   ├── source capability assertion — the source states what it can do: how its snapshot reads a
+   │   table (keyset chunks, or a replay of its log: Phase 1), and whether it reads rows back by
+   │   key. `toast_strategy: re_query` on a source that may send an unchanged value and can't read
+   │   the row back is refused ("toast_strategy re_query isn't supported by this source: it can't
+   │   read rows back by key"); a source that sends none (MySQL) ignores it
    ├── capability assertion — the sink confirms it supports everything this pipeline's config
    │   needs (write mode, partition transforms); otherwise the pipeline is refused with the
    │   named capability (e.g. "Iceberg mirror mode requires a delete-capable commit action")
@@ -155,6 +160,24 @@ READ LOCK` model (which could not resume mid-table — an exported snapshot dies
 
 3. Last chunk done ⇒ table fully captured (snapshot_status = completed); streaming simply continues.
 ```
+
+**A source whose log is the table's history** (a Kafka topic) reads no chunk: its snapshot
+replays the table's log inside the stream. The stream opens with the tables to snapshot, each
+from its log's start, or after the cursor its last durable chunk left. It brings each table's
+events in log order, in chunks of at most `chunk_size` events between stream transactions, up to
+the position the stream opened at (for a table that position doesn't hold, the log's end when it
+opened). An empty last chunk follows, then the table's live changes. A `dump_*` table's and a
+job's copy's live changes aren't read.
+
+Each chunk is emitted as step 2d emits a keyset chunk: a change set of its own at the frontier,
+flagged `snapshot`. Its events keep their ops (a replayed set carries deletes) and their commit
+times; in changelog mode its step records the source's cursor. The cursor is persisted as step 2e
+persists a keyset cursor, and a restart resumes the replay after it. Steps 2a–2c don't apply: the
+table's live changes come only after its replay, in the same order, so nothing is reconciled.
+
+While a table replays, its mirror shows the row versions of the log's past until the replay
+catches up (a `truncate` job rebuilds it from empty), and its live changes wait. Other tables
+stream on.
 
 **A keyless table** (changelog mode only) isn't snapshotted: without a key a chunk can't be
 reconciled with the stream (2c). Where its `snapshot_mode` would snapshot it, it streams, with a
@@ -1023,8 +1046,10 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
    schema (Schema_Change_Detection_and_Evolution.md §8.2). The stream resumes from the confirmed
    position, as after any restart. For each table: run the Phase-1 chunk loop (watermark lw/hw +
    keyset chunks) WITHOUT pausing the stream. Tables already in the streaming set keep streaming;
-   the snapshot reconciles against the live stream exactly as at startup. The start records, for
-   each table it takes, when the copy began, the source's estimate of its rows (PostgreSQL
+   the snapshot reconciles against the live stream exactly as at startup. On a source whose snapshot
+   replays its log (Phase 1), each table's log is replayed from its start instead, a copy's too,
+   with no live changes after its replay. The start records, for each table it takes, when the
+   copy began, the source's estimate of its rows (PostgreSQL
    `pg_class.reltuples`, MySQL `information_schema.TABLES.TABLE_ROWS`; none when the source has
    none or can't say, which doesn't fail the start) and the halt it cleared. A `truncate` job first
    empties each of its tables' sink table: a snapshot change set with `truncate` and no rows,
