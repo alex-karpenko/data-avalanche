@@ -1,4 +1,5 @@
-//! The schema registry an Avro or Protobuf sink registers its schemas with (M20d, M20e):
+//! The schema registry an Avro or Protobuf sink registers its schemas with (M20d, M20e), and the
+//! Kafka source reads its writers' schemas from (1.5.0 M21c: by id, and a subject's latest):
 //! Confluent Schema Registry's REST API (`POST /subjects/<subject>/versions`), which Karapace and
 //! Apicurio's compatibility API speak too. Registering is idempotent: the same schema under the
 //! same subject answers the id it was given first, so each (subject, type, schema) is asked once
@@ -10,7 +11,7 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use data_avalanche_kafka::Tls;
+use crate::Tls;
 
 /// How long one registry request may take.
 pub const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,6 +105,9 @@ pub enum RegistryError {
         status: u16,
         message: String,
     },
+    /// The registry holds no schema of this id (a 404 on `/schemas/ids/<id>`).
+    #[error("the schema registry holds no schema with id {id}")]
+    NoSchema { id: u32 },
     /// The registry failed (a 5xx, a 429), or answered something that isn't an id.
     #[error("the schema registry failed on subject {subject:?} ({status}): {message}")]
     Failed {
@@ -139,6 +143,37 @@ pub struct SchemaRegistry {
     auth: Option<BasicAuth>,
     strategy: SubjectStrategy,
     ids: Mutex<HashMap<(String, SchemaType, String), u32>>,
+    /// The schemas read by id: an id's schema never changes.
+    by_id: Mutex<HashMap<u32, RegisteredSchema>>,
+}
+
+/// A schema the registry holds: its id, type, text and the imports it references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredSchema {
+    pub id: u32,
+    pub kind: SchemaType,
+    pub text: String,
+    pub references: Vec<SchemaReference>,
+}
+
+/// An import of a Protobuf schema (or a named type of an Avro one): the name it is imported
+/// as, and the subject and version that hold it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SchemaReference {
+    pub name: String,
+    pub subject: String,
+    pub version: u32,
+}
+
+/// The registry's answer to `GET /schemas/ids/<id>` and `GET /subjects/<s>/versions/<v>`.
+#[derive(serde::Deserialize)]
+struct Fetched {
+    id: Option<u32>,
+    #[serde(rename = "schemaType")]
+    schema_type: Option<String>,
+    schema: String,
+    #[serde(default)]
+    references: Vec<SchemaReference>,
 }
 
 impl fmt::Debug for SchemaRegistry {
@@ -208,6 +243,7 @@ impl SchemaRegistry {
             auth: config.auth.clone(),
             strategy: config.subject_strategy,
             ids: Mutex::new(HashMap::new()),
+            by_id: Mutex::new(HashMap::new()),
         })
     }
 
@@ -319,6 +355,150 @@ impl SchemaRegistry {
         self.ids.lock().expect("not poisoned").insert(key, id);
         Ok(id)
     }
+}
+
+impl SchemaRegistry {
+    /// The schema registered as `id` (kept once read).
+    ///
+    /// # Errors
+    /// [`RegistryError`]: unreachable or failing (transient); refused, an id it doesn't hold
+    /// among them (permanent).
+    pub async fn schema(&self, id: u32) -> Result<RegisteredSchema, RegistryError> {
+        if let Some(s) = self.by_id.lock().expect("not poisoned").get(&id) {
+            return Ok(s.clone());
+        }
+        let label = format!("schema id {id}");
+        let f = self
+            .get(&format!("/schemas/ids/{id}"), &label)
+            .await?
+            .ok_or(RegistryError::NoSchema { id })?;
+        let s = registered(id, f, &label)?;
+        self.by_id
+            .lock()
+            .expect("not poisoned")
+            .insert(id, s.clone());
+        Ok(s)
+    }
+
+    /// The latest version of `subject`; `None` when the registry holds no such subject.
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`].
+    pub async fn latest(&self, subject: &str) -> Result<Option<RegisteredSchema>, RegistryError> {
+        self.version(subject, "latest").await
+    }
+
+    /// The texts of `schema`'s references, and theirs, each by the name it is imported as.
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`]; a reference the registry doesn't hold is refused.
+    pub async fn references(
+        &self,
+        schema: &RegisteredSchema,
+    ) -> Result<Vec<(String, String)>, RegistryError> {
+        let mut out: Vec<(String, String)> = vec![];
+        let mut todo: Vec<SchemaReference> = schema.references.clone();
+        while let Some(r) = todo.pop() {
+            if out.iter().any(|(n, _)| *n == r.name) {
+                continue;
+            }
+            let s = self
+                .version(&r.subject, &r.version.to_string())
+                .await?
+                .ok_or_else(|| RegistryError::Refused {
+                    subject: r.subject.clone(),
+                    status: 404,
+                    message: format!("no version {} of the reference {}", r.version, r.name),
+                })?;
+            todo.extend(s.references.iter().cloned());
+            out.push((r.name, s.text));
+        }
+        Ok(out)
+    }
+
+    async fn version(
+        &self,
+        subject: &str,
+        version: &str,
+    ) -> Result<Option<RegisteredSchema>, RegistryError> {
+        let path = format!("/subjects/{}/versions/{version}", path_segment(subject));
+        let Some(f) = self.get(&path, subject).await? else {
+            return Ok(None);
+        };
+        let id = f.id.ok_or_else(|| RegistryError::Failed {
+            subject: subject.to_owned(),
+            status: 200,
+            message: "an answer without an id".into(),
+        })?;
+        registered(id, f, subject).map(Some)
+    }
+
+    /// `GET path`; `None` for a 404.
+    async fn get(&self, path: &str, subject: &str) -> Result<Option<Fetched>, RegistryError> {
+        let mut req = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .header("accept", "application/vnd.schemaregistry.v1+json");
+        if let Some(a) = &self.auth {
+            req = req.basic_auth(&a.user, Some(&a.password));
+        }
+        let unreachable = |e: reqwest::Error| RegistryError::Unreachable {
+            url: self.url.clone(),
+            detail: cause(e),
+        };
+        let answer = req.send().await.map_err(unreachable)?;
+        let status = answer.status().as_u16();
+        let text = answer.text().await.map_err(unreachable)?;
+        let message = || {
+            serde_json::from_str::<ErrorBody>(&text)
+                .ok()
+                .and_then(|b| b.message)
+                .unwrap_or_else(|| text.clone())
+                .chars()
+                .take(512)
+                .collect::<String>()
+        };
+        match status {
+            200..=299 => serde_json::from_str::<Fetched>(&text)
+                .map(Some)
+                .map_err(|e| RegistryError::Failed {
+                    subject: subject.to_owned(),
+                    status,
+                    message: format!("an answer without a schema ({e})"),
+                }),
+            404 => Ok(None),
+            429 | 500.. => Err(RegistryError::Failed {
+                subject: subject.to_owned(),
+                status,
+                message: message(),
+            }),
+            _ => Err(RegistryError::Refused {
+                subject: subject.to_owned(),
+                status,
+                message: message(),
+            }),
+        }
+    }
+}
+
+fn registered(id: u32, f: Fetched, subject: &str) -> Result<RegisteredSchema, RegistryError> {
+    let kind = match f.schema_type.as_deref() {
+        None | Some("AVRO") => SchemaType::Avro,
+        Some("PROTOBUF") => SchemaType::Protobuf,
+        Some(other) => {
+            return Err(RegistryError::Refused {
+                subject: subject.to_owned(),
+                status: 200,
+                message: format!("a {other} schema, neither Avro nor Protobuf"),
+            });
+        }
+    };
+    Ok(RegisteredSchema {
+        id,
+        kind,
+        text: f.schema,
+        references: f.references,
+    })
 }
 
 /// `subject` as one URL path segment: every byte but the unreserved ones percent-encoded.
@@ -669,5 +849,106 @@ mod tests {
             SchemaRegistry::new(&half),
             Err(RegistryError::Client(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_schema_is_read_by_id_once() {
+        let (url, requests) = answering(
+            200,
+            r#"{"schemaType":"PROTOBUF","schema":"syntax = \"proto3\";","references":[{"name":"a.proto","subject":"a","version":2}]}"#,
+        );
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let s = r.schema(7).await.unwrap();
+        assert_eq!(r.schema(7).await.unwrap(), s);
+        assert_eq!((s.id, s.kind), (7, SchemaType::Protobuf));
+        assert_eq!(
+            s.references,
+            [SchemaReference {
+                name: "a.proto".into(),
+                subject: "a".into(),
+                version: 2
+            }]
+        );
+        let req = requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err(), "read once");
+        assert_eq!(
+            (req.method.as_str(), req.path.as_str()),
+            ("GET", "/schemas/ids/7")
+        );
+        let (url, _) = answering(200, r#"{"schema":"\"long\""}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.schema(8).await.unwrap().kind, SchemaType::Avro);
+    }
+
+    #[tokio::test]
+    async fn the_latest_of_an_unknown_subject_is_none() {
+        let (url, requests) =
+            answering(404, r#"{"error_code":40401,"message":"Subject not found"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.latest("x-value").await, Ok(None));
+        assert_eq!(
+            requests.try_recv().unwrap().path,
+            "/subjects/x-value/versions/latest"
+        );
+        let (url, _) = answering(
+            200,
+            r#"{"subject":"x-value","version":3,"id":12,"schema":"\"long\""}"#,
+        );
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let s = r.latest("x-value").await.unwrap().unwrap();
+        assert_eq!((s.id, s.text.as_str()), (12, "\"long\""));
+    }
+
+    #[tokio::test]
+    async fn references_are_read_transitively() {
+        let (url, requests) = fake_http(
+            Box::new(|req| {
+                match req.path.as_str() {
+                "/subjects/a/versions/2" => (
+                    200,
+                    r#"{"id":21,"schemaType":"PROTOBUF","schema":"a","references":[{"name":"b.proto","subject":"b","version":1}]}"#.into(),
+                ),
+                "/subjects/b/versions/1" => {
+                    (200, r#"{"id":22,"schemaType":"PROTOBUF","schema":"b"}"#.into())
+                }
+                other => (500, format!("unexpected {other}")),
+            }
+            }),
+            None,
+        );
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let top = RegisteredSchema {
+            id: 20,
+            kind: SchemaType::Protobuf,
+            text: "top".into(),
+            references: vec![SchemaReference {
+                name: "a.proto".into(),
+                subject: "a".into(),
+                version: 2,
+            }],
+        };
+        let mut refs = r.references(&top).await.unwrap();
+        refs.sort();
+        assert_eq!(
+            refs,
+            [
+                ("a.proto".to_owned(), "a".to_owned()),
+                ("b.proto".to_owned(), "b".to_owned())
+            ]
+        );
+        assert_eq!(requests.try_iter().count(), 2, "each read once");
+    }
+
+    #[tokio::test]
+    async fn an_id_the_registry_doesn_t_hold_is_no_schema() {
+        let (url, _) = answering(404, r#"{"error_code":40403,"message":"Schema not found"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r.schema(7).await.unwrap_err();
+        assert_eq!(e, RegistryError::NoSchema { id: 7 });
+        assert!(!e.is_transient());
+        assert_eq!(
+            e.to_string(),
+            "the schema registry holds no schema with id 7"
+        );
     }
 }

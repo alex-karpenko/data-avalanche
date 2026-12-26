@@ -1947,9 +1947,17 @@ dependencies = [
 name = "data-avalanche-kafka"
 version = "1.4.0"
 dependencies = [
+ "base64 0.23.1",
  "data-avalanche-config",
  "data-avalanche-core",
+ "data-avalanche-testkit",
+ "rcgen",
  "rdkafka",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

@@ -35,7 +35,7 @@ use crate::admin::{is_compact, upsert_topic_warning};
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
-use crate::registry::{RegistryError, SchemaRegistry, SchemaType};
+use data_avalanche_kafka::{RegistryError, SchemaRegistry, SchemaType};
 
 /// How long the start's `init_transactions`, an admin call or a read of the markers may take.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
