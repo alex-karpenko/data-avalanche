@@ -5,9 +5,11 @@
 //! writer's schema gives them. Each converter's schema is read into one model,
 //! [`ConnectSchema`]; the values into a [`Datum`]; and one layer gives both their meaning.
 
+mod avro;
 mod connect;
 mod json;
 
+pub use avro::{AvroSchema, avro_message, framed};
 pub use connect::{ConnectField, ConnectSchema, ConnectType, Datum, UNAVAILABLE};
 pub use json::{json_message, json_schema};
 

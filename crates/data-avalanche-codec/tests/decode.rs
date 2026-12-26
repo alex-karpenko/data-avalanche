@@ -7,8 +7,8 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use data_avalanche_codec::decode::{
-    Body, ChangeMessage, DecodeError, DecodeOptions, Envelope, NumericOverflow, UNAVAILABLE,
-    json_message, json_schema, row_columns,
+    AvroSchema, Body, ChangeMessage, DecodeError, DecodeOptions, Envelope, NumericOverflow,
+    UNAVAILABLE, avro_message, json_message, json_schema, row_columns,
 };
 use data_avalanche_codec::{Connector, DebeziumJson, DebeziumSource, debezium_json};
 use data_avalanche_core::{ColumnValue, ColumnValueType, Decimal, LogicalType as L, Op, Row};
@@ -676,4 +676,82 @@ fn a_float32_element_prints_its_own_digits() {
         after(&m).get("a"),
         Some(&ColumnValue::Text("[1.1,2.5,null]".into()))
     );
+}
+
+/// A set's `avro.jsonl` read through its `avro-schemas.json`.
+fn read_avro(dir: &Path, opts: &DecodeOptions) -> Vec<ChangeMessage> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+    let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let schemas: Value = serde_json::from_str(&text("avro-schemas.json")).unwrap();
+    let parse = |side: &str| {
+        schemas[side]["schema"]
+            .as_str()
+            .map(|t| AvroSchema::parse(t).unwrap())
+    };
+    let (key, value) = (parse("key"), parse("value"));
+    text("avro.jsonl")
+        .lines()
+        .map(|l| {
+            let m: Value = serde_json::from_str(l).unwrap();
+            let b = |v: &Value| v.as_str().map(|t| B64.decode(t).unwrap());
+            let (k, v) = (b(&m["key"]), b(&m["value"]));
+            avro_message(
+                k.as_deref().map(|k| (key.as_ref().unwrap(), k)),
+                v.as_deref().map(|v| (value.as_ref().unwrap(), v)),
+                opts,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}: {l}", dir.display()))
+        })
+        .collect()
+}
+
+/// The two reads of one capture agree: columns (names, types, nullability), key, values and
+/// whether there is a commit time.
+fn same_messages(at: &str, json: &[ChangeMessage], avro: &[ChangeMessage]) {
+    assert_eq!(json.len(), avro.len(), "{at}: the message count");
+    assert!(!json.is_empty(), "{at}");
+    for (i, (j, a)) in json.iter().zip(avro).enumerate() {
+        let at = format!("{at} #{i}");
+        assert_eq!(j.key, a.key, "{at}: the key");
+        assert_eq!(j.columns, a.columns, "{at}: the columns");
+        assert_eq!(
+            j.commit_ts_micros.is_some(),
+            a.commit_ts_micros.is_some(),
+            "{at}: the commit time"
+        );
+        let (Body::Change { .. }, Body::Change { .. }) = (&j.body, &a.body) else {
+            assert_eq!(j.body, a.body, "{at}");
+            continue;
+        };
+        let ((jop, jb, ja), (aop, ab, aa)) = (change(j), change(a));
+        assert_eq!(jop, aop, "{at}: the op");
+        for (side, d) in [
+            ("before", differences(jb, ab)),
+            ("after", differences(ja, aa)),
+        ] {
+            assert!(d.is_empty(), "{at}: {side}: {d:?}");
+        }
+    }
+}
+
+#[test]
+fn debezium_avro_reads_as_debezium_json() {
+    let opts = DecodeOptions::default();
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let dir = golden("debezium", server);
+        same_messages(server, &read(&dir, &opts), &read_avro(&dir, &opts));
+    }
+}
+
+#[test]
+fn avro_upserts_read_back() {
+    let opts = DecodeOptions {
+        envelope: Envelope::Upsert,
+        ..DecodeOptions::default()
+    };
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let dir = golden("debezium-unwrap", server);
+        same_messages(server, &read(&dir, &opts), &read_avro(&dir, &opts));
+    }
 }
