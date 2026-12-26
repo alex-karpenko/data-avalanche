@@ -106,7 +106,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"source"#,
-        r#"After merge, the engine block matching type is present when that engine has required fields: postgres must be present; an absent mysql block means all defaults. (The foreign block: V-003.)"#,
+        r#"After merge, the engine block matching type is present when that engine has required fields: postgres and kafka must be present; an absent mysql block means all defaults. (The foreign block: V-003.)"#,
     ),
     rule(
         "V-002",
@@ -121,7 +121,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"source.{postgres,mysql}"#,
+        r#"source.{postgres,mysql,kafka}"#,
         r#"Engine block present must match type; the foreign engine block is forbidden."#,
     ),
     rule(
@@ -250,7 +250,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Pipeline,
         Config,
         r#"source.type"#,
-        r#"∈ {postgres, mysql}."#,
+        r#"∈ {postgres, mysql, kafka}."#,
     ),
     rule(
         "V-020",
@@ -985,7 +985,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"tables.include/exclude globs, when source.type = postgres"#,
+        r#"tables.include/exclude globs, when source.type = postgres or kafka"#,
         r#"Must be schema.table: one . between a non-empty schema part and a non-empty table part (globs allowed within each part)."#,
     ),
     rule(
@@ -1201,7 +1201,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.brokers"#,
+        r#"sink.kafka.brokers, source.kafka.brokers"#,
         r#"At least one host:port."#,
     ),
     rule(
@@ -1233,7 +1233,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy"#,
+        r#"sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy / source.kafka.security_protocol, sasl.mechanism"#,
         r#"security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}."#,
     ),
     rule(
@@ -1241,7 +1241,7 @@ pub const RULES: &[RuleMeta] = &[
         Error,
         L::Pipeline,
         Config,
-        r#"sink.kafka.sasl, sink.kafka.tls"#,
+        r#"sink.kafka.sasl, sink.kafka.tls, source.kafka.sasl, source.kafka.tls"#,
         r#"sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together."#,
     ),
     rule(
@@ -1265,7 +1265,7 @@ pub const RULES: &[RuleMeta] = &[
         Warning,
         L::Pipeline,
         Config,
-        r#"sink.kafka.sasl.mechanism plain with security_protocol sasl_plaintext"#,
+        r#"sink.kafka.sasl.mechanism / source.kafka.sasl.mechanism, plain with security_protocol sasl_plaintext"#,
         r#"Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted."#,
     ),
     rule(
@@ -1340,6 +1340,62 @@ pub const RULES: &[RuleMeta] = &[
         r#"sink.kafka.tombstones, when sink.write_mode = mirror"#,
         r#"Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key."#,
     ),
+    rule(
+        "V-162",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.host, port, db, user, password, credentials_file, ssl_mode, ssl_cert, ssl_key, ssl_ca, when source.type = kafka"#,
+        r#"Not allowed: a Kafka source reads brokers (source.kafka), not a database."#,
+    ),
+    rule(
+        "V-163",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.kafka.offset_reset_action"#,
+        r#"∈ {error, re_snapshot}."#,
+    ),
+    rule(
+        "V-164",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.kafka.topic"#,
+        r#"A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-', naming {schema} and {table} once each (a topic's name gives its table); without "_data_avalanche_"."#,
+    ),
+    rule(
+        "V-165",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.kafka.prefix"#,
+        r#"Required when source.kafka.topic names {prefix} (the default does) and not allowed otherwise; 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-'."#,
+    ),
+    rule(
+        "V-166",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.kafka.properties"#,
+        r#"No key the source sets (bootstrap.servers, group.id, enable.auto.commit, enable.auto.offset.store, auto.offset.reset, isolation.level, enable.partition.eof, statistics.interval.ms, security.protocol), none of their librdkafka aliases (metadata.broker.list, auto.commit.enable), no key with sasl or ssl in its name, and no plugin.library.paths."#,
+    ),
+    rule(
+        "V-167",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.kafka.heartbeat"#,
+        r#"1s – 10m."#,
+    ),
+    rule(
+        "V-168",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.toast_strategy = re_query, when source.type = kafka"#,
+        r#"Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4)."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1353,7 +1409,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 155);
+        assert_eq!(RULES.len(), 162);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"

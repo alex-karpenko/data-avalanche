@@ -257,18 +257,18 @@ Rules for the whole block: [V-001](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `type` | `postgres` \| `mysql` | `postgres` | pipeline restart | [V-019](/data-avalanche/reference/validation-rules/#v-019) | The source engine: `postgres`, or `mysql` (MySQL and MariaDB). |
-| `host` | string | — | pipeline restart | [V-008](/data-avalanche/reference/validation-rules/#v-008) | The source server's host name or address. |
-| `port` | integer | 5432 for PostgreSQL, 3306 for MySQL | pipeline restart |  | The source server's port. |
-| `db` | string | — | pipeline restart | [V-009](/data-avalanche/reference/validation-rules/#v-009) | The one database the pipeline replicates. PostgreSQL table patterns are `schema.table` within it; MySQL's are bare table names. |
-| `user` | string | — | pipeline restart |  | The replication user, or give `credentials_file`. |
-| `password` | string | — | pipeline restart |  | The user's password; write it as `${VAR}`. Read again at every reconnect. |
-| `credentials_file` | string | — | pipeline restart |  | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
-| `ssl_mode` | `disable` \| `allow` \| `prefer` \| `require` \| `verify-ca` \| `verify-full` | `require` | pipeline restart | [V-020](/data-avalanche/reference/validation-rules/#v-020) [V-030](/data-avalanche/reference/validation-rules/#v-030) [V-124](/data-avalanche/reference/validation-rules/#v-124) | TLS to the source: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. `allow` isn't valid for MySQL, and there `verify-ca` checks the host name too, as `verify-full` does (V-124). |
-| `ssl_cert` | string | — | pipeline restart |  | A client certificate for the source: a path, inline PEM, or `${VAR}`. |
-| `ssl_key` | string | — | pipeline restart |  | The client certificate's key: a path, inline PEM, or `${VAR}`. |
-| `ssl_ca` | string | — | pipeline restart |  | The CA that signed the source's certificate, for `verify-ca` and `verify-full`. |
-| `toast_strategy` | `carry_forward` \| `re_query` | `carry_forward` | pipeline restart | [V-080](/data-avalanche/reference/validation-rules/#v-080) [V-077](/data-avalanche/reference/validation-rules/#v-077) | PostgreSQL: an UPDATE that leaves a large (TOAST) column out keeps its last value (`carry_forward`) or reads the row again (`re_query`). |
+| `type` | `postgres` \| `mysql` \| `kafka` | `postgres` | pipeline restart | [V-019](/data-avalanche/reference/validation-rules/#v-019) | The source engine: `postgres`, `mysql` (MySQL and MariaDB), or `kafka` (change topics: Debezium's, or another pipeline's Kafka sink). |
+| `host` | string | — | pipeline restart | [V-008](/data-avalanche/reference/validation-rules/#v-008) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The source server's host name or address. Not with `type: kafka`, which reads `kafka.brokers`. |
+| `port` | integer | 5432 for PostgreSQL, 3306 for MySQL | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The source server's port. |
+| `db` | string | — | pipeline restart | [V-009](/data-avalanche/reference/validation-rules/#v-009) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The one database the pipeline replicates. PostgreSQL table patterns are `schema.table` within it; MySQL's are bare table names. |
+| `user` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The replication user, or give `credentials_file`. |
+| `password` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The user's password; write it as `${VAR}`. Read again at every reconnect. |
+| `credentials_file` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
+| `ssl_mode` | `disable` \| `allow` \| `prefer` \| `require` \| `verify-ca` \| `verify-full` | `require` | pipeline restart | [V-020](/data-avalanche/reference/validation-rules/#v-020) [V-030](/data-avalanche/reference/validation-rules/#v-030) [V-124](/data-avalanche/reference/validation-rules/#v-124) [V-162](/data-avalanche/reference/validation-rules/#v-162) | TLS to the source: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. `allow` isn't valid for MySQL, and there `verify-ca` checks the host name too, as `verify-full` does (V-124). |
+| `ssl_cert` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | A client certificate for the source: a path, inline PEM, or `${VAR}`. |
+| `ssl_key` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The client certificate's key: a path, inline PEM, or `${VAR}`. |
+| `ssl_ca` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The CA that signed the source's certificate, for `verify-ca` and `verify-full`. |
+| `toast_strategy` | `carry_forward` \| `re_query` | `carry_forward` | pipeline restart | [V-080](/data-avalanche/reference/validation-rules/#v-080) [V-077](/data-avalanche/reference/validation-rules/#v-077) [V-168](/data-avalanche/reference/validation-rules/#v-168) | PostgreSQL: an UPDATE that leaves a large (TOAST) column out keeps its last value (`carry_forward`) or reads the row again (`re_query`). |
 
 ## `pipelines.<name>.source.timeouts`
 
@@ -311,6 +311,49 @@ Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v
 | `binlog_purge_action` | `error` \| `re_snapshot` | `error` | applied | [V-105](/data-avalanche/reference/validation-rules/#v-105) | When the server can't serve the position the pipeline resumes from (its binlog purged, or under `binlog` another server's): `error` halts; `re_snapshot` starts from the current position, snapshotting as `snapshots.mode` says (none under `never`). |
 | `server_id` | integer | derived from the pipeline's id, in 2147483648…4294967295 | pipeline restart | [V-120](/data-avalanche/reference/validation-rules/#v-120) | The replica id the binlog stream registers with; each pipeline needs its own, or the server ends one of the streams. |
 | `heartbeat` | duration | `60s` | applied | [V-121](/data-avalanche/reference/validation-rules/#v-121) | How often an idle server sends a binlog heartbeat; a stream silent for three heartbeats, while the heartbeat's checks fail or find no binlog dump of its connection on the server, is reconnected. |
+
+## `pipelines.<name>.source.kafka`
+
+Change topics (`type: kafka`): Debezium's, or another pipeline's Kafka sink's, each topic a table, read with `isolation.level=read_committed` from offsets the pipeline's own state keeps.
+
+Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v-003).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `brokers` | list of host:port | — | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the source connects to first, each `host:port`. |
+| `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-164](/data-avalanche/reference/validation-rules/#v-164) | Which topics are the pipeline's tables: a template of `{prefix}`, `{schema}` and `{table}`, both `{schema}` and `{table}` in it, the rest a topic name's characters. A topic whose name fills it is the table it names (`shop.public.orders` is `public.orders`), selected by `tables.include` and `exclude` as `schema.table`; a topic with `_data_avalanche_` in its name (a Kafka sink's markers) never is. Debezium's MySQL topics name the database where the template says `{schema}`. |
+| `prefix` | string | required with {prefix} in topic | pipeline restart | [V-165](/data-avalanche/reference/validation-rules/#v-165) | `{prefix}` in `topic`: Debezium's `topic.prefix`, or a Kafka sink's `sink.prefix`. |
+| `security_protocol` | `plaintext` \| `ssl` \| `sasl_plaintext` \| `sasl_ssl` | `sasl_ssl` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the source reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS). |
+| `group_id` | string | data-avalanche.&lt;id&gt; | pipeline restart |  | The consumer group the stream commits its offsets to, so that lag tools see its progress. The stream never joins it: the pipeline's lease assigns the partitions, and its own state holds the position it resumes from. |
+| `commit_offsets` | boolean | `true` | applied |  | Commit each durable position to `group_id`. `false` commits nothing; the pipeline resumes from its own state either way. |
+| `offset_reset_action` | `error` \| `re_snapshot` | `error` | applied | [V-163](/data-avalanche/reference/validation-rules/#v-163) | When the stored offsets can't be resumed (retention deleted the messages, the topic was deleted and created again, or another cluster answers): `error` halts; `re_snapshot` reads each table's topic again from its start, as `snapshots.mode` says for a recovery (none under `never`). |
+| `heartbeat` | duration | `60s` | applied | [V-167](/data-avalanche/reference/validation-rules/#v-167) | How often the stream looks for partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m. |
+| `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka consumer setting (`client.id`, `fetch.max.bytes`, …). The ones the source sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused. |
+
+## `pipelines.<name>.source.kafka.sasl`
+
+SASL authentication, for `security_protocol` `sasl_plaintext` or `sasl_ssl`.
+
+Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v-149).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `mechanism` | `plain` \| `scram-sha-256` \| `scram-sha-512` | `scram-sha-512` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-152](/data-avalanche/reference/validation-rules/#v-152) | The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`. |
+| `user` | string | or credentials_file | pipeline restart |  | The SASL user. |
+| `password` | string | or credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
+| `credentials_file` | string | or user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
+
+## `pipelines.<name>.source.kafka.tls`
+
+TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.
+
+Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v-149).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
+| `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
+| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
 
 ## `pipelines.<name>.tables`
 

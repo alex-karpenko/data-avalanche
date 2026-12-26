@@ -793,7 +793,7 @@ fn pipeline(
         &at.key("tables"),
         ctx,
     );
-    let db = source.as_ref().map(|s| s.db.clone());
+    let db = source.as_ref().map(|s| s.db().to_owned());
     let sink = sink(
         &p.sink.clone().unwrap_or_default(),
         &at.key("sink"),
@@ -855,10 +855,24 @@ fn pipeline(
 
 fn source(s: &RawSource, at: &At, id: Option<&str>, ctx: &mut Ctx) -> Option<Source> {
     let kind = or(ctx, &s.kind, at, "type", SourceType::Postgres);
-    let host = req(ctx, &s.host, at, "host");
+    // A Kafka source has no database to reach: its host, db and credentials are refused
+    // (V-162), only touched here so a template in them still resolves.
+    let database = kind != Some(SourceType::Kafka);
+    let (host, db, credentials) = if database {
+        (
+            req(ctx, &s.host, at, "host").map(Some),
+            req(ctx, &s.db, at, "db").map(Some),
+            credentials(ctx, &s.user, &s.password, &s.credentials_file, at).map(Some),
+        )
+    } else {
+        touch(ctx, &s.host, at, "host");
+        touch(ctx, &s.db, at, "db");
+        touch(ctx, &s.user, at, "user");
+        touch(ctx, &s.password, at, "password");
+        touch(ctx, &s.credentials_file, at, "credentials_file");
+        (Some(None), Some(None), Some(None))
+    };
     let port = opt(ctx, &s.port, at, "port");
-    let db = req(ctx, &s.db, at, "db");
-    let credentials = credentials(ctx, &s.user, &s.password, &s.credentials_file, at);
     let ssl_mode = or(ctx, &s.ssl_mode, at, "ssl_mode", SslMode::Require);
     // §11 Phase 2 (G4): `ssl_cert`/`ssl_key`/`ssl_ca` are only in effect when `ssl_mode` isn't
     // `disable` — the PEM itself is parsed (and any file read) only then — but a present leaf still
@@ -868,7 +882,7 @@ fn source(s: &RawSource, at: &At, id: Option<&str>, ctx: &mut Ctx) -> Option<Sou
     // — `!=` against `None` is always `true`, which happens to agree with `ssl_mode`'s own spec
     // default (`require`, not `disable`) — so this reads as "in effect" either way; the load
     // already fails on `ssl_mode`'s own coercion rule regardless of which branch runs here.
-    let ssl_in_effect = ssl_mode != Some(SslMode::Disable);
+    let ssl_in_effect = database && ssl_mode != Some(SslMode::Disable);
     let ssl_cert = if ssl_in_effect {
         pem(ctx, &s.ssl_cert, at, "ssl_cert", PemKind::Certificates)
     } else {
@@ -916,14 +930,20 @@ fn source(s: &RawSource, at: &At, id: Option<&str>, ctx: &mut Ctx) -> Option<Sou
         id,
         ctx,
     );
+    let kafka = s
+        .kafka
+        .as_ref()
+        .map(|k| source_kafka(k, &at.key("kafka"), id, ctx));
     let kind = kind?;
-    let (postgres, mysql) = match kind {
-        SourceType::Postgres => (Some(postgres??), None),
-        SourceType::Mysql => (None, Some(mysql?)),
+    let (postgres, mysql, kafka) = match kind {
+        SourceType::Postgres => (Some(postgres??), None, None),
+        SourceType::Mysql => (None, Some(mysql?), None),
+        SourceType::Kafka => (None, None, Some(kafka??)),
     };
     let default_port = match kind {
         SourceType::Postgres => DEFAULT_POSTGRES_PORT,
         SourceType::Mysql => DEFAULT_MYSQL_PORT,
+        SourceType::Kafka => 0,
     };
     Some(Source {
         kind,
@@ -943,6 +963,59 @@ fn source(s: &RawSource, at: &At, id: Option<&str>, ctx: &mut Ctx) -> Option<Sou
         toast_strategy: toast_strategy?,
         postgres,
         mysql,
+        kafka,
+    })
+}
+
+fn source_kafka(
+    k: &RawSourceKafka,
+    at: &At,
+    id: Option<&str>,
+    ctx: &mut Ctx,
+) -> Option<SourceKafka> {
+    let client = kafka_client(
+        KafkaClientLeaves {
+            brokers: &k.brokers,
+            security_protocol: &k.security_protocol,
+            sasl: &k.sasl,
+            tls: &k.tls,
+            properties: &k.properties,
+        },
+        at,
+        ctx,
+    );
+    let topic = or(
+        ctx,
+        &k.topic,
+        at,
+        "topic",
+        KAFKA_SOURCE_TOPIC_DEFAULT.to_owned(),
+    );
+    let prefix = opt(ctx, &k.prefix, at, "prefix");
+    let group_id = or(
+        ctx,
+        &k.group_id,
+        at,
+        "group_id",
+        kafka_group_default(id.unwrap_or_default()),
+    );
+    let commit_offsets = or(ctx, &k.commit_offsets, at, "commit_offsets", true);
+    let offset_reset_action = or(
+        ctx,
+        &k.offset_reset_action,
+        at,
+        "offset_reset_action",
+        OffsetResetAction::Error,
+    );
+    let heartbeat = or(ctx, &k.heartbeat, at, "heartbeat", Duration::from_secs(60));
+    Some(SourceKafka {
+        client: client?,
+        topic: topic?,
+        prefix: prefix?,
+        group_id: group_id?,
+        commit_offsets: commit_offsets?,
+        offset_reset_action: offset_reset_action?,
+        heartbeat: heartbeat?,
     })
 }
 

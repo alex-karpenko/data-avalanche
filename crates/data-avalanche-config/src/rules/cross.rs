@@ -425,7 +425,7 @@ fn tables(
                         &at.key(key).index(i),
                         l.loc(),
                         format!(
-                            "{}: PostgreSQL table patterns are schema.table (e.g. public.* or public.orders)",
+                            "{}: PostgreSQL and Kafka table patterns are schema.table (e.g. public.* or public.orders)",
                             shown(l, &g)
                         ),
                     );

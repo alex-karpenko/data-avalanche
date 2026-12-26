@@ -242,7 +242,7 @@ impl MySqlConnector {
 
     /// The tables of `source.db` the globs can select.
     pub async fn list_tables(&self) -> Result<Vec<Listed>, SourceError> {
-        let db = self.pipeline.source.db.clone();
+        let db = self.pipeline.source.db().to_owned();
         let rows: Vec<(String, String)> = self
             .conn
             .command("list tables", move |c| {
@@ -260,7 +260,7 @@ impl MySqlConnector {
         Ok(rows
             .into_iter()
             .map(|(name, kind)| Listed {
-                table: TableRef::new(self.pipeline.source.db.clone(), name),
+                table: TableRef::new(self.pipeline.source.db().to_owned(), name),
                 versioned: kind == "SYSTEM VERSIONED",
             })
             .collect())
@@ -274,7 +274,7 @@ impl MySqlConnector {
     ) -> Result<BTreeMap<String, Described>, SourceError> {
         let mut out: BTreeMap<String, Described> = BTreeMap::new();
         for chunk in names.chunks(NAMES_PER_QUERY) {
-            let db = self.pipeline.source.db.clone();
+            let db = self.pipeline.source.db().to_owned();
             let list = vec!["?"; chunk.len()].join(", ");
             let mut params: Vec<mysql_async::Value> = vec![db.clone().into()];
             params.extend(chunk.iter().map(|n| n.clone().into()));
@@ -468,7 +468,7 @@ impl MySqlConnector {
         &self,
         tables: &[TableRef],
     ) -> Result<BTreeMap<TableRef, u64>, SourceError> {
-        let db = self.pipeline.source.db.clone();
+        let db = self.pipeline.source.db().to_owned();
         let names: Vec<String> = tables
             .iter()
             .filter(|t| t.schema == db)
@@ -509,7 +509,7 @@ impl MySqlConnector {
         tables: &[TableRef],
     ) -> Result<ResolvedTables, SourceError> {
         let listed = self.list_tables().await?;
-        self.described(named(&self.pipeline.source.db, tables, &listed))
+        self.described(named(self.pipeline.source.db(), tables, &listed))
             .await
     }
 }

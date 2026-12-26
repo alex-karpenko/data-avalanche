@@ -136,7 +136,7 @@ async fn stream_one(
         .unwrap();
     let items = collect(&mut s, 1, 20).await;
     assert_eq!(items.len(), 3, "Begin, the insert, Commit: {items:?}");
-    let seen = sessions(a, p.source.credentials.user(), &n.slot).await;
+    let seen = sessions(a, p.source.credentials().unwrap().user(), &n.slot).await;
     s.close().await.expect("close");
     seen
 }

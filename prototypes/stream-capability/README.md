@@ -1,4 +1,4 @@
-# stream-capability: probes for 1.3.0's changelog path and 1.4.0's Kafka sink
+# stream-capability: probes for 1.3.0's changelog path, 1.4.0's Kafka sink and 1.5.0's Kafka source
 
 Companion to `delta-capability/`, `source-capability/` and the others. It measures what the
 changelog path and the serialization crate planned for 1.3.0 rest on
@@ -28,6 +28,12 @@ test-infra's PostgreSQL 19 and MySQL 9.7):
 - **K13** (M20f): Debezium's `ExtractNewRecordState` transform at its defaults, in JSON, Avro and
   Protobuf: the upsert topic's messages the mirror mode must match (the codec's
   `debezium-unwrap` golden files).
+
+For 1.5.0's Kafka source (M21b; `Sources_and_Sinks_Expansion.md` §7, DA-SRC-43), on the same
+brokers:
+- **K8:** the consumer: partitions assigned by hand at stored offsets, a lost position, a topic
+  deleted and created again, partitions added, an open transaction, the cluster id, and a stored
+  offset's fingerprint.
 
 The probe code is behind features and off by default, so a plain `cargo test` here is instant and
 green. The arrow line is the workspace's (59).
@@ -729,3 +735,60 @@ What the capture measured (the details are in the golden README,
   sees a null value instead.
 - An unchanged TOASTed cell is Debezium's placeholder (D-M20f.3).
 - We write no headers: a consumer relying on `__debezium.oldkey` doesn't get it.
+
+## K8 (2026-12-26, macOS x86_64, `compose.yaml`: Kafka 4.4.0, Kafka 3.9.2, Redpanda v26.3.2)
+
+What the Kafka source's consumer rests on (M21b, DA-SRC-43), with `rdkafka` 0.40.0 (librdkafka
+2.16.0). Each consumer is the source's: a `group.id` it never joins (manual `assign`, never
+`subscribe`), `enable.auto.commit=false`, `enable.auto.offset.store=false`,
+`auto.offset.reset=error`, `isolation.level=read_committed`. Every topic is the probe's own and
+deleted after it.
+
+```sh
+docker compose -f compose.yaml up -d --wait
+cargo test --features kafka --test probe_k8 -- --nocapture --test-threads=1   # about 3 minutes
+```
+
+| Probe | What | Kafka 4.4.0 | Kafka 3.9.2 | Redpanda v26.3.2 |
+|---|---|---|---|---|
+| k8a group | `assign` with no `group.id` | ❌ `Subscription error: Local: Unknown group`: a group is needed even for a manual assignment | the same | the same |
+| k8a assign | 3 partitions, each with two committed transactions of 5 records (offsets 0–4, the marker 5, 6–10, the marker 11), assigned at stored offsets 0, 5 and 7 | ✅ p0 reads from 0 (10 records), p1 from 6 (5), p2 from 7 (3), no error; positions after 12/12/10 (past each transaction's marker); p0's high watermark 12 | ✅ the same | ✅ the same records; the transactional offsets start at 1 (p0 first 1), positions 14/14/10, high watermark 14 |
+| k8a resume | p0 resumed at 5 (the first transaction's last message + 1), and at 11 (the last message's + 1) | ✅ at 5 the next message is 6 (`v5`; the marker skipped); at 11 nothing, position 12 | ✅ the same | ✅ at 5 the message 5 (`v4`); at 13 nothing, position 14 |
+| k8a commit | commit p0 = 3 to the never-joined group, read it back | ✅ `Ok`; `committed()` p0 3, p1 and p2 `Invalid` | ✅ the same | ✅ the same |
+| k8b | `delete_records` up to 5 (log 5..10), then a consumer at stored 2, 10, 15 | ✅ 2: `AutoOffsetReset (Local: No offset to automatically reset to)`, position `Invalid`; 10 (the end): no message, no error; 15: `AutoOffsetReset`; `Offset::Beginning` reads from 5 | ✅ the same | ✅ the same |
+| k8c reading | 10 records, a consumer reading from offset 4 (6 read); the topic deleted under it, created again with 3 records | ✅ while gone: no message, no error; after: `AutoOffsetReset`; watermarks (0, 3); cluster id unchanged; the metadata shows the topic as before (no topic id in the safe API) | ✅ the same | ✅ the same (re-created after 102 ms) |
+| k8c restart | a new consumer at a stored offset 10 (past the new log), then 1 (inside it) | ✅ 10: `AutoOffsetReset`; 1: reads `new1`, `new2`, the new topic's, **silently** | ✅ the same | ✅ the same |
+| k8d | 2 partitions → 4 under an assigned consumer | ✅ the metadata shows 4 after 376 ms (`fetch_metadata`); no message of the new ones until `incremental_assign`, then `p2`, `p3` at offset 0; the producer that sent was created after the change (an older one's metadata lags) | ✅ 360 ms; the same | ✅ 388 ms; the same |
+| k8e | 3 records committed (offsets 0–2, the marker 3), then 5 sent in a transaction left open (4–8); a `read_committed` consumer from the start, then the commit | ✅ `fetch_watermarks` gives (0, **4**): the last stable offset, not the high watermark; read 0, 1, 2 while open, position 4; then 4–8 after the commit; statistics while open `lo 0, hi 9, ls 4`, `consumer_lag` -1; after `hi 10, ls 10` | ✅ the same | ✅ (0, 5); 1–3 while open, then 6–10; `hi 11, ls 5`; after `12, 12` |
+| k8f | the cluster id, two clients | ✅ `5L6g3nShT-eMCtK--X86sw` | ✅ `5L6g3nShT-eMCtK--X86sw`, the **same id** (the `apache/kafka` image's default `CLUSTER_ID`) | ✅ `redpanda.<uuid>` |
+| k8g | the message at the stored offset − 1 (the last read) read again; then the topic deleted and created again with 20 records | ✅ the same `(offset 9, timestamp)`; after: offset 9 with another timestamp (about 1 s later) | ✅ the same | ✅ offset 13, the same; after: another timestamp |
+
+### K8: what it means for the Kafka source (M21b)
+
+- **A group is required, and never joined.** The source sets `group.id` (`source.kafka.group_id`,
+  default `data-avalanche.<pipeline id>`) because librdkafka refuses `assign` without one. The
+  group is written only when `commit_offsets` is on, so lag tools see the progress: the commit
+  to a group the consumer never joined works (k8a).
+- **A position is each partition's next offset** (the last message's + 1). A resumed consumer
+  reads the next message and skips the transaction markers; its own `position()` can run past
+  the last message's + 1 (the marker), so a replay that ends at an offset checks the consumer's
+  position, not only the messages it got.
+- **A lost position is an error, never a jump** (k8b): `auto.offset.reset=error` reports a stored
+  offset below the log's start or past its end as `AutoOffsetReset`. The start checks each
+  stored offset against the watermarks first (`KAFKA_OFFSET_OUT_OF_RANGE`, or
+  `offset_reset_action: re_snapshot`).
+- **A topic created again isn't detected by the offsets** (k8c): a stored offset inside the new
+  log reads it silently, the cluster id doesn't change, and topic ids aren't in `rdkafka`'s safe
+  API (only through raw FFI, which the workspace forbids). Hence the **fingerprint** (k8g): the
+  position keeps the last message's timestamp per partition, and a start reads that message
+  again. Another timestamp, or no message, is `KAFKA_SOURCE_CHANGED`. Where the message is gone
+  (compacted, or below the log's start) the start can't tell, and warns.
+- **A cluster id isn't unique** (k8f): two default `apache/kafka` deployments report the same
+  id, so it identifies a cluster only as a second check beside the fingerprint.
+- **Partitions added are the source's to find** (k8d): a manually assigned consumer is told of
+  none. The stream reads the metadata at each heartbeat and assigns a new partition from its
+  start.
+- **A read_committed client's watermarks end at the last stable offset** (k8e): the end a replay
+  reads to stops before an open transaction, and the statistics give both ends (`hi_offset`,
+  `ls_offset`), which the source's detail shows. librdkafka's own `consumer_lag` is -1 for an
+  assigned consumer with no committed offset, so the source computes the lag itself.

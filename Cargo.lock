@@ -1943,6 +1943,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-avalanche-kafka"
+version = "1.4.0"
+dependencies = [
+ "data-avalanche-config",
+ "data-avalanche-core",
+ "rdkafka",
+]
+
+[[package]]
 name = "data-avalanche-pipeline"
 version = "1.4.0"
 dependencies = [
@@ -2010,6 +2019,7 @@ dependencies = [
  "base64 0.23.1",
  "data-avalanche-codec",
  "data-avalanche-core",
+ "data-avalanche-kafka",
  "data-avalanche-pipeline",
  "data-avalanche-testkit",
  "proptest",
@@ -2051,6 +2061,21 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zstd 0.14.6",
+]
+
+[[package]]
+name = "data-avalanche-source-kafka"
+version = "1.4.0"
+dependencies = [
+ "async-trait",
+ "data-avalanche-config",
+ "data-avalanche-core",
+ "data-avalanche-kafka",
+ "data-avalanche-testkit",
+ "rdkafka",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -7,8 +7,8 @@ use std::time::Duration;
 use data_avalanche_core::{TableRef, WriteMode};
 use rdkafka::config::ClientConfig;
 
-use crate::client::{KafkaClient, RESERVED, topic_name_error};
 use crate::registry::RegistryConfig;
+use data_avalanche_kafka::{KafkaClient, RESERVED, topic_name_error};
 
 /// The suffix of the default markers topic, after the sink's prefix:
 /// `<prefix>._data_avalanche_markers`. It has [`RESERVED`], which no table's topic has.

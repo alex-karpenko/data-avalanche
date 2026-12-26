@@ -27,13 +27,13 @@ async fn preflight_refuses_a_user_who_cant_log_in() {
     let a = admin().await;
     let n = fresh(&a, "preflight_auth", "").await;
     let mut p = pipeline(&n, &["*"], "", "");
-    p.source.credentials = data_avalanche_config::Credentials::Inline {
+    p.source.credentials = Some(data_avalanche_config::Credentials::Inline {
         user: "nobody_here".into(),
         password: data_avalanche_config::Secret::new(
             "x",
             &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
         ),
-    };
+    });
     let e = connector(&p).preflight().await.unwrap_err();
     assert!(
         matches!(&e, data_avalanche_core::SourceError::Permanent(m) if m.contains("SQLSTATE 28")),

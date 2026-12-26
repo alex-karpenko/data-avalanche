@@ -174,6 +174,11 @@ pub enum ServerIdentity {
         system_identifier: u64,
         timeline: u32,
     },
+    /// The cluster a Kafka source reads (`cluster.id`, KIP-78). A topic created again under the
+    /// same name keeps it: the position's fingerprints tell that (probe K8).
+    Kafka {
+        cluster_id: String,
+    },
 }
 
 impl fmt::Display for ServerIdentity {
@@ -188,6 +193,7 @@ impl fmt::Display for ServerIdentity {
                 f,
                 "PostgreSQL system {system_identifier} on timeline {timeline}"
             ),
+            Self::Kafka { cluster_id } => write!(f, "Kafka cluster {cluster_id}"),
         }
     }
 }
@@ -453,6 +459,42 @@ pub enum SourceDetail {
     Postgres(PgDetail),
     /// MySQL and MariaDB.
     Mysql(MySqlDetail),
+    Kafka(KafkaDetail),
+}
+
+/// Kafka: the cluster, and each tracked topic's partitions as the stream reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KafkaDetail {
+    /// `None` when the cluster doesn't say.
+    pub cluster_id: Option<String>,
+    /// The consumer group the stream commits its offsets to, for lag tools
+    /// (`source.kafka.commit_offsets`); `None` when it commits none.
+    pub group: Option<String>,
+    pub topics: Vec<KafkaTopicDetail>,
+}
+
+/// A topic the pipeline reads, and its table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KafkaTopicDetail {
+    pub topic: String,
+    pub table: String,
+    pub partitions: Vec<KafkaPartitionDetail>,
+}
+
+/// One partition. Offsets are the next message's: `position` the stream's, `high_watermark` the
+/// end of the log, `last_stable` the end a `read_committed` reader may read to (behind the high
+/// watermark while a producer's transaction is open: a hung producer stalls every reader, KS-P8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KafkaPartitionDetail {
+    pub partition: u32,
+    /// `None` while no stream reads the partition.
+    pub position: Option<u64>,
+    /// The oldest offset the log still holds.
+    pub low_watermark: Option<u64>,
+    pub high_watermark: Option<u64>,
+    pub last_stable: Option<u64>,
+    /// `last_stable - position`: the messages the stream has yet to read.
+    pub lag: Option<u64>,
 }
 
 /// PostgreSQL: the pipeline's slot and publication, and the server's write position.
@@ -1141,6 +1183,19 @@ mod tests {
         assert!(
             serde_json::from_str::<ServerIdentity>(r#"{"engine":"mysql","server_id":7}"#).is_err(),
             "a field of the other engine is refused"
+        );
+        let kafka = ServerIdentity::Kafka {
+            cluster_id: "MkU3OEVBNTcwNTJENDM2Qk".into(),
+        };
+        assert_eq!(kafka.to_string(), "Kafka cluster MkU3OEVBNTcwNTJENDM2Qk");
+        let json = serde_json::to_string(&kafka).unwrap();
+        assert_eq!(
+            json,
+            r#"{"engine":"kafka","cluster_id":"MkU3OEVBNTcwNTJENDM2Qk"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerIdentity>(&json).unwrap(),
+            kafka
         );
     }
 

@@ -329,10 +329,13 @@ pub struct Pipeline {
 pub struct Source {
     #[serde(rename = "type")]
     pub kind: SourceType,
-    pub host: String,
+    /// `None` iff `type = kafka`: a Kafka source reaches brokers, not a database (V-162).
+    pub host: Option<String>,
     pub port: u16,
-    pub db: String,
-    pub credentials: Credentials,
+    /// `None` iff `type = kafka` (V-162).
+    pub db: Option<String>,
+    /// `None` iff `type = kafka` (V-162): its SASL credentials are `kafka.sasl`'s.
+    pub credentials: Option<Credentials>,
     pub ssl_mode: SslMode,
     pub ssl_cert: Option<Pem>,
     pub ssl_key: Option<Pem>,
@@ -343,6 +346,80 @@ pub struct Source {
     pub postgres: Option<Postgres>,
     /// Set iff `type = mysql`.
     pub mysql: Option<Mysql>,
+    /// Set iff `type = kafka`.
+    pub kafka: Option<SourceKafka>,
+}
+
+impl Source {
+    /// A database source's host; `""` for a Kafka source, which has none (V-162).
+    pub fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or_default()
+    }
+
+    /// A database source's database; `""` for a Kafka source, which has none (V-162).
+    pub fn db(&self) -> &str {
+        self.db.as_deref().unwrap_or_default()
+    }
+
+    /// A database source's credentials. `Err` for a Kafka source, whose SASL credentials are
+    /// `kafka.sasl`'s (V-162): a database connector built for it refuses it.
+    pub fn credentials(&self) -> Result<&Credentials, String> {
+        self.credentials.as_ref().ok_or_else(|| {
+            format!(
+                "a {} source has no database credentials",
+                self.kind.as_str()
+            )
+        })
+    }
+
+    /// Where the source reads, for logs and the lineage's `_source_db`: a database source's
+    /// `host/db`, a Kafka source's first broker and its topic prefix (`k1:9092/shop`).
+    pub fn location(&self) -> String {
+        let (host, db) = self.location_parts();
+        format!("{host}/{db}")
+    }
+
+    /// [`Self::location`]'s two halves: the host (a Kafka source's first broker) and the
+    /// database (its topic prefix). The metric labels `source_host` and `source_db` are these.
+    pub fn location_parts(&self) -> (String, String) {
+        match &self.kafka {
+            Some(k) => (
+                k.client
+                    .brokers
+                    .first()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                k.prefix.clone().unwrap_or_default(),
+            ),
+            None => (self.host().to_owned(), self.db().to_owned()),
+        }
+    }
+}
+
+/// `source.kafka` (§9.2.3): the client, and which topics are the pipeline's tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceKafka {
+    #[serde(flatten)]
+    pub client: KafkaClient,
+    /// The tables' topics: a template of `{prefix}`, `{schema}` and `{table}`, both of the last
+    /// two in it (V-164).
+    pub topic: String,
+    /// `{prefix}` in `topic`; `None` when the template has none (V-165).
+    pub prefix: Option<String>,
+    /// The consumer group the stream's offsets are committed to; never joined (manual assignment).
+    pub group_id: String,
+    pub commit_offsets: bool,
+    pub offset_reset_action: OffsetResetAction,
+    #[serde(serialize_with = "ser_duration")]
+    pub heartbeat: Duration,
+}
+
+/// The default `source.kafka.topic`: Debezium's topic names.
+pub const KAFKA_SOURCE_TOPIC_DEFAULT: &str = "{prefix}.{schema}.{table}";
+
+/// The default `source.kafka.group_id` of pipeline `id`.
+pub fn kafka_group_default(id: &str) -> String {
+    format!("data-avalanche.{id}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -216,6 +216,19 @@ merge_struct!(RawSasl {
     credentials_file
 });
 merge_struct!(RawKafkaTls { ca, cert, key });
+merge_struct!(RawSourceKafka {
+    brokers,
+    topic,
+    prefix,
+    security_protocol,
+    sasl,
+    tls,
+    group_id,
+    commit_offsets,
+    offset_reset_action,
+    heartbeat,
+    properties
+});
 merge_struct!(RawSchemaRegistry {
     url,
     user,
@@ -248,10 +261,13 @@ impl Merge for Option<RawSource> {
             None => Some(SourceType::Postgres),
             Some(_) => ctx.peek(&kind),
         };
-        let (postgres, mysql) = match active {
-            Some(SourceType::Postgres) => (Merge::merge(b.postgres, o.postgres, ctx), o.mysql),
-            Some(SourceType::Mysql) => (o.postgres, Merge::merge(b.mysql, o.mysql, ctx)),
-            None => (o.postgres, o.mysql),
+        let (postgres, mysql, kafka) = match active {
+            Some(SourceType::Postgres) => {
+                (Merge::merge(b.postgres, o.postgres, ctx), o.mysql, o.kafka)
+            }
+            Some(SourceType::Mysql) => (o.postgres, Merge::merge(b.mysql, o.mysql, ctx), o.kafka),
+            Some(SourceType::Kafka) => (o.postgres, o.mysql, Merge::merge(b.kafka, o.kafka, ctx)),
+            None => (o.postgres, o.mysql, o.kafka),
         };
         Some(RawSource {
             kind,
@@ -269,6 +285,7 @@ impl Merge for Option<RawSource> {
             toast_strategy: Merge::merge(b.toast_strategy, o.toast_strategy, ctx),
             postgres,
             mysql,
+            kafka,
         })
     }
 }

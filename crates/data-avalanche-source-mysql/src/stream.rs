@@ -809,7 +809,7 @@ impl MySqlConnector {
         tables: &[TableRef],
         fold: Fold,
     ) -> Result<HashSet<TableRef>, SourceError> {
-        let db = self.pipeline.source.db.clone();
+        let db = self.pipeline.source.db().to_owned();
         let rows: Vec<(String, Option<String>)> = self
             .conn
             .command("read the tables' engines", move |c| {
@@ -1455,7 +1455,7 @@ impl MySqlStream {
     /// it touches.
     fn statement(&mut self, sql: &str, db: &str, seq: SourceSeq) -> Result<(), SourceError> {
         let tracked: Vec<TableRef> = self.tables.keys().cloned().collect();
-        let source_db = &self.catalog.pipeline.source.db;
+        let source_db = self.catalog.pipeline.source.db();
         let Routed {
             halts,
             truncated,

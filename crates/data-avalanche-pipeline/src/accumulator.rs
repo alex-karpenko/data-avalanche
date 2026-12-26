@@ -451,13 +451,26 @@ impl Accumulator {
 
     /// A position the source reports with no transaction (PostgreSQL keep-alive, an empty or
     /// filtered transaction): the frontier moves so the checkpoint can follow. Ignored inside a
-    /// transaction or when it isn't past the frontier.
+    /// transaction or when it isn't past the frontier, except a Kafka position at the frontier's
+    /// offsets that adds a partition's fingerprint (`covers` compares offsets only): the frontier
+    /// takes it, so the checkpoint carries what a start checks.
     pub fn keepalive(
         &mut self,
         position: &SourcePosition,
         now: Instant,
     ) -> Result<(), AccumulatorError> {
-        if self.txn.is_some() || self.frontier.covers(position)? {
+        if self.txn.is_some() {
+            return Ok(());
+        }
+        if self.frontier.covers(position)? {
+            if let (SourcePosition::Kafka(_), SourcePosition::Kafka(_)) = (&self.frontier, position)
+            {
+                let merged = self.frontier.union(position)?;
+                if merged != self.frontier {
+                    self.frontier = merged;
+                    self.flushable_since.get_or_insert(now);
+                }
+            }
             return Ok(());
         }
         self.advance(position)?;
@@ -882,6 +895,29 @@ mod tests {
             "an empty transaction only moves the checkpoint"
         );
         assert_eq!(f.checkpoint, lsn(200));
+    }
+
+    /// A Kafka keep-alive at the frontier's offsets that adds a partition's fingerprint moves the
+    /// frontier to it (R12): the checkpoint then carries what a start checks.
+    #[test]
+    fn a_kafka_keepalive_adds_a_fingerprint_at_the_same_offsets() {
+        let t0 = Instant::now();
+        let kafka = |s: &str| SourcePosition::parse_tagged(&format!("kafka:{s}")).unwrap();
+        let lineage = Lineage {
+            source_db: "db".into(),
+            pipeline: "p".into(),
+        };
+        let mut a = Accumulator::new(
+            lineage,
+            FlushPolicy::default(),
+            kafka("t/0=5,t/1=3"),
+            WriteMode::Mirror,
+        );
+        a.keepalive(&kafka("t/0=5@50,t/1=3"), t0).unwrap();
+        assert_eq!(a.frontier(), &kafka("t/0=5@50,t/1=3"));
+        a.keepalive(&kafka("t/0=5,t/1=3"), t0).unwrap();
+        assert_eq!(a.frontier(), &kafka("t/0=5@50,t/1=3"), "one it has stays");
+        assert_eq!(a.flush().checkpoint, kafka("t/0=5@50,t/1=3"));
     }
 
     #[test]

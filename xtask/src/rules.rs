@@ -232,6 +232,8 @@ mod tests {
                 kafka("compression"),
                 kafka("encoding"),
                 kafka("schema_registry.subject_strategy"),
+                RuleTarget::Key("pipelines.*.source.kafka.security_protocol".into()),
+                RuleTarget::Key("pipelines.*.source.kafka.sasl.mechanism".into()),
             ]
         );
         assert_eq!(

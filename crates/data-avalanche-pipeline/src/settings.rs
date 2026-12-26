@@ -31,9 +31,10 @@ pub(crate) struct Settings {
     pub chunk_size: usize,
     /// `source.timeouts.snapshot`: one table's snapshot within one run.
     pub snapshot_timeout: Duration,
-    /// `source.postgres.heartbeat` or `source.mysql.heartbeat`: the source's log is read at this
-    /// interval (PostgreSQL: the WAL-lag check; MySQL: whether the dump still runs); a stream
-    /// with no item for three of them is stalled.
+    /// `source.postgres.heartbeat`, `source.mysql.heartbeat` or `source.kafka.heartbeat`: the
+    /// source's log is read at this interval (PostgreSQL: the WAL-lag check; MySQL: whether the
+    /// dump still runs; Kafka: the cluster answers); a stream with no item for three of them is
+    /// stalled.
     pub heartbeat: Duration,
     pub max_wal_lag_bytes: Option<u64>,
     /// Channel D; `None` when `rescan_interval` is 0.
@@ -73,7 +74,7 @@ impl Settings {
                 SinkType::Kafka => SinkKind::Kafka,
             },
             lineage: Lineage {
-                source_db: format!("{}/{}", p.source.host, p.source.db),
+                source_db: p.source.location(),
                 pipeline: p.name.clone(),
             },
             flush: FlushPolicy {
@@ -98,6 +99,7 @@ impl Settings {
             heartbeat: pg
                 .map(|pg| pg.heartbeat)
                 .or(p.source.mysql.as_ref().map(|m| m.heartbeat))
+                .or(p.source.kafka.as_ref().map(|k| k.heartbeat))
                 .unwrap_or(DEFAULT_HEARTBEAT),
             max_wal_lag_bytes: pg.and_then(|pg| pg.max_wal_lag_bytes),
             rescan_interval: (!p.schema_evolution.rescan_interval.is_zero())
@@ -148,11 +150,11 @@ impl Settings {
         self.evolution = next.evolution;
     }
 
-    /// The table's key in the `tables` maps: `schema.table` for PostgreSQL, the bare name for
-    /// MySQL (V-064).
+    /// The table's key in the `tables` maps: `schema.table` for PostgreSQL and Kafka, the bare
+    /// name for MySQL (V-064).
     fn key(&self, t: &TableRef) -> String {
         match self.source {
-            SourceType::Postgres => format!("{}.{}", t.schema, t.name),
+            SourceType::Postgres | SourceType::Kafka => format!("{}.{}", t.schema, t.name),
             SourceType::Mysql => t.name.clone(),
         }
     }
@@ -277,6 +279,48 @@ mod tests {
         assert_eq!(
             s.mode(&TableRef::new("public", "orders")),
             SnapshotMode::Initial
+        );
+    }
+
+    /// M21b: a Kafka pipeline keeps its offsets in the position document, beats at
+    /// `kafka.heartbeat`, names its lineage's `_source_db` by its first broker and prefix, and
+    /// keys its tables as `schema.table`.
+    #[test]
+    fn a_kafka_pipeline_keeps_a_position_document() {
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  p:
+    id: p
+    source:
+      type: kafka
+      kafka: { brokers: ["k1:9092", "k2:9092"], prefix: dbz, security_protocol: plaintext, heartbeat: 9s }
+    tables:
+      include: [public.*]
+      snapshots: { overrides: { public.orders: never } }
+    sink: { type: delta, bucket: lake, delta: {} }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let s = Settings::new(&c.pipelines["p"]);
+        assert_eq!(s.checkpoint, Store::Position);
+        assert_eq!(s.heartbeat, Duration::from_secs(9));
+        assert_eq!(s.max_wal_lag_bytes, None);
+        assert_eq!(s.lineage.source_db, "k1:9092/dbz");
+        // The metric labels' source_host and source_db: the location's halves.
+        assert_eq!(
+            c.pipelines["p"].source.location_parts(),
+            ("k1:9092".to_owned(), "dbz".to_owned())
+        );
+        assert_eq!(
+            s.mode(&TableRef::new("public", "orders")),
+            SnapshotMode::Never
         );
     }
 }

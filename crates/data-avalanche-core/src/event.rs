@@ -20,6 +20,9 @@ pub enum SourceSeq {
         end_log_pos: u64,
         index: u32,
     },
+    /// Kafka: the message's partition and offset. Offsets order only within one partition: two
+    /// partitions' messages don't compare (KS-P1).
+    Kafka { partition: u32, offset: u64 },
 }
 
 impl SourceSeq {
@@ -42,6 +45,10 @@ impl SourceSeq {
             [hi, lo] if text.contains('/') && hi.len() == 8 && lo.len() == 8 => {
                 Ok(Self::Pg(Lsn((num(hi, 16)? << 32) | num(lo, 16)?)))
             }
+            [p, o] if !text.contains('/') && p.len() == 10 && o.len() == 20 => Ok(Self::Kafka {
+                partition: u32::try_from(num(p, 10)?).map_err(|_| err())?,
+                offset: num(o, 10)?,
+            }),
             [f, p, i] if !text.contains('/') && f.len() == 10 && p.len() == 20 && i.len() == 10 => {
                 Ok(Self::Binlog {
                     file_index: num(f, 10)?,
@@ -75,16 +82,43 @@ impl PartialOrd for SourceSeq {
                     index: ib,
                 },
             ) => Some((fa, pa, ia).cmp(&(fb, pb, ib))),
+            (
+                Self::Kafka {
+                    partition: pa,
+                    offset: oa,
+                },
+                Self::Kafka {
+                    partition: pb,
+                    offset: ob,
+                },
+            ) if pa == pb => Some(oa.cmp(ob)),
             _ => None,
         }
     }
 }
 
 impl SourceSeq {
+    /// A total order, for sorting: [`PartialOrd`]'s where that is defined; otherwise by dialect,
+    /// then a Kafka seq by partition. Keep-last never uses it: it decides nothing between two
+    /// partitions.
+    pub fn total_cmp(&self, other: &Self) -> Ordering {
+        let key = |s: &Self| match *s {
+            Self::Pg(lsn) => (0u8, lsn.0, 0, 0),
+            Self::Binlog {
+                file_index,
+                end_log_pos,
+                index,
+            } => (1, file_index, end_log_pos, u64::from(index)),
+            Self::Kafka { partition, offset } => (2, u64::from(partition), offset, 0),
+        };
+        key(self).cmp(&key(other))
+    }
+
     /// The `_seq` lineage text (Q-M3-2): fixed width, so text order is source order.
     /// PG `{:08X}/{:08X}` (`00000000/0000000A`), binlog `{:010}:{:020}:{:010}` (file index,
-    /// offset, index, DA-FLOW-9). [`Display`] keeps the canonical form (`0/A`, `000003:154`,
-    /// `000003:154#2` past the first change at the offset).
+    /// offset, index, DA-FLOW-9), Kafka `{:010}:{:020}` (partition, offset: text order is offset
+    /// order within a partition). [`Display`] keeps the canonical form (`0/A`, `000003:154`,
+    /// `000003:154#2` past the first change at the offset, `3@42`).
     ///
     /// [`Display`]: fmt::Display
     pub fn lineage_text(&self) -> String {
@@ -95,6 +129,7 @@ impl SourceSeq {
                 end_log_pos,
                 index,
             } => format!("{file_index:010}:{end_log_pos:020}:{index:010}"),
+            Self::Kafka { partition, offset } => format!("{partition:010}:{offset:020}"),
         }
     }
 }
@@ -113,6 +148,7 @@ impl fmt::Display for SourceSeq {
                 end_log_pos,
                 index,
             } => write!(f, "{file_index:06}:{end_log_pos}#{index}"),
+            Self::Kafka { partition, offset } => write!(f, "{partition}@{offset}"),
         }
     }
 }
@@ -252,6 +288,45 @@ mod tests {
     }
 
     #[test]
+    fn a_kafka_seq_orders_within_its_partition_only() {
+        let k = |partition, offset| SourceSeq::Kafka { partition, offset };
+        assert!(k(0, 1) < k(0, 2));
+        assert_eq!(k(0, 1).partial_cmp(&k(1, 9)), None);
+        assert_eq!(k(0, 1).partial_cmp(&SourceSeq::Pg(Lsn(1))), None);
+        assert_eq!(k(3, 42).lineage_text(), "0000000003:00000000000000000042");
+        assert_eq!(
+            SourceSeq::parse_lineage(&k(3, 42).lineage_text()),
+            Ok(k(3, 42))
+        );
+        assert_eq!(k(3, 42).to_string(), "3@42");
+        assert!(k(0, 9).lineage_text() < k(0, 10).lineage_text());
+    }
+
+    /// `total_cmp` agrees with `partial_cmp` where that is defined, and orders the rest.
+    #[test]
+    fn total_cmp_extends_the_partial_order() {
+        let k = |partition, offset| SourceSeq::Kafka { partition, offset };
+        let b = SourceSeq::binlog("mysql-bin.000009", 900).unwrap();
+        let seqs = [
+            k(0, 9),
+            k(1, 0),
+            k(0, 10),
+            SourceSeq::Pg(Lsn(3)),
+            b,
+            k(1, 7),
+        ];
+        for x in &seqs {
+            for y in &seqs {
+                if let Some(o) = x.partial_cmp(y) {
+                    assert_eq!(x.total_cmp(y), o, "{x} {y}");
+                }
+            }
+        }
+        assert_eq!(k(0, 10).total_cmp(&k(1, 0)), Ordering::Less);
+        assert_eq!(k(1, 0).total_cmp(&k(0, 10)), Ordering::Greater);
+    }
+
+    #[test]
     fn seq_orders_within_a_dialect_only() {
         assert!(SourceSeq::Pg(Lsn(1)) < SourceSeq::Pg(Lsn(2)));
         let a = SourceSeq::binlog("mysql-bin.000009", 900).unwrap();
@@ -269,6 +344,10 @@ mod tests {
                 end_log_pos: 4567,
                 index: 3,
             },
+            SourceSeq::Kafka {
+                partition: 2,
+                offset: 99,
+            },
         ];
         for s in seqs {
             assert_eq!(SourceSeq::parse_lineage(&s.lineage_text()), Ok(s));
@@ -276,7 +355,7 @@ mod tests {
         for bad in [
             "",
             "0/1",
-            "0000000010:00000000000000000004",
+            "0000000010:0000000000000000004",
             "x0000000/00000001",
         ] {
             assert!(SourceSeq::parse_lineage(bad).is_err(), "{bad:?}");

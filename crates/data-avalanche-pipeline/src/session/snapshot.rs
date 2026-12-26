@@ -24,8 +24,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use data_avalanche_core::{
     CdcEvent, Chunk, HaltReason, KeysetCursor, Op, Replay, ReplayChunk, Row, SnapshotRead,
-    SnapshotStep, SourceConnector, SourceError, TableRef, TableSchema, TransactionBoundary,
-    WriteMode,
+    SnapshotStep, SourceConnector, SourceError, SourceSeq, TableRef, TableSchema,
+    TransactionBoundary, WriteMode,
 };
 use data_avalanche_state::{SnapshotCursor, SnapshotStatus, TableSnapshotDoc};
 use jiff::Timestamp;
@@ -69,6 +69,8 @@ struct Image {
     before: Option<Row>,
     after: Option<Row>,
     commit_ts_micros: i64,
+    /// A replayed event's own `_seq` (DA-SRC-43); a keyset row takes the chunk's.
+    seq: Option<SourceSeq>,
 }
 
 #[derive(Default)]
@@ -687,6 +689,7 @@ impl Session<'_> {
                 before: None,
                 after: Some(row),
                 commit_ts_micros: read_at_micros,
+                seq: None,
             })
             .collect();
         self.emit_snapshot(&table, read, next, images, read_at_micros)?;
@@ -763,6 +766,7 @@ impl Session<'_> {
                 before: e.before,
                 after: e.after,
                 commit_ts_micros: e.commit_ts_micros,
+                seq: Some(e.change_seq),
             })
             .collect();
         self.emit_snapshot(&table, read, next, images, micros_now())?;
@@ -858,7 +862,7 @@ impl Session<'_> {
                     before: image.before,
                     after: image.after,
                     source_pos: made_at.clone(),
-                    change_seq: made_seq,
+                    change_seq: image.seq.unwrap_or(made_seq),
                     xid: 0,
                     commit_ts_micros: image.commit_ts_micros,
                 };
@@ -2501,14 +2505,19 @@ mod tests {
 
     /// The ops a changelog table's log holds, in order.
     fn logged_ops(w: &World, table: &str) -> Vec<String> {
+        logged(w, table, "_op")
+    }
+
+    /// One text column of a changelog table's log, in order.
+    fn logged(w: &World, table: &str, column: &str) -> Vec<String> {
         use arrow_array::cast::AsArray;
         w.sink
             .log(&t(table))
             .iter()
             .flat_map(|b| {
-                let ops = b.column_by_name("_op").unwrap().as_string::<i32>();
+                let values = b.column_by_name(column).unwrap().as_string::<i32>();
                 (0..b.num_rows())
-                    .map(|i| ops.value(i).to_owned())
+                    .map(|i| values.value(i).to_owned())
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -2611,6 +2620,10 @@ mod tests {
         })
         .await;
         assert_eq!(logged_ops(&w, "a"), ["I", "I", "I", "U", "D"]);
+        // Each replayed event keeps its own `_seq`, so a reader's keep-last orders a key's events
+        // inside a chunk too (DA-SRC-43; D-M21a.5's limit).
+        let seqs = logged(&w, "a", "_seq");
+        assert!(seqs.windows(2).all(|p| p[0] < p[1]), "{seqs:?}");
         assert!(
             matches!(
                 w.sink.marker(&t("a")).unwrap().snapshot,

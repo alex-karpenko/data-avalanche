@@ -21,6 +21,11 @@ use data_avalanche_storage::{Backend, BucketSpec, Timeouts, join, open_bucket};
 
 use crate::startup::backend;
 
+/// The Kafka source's refusal until its decoders land (M21c): the consumer, its positions and its
+/// replay are built (M21b), but nothing turns a message into a row yet.
+const KAFKA_SOURCE_UNDECODED: &str =
+    "source.type kafka can't start yet: the Kafka source has no message decoders in this build";
+
 /// The Iceberg sink's refusal, for a worker's parts and a reader alike.
 const ICEBERG_IN_V2: &str = "the Iceberg sink ships in v2 (D-V1.4); other pipelines run";
 
@@ -118,37 +123,12 @@ fn registry_config(
     }
 }
 
-/// A Kafka client's settings (the config's `KafkaClient`): the sink's now, the 1.5 source's too.
+/// A Kafka client's settings (the config's `KafkaClient`): the sink's and the source's.
 #[cfg(feature = "kafka")]
 pub fn kafka_client(
     c: &data_avalanche_config::KafkaClient,
 ) -> data_avalanche_sink_kafka::KafkaClient {
-    use data_avalanche_config::{KafkaSecurity, SaslMechanism};
-    use data_avalanche_sink_kafka as k;
-    k::KafkaClient {
-        brokers: c.brokers.iter().map(ToString::to_string).collect(),
-        security: match c.security_protocol {
-            KafkaSecurity::Plaintext => k::Security::Plaintext,
-            KafkaSecurity::Ssl => k::Security::Ssl,
-            KafkaSecurity::SaslPlaintext => k::Security::SaslPlaintext,
-            KafkaSecurity::SaslSsl => k::Security::SaslSsl,
-        },
-        sasl: c.sasl.as_ref().map(|s| k::Sasl {
-            mechanism: match s.mechanism {
-                SaslMechanism::Plain => k::SaslMechanism::Plain,
-                SaslMechanism::ScramSha256 => k::SaslMechanism::ScramSha256,
-                SaslMechanism::ScramSha512 => k::SaslMechanism::ScramSha512,
-            },
-            user: s.credentials.user().to_owned(),
-            password: s.credentials.password().expose().to_owned(),
-        }),
-        tls: k::Tls {
-            ca: pem(&c.tls.ca),
-            cert: pem(&c.tls.cert),
-            key: pem(&c.tls.key),
-        },
-        properties: c.properties.clone(),
-    }
+    data_avalanche_sink_kafka::KafkaClient::from_config(c)
 }
 
 /// The Delta sink of `p` (`sink.delta`, config §9.4.3): tables at `<bucket>/<prefix>/…`.
@@ -355,6 +335,7 @@ impl WorkerFactory for Factory {
         let source: Arc<dyn SourceConnector> = match p.source.kind {
             SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
             SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
+            SourceType::Kafka => return Err(KAFKA_SOURCE_UNDECODED.into()),
         };
         Ok(Parts {
             source,
@@ -446,6 +427,37 @@ pipelines:
         factory
             .build(&config().pipelines["orders"])
             .expect("the PostgreSQL parts");
+    }
+
+    /// M21b: a `type: kafka` source loads and validates, but its start is refused until the
+    /// decoders land (M21c).
+    #[test]
+    fn a_kafka_source_is_refused_until_its_decoders_land() {
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  shop:
+    id: shop
+    source:
+      type: kafka
+      kafka: { brokers: ["k1:9092"], prefix: dbz, security_protocol: plaintext }
+    tables:
+      include: [public.*]
+    sink: { type: delta, bucket: lake, delta: {} }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &std::collections::BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let factory = Factory::new(&c.globals).unwrap();
+        let Err(e) = factory.build(&c.pipelines["shop"]) else {
+            panic!("a Kafka source's parts")
+        };
+        assert_eq!(e, KAFKA_SOURCE_UNDECODED);
     }
 
     /// A `kafka` pipeline's sink settings reach the Kafka sink; the factory's writer and reader

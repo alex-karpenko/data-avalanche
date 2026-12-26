@@ -447,12 +447,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.source.type",
         Value("postgres"),
-        "The source engine: `postgres`, or `mysql` (MySQL and MariaDB).",
+        "The source engine: `postgres`, `mysql` (MySQL and MariaDB), or `kafka` (change topics: Debezium's, or another pipeline's Kafka sink).",
     ),
     f(
         "pipelines.*.source.host",
         Required,
-        "The source server's host name or address.",
+        "The source server's host name or address. Not with `type: kafka`, which reads `kafka.brokers`.",
     ),
     f(
         "pipelines.*.source.port",
@@ -588,6 +588,86 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "pipelines.*.source.mysql.heartbeat",
         Value("60s"),
         "How often an idle server sends a binlog heartbeat; a stream silent for three heartbeats, while the heartbeat's checks fail or find no binlog dump of its connection on the server, is reconnected.",
+    ),
+    f(
+        "pipelines.*.source.kafka.brokers",
+        Required,
+        "The brokers the source connects to first, each `host:port`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.topic",
+        Value("{prefix}.{schema}.{table}"),
+        "Which topics are the pipeline's tables: a template of `{prefix}`, `{schema}` and `{table}`, both `{schema}` and `{table}` in it, the rest a topic name's characters. A topic whose name fills it is the table it names (`shop.public.orders` is `public.orders`), selected by `tables.include` and `exclude` as `schema.table`; a topic with `_data_avalanche_` in its name (a Kafka sink's markers) never is. Debezium's MySQL topics name the database where the template says `{schema}`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.prefix",
+        Note("required with {prefix} in topic"),
+        "`{prefix}` in `topic`: Debezium's `topic.prefix`, or a Kafka sink's `sink.prefix`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.security_protocol",
+        Value("sasl_ssl"),
+        "How the source reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS).",
+    ),
+    f(
+        "pipelines.*.source.kafka.sasl.mechanism",
+        Value("scram-sha-512"),
+        "The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.sasl.user",
+        Note("or credentials_file"),
+        "The SASL user.",
+    ),
+    f(
+        "pipelines.*.source.kafka.sasl.password",
+        Note("or credentials_file"),
+        "The SASL password. A secret: use `${VAR}`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.sasl.credentials_file",
+        Note("or user and password"),
+        "A JSON file holding `user` and `password`; replacing its contents and reloading rotates them.",
+    ),
+    f(
+        "pipelines.*.source.kafka.tls.ca",
+        Note("the system's roots"),
+        "The CA certificates the brokers' certificates are checked against: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.source.kafka.tls.cert",
+        Note("none"),
+        "The client certificate, for brokers that require one: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.source.kafka.tls.key",
+        Note("none"),
+        "The client certificate's private key: a path or inline PEM.",
+    ),
+    f(
+        "pipelines.*.source.kafka.group_id",
+        Note("data-avalanche.<id>"),
+        "The consumer group the stream commits its offsets to, so that lag tools see its progress. The stream never joins it: the pipeline's lease assigns the partitions, and its own state holds the position it resumes from.",
+    ),
+    f(
+        "pipelines.*.source.kafka.commit_offsets",
+        Value("true"),
+        "Commit each durable position to `group_id`. `false` commits nothing; the pipeline resumes from its own state either way.",
+    ),
+    f(
+        "pipelines.*.source.kafka.offset_reset_action",
+        Value("error"),
+        "When the stored offsets can't be resumed (retention deleted the messages, the topic was deleted and created again, or another cluster answers): `error` halts; `re_snapshot` reads each table's topic again from its start, as `snapshots.mode` says for a recovery (none under `never`).",
+    ),
+    f(
+        "pipelines.*.source.kafka.heartbeat",
+        Value("60s"),
+        "How often the stream looks for partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m.",
+    ),
+    f(
+        "pipelines.*.source.kafka.properties.*",
+        Required,
+        "A librdkafka consumer setting (`client.id`, `fetch.max.bytes`, …). The ones the source sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
     ),
     f(
         "pipelines.*.tables.include",
@@ -1162,6 +1242,13 @@ pipelines:
     tables: { include: ["public.*"] }
     sink: { type: kafka, kafka: { brokers: ["k:9092"], sasl: { user: u, password: p } } }
     state: { bucket: state }
+  topics:
+    id: topics
+    source:
+      type: kafka
+      kafka: { brokers: ["k:9092"], prefix: shop, sasl: { user: u, password: p } }
+    tables: { include: ["public.*"] }
+    sink: { type: delta, bucket: lake }
   avro:
     id: avro
     source: { host: h, db: d, user: u, password: p, postgres: { publication: pa, slot: sa } }

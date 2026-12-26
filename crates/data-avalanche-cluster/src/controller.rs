@@ -444,10 +444,12 @@ fn undoes(removed: &Pipeline, current: &Pipeline) -> bool {
 
 /// A pipeline's series labels.
 fn labels(p: &Pipeline) -> PipelineLabels {
+    // A Kafka source's first broker and its topic prefix, as its `_source_db` names them.
+    let (source_host, source_db) = p.source.location_parts();
     PipelineLabels {
         pipeline: p.name.clone(),
-        source_host: p.source.host.clone(),
-        source_db: p.source.db.clone(),
+        source_host,
+        source_db,
         sink_type: p.sink.kind.as_str().to_owned(),
     }
 }
@@ -4040,7 +4042,7 @@ mod tests {
                 })
             }),
             ("another server", || {
-                current_p(|p| p.source.host = "10.0.0.9".into())
+                current_p(|p| p.source.host = Some("10.0.0.9".into()))
             }),
         ];
         for (what, current) in cases {
@@ -4137,7 +4139,10 @@ mod tests {
                 pg.publication = "p2".into();
             })
         ));
-        assert!(!undoes(&removed, &with(&|p| p.source.db = "other".into())));
+        assert!(!undoes(
+            &removed,
+            &with(&|p| p.source.db = Some("other".into()))
+        ));
         assert!(!undoes(&removed, &with(&|p| p.id = "q".into())));
         let mut nothing = pipeline();
         nothing.source.postgres = None;

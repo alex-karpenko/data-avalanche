@@ -1,0 +1,25 @@
+[package]
+name = "data-avalanche-source-kafka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Kafka source: change topics read with manually assigned partitions, positions as per-partition offsets, a table's snapshot as its topic replayed."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+data-avalanche-config.workspace = true
+data-avalanche-core.workspace = true
+data-avalanche-kafka.workspace = true
+rdkafka.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+data-avalanche-testkit.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

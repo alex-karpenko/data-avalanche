@@ -43,7 +43,7 @@ pub(crate) fn job_pipeline(job_id: &str) -> Option<&str> {
 /// A table as the request and the answers name it: the source's per-table config key.
 pub(crate) fn table_name(p: &Pipeline, t: &TableRef) -> String {
     match p.source.kind {
-        SourceType::Postgres => t.to_string(),
+        SourceType::Postgres | SourceType::Kafka => t.to_string(),
         SourceType::Mysql => t.name.clone(),
     }
 }
@@ -69,9 +69,10 @@ pub(crate) fn named_table(p: &Pipeline, name: &str) -> Result<TableRef, String> 
     .filter(|t| !t.schema.is_empty() && !t.name.is_empty())
     .ok_or_else(|| match p.source.kind {
         SourceType::Postgres => format!("{name:?}: a PostgreSQL table is schema.table"),
+        SourceType::Kafka => format!("{name:?}: a Kafka source's table is schema.table"),
         SourceType::Mysql => format!(
             "{name:?}: a MySQL table is named without its database ({})",
-            p.source.db
+            p.source.db()
         ),
     })
 }

@@ -93,7 +93,7 @@ config_enum!(
     LockBackend, rule = "V-075", { Storage => "storage", Kubernetes => "kubernetes" }
 );
 config_enum!(Discovery, rule = "V-095", { Static => "static", Dns => "dns" });
-config_enum!(SourceType, rule = "V-019", { Postgres => "postgres", Mysql => "mysql" });
+config_enum!(SourceType, rule = "V-019", { Postgres => "postgres", Mysql => "mysql", Kafka => "kafka" });
 config_enum!(SslMode, rule = "V-020", {
     Disable => "disable", Allow => "allow", Prefer => "prefer", Require => "require",
     VerifyCa => "verify-ca", VerifyFull => "verify-full",
@@ -105,6 +105,10 @@ config_enum!(SourceChangeAction, rule = "V-123", { Error => "error", ReSnapshot 
 config_enum!(ReplicationType, rule = "V-021", { Binlog => "binlog", Gtid => "gtid" });
 config_enum!(Tinyint1Detection, rule = "V-081", { InformationSchema => "information_schema", None => "none" });
 config_enum!(BinlogPurgeAction, rule = "V-105", { Error => "error", ReSnapshot => "re_snapshot" });
+config_enum!(
+    /// `source.kafka.offset_reset_action`: what a start does when the stored offsets can't be resumed.
+    OffsetResetAction, rule = "V-163", { Error => "error", ReSnapshot => "re_snapshot" }
+);
 config_enum!(SnapshotMode, rule = "V-022", {
     Never => "never", Initial => "initial", Always => "always",
     DumpAlways => "dump_always", DumpInitial => "dump_initial",

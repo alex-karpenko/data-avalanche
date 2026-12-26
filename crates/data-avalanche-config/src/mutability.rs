@@ -56,6 +56,9 @@ pub(crate) const CLASSES: &[(&str, Mutability)] = &[
     ("pipelines.*.source.postgres.max_wal_lag_bytes", R),
     ("pipelines.*.source.mysql.binlog_purge_action", R),
     ("pipelines.*.source.mysql.heartbeat", R),
+    ("pipelines.*.source.kafka.commit_offsets", R),
+    ("pipelines.*.source.kafka.offset_reset_action", R),
+    ("pipelines.*.source.kafka.heartbeat", R),
     ("pipelines.*.tables", Pr),
     ("pipelines.*.tables.include", PrIfTableSetChanges),
     ("pipelines.*.tables.exclude", PrIfTableSetChanges),
@@ -119,6 +122,20 @@ mod tests {
             classify(&["pipelines", "p", "sink", "flush", "rows"]),
             Some(R)
         );
+        for key in ["commit_offsets", "offset_reset_action", "heartbeat"] {
+            assert_eq!(
+                classify(&["pipelines", "p", "source", "kafka", key]),
+                Some(R),
+                "{key}"
+            );
+        }
+        for key in ["brokers", "topic"] {
+            assert_eq!(
+                classify(&["pipelines", "p", "source", "kafka", key]),
+                Some(Pr),
+                "{key}"
+            );
+        }
         assert_eq!(classify(&["nowhere"]), None);
         assert!(Proc > Pr && Pr > PrIfTableSetChanges && PrIfTableSetChanges > R);
     }

@@ -341,6 +341,9 @@ fn pipeline_fields(at: &At, p: &RawPipeline, ctx: &mut Ctx, cross_field: bool) {
             );
         }
     }
+    if let Some(src) = p.source.as_ref() {
+        source_kafka(src, &at.key("source"), ctx);
+    }
     if let Some(pg) = p.source.as_ref().and_then(|s| s.postgres.as_ref()) {
         // V-104
         let lag_at = at.key("source").key("postgres").key("max_wal_lag_bytes");
@@ -1049,6 +1052,130 @@ pub(crate) fn kafka_topic_template(t: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The keys the Kafka source sets on its consumer, and their librdkafka aliases (V-166).
+pub(crate) const KAFKA_SOURCE_OWNED_PROPERTIES: &[&str] = &[
+    "bootstrap.servers",
+    "group.id",
+    "enable.auto.commit",
+    "enable.auto.offset.store",
+    "auto.offset.reset",
+    "isolation.level",
+    "enable.partition.eof",
+    "statistics.interval.ms",
+    "security.protocol",
+    "metadata.broker.list",
+    "auto.commit.enable",
+    "plugin.library.paths",
+];
+
+/// V-166: a key the source sets, a security setting, or a plugin.
+pub(crate) fn kafka_source_owned_property(key: &str) -> bool {
+    KAFKA_SOURCE_OWNED_PROPERTIES.contains(&key) || key.contains("sasl") || key.contains("ssl")
+}
+
+/// V-164: a source topic template is a sink's (V-153) naming both `{schema}` and `{table}`, each
+/// once: the topic name gives back the table.
+pub(crate) fn kafka_source_topic_template(t: &str) -> Option<String> {
+    if let Some(why) = kafka_topic_template(t) {
+        return Some(why);
+    }
+    for p in ["{schema}", "{table}", "{prefix}"] {
+        if t.matches(p).count() > 1 {
+            return Some(format!("{p} appears more than once"));
+        }
+    }
+    if !(t.contains("{schema}") && t.contains("{table}")) {
+        return Some(
+            "it names both {schema} and {table}, so a topic's name gives its table".into(),
+        );
+    }
+    None
+}
+
+/// The Kafka source (V-148, V-163, V-164, V-165's form, V-166, V-167, V-168). An empty
+/// `group_id` is absent, so it takes its default.
+fn source_kafka(src: &RawSource, at: &At, ctx: &mut Ctx) {
+    let kafka = ctx.peek(&src.kind) == Some(SourceType::Kafka);
+    // V-168: rows can't be read back from a topic (M21a's capability, refused here first).
+    if kafka && ctx.peek(&src.toast_strategy) == Some(ToastStrategy::ReQuery) {
+        ctx.error(
+            "V-168",
+            &at.key("toast_strategy"),
+            src.toast_strategy.as_ref().and_then(|l| l.loc()),
+            "source.toast_strategy re_query isn't supported with source.type kafka: rows can't be read back from a topic",
+        );
+    }
+    let Some(k) = &src.kafka else { return };
+    let at = &at.key("kafka");
+    // V-164
+    let t_at = at.key("topic");
+    if let Some(l) = &k.topic
+        && let Some(t) = ctx.text(l, &t_at)
+        && let Some(why) = kafka_source_topic_template(&t)
+    {
+        ctx.error(
+            "V-164",
+            &t_at,
+            l.loc(),
+            format!(
+                "source.kafka.topic {}: {}",
+                shown(l, &t),
+                if is_templated(l) {
+                    "it isn't a valid topic template (see source.kafka.topic: its placeholders and the characters a topic allows)"
+                        .to_owned()
+                } else {
+                    why
+                }
+            ),
+        );
+    }
+    // V-165: the prefix's form (its presence is structure's)
+    let p_at = at.key("prefix");
+    if let Some(l) = &k.prefix
+        && let Some(prefix) = ctx.text(l, &p_at)
+        && !prefix.is_empty()
+        && !kafka_prefix(&prefix)
+    {
+        ctx.error(
+            "V-165",
+            &p_at,
+            l.loc(),
+            format!(
+                "source.kafka.prefix {}: 1 to {KAFKA_PREFIX_MAX} of a-z, A-Z, 0-9, '.', '_' and '-'",
+                shown(l, &prefix)
+            ),
+        );
+    }
+    val(ctx, &k.security_protocol, &at.key("security_protocol"));
+    if let Some(sasl) = &k.sasl {
+        val(ctx, &sasl.mechanism, &at.key("sasl").key("mechanism"));
+    }
+    val(ctx, &k.offset_reset_action, &at.key("offset_reset_action"));
+    // V-167
+    let hb_at = at.key("heartbeat");
+    if let Some((v, loc)) = val(ctx, &k.heartbeat, &hb_at)
+        && !(Duration::from_secs(1)..=Duration::from_secs(600)).contains(&v)
+    {
+        ctx.error(
+            "V-167",
+            &hb_at,
+            loc,
+            "source.kafka.heartbeat must be between 1s and 10m",
+        );
+    }
+    // V-166
+    for key in k.properties.iter().flat_map(BTreeMap::keys) {
+        if kafka_source_owned_property(key) {
+            ctx.error(
+                "V-166",
+                &at.key("properties").key(key.as_str()),
+                None,
+                format!("source.kafka.properties can't set {key:?}: the source sets it or its alias, or it's a security setting (source.kafka.security_protocol, sasl and tls give those) or a plugin"),
+            );
+        }
+    }
 }
 
 /// V-148 (the values), V-150, V-151, V-153, V-154 and V-157 (the registry URL's shape).
