@@ -134,7 +134,8 @@ async fn through_the_registry(
     let no_schema = RegistryError::NoSchema { id: UNKNOWN_ID }.to_string();
     match decoder.decode(&from_registry, &raw(&topic, &bad, 0)).await {
         Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason })) => {
-            assert!(reason.contains(&no_schema), "{reason}");
+            assert!(reason.starts_with("the schema registry"), "{reason}");
+            assert_eq!(reason, no_schema);
         }
         other => panic!("{other:?}"),
     }

@@ -1787,8 +1787,8 @@ impl Decoder for Flaky {
     }
 }
 
-/// D-M21c.9: a retry ends the stream with its error, and the message isn't skipped: the stream
-/// reopened at the same position delivers it.
+/// D-M21c.9: a retry ends the stream with its error, and the message isn't skipped: no
+/// position before the error passes it, and the stream reopened at the last one delivers it.
 #[tokio::test]
 async fn a_retry_ends_the_stream_and_the_message_is_read_again() {
     require_it!();
@@ -1803,21 +1803,45 @@ async fn a_retry_ends_the_stream_and_the_message_is_read_again() {
     let table = TableRef::new("public", "orders");
     let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
     let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
-    send(&producer(), &topic, 0, json!({"op": "c", "id": 1})).await;
+    let value = json!({"op": "c", "id": 1}).to_string();
+    let offset = producer()
+        .send(
+            FutureRecord::to(&topic)
+                .partition(0)
+                .key("1")
+                .payload(&value),
+            T,
+        )
+        .await
+        .map_err(|(e, _)| e)
+        .unwrap()
+        .offset;
+    let offset = u64::try_from(offset).unwrap();
     let deadline = tokio::time::Instant::now() + T;
+    let mut durable = from.position.clone();
     let e = loop {
         match tokio::time::timeout_at(deadline, s.next())
             .await
             .expect("an answer")
         {
-            Ok(StreamItem::KeepAlive(_)) => {}
+            Ok(StreamItem::KeepAlive(at)) => {
+                let next = kafka(&at).get(&topic, 0).map_or(0, |o| o.next);
+                assert!(
+                    next <= offset,
+                    "a keep-alive passed the undecoded message at {offset}: {at:?}"
+                );
+                durable = at;
+            }
             Ok(other) => panic!("{other:?} before the retry"),
             Err(e) => break e,
         }
     };
     assert!(matches!(e, SourceError::Transient(_)), "{e:?}");
     s.close().await.unwrap();
-    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let mut s = c
+        .open_stream(&Checkpoint::from(durable), &[schema_of(&table)])
+        .await
+        .unwrap();
     assert_eq!(ids(&take(&mut s, 1).await), [1]);
     s.close().await.unwrap();
     delete(&topic).await;
@@ -1831,15 +1855,7 @@ async fn a_topic_without_messages_or_a_registry_is_skipped() {
     let prefix = unique("kempty");
     let topic = format!("{prefix}.public.orders");
     create(&topic, 1).await;
-    let decoder = crate::KafkaDecoder::new(crate::DecoderConfig {
-        encoding: crate::Encoding::Json,
-        options: data_avalanche_codec::decode::DecodeOptions::default(),
-        primary_key: BTreeMap::new(),
-        column_types: BTreeMap::new(),
-        keyless: false,
-    })
-    .unwrap();
-    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), Arc::new(decoder)).unwrap();
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
     let resolved = c.resolve_tables().await.unwrap();
     assert!(
         resolved.tables.is_empty() && resolved.halted.is_empty(),
@@ -1859,5 +1875,92 @@ async fn a_topic_without_messages_or_a_registry_is_skipped() {
         .await
         .unwrap();
     assert_eq!(described.skipped, resolved.skipped);
+    delete(&topic).await;
+}
+
+/// A [`crate::KafkaDecoder`] of JSON for a mirror pipeline, without `tables.primary_key`.
+fn json_decoder() -> Arc<crate::KafkaDecoder> {
+    Arc::new(
+        crate::KafkaDecoder::new(crate::DecoderConfig {
+            encoding: crate::Encoding::Json,
+            options: data_avalanche_codec::decode::DecodeOptions::default(),
+            primary_key: BTreeMap::new(),
+            column_types: BTreeMap::new(),
+            keyless: false,
+        })
+        .unwrap(),
+    )
+}
+
+/// D-M21c.5 (as executed): a Debezium truncate has no key, so a topic whose newest message is
+/// one takes its schema from the keyed message before it, its identifier the key's.
+#[tokio::test]
+async fn a_truncate_last_in_its_topic_leaves_the_identifier_to_the_key_before_it() {
+    require_it!();
+    let prefix = unique("ktrunc");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let row = |field: &str| {
+        json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": field, "fields": [
+            {"type": "int64", "optional": false, "field": "id"},
+            {"type": "string", "optional": true, "field": "v"},
+        ]})
+    };
+    let value = |op: &str, after: Value| {
+        json!({
+            "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Envelope"), "fields": [
+                row("before"), row("after"), {"type": "string", "optional": false, "field": "op"},
+            ]},
+            "payload": {"before": null, "after": after, "op": op},
+        })
+        .to_string()
+    };
+    let key = json!({
+        "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Key"), "fields": [
+            {"type": "int64", "optional": false, "field": "id"},
+        ]},
+        "payload": {"id": 1},
+    })
+    .to_string();
+    let p = producer();
+    let insert = value("c", json!({"id": 1, "v": "a"}));
+    p.send(
+        FutureRecord::to(&topic)
+            .partition(0)
+            .key(&key)
+            .payload(&insert),
+        T,
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
+    let truncate = value("t", Value::Null);
+    p.send(
+        FutureRecord::<str, str>::to(&topic)
+            .partition(0)
+            .payload(&truncate),
+        T,
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    let resolved = c.resolve_tables().await.unwrap();
+    assert!(
+        resolved.halted.is_empty() && resolved.skipped.is_empty(),
+        "{resolved:?}"
+    );
+    let [schema] = &resolved.tables[..] else {
+        panic!("{resolved:?}")
+    };
+    assert_eq!(schema.identifier(), ["id"]);
+    assert_eq!(
+        schema
+            .columns()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "v"]
+    );
     delete(&topic).await;
 }

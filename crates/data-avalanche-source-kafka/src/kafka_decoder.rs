@@ -13,7 +13,7 @@ use data_avalanche_core::{
     ColumnSchema, HaltReason, LogicalType, SourceError, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{
-    RegisteredSchema, RegistryConfig, RegistryError, SchemaRegistry, SchemaType,
+    RegisteredSchema, RegistryConfig, RegistryError, SchemaRegistry, SchemaType, SubjectStrategy,
 };
 
 use crate::decode::{DecodeFailure, Decoded, Decoder, RawMessage, Reading};
@@ -48,6 +48,9 @@ enum Parsed {
     Avro(AvroSchema),
 }
 
+/// A table's row columns, by registry value schema id.
+type ColumnsById = HashMap<u32, Arc<[ColumnSchema]>>;
+
 /// The source's [`Decoder`].
 #[derive(Debug)]
 pub struct KafkaDecoder {
@@ -58,6 +61,9 @@ pub struct KafkaDecoder {
     parsed: Mutex<HashMap<u32, Arc<Parsed>>>,
     /// Each table's options: the pipeline's, with the table's column overrides.
     options: Mutex<HashMap<TableRef, Arc<DecodeOptions>>>,
+    /// Each table's row columns of a registry value schema, by the schema's id: a message's
+    /// columns are its writer's schema's (D-M21c.6), shared.
+    columns: Mutex<HashMap<TableRef, ColumnsById>>,
 }
 
 impl KafkaDecoder {
@@ -66,16 +72,16 @@ impl KafkaDecoder {
     pub fn new(config: DecoderConfig) -> Result<Self, SourceError> {
         let registry = match &config.encoding {
             Encoding::Json => None,
-            Encoding::Avro(r) => Some(
-                SchemaRegistry::new(r)
-                    .map_err(|e| SourceError::Permanent(format!("the schema registry: {e}")))?,
-            ),
+            Encoding::Avro(r) => {
+                Some(SchemaRegistry::new(r).map_err(|e| SourceError::Permanent(e.to_string()))?)
+            }
         };
         Ok(Self {
             config,
             registry,
             parsed: Mutex::new(HashMap::new()),
             options: Mutex::new(HashMap::new()),
+            columns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -93,14 +99,19 @@ impl KafkaDecoder {
             return Ok(Arc::clone(p));
         }
         let s = registry.schema(id).await.map_err(registry_failure)?;
-        self.parse(&s)
+        self.parse_new(&s)
     }
 
-    /// `s` parsed, and kept by its id.
+    /// `s` parsed (once: kept by its id).
     fn parse(&self, s: &RegisteredSchema) -> Result<Arc<Parsed>, DecodeFailure> {
         if let Some(p) = self.cache().get(&s.id) {
             return Ok(Arc::clone(p));
         }
+        self.parse_new(s)
+    }
+
+    /// `s`, not kept yet, parsed and kept by its id.
+    fn parse_new(&self, s: &RegisteredSchema) -> Result<Arc<Parsed>, DecodeFailure> {
         let p = match (&self.config.encoding, s.kind) {
             (Encoding::Avro(_), SchemaType::Avro) => {
                 Parsed::Avro(AvroSchema::parse(&s.text).map_err(halt)?)
@@ -134,35 +145,66 @@ impl KafkaDecoder {
         Arc::clone(o)
     }
 
-    /// `m` read with its writer's schemas.
+    /// `table`'s columns of registry value schema `id`: kept from the first message read with
+    /// it (`read`), then shared.
+    fn columns_of(
+        &self,
+        table: &TableRef,
+        id: u32,
+        read: Vec<ColumnSchema>,
+    ) -> Arc<[ColumnSchema]> {
+        let mut all = self.columns.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = all.get(table).and_then(|t| t.get(&id)) {
+            return Arc::clone(c);
+        }
+        let c: Arc<[ColumnSchema]> = Arc::from(read);
+        all.entry(table.clone())
+            .or_default()
+            .insert(id, Arc::clone(&c));
+        c
+    }
+
+    /// `m` read with its writer's schemas, and its value's registry schema id (`None` for
+    /// JSON, or without a value).
     async fn read(
         &self,
         table: &TableRef,
         m: &RawMessage<'_>,
-    ) -> Result<ChangeMessage, DecodeFailure> {
+    ) -> Result<(ChangeMessage, Option<u32>), DecodeFailure> {
         let opts = self.options(table);
         let Some(registry) = &self.registry else {
-            return json_message(m.key, m.value, &opts).map_err(halt);
+            return Ok((json_message(m.key, m.value, &opts).map_err(halt)?, None));
         };
         let key = match m.key {
-            Some(k) => Some((self.framed(registry, k).await?, k)),
+            Some(k) => Some((self.framed(registry, k).await?.1, k)),
             None => None,
         };
-        let value = match m.value {
-            Some(v) => Some((self.framed(registry, v).await?, v)),
-            None => None,
+        let (value_id, value) = match m.value {
+            Some(v) => {
+                let (id, p) = self.framed(registry, v).await?;
+                (Some(id), Some((p, v)))
+            }
+            None => (None, None),
         };
-        avro_message(avro(key.as_ref()), avro(value.as_ref()), &opts).map_err(halt)
+        let read = avro_message(avro(key.as_ref()), avro(value.as_ref()), &opts).map_err(halt)?;
+        Ok((read, value_id))
     }
 
-    /// The parsed writer's schema a framed side of a message names.
+    /// The schema id a framed side of a message names, and that schema parsed.
     async fn framed(
         &self,
         registry: &SchemaRegistry,
         bytes: &[u8],
-    ) -> Result<Arc<Parsed>, DecodeFailure> {
+    ) -> Result<(u32, Arc<Parsed>), DecodeFailure> {
         let (id, _) = framed(bytes).map_err(halt)?;
-        self.parsed(registry, id).await
+        Ok((id, self.parsed(registry, id).await?))
+    }
+
+    /// `table`'s `tables.primary_key`.
+    fn configured_key(&self, table: &TableRef) -> Option<&Vec<String>> {
+        self.config
+            .primary_key
+            .get(&format!("{}.{}", table.schema, table.name))
     }
 
     /// The table's identifier: its `tables.primary_key`, else its key schema's fields.
@@ -171,34 +213,29 @@ impl KafkaDecoder {
         table: &TableRef,
         key: Option<Vec<String>>,
     ) -> Result<Vec<String>, HaltReason> {
-        let configured = self
-            .config
-            .primary_key
-            .get(&format!("{}.{}", table.schema, table.name));
-        let identifier = configured.cloned().or(key).unwrap_or_default();
+        let identifier = self
+            .configured_key(table)
+            .cloned()
+            .or(key)
+            .unwrap_or_default();
         if identifier.is_empty() && !self.config.keyless {
             return Err(HaltReason::NoIdentifier);
         }
         Ok(identifier)
     }
 
-    /// The `(record, key)` names of `topic`'s schemas, for the record subject strategies.
-    fn records(&self, topic: &str) -> (String, String) {
-        let value = match self.config.options.envelope {
-            Envelope::Debezium => format!("{topic}.Envelope"),
-            Envelope::Upsert => format!("{topic}.Value"),
-        };
-        (value, format!("{topic}.Key"))
-    }
-
-    /// The fields of the registry's latest key schema of `topic`; `None` without one.
+    /// The fields of the registry's latest key schema of `topic`; `None` without one, or when
+    /// `tables.primary_key` names the table's identifier (the key schema isn't asked for).
     async fn registered_key(
         &self,
         registry: &SchemaRegistry,
+        table: &TableRef,
         topic: &str,
     ) -> Result<Option<Vec<String>>, DecodeFailure> {
-        let (_, record) = self.records(topic);
-        let subject = registry.strategy().subject(topic, &record, true);
+        if self.configured_key(table).is_some() {
+            return Ok(None);
+        }
+        let (_, subject) = subjects(registry.strategy(), self.config.options.envelope, topic);
         let Some(s) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
         };
@@ -215,8 +252,7 @@ impl KafkaDecoder {
         table: &TableRef,
         topic: &str,
     ) -> Result<Option<(Vec<ColumnSchema>, Option<Vec<String>>)>, DecodeFailure> {
-        let (record, _) = self.records(topic);
-        let subject = registry.strategy().subject(topic, &record, false);
+        let (subject, _) = subjects(registry.strategy(), self.config.options.envelope, topic);
         let Some(value) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
         };
@@ -224,9 +260,23 @@ impl KafkaDecoder {
             Parsed::Avro(a) => row_columns(a.connect(), &self.options(table)),
         }
         .map_err(halt)?;
-        let key = self.registered_key(registry, topic).await?;
+        let key = self.registered_key(registry, table, topic).await?;
         Ok(Some((columns, key)))
     }
+}
+
+/// The `(value, key)` subjects of `topic`'s schemas under `strategy` (D-M21c.5): the record
+/// names are `<topic>.Envelope` for `debezium` and `<topic>.Value` for `upsert`, the key's
+/// `<topic>.Key`.
+fn subjects(strategy: SubjectStrategy, envelope: Envelope, topic: &str) -> (String, String) {
+    let value = match envelope {
+        Envelope::Debezium => format!("{topic}.Envelope"),
+        Envelope::Upsert => format!("{topic}.Value"),
+    };
+    (
+        strategy.subject(topic, &value, false),
+        strategy.subject(topic, &format!("{topic}.Key"), true),
+    )
 }
 
 /// A side of a message as Avro: its writer's schema and its bytes.
@@ -248,13 +298,13 @@ fn halt(e: DecodeError) -> DecodeFailure {
 }
 
 /// A registry that can't answer now ends the stream (it reopens from the durable position); one
-/// that refuses halts the table.
+/// that refuses halts the table. The text is the error's own, which names the registry.
 fn registry_failure(e: RegistryError) -> DecodeFailure {
     if e.is_transient() {
-        DecodeFailure::Retry(SourceError::Transient(format!("the schema registry: {e}")))
+        DecodeFailure::Retry(SourceError::Transient(e.to_string()))
     } else {
         DecodeFailure::Halt(HaltReason::NotReplicable {
-            reason: format!("the schema registry: {e}"),
+            reason: e.to_string(),
         })
     }
 }
@@ -281,16 +331,19 @@ impl Decoder for KafkaDecoder {
         let failed = |f| source_error(table, f);
         let from_message = match newest {
             Some(m) => {
-                let read = self.read(table, &m).await.map_err(failed)?;
+                let (read, _) = self.read(table, &m).await.map_err(failed)?;
                 read.columns.map(|c| (c, read.key))
             }
             None => None,
         };
         let (columns, key) = match (from_message, &self.registry) {
-            // A message without a key (a truncate's) says nothing of the key schema: the
-            // registry's latest says it.
+            // A message without a key (a keyless topic's) says nothing of the key schema: the
+            // registry's latest says whether there is one.
             (Some((columns, None)), Some(registry)) => {
-                let key = self.registered_key(registry, topic).await.map_err(failed)?;
+                let key = self
+                    .registered_key(registry, table, topic)
+                    .await
+                    .map_err(failed)?;
                 (columns, key)
             }
             (Some(read), _) => read,
@@ -319,7 +372,7 @@ impl Decoder for KafkaDecoder {
         schema: &TableSchema,
         message: &RawMessage<'_>,
     ) -> Result<Reading, DecodeFailure> {
-        let read = self.read(schema.table(), message).await?;
+        let (read, value_id) = self.read(schema.table(), message).await?;
         let decoded = match read.body {
             Body::Change { op, before, after } => Decoded::Change {
                 op,
@@ -332,10 +385,11 @@ impl Decoder for KafkaDecoder {
             },
             Body::Tombstone => Decoded::Skip,
         };
-        Ok(Reading {
-            decoded,
-            columns: read.columns.map(Arc::from),
-        })
+        let columns = match (read.columns, value_id) {
+            (Some(c), Some(id)) => Some(self.columns_of(schema.table(), id, c)),
+            (c, _) => c.map(Arc::from),
+        };
+        Ok(Reading { decoded, columns })
     }
 }
 
@@ -391,7 +445,7 @@ mod tests {
         let framed = [0u8, 0, 0, 0, 1, 2];
         match d.decode(&schema, &raw(None, &framed)).await {
             Err(DecodeFailure::Retry(SourceError::Transient(why))) => {
-                assert!(why.starts_with("the schema registry: "), "{why}");
+                assert!(why.starts_with("the schema registry"), "{why}");
             }
             other => panic!("{other:?}"),
         }
@@ -446,5 +500,29 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(keyed.identifier(), ["id"]);
+    }
+
+    /// D-M21c.5's subjects: the record names by envelope under the record strategies, and
+    /// `<topic>-value` / `<topic>-key` under the topic one.
+    #[test]
+    fn the_subjects_follow_the_strategy_and_the_envelope() {
+        let t = "dbz.public.orders";
+        for (envelope, record) in [
+            (Envelope::Debezium, "dbz.public.orders.Envelope"),
+            (Envelope::Upsert, "dbz.public.orders.Value"),
+        ] {
+            assert_eq!(
+                subjects(SubjectStrategy::Topic, envelope, t),
+                (format!("{t}-value"), format!("{t}-key"))
+            );
+            assert_eq!(
+                subjects(SubjectStrategy::Record, envelope, t),
+                (record.to_owned(), format!("{t}.Key"))
+            );
+            assert_eq!(
+                subjects(SubjectStrategy::TopicRecord, envelope, t),
+                (format!("{t}-{record}"), format!("{t}-{t}.Key"))
+            );
+        }
     }
 }

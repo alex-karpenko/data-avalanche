@@ -185,6 +185,8 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   - A message that can't be read (`TABLE_NOT_REPLICABLE`): `a message can't be read: {detail}`.
   - The registry (`TABLE_NOT_REPLICABLE` when refused; a transient error ends the stream): `the
     schema registry: {error}`.
+    > Deviation (execution): the text is the registry error's own, which already begins "the
+    > schema registry".
   - A build without the `kafka` feature: "this build has no Kafka source (the \`kafka\`
     feature); other pipelines run" (the backticks are in the text, as the sink's refusal has
     them).
@@ -293,6 +295,8 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     `PHYSICAL_TABLE_FIELD`). Without either, a mirror pipeline's table halts `NO_IDENTIFIER`, and
     a changelog pipeline's is read keyless. `TableSchema::new` checks the identifier as for the
     other sources: present, NOT NULL, not floating-point, primitive.
+  > Deviation (execution): each partition's newest message is its last with a key and a value,
+  > else its last with a value — a Debezium truncate has no key.
 - **D-M21c.6 — a schema change mid-stream is a signal.**
   - Each `Reading` carries the writer's columns (a JSON message parses its own; a registry
     message's are the parsed schema's).

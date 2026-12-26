@@ -406,18 +406,7 @@ impl KafkaStream {
             self.place(topic, h.partition, at);
         }
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
-        // A replay's chunks carry rows only: a truncate can't be applied inside one, so the
-        // table halts (D-M21c.8).
-        let decoded = h.decoded.and_then(|r| match r.decoded {
-            Decoded::Truncate { .. } => Err(HaltReason::NotReplicable {
-                reason: format!(
-                    "its topic holds a truncate (partition {}, offset {}), which a replay can't apply; the table can be replayed once the topic's retention has passed it",
-                    h.partition, h.offset
-                ),
-            }),
-            d => Ok(d),
-        });
-        match decoded {
+        let halt = match h.decoded.map(|r| r.decoded) {
             Ok(Decoded::Change {
                 op,
                 before,
@@ -445,37 +434,46 @@ impl KafkaStream {
                         .or(h.timestamp_ms.map(|m| m * 1000))
                         .unwrap_or(0),
                 });
+                None
             }
-            Ok(Decoded::Skip) => {}
-            Ok(Decoded::Truncate { .. }) => unreachable!("a truncate in a replay halts it"),
-            Err(reason) => {
-                // The table halts; the session drops its later chunks.
-                let table = rep.schema.table().clone();
-                let xid = self.next_xid();
-                let position = SourcePosition::Kafka(self.position.clone());
-                let commit_ts = h.timestamp_ms.map_or(0, |m| m * 1000);
-                self.pending.push_back(StreamItem::Begin {
+            Ok(Decoded::Skip) => None,
+            // A replay's chunks carry rows only: a truncate can't be applied inside one, so the
+            // table halts (D-M21c.8).
+            Ok(Decoded::Truncate { .. }) => Some(HaltReason::NotReplicable {
+                reason: format!(
+                    "its topic holds a truncate (partition {}, offset {}), which a replay can't apply; the table can be replayed once the topic's retention has passed it",
+                    h.partition, h.offset
+                ),
+            }),
+            Err(reason) => Some(reason),
+        };
+        if let Some(reason) = halt {
+            // The table halts; the session drops its later chunks.
+            let table = rep.schema.table().clone();
+            let xid = self.next_xid();
+            let position = SourcePosition::Kafka(self.position.clone());
+            let commit_ts = h.timestamp_ms.map_or(0, |m| m * 1000);
+            self.pending.push_back(StreamItem::Begin {
+                xid,
+                commit_ts_micros: commit_ts,
+                txn: position.clone(),
+            });
+            self.pending.push_back(StreamItem::TableHalt {
+                table,
+                seq: SourceSeq::Kafka {
+                    partition: h.partition,
+                    offset: h.offset,
+                },
+                reason,
+            });
+            self.pending
+                .push_back(StreamItem::Commit(TransactionBoundary {
                     xid,
+                    commit_pos: position,
                     commit_ts_micros: commit_ts,
-                    txn: position.clone(),
-                });
-                self.pending.push_back(StreamItem::TableHalt {
-                    table,
-                    seq: SourceSeq::Kafka {
-                        partition: h.partition,
-                        offset: h.offset,
-                    },
-                    reason,
-                });
-                self.pending
-                    .push_back(StreamItem::Commit(TransactionBoundary {
-                        xid,
-                        commit_pos: position,
-                        commit_ts_micros: commit_ts,
-                        commit_seq: None,
-                    }));
-                return Ok(());
-            }
+                    commit_seq: None,
+                }));
+            return Ok(());
         }
         if h.offset + 1 >= end {
             rep.done.insert(h.partition);
