@@ -806,7 +806,9 @@ Each topic whose name fills `topic` is the table it names, selected by `tables.i
 `exclude` as `schema.table` (V-117); a topic with `_data_avalanche_` in its name (a sink's
 markers) never is. The consumer assigns the partitions itself (the pipeline's lease is the
 assignment: no consumer-group rebalance), reads `read_committed`, and treats each message as
-one transaction. The position is each partition's next offset and the last message's timestamp
+one transaction. A message is read in `envelope` and `encoding` (`Data-Flow.md` Phase 2c): a
+JSON message carries its schemas, and an Avro or Protobuf message names its schema in the
+registry. A table's schema at start is its topic's newest message's. The position is each partition's next offset and the last message's timestamp
 (`Data-Flow.md` Phase 2c). A table's snapshot is its topic replayed from the earliest offset
 (Phase 1), so it holds what the topic's retention kept.
 
@@ -823,6 +825,9 @@ one transaction. The position is each partition's next offset and the last messa
 | `commit_offsets` | bool | no | `true` | R | Commit each durable position to `group_id`. The pipeline resumes from its own state either way; a failed commit is logged. |
 | `offset_reset_action` | enum `error`\|`re_snapshot` | no | `error` | R | The stored position can't be resumed: retention deleted messages the pipeline hadn't read (`KAFKA_OFFSET_OUT_OF_RANGE`), or the topics aren't the ones it read (another cluster, or a topic deleted and created again: `KAFKA_SOURCE_CHANGED`). `error` halts the pipeline with the code. `re_snapshot`: a recovery from each partition's end, the tables replayed as `snapshots.mode` says for a recovery (none under `never`, a warning naming the gap). V-163. |
 | `heartbeat` | Duration | no | `60s` | R | How often the stream looks for partitions added to its topics, reads the cluster for the stream watchdog, and refreshes the source's detail. 1 s – 10 m (V-167). |
+| `envelope` | enum `debezium`\|`upsert` | no | `debezium` | PR | `debezium`: Debezium's change events (`op`, `before`, `after`, `source`); a tombstone is skipped, `op` `t` is a truncate. `upsert`: an upsert topic's rows (Debezium's `ExtractNewRecordState`, or a Kafka sink's `mirror`): a row is an upsert; a tombstone, or a row whose `__deleted` is `"true"`, is a delete. V-148. |
+| `encoding` | enum `json`\|`avro`\|`protobuf` | no | `json` | PR | `json`: `JsonConverter` with `schemas.enable`. A message without its schema halts its table: schemaless JSON is never inferred. `avro`, `protobuf`: Confluent's converters, each message's schema read from `schema_registry` by its id. V-148. |
+| `schema_registry.url` / `user` / `password` / `credentials_file` / `tls` / `subject_strategy` | as `sink.kafka.schema_registry`'s (§9.4.5) | with `avro` or `protobuf` | — / `topic` | PR | Required with encoding `avro` or `protobuf`, refused with `json` (V-156); V-157, V-158. `subject_strategy` names the subjects a topic without messages takes its table's schema from. The password is a secret. |
 
 ### 9.3 `tables`
 
@@ -1450,7 +1455,7 @@ errors.
 | V-014 | `config_version` | Present and supported by this binary. | error | config |
 | V-144 | `sink.kafka.brokers`, `source.kafka.brokers` | At least one host:port. | error | pipeline |
 | V-145 | `state.bucket`, when `sink.type = kafka` | Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under. | error | pipeline |
-| V-156 | `sink.kafka.schema_registry` | Required with encoding avro or protobuf; not allowed with encoding json (the default). | error | pipeline |
+| V-156 | `{sink,source}.kafka.schema_registry` | Required with encoding avro or protobuf; not allowed with encoding json (the default). | error | pipeline |
 
 ### 13.3 Value domain
 
@@ -1503,7 +1508,7 @@ errors.
 | V-142 | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. | error | pipeline |
 | V-143 | `sink.object_store.compression` | ∈ {none, gzip, zstd}; `gzip` or `zstd` only with encoding `jsonl`, `jsona`, `cbor` or `csv`. | error | pipeline |
 | V-147 | `sink.prefix`, when `sink.type = kafka` | 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default <prefix>.<schema>.<table>) and starts the default markers topic's. | error | pipeline |
-| V-148 | `sink.kafka.security_protocol`, `sasl.mechanism`, `compression`, `encoding`, `schema_registry.subject_strategy` / `source.kafka.security_protocol`, `sasl.mechanism` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}. | error | pipeline |
+| V-148 | `sink.kafka.security_protocol`, `sasl.mechanism`, `compression`, `encoding`, `schema_registry.subject_strategy` / `source.kafka.security_protocol`, `sasl.mechanism`, `envelope`, `encoding`, `schema_registry.subject_strategy` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}; the source's envelope ∈ {debezium, upsert}. | error | pipeline |
 | V-151 | `sink.kafka.max_message_bytes`, `transaction_timeout`, `partitions`, `replication_factor` | max_message_bytes 1KiB – 1000000000 bytes (librdkafka's message.max.bytes range); transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set. | error | pipeline |
 | V-153 | `sink.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics). | error | pipeline |
 | V-154 | `sink.kafka.markers_topic` | 1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_". | error | pipeline |
@@ -1545,8 +1550,8 @@ errors.
 | V-150 | `sink.kafka.properties` | No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id), none of their librdkafka aliases (metadata.broker.list, request.required.acks, auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification among them), and no plugin.library.paths. | error | pipeline |
 | V-152 | `sink.kafka.sasl.mechanism` / `source.kafka.sasl.mechanism` = plain with `security_protocol = sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. | warning | pipeline |
 | V-155 | `sink.kafka.markers_topic` across pipelines | Two kafka pipelines on one cluster never share a markers topic (its default is <prefix>._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. | error | pipeline |
-| V-157 | `sink.kafka.schema_registry.url`, `user`, `password`, `credentials_file`, `tls` | url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together. | error | pipeline |
-| V-158 | `sink.kafka.schema_registry` credentials with an `http://` url | Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted. | warning | pipeline |
+| V-157 | `sink.kafka.schema_registry.url`, `user`, `password`, `credentials_file`, `tls` / `source.kafka.schema_registry.url`, `user`, `password`, `credentials_file`, `tls` | url is required: an absolute http:// or https:// URL, a path allowed, with no user information (user@), query or fragment. user and password together, or credentials_file, or neither, not both. tls only with an https:// url; cert and key go together. | error | pipeline |
+| V-158 | `{sink,source}.kafka.schema_registry` credentials with an `http://` url | Warns: basic authentication sends the password in every request, so without TLS it crosses the network unencrypted. | warning | pipeline |
 | V-159 | `sink.prefix`, when `sink.kafka.encoding` = avro or protobuf | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, <prefix>.<schema>.<table>.Envelope, or .Value in mirror (an Avro record's full name, a Protobuf package). | error | pipeline |
 | V-160 | `sink.kafka.schema_registry.subject_strategy` with tables sharing a topic | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. | error | pipeline |
 | V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
@@ -1932,6 +1937,9 @@ Every deviation, so nothing is silent:
     Kafka preconditions, `KAFKA_SOURCE_CHANGED` and `KAFKA_OFFSET_OUT_OF_RANGE` (§11.2);
     **V-162**–**V-168**, and V-001, V-003, V-019, V-117, V-144, V-148, V-149 and V-152 extended
     to the source.
+40. **M21c planning (2026-12-26, S-M21c.1–2)** — `source.kafka.envelope`, `encoding` and
+    `schema_registry` (§9.2.3): the Kafka source's messages decoded; V-148, V-156, V-157 and
+    V-158 extended to the source.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
