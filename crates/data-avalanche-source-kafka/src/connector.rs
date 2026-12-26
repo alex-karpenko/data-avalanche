@@ -14,8 +14,9 @@ use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, KafkaDetail, KafkaPartitionDetail, KafkaTopicDetail,
     KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables, RetainedLog, Row,
-    SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities,
-    SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan, TableRef, TableSchema,
+    SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason,
+    SourceCapabilities, SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan,
+    TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
 use rdkafka::Message;
@@ -942,14 +943,32 @@ impl SourceConnector for KafkaConnector {
         Ok(Box::new(stream))
     }
 
+    /// A schema signal's columns as the table's new schema, with the cached identifier, and the
+    /// change from `cached` by name (D-M21c.6).
     async fn augment(
         &self,
-        _cached: &TableSchema,
-        _hint: &SchemaHint,
+        cached: &TableSchema,
+        hint: &SchemaHint,
     ) -> Result<(SchemaDelta, Option<TableSchema>), SourceError> {
-        Err(SourceError::Permanent(
-            "the Kafka source reads no schema change yet".into(),
-        ))
+        let SchemaHint::Columns(columns) = hint else {
+            return Err(SourceError::Permanent(
+                "a Kafka source's schema signal carries its columns".into(),
+            ));
+        };
+        let new = TableSchema::new(
+            cached.table().clone(),
+            columns.clone(),
+            cached.identifier().to_vec(),
+        )
+        .map_err(|reason| SourceError::TableHalt {
+            table: cached.table().clone(),
+            reason,
+        })?;
+        let delta = SchemaDelta {
+            table: cached.table().clone(),
+            changes: diff_by_name(cached, &new),
+        };
+        Ok((delta, Some(new)))
     }
 
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError> {
@@ -978,6 +997,39 @@ impl SourceConnector for KafkaConnector {
     }
 }
 
+/// `cached` → `new` as changes, columns matched by name: a message's schema carries no column
+/// identity, so a rename reads as a drop and an add (D-M21c.6). §7.2 classifies them as for any
+/// source.
+fn diff_by_name(cached: &TableSchema, new: &TableSchema) -> Vec<SchemaChange> {
+    let mut changes = vec![];
+    for c in cached.columns() {
+        let Some(n) = new.column(&c.name) else {
+            changes.push(SchemaChange::DropColumn(c.name.clone()));
+            continue;
+        };
+        if n.value_type != c.value_type || n.logical != c.logical {
+            changes.push(SchemaChange::ChangeType {
+                column: n.name.clone(),
+                from: c.clone(),
+                to: n.clone(),
+                narrowed: false,
+            });
+        }
+        match (c.nullable, n.nullable) {
+            (true, false) => changes.push(SchemaChange::SetNotNull(n.name.clone())),
+            (false, true) => changes.push(SchemaChange::DropNotNull(n.name.clone())),
+            _ => {}
+        }
+    }
+    changes.extend(
+        new.columns()
+            .iter()
+            .filter(|n| cached.column(&n.name).is_none())
+            .map(|n| SchemaChange::AddColumn(n.clone())),
+    );
+    changes
+}
+
 /// A message a start read, as a decoder reads it.
 fn raw<'a>(topic: &'a str, m: Option<&'a OwnedMessage>) -> Option<RawMessage<'a>> {
     let m = m?;
@@ -993,7 +1045,51 @@ fn raw<'a>(topic: &'a str, m: Option<&'a OwnedMessage>) -> Option<RawMessage<'a>
 
 #[cfg(test)]
 mod tests {
+    use data_avalanche_core::{ColumnSchema, ColumnValueType as V};
+
     use super::*;
+
+    /// D-M21c.6: a message's columns carry no identity, so they match by name (a rename is a
+    /// drop and an add); a type and a nullability compare per column.
+    #[test]
+    fn augment_diffs_the_columns_by_name() {
+        let schema = |columns: Vec<ColumnSchema>| {
+            TableSchema::new(TableRef::new("public", "t"), columns, vec!["id".into()]).unwrap()
+        };
+        let id = || ColumnSchema::new("id", V::Int64, "int64").not_null();
+        let cached = schema(vec![
+            id(),
+            ColumnSchema::new("v", V::Text, "string"),
+            ColumnSchema::new("w", V::Int32, "int32"),
+        ]);
+        let new = schema(vec![
+            id(),
+            ColumnSchema::new("v", V::Int64, "int64"),
+            ColumnSchema::new("x", V::Text, "string"),
+        ]);
+        let changes = diff_by_name(&cached, &new);
+        assert!(
+            matches!(&changes[..], [
+                SchemaChange::ChangeType { column, narrowed: false, .. },
+                SchemaChange::DropColumn(w),
+                SchemaChange::AddColumn(x),
+            ] if column == "v" && w == "w" && x.name == "x"),
+            "{changes:?}"
+        );
+        let required = schema(vec![
+            id(),
+            ColumnSchema::new("w", V::Int32, "int32").not_null(),
+        ]);
+        let optional = schema(vec![id(), ColumnSchema::new("w", V::Int32, "int32")]);
+        assert_eq!(
+            diff_by_name(&required, &optional),
+            [SchemaChange::DropNotNull("w".into())]
+        );
+        assert_eq!(
+            diff_by_name(&optional, &required),
+            [SchemaChange::SetNotNull("w".into())]
+        );
+    }
 
     /// Only a message read at the offset decides: its timestamp is the fingerprint's or another;
     /// a later message or only a marker decides nothing; no answer is the broker's silence, not

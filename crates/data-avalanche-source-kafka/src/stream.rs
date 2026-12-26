@@ -1,18 +1,19 @@
 //! [`KafkaStream`]: the change stream of a Kafka source.
 //!
 //! Each message is one transaction: `Begin` (its identity the offset after it in its partition),
-//! its change, then `Commit` at the stream's whole position.
+//! its change, then `Commit` at the stream's whole position. A message whose writer's columns
+//! differ from the table's has a schema signal of them before its change (D-M21c.6).
 //!
 //! A replayed table's topic is read from its start (or after its cursor) up to the position the
-//! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12). That end is the
-//! checkpoint's offset, or for a topic the checkpoint doesn't name, the last stable offset at
-//! open; such a topic enters the position at its end, with a `KeepAlive` at open. A partition
-//! that reaches its end is paused, and its later messages are held (a dump drops them), until
-//! the table's last chunk. Every 200 ms the stream compares each replaying partition's position
-//! with its end, so a tail of transaction markers alone finishes. Then a streamed table emits its
-//! held messages and resumes its partitions, and a dump unassigns them. Offsets compare per
-//! partition, so the other tables stream on meanwhile (the contract of
-//! `SourceConnector::open_replaying`).
+//! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12), each row read into the
+//! table's schema as it resolved (D-M21c.7). That end is the checkpoint's offset, or for a topic
+//! the checkpoint doesn't name, the last stable offset at open; such a topic enters the position
+//! at its end, with a `KeepAlive` at open. A partition that reaches its end is paused, and its
+//! later messages are held (a dump drops them), until the table's last chunk. Every 200 ms the
+//! stream compares each replaying partition's position with its end, so a tail of transaction
+//! markers alone finishes. Then a streamed table emits its held messages and resumes its
+//! partitions, and a dump unassigns them. Offsets compare per partition, so the other tables
+//! stream on meanwhile (the contract of `SourceConnector::open_replaying`).
 //!
 //! At each heartbeat the stream looks for partitions added to its topics, and moves a streamed
 //! partition's position past the transaction markers its consumer read past (a `KeepAlive`), so
@@ -25,8 +26,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
-    CdcEvent, ChangeStream, HaltReason, Replay, ReplayChunk, SourceError, SourcePosition,
-    SourceSeq, StreamItem, TableSchema, TransactionBoundary,
+    CdcEvent, ChangeStream, ColumnSchema, ColumnValue, ColumnValueType, HaltReason, Replay,
+    ReplayChunk, Row, SchemaHint, SourceError, SourcePosition, SourceSeq, StreamItem, TableRef,
+    TableSchema, TransactionBoundary,
 };
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
@@ -88,6 +90,17 @@ struct Replaying {
     /// A partition's replay ended on its last message, whose timestamp the position took as
     /// its fingerprint: a `KeepAlive` after the last chunk carries it.
     fingerprinted: bool,
+    /// The replay's last message with a writer's schema, the newest by timestamp across the
+    /// partitions: a column of its that `schema` lacks was added after the table resolved
+    /// (D-M21c.7).
+    last_writer: Option<Writer>,
+}
+
+/// A replayed message's writer columns, with its timestamp and place.
+struct Writer {
+    timestamp_ms: Option<i64>,
+    seq: SourceSeq,
+    columns: Arc<[ColumnSchema]>,
 }
 
 impl Replaying {
@@ -204,6 +217,7 @@ impl KafkaStream {
                 held: Vec::new(),
                 last: BTreeMap::new(),
                 fingerprinted: false,
+                last_writer: None,
             };
             for p in s.partitions.get(&topic).into_iter().flatten() {
                 let (low, end_now) = s
@@ -303,7 +317,9 @@ impl KafkaStream {
     }
 
     /// A live message's transaction: its change, its table's truncate, a skip, or its table's
-    /// halt.
+    /// halt. A message whose writer's columns differ from the table's is preceded, in its
+    /// transaction, by a schema signal of them, and the stream reads on with them (D-M21c.6); a
+    /// schema that can't be replicated halts the table in place of the message.
     fn emit(&mut self, topic: &str, h: Held) {
         let Some(table) = self.schemas.get(topic).map(|s| s.table().clone()) else {
             return;
@@ -318,7 +334,26 @@ impl KafkaStream {
             offset: h.offset,
         };
         let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
-        let (body, commit_ts) = match h.decoded.map(|r| r.decoded) {
+        let mut signal = None;
+        let decoded = match h.decoded {
+            Ok(Reading {
+                decoded,
+                columns: Some(columns),
+            }) => match self.writer_changed(topic, &table, &columns) {
+                Ok(changed) => {
+                    signal = changed.map(|hint| StreamItem::SchemaSignal {
+                        table: table.clone(),
+                        seq,
+                        hint,
+                    });
+                    Ok(decoded)
+                }
+                Err(reason) => Err(reason),
+            },
+            Ok(Reading { decoded, .. }) => Ok(decoded),
+            Err(reason) => Err(reason),
+        };
+        let (body, commit_ts) = match decoded {
             Ok(Decoded::Truncate { commit_ts_micros }) => (
                 StreamItem::Truncate {
                     tables: vec![table],
@@ -369,6 +404,7 @@ impl KafkaStream {
             commit_ts_micros: commit_ts,
             txn,
         });
+        self.pending.extend(signal);
         self.pending.push_back(body);
         self.pending
             .push_back(StreamItem::Commit(TransactionBoundary {
@@ -379,7 +415,32 @@ impl KafkaStream {
             }));
     }
 
+    /// The hint of a schema signal when `columns`, a live message's writer's, aren't the ones the
+    /// stream reads `table` with; the stream reads on with them. A schema `TableSchema::new`
+    /// refuses (an identifier column dropped, say) is the table's halt.
+    fn writer_changed(
+        &mut self,
+        topic: &str,
+        table: &TableRef,
+        columns: &[ColumnSchema],
+    ) -> Result<Option<SchemaHint>, HaltReason> {
+        let Some(current) = self.schemas.get(topic) else {
+            return Ok(None);
+        };
+        if same_columns(current.columns(), columns) {
+            return Ok(None);
+        }
+        let new = TableSchema::new(
+            table.clone(),
+            columns.to_vec(),
+            current.identifier().to_vec(),
+        )?;
+        self.schemas.insert(topic.to_owned(), new);
+        Ok(Some(SchemaHint::Columns(columns.to_vec())))
+    }
+
     /// A message of a replaying table: before its partition's end it is replayed, after it held.
+    /// A replayed row is read into the table's schema as it resolved (D-M21c.7, [`project`]).
     fn replayed(&mut self, topic: &str, h: Held) -> Result<(), SourceError> {
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
         let end = rep.ends.get(&h.partition).copied().unwrap_or(0);
@@ -406,7 +467,48 @@ impl KafkaStream {
             self.place(topic, h.partition, at);
         }
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
-        let halt = match h.decoded.map(|r| r.decoded) {
+        let seq = SourceSeq::Kafka {
+            partition: h.partition,
+            offset: h.offset,
+        };
+        let decoded = match h.decoded {
+            Ok(Reading { decoded, columns }) => {
+                if let Some(columns) = columns
+                    && rep
+                        .last_writer
+                        .as_ref()
+                        .is_none_or(|w| h.timestamp_ms >= w.timestamp_ms)
+                {
+                    rep.last_writer = Some(Writer {
+                        timestamp_ms: h.timestamp_ms,
+                        seq,
+                        columns,
+                    });
+                }
+                match decoded {
+                    Decoded::Change {
+                        op,
+                        before,
+                        after,
+                        commit_ts_micros,
+                    } => match (
+                        before.map(|b| project(&rep.schema, b)).transpose(),
+                        after.map(|a| project(&rep.schema, a)).transpose(),
+                    ) {
+                        (Ok(before), Ok(after)) => Ok(Decoded::Change {
+                            op,
+                            before,
+                            after,
+                            commit_ts_micros,
+                        }),
+                        (Err(reason), _) | (_, Err(reason)) => Err(reason),
+                    },
+                    other => Ok(other),
+                }
+            }
+            Err(reason) => Err(reason),
+        };
+        let halt = match decoded {
             Ok(Decoded::Change {
                 op,
                 before,
@@ -425,10 +527,7 @@ impl KafkaStream {
                     before,
                     after,
                     source_pos: SourcePosition::Kafka(one),
-                    change_seq: SourceSeq::Kafka {
-                        partition: h.partition,
-                        offset: h.offset,
-                    },
+                    change_seq: seq,
                     xid: 0,
                     commit_ts_micros: commit_ts_micros
                         .or(h.timestamp_ms.map(|m| m * 1000))
@@ -450,29 +549,7 @@ impl KafkaStream {
         if let Some(reason) = halt {
             // The table halts; the session drops its later chunks.
             let table = rep.schema.table().clone();
-            let xid = self.next_xid();
-            let position = SourcePosition::Kafka(self.position.clone());
-            let commit_ts = h.timestamp_ms.map_or(0, |m| m * 1000);
-            self.pending.push_back(StreamItem::Begin {
-                xid,
-                commit_ts_micros: commit_ts,
-                txn: position.clone(),
-            });
-            self.pending.push_back(StreamItem::TableHalt {
-                table,
-                seq: SourceSeq::Kafka {
-                    partition: h.partition,
-                    offset: h.offset,
-                },
-                reason,
-            });
-            self.pending
-                .push_back(StreamItem::Commit(TransactionBoundary {
-                    xid,
-                    commit_pos: position,
-                    commit_ts_micros: commit_ts,
-                    commit_seq: None,
-                }));
+            self.halt_table(table, seq, reason, h.timestamp_ms);
             return Ok(());
         }
         if h.offset + 1 >= end {
@@ -488,6 +565,33 @@ impl KafkaStream {
             self.pending.push_back(StreamItem::Replay(chunk));
         }
         Ok(())
+    }
+
+    /// `table` halts at `seq`, in a transaction of its own at the stream's position.
+    fn halt_table(
+        &mut self,
+        table: TableRef,
+        seq: SourceSeq,
+        reason: HaltReason,
+        timestamp_ms: Option<i64>,
+    ) {
+        let xid = self.next_xid();
+        let position = SourcePosition::Kafka(self.position.clone());
+        let commit_ts = timestamp_ms.map_or(0, |m| m * 1000);
+        self.pending.push_back(StreamItem::Begin {
+            xid,
+            commit_ts_micros: commit_ts,
+            txn: position.clone(),
+        });
+        self.pending
+            .push_back(StreamItem::TableHalt { table, seq, reason });
+        self.pending
+            .push_back(StreamItem::Commit(TransactionBoundary {
+                xid,
+                commit_pos: position,
+                commit_ts_micros: commit_ts,
+                commit_seq: None,
+            }));
     }
 
     /// Marks done the replaying partitions whose position reached their end (only transaction
@@ -544,7 +648,9 @@ impl KafkaStream {
 
     /// Ends each finished replay: its last events, its empty last chunk, then its held messages
     /// and its partitions streamed, or for a table that isn't streamed after its replay,
-    /// unassigned.
+    /// unassigned. A replay whose last message carries a column the table's schema lacks halts
+    /// the table in place of its last chunks: the column was added after the table resolved, so
+    /// the replayed rows lack its values (D-M21c.7).
     fn end_finished(&mut self) -> Result<(), SourceError> {
         let finished: Vec<String> = self
             .replays
@@ -555,19 +661,33 @@ impl KafkaStream {
         for topic in finished {
             let mut rep = self.replays.remove(&topic).expect("listed");
             let table = rep.schema.table().clone();
-            if !rep.events.is_empty() {
-                let next = Some(rep.cursor());
+            let added = rep.last_writer.as_ref().and_then(|w| {
+                w.columns
+                    .iter()
+                    .find(|c| rep.schema.column(&c.name).is_none())
+                    .map(|c| (c.name.clone(), w.seq, w.timestamp_ms))
+            });
+            if let Some((column, seq, timestamp_ms)) = added {
+                let reason = HaltReason::SchemaMismatch {
+                    column,
+                    detail: "the topic's newest messages carry it, and the table's schema resolved before them: a re-snapshot resolves it again".into(),
+                };
+                self.halt_table(table, seq, reason, timestamp_ms);
+            } else {
+                if !rep.events.is_empty() {
+                    let next = Some(rep.cursor());
+                    self.pending.push_back(StreamItem::Replay(ReplayChunk {
+                        table: table.clone(),
+                        events: std::mem::take(&mut rep.events),
+                        next,
+                    }));
+                }
                 self.pending.push_back(StreamItem::Replay(ReplayChunk {
-                    table: table.clone(),
-                    events: std::mem::take(&mut rep.events),
-                    next,
+                    table,
+                    events: vec![],
+                    next: None,
                 }));
             }
-            self.pending.push_back(StreamItem::Replay(ReplayChunk {
-                table,
-                events: vec![],
-                next: None,
-            }));
             let partitions: BTreeSet<u32> = rep.ends.keys().copied().collect();
             if rep.then_stream {
                 if rep.fingerprinted {
@@ -718,6 +838,52 @@ fn resume(
     c.resume(&tpl).map_err(|e| classify(&e, "resume"))
 }
 
+/// Whether a writer's columns are the ones the stream reads the table with: each column's name,
+/// type and nullability, in order (D-M21c.6).
+fn same_columns(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
+    known.len() == writer.len()
+        && known.iter().zip(writer).all(|(k, w)| {
+            k.name == w.name
+                && k.value_type == w.value_type
+                && k.logical == w.logical
+                && k.nullable == w.nullable
+        })
+}
+
+/// A replayed `row` in `schema`'s columns, by name (D-M21c.7): a column the row lacks is null,
+/// one the schema lacks is left out (an older writer's, dropped since), and a value of a narrower
+/// integer or of `float32` is widened; a value another type gives halts the table
+/// (`SCHEMA_MISMATCH`).
+fn project(schema: &TableSchema, row: Row) -> Result<Row, HaltReason> {
+    let mut values: BTreeMap<String, ColumnValue> = row.0.into_iter().collect();
+    schema
+        .columns()
+        .iter()
+        .map(|c| {
+            let v = values.remove(&c.name).unwrap_or(ColumnValue::Null);
+            let v = match (v, &c.value_type) {
+                (ColumnValue::Int16(i), ColumnValueType::Int32) => ColumnValue::Int32(i.into()),
+                (ColumnValue::Int16(i), ColumnValueType::Int64) => ColumnValue::Int64(i.into()),
+                (ColumnValue::Int32(i), ColumnValueType::Int64) => ColumnValue::Int64(i.into()),
+                (ColumnValue::Float32(f), ColumnValueType::Float64) => {
+                    ColumnValue::Float64(f.into())
+                }
+                (v, t) if v.fits(t) => v,
+                (v, t) => {
+                    return Err(HaltReason::SchemaMismatch {
+                        column: c.name.clone(),
+                        detail: format!(
+                            "a replayed message holds {v:?}, which the table's {t:?} column can't take"
+                        ),
+                    });
+                }
+            };
+            Ok((c.name.clone(), v))
+        })
+        .collect::<Result<_, _>>()
+        .map(Row)
+}
+
 #[async_trait]
 impl ChangeStream for KafkaStream {
     async fn next(&mut self) -> Result<StreamItem, SourceError> {
@@ -863,9 +1029,62 @@ impl KafkaStream {
 mod tests {
     use std::collections::BTreeMap;
 
-    use data_avalanche_core::SourceError;
+    use data_avalanche_core::{
+        ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Row, SourceError,
+        TableRef, TableSchema,
+    };
 
-    use super::parse_cursor;
+    use super::{parse_cursor, project};
+
+    /// D-M21c.7: a replayed row is read into the table's schema by name: a column it lacks is
+    /// null, one the schema lacks is left out, a narrower integer or a `float32` is widened, and
+    /// another type halts the table.
+    #[test]
+    fn a_replayed_row_is_read_into_the_table_s_schema_by_name() {
+        let schema = TableSchema::new(
+            TableRef::new("public", "t"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "int64").not_null(),
+                ColumnSchema::new("n", V::Int32, "int32"),
+                ColumnSchema::new("f", V::Float64, "double"),
+                ColumnSchema::new("v", V::Text, "string"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        let row = |values: Vec<(&str, C)>| {
+            Row(values.into_iter().map(|(n, v)| (n.to_owned(), v)).collect())
+        };
+        assert_eq!(
+            project(
+                &schema,
+                row(vec![
+                    ("dropped", C::Text("x".into())),
+                    ("f", C::Float32(1.5)),
+                    ("n", C::Int16(7)),
+                    ("id", C::Int32(1)),
+                ])
+            ),
+            Ok(row(vec![
+                ("id", C::Int64(1)),
+                ("n", C::Int32(7)),
+                ("f", C::Float64(1.5)),
+                ("v", C::Null),
+            ]))
+        );
+        assert_eq!(
+            project(
+                &schema,
+                row(vec![("id", C::Int64(1)), ("n", C::Text("7".into()))])
+            ),
+            Err(HaltReason::SchemaMismatch {
+                column: "n".into(),
+                detail: "a replayed message holds Text(\"7\"), which the table's Int32 column \
+                         can't take"
+                    .into(),
+            })
+        );
+    }
 
     /// A replay cursor is each partition's next offset, each partition once; a bad one names the
     /// part it can't read.

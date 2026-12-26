@@ -1783,6 +1783,7 @@ dependencies = [
  "data-avalanche-sink-delta",
  "data-avalanche-sink-kafka",
  "data-avalanche-sink-object",
+ "data-avalanche-source-kafka",
  "data-avalanche-source-mysql",
  "data-avalanche-source-pg",
  "data-avalanche-state",
