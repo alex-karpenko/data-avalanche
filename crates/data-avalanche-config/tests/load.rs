@@ -1814,6 +1814,11 @@ fn a_kafka_source_resolves_its_envelope_encoding_and_registry() {
             "config_version: 1\nglobals:\n  state: {{ bucket: app-state }}\npipelines:\n  orders:\n    id: orders\n    source:\n      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        security_protocol: plaintext\n        prefix: dbz\n{kafka}    tables:\n      include: [public.orders]\n    sink:\n      type: delta\n      bucket: lake\n      delta: {{}}\n"
         )
     };
+    let files = Files::new();
+    let creds = files.write(
+        "sr.json",
+        r#"{"user": "sru", "password": "sr-file-secret"}"#,
+    );
     let source = |kafka: &str| {
         let loaded = load_str(&yaml(kafka), &env(&[("SR", "sr-secret")]), &fp_key())
             .unwrap_or_else(|r| panic!("{r:#?}"));
@@ -1843,4 +1848,14 @@ fn a_kafka_source_resolves_its_envelope_encoding_and_registry() {
     let credentials = r.credentials.unwrap();
     assert_eq!(credentials.user(), "sr");
     assert_eq!(credentials.password().expose(), "sr-secret");
+    let f = source(&format!(
+        "        encoding: protobuf\n        schema_registry: {{ url: \"https://registry:8081\", credentials_file: \"{}\", subject_strategy: record }}\n",
+        creds.display()
+    ));
+    let r = f.schema_registry.unwrap();
+    assert_eq!(r.subject_strategy, SubjectStrategy::Record);
+    let credentials = r.credentials.unwrap();
+    assert!(matches!(credentials, Credentials::File { .. }));
+    assert_eq!(credentials.user(), "sru");
+    assert_eq!(credentials.password().expose(), "sr-file-secret");
 }

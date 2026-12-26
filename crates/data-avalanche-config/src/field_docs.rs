@@ -667,7 +667,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.source.kafka.envelope",
         Value("debezium"),
-        "The shape of the topics' messages: `debezium`, Debezium's change events (`before`, `after`, `op`, a tombstone after a delete), or `upsert`, an upsert topic's rows (Debezium's `ExtractNewRecordState`, a Kafka sink's `mirror`), each message the row's latest state and a tombstone its delete.",
+        "The shape of the topics' messages: `debezium`, Debezium's change events (`op`, `before`, `after`, `source`): a tombstone is skipped, `op` `t` is a truncate; or `upsert`, an upsert topic's rows (Debezium's `ExtractNewRecordState`, or a Kafka sink's `mirror`): a row is an upsert, and a tombstone, or a row whose `__deleted` is `\"true\"`, is a delete.",
     ),
     f(
         "pipelines.*.source.kafka.encoding",
@@ -711,7 +711,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.subject_strategy",
-        Note("topic"),
+        Value("topic"),
         "How the writers named their subjects (`topic`: `<topic>-key` and `<topic>-value`; `record`; `topic_record`): read for a table whose topic holds no message yet.",
     ),
     f(
@@ -1297,6 +1297,18 @@ pipelines:
     source:
       type: kafka
       kafka: { brokers: ["k:9092"], prefix: shop, sasl: { user: u, password: p } }
+    tables: { include: ["public.*"] }
+    sink: { type: delta, bucket: lake }
+  avro_topics:
+    id: avro_topics
+    source:
+      type: kafka
+      kafka:
+        brokers: ["k:9092"]
+        prefix: shop
+        sasl: { user: u, password: p }
+        encoding: avro
+        schema_registry: { url: "https://r" }
     tables: { include: ["public.*"] }
     sink: { type: delta, bucket: lake }
   avro:

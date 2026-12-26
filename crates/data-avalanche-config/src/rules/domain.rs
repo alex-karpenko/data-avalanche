@@ -1156,7 +1156,7 @@ fn source_kafka(src: &RawSource, at: &At, ctx: &mut Ctx) {
     val(ctx, &k.envelope, &at.key("envelope"));
     val(ctx, &k.encoding, &at.key("encoding"));
     if let Some(r) = &k.schema_registry {
-        registry(r, &at.key("schema_registry"), "source", ctx);
+        registry(r, &at.key("schema_registry"), "source.kafka", ctx);
     }
     // V-167
     let hb_at = at.key("heartbeat");
@@ -1196,12 +1196,13 @@ fn registry(r: &RawSchemaRegistry, at: &At, block: &str, ctx: &mut Ctx) {
             "V-157",
             &at.key("url"),
             l.loc(),
-            format!("{block}.kafka.schema_registry.url must be an absolute http:// or https:// URL with no user information (user@: give user and password), query or fragment"),
+            format!("{block}.schema_registry.url must be an absolute http:// or https:// URL with no user information (user@: give user and password), query or fragment"),
         );
     }
 }
 
-/// V-148 (the values), V-150, V-151, V-153, V-154 and V-157 (the registry URL's shape).
+/// V-148 (the values), V-150, V-151, V-153 and V-154; V-157 (the registry URL's shape) is
+/// delegated to `registry`.
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     // V-153
     let t_at = at.key("topic");
@@ -1243,7 +1244,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     val(ctx, &k.compression, &at.key("compression"));
     val(ctx, &k.encoding, &at.key("encoding"));
     if let Some(r) = &k.schema_registry {
-        registry(r, &at.key("schema_registry"), "sink", ctx);
+        registry(r, &at.key("schema_registry"), "sink.kafka", ctx);
     }
     if let Some(sasl) = &k.sasl {
         val(ctx, &sasl.mechanism, &at.key("sasl").key("mechanism"));

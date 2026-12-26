@@ -696,6 +696,7 @@ Measured there, 2026-12-26 (Kafka 4.x and Confluent's registry from test-infra, 
   - xtask's `BLOCKS` gains `pipelines.*.source.kafka.schema_registry` and its `.tls`. The sink's
     registry text gains "or `protobuf`".
   - Run `cargo xtask docs`.
+  > Deviation (execution): `subject_strategy`'s default is `Value("topic")`, as the sink's is; the plan's "Note, as the sink's" misread it.
 - [ ] **Step 4: Run the gates.**
 - [ ] **Step 5: Commit** `feat(config): the Kafka source's envelope, encoding and schema registry — V-148, V-156–158 for both blocks`.
 
