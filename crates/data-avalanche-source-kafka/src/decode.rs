@@ -66,18 +66,30 @@ pub enum DecodeFailure {
     Retry(SourceError),
 }
 
+/// A topic's newest messages, as a start read them from the end of its partitions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Newest<'a> {
+    /// Its newest message with a value: each partition's last, the newest by timestamp across
+    /// them.
+    pub value: Option<RawMessage<'a>>,
+    /// Its newest message with a key, the same way: the key schema when `value` has no key (a
+    /// Debezium truncate's).
+    pub keyed: Option<RawMessage<'a>>,
+}
+
 /// Turns a topic's messages into its table's changes.
 #[async_trait]
 pub trait Decoder: Send + Sync {
-    /// The schema of `table`, read from its topic `topic`: the writer's schema of `newest`, its
-    /// newest message with a value, else (none read) what the registry holds for the topic.
-    /// `None` when neither gives one: the table is skipped. [`SourceError::TableHalt`] when the
-    /// table can't be replicated.
+    /// The schema of `table`, read from its topic `topic`: the writer's schema of
+    /// `newest.value`, else (none read) what the registry holds for the topic; its identifier
+    /// `tables.primary_key`, else the key schema of `newest.value`, else of `newest.keyed`, else
+    /// the registry's. `None` when no schema is had: the table is skipped.
+    /// [`SourceError::TableHalt`] when the table can't be replicated.
     async fn schema(
         &self,
         table: &TableRef,
         topic: &str,
-        newest: Option<RawMessage<'_>>,
+        newest: Newest<'_>,
     ) -> Result<Option<TableSchema>, SourceError>;
 
     /// One message of the table `schema` describes. Nothing changes before it returns: a

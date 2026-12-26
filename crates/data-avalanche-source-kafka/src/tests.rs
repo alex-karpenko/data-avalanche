@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use crate::connector::Live;
 use crate::{
-    DecodeFailure, Decoded, Decoder, KafkaConnector, OFFSET_OUT_OF_RANGE, RawMessage, Reading,
-    SOURCE_CHANGED,
+    DecodeFailure, Decoded, Decoder, KafkaConnector, Newest, OFFSET_OUT_OF_RANGE, RawMessage,
+    Reading, SOURCE_CHANGED,
 };
 
 const BROKER: &str = "localhost:59092";
@@ -53,7 +53,7 @@ impl Decoder for Json {
         &self,
         table: &TableRef,
         _topic: &str,
-        _newest: Option<RawMessage<'_>>,
+        _newest: Newest<'_>,
     ) -> Result<Option<TableSchema>, SourceError> {
         if table.name.starts_with("unknown") {
             return Err(SourceError::TableHalt {
@@ -1772,7 +1772,7 @@ impl Decoder for Flaky {
         &self,
         table: &TableRef,
         topic: &str,
-        newest: Option<RawMessage<'_>>,
+        newest: Newest<'_>,
     ) -> Result<Option<TableSchema>, SourceError> {
         Json.schema(table, topic, newest).await
     }
@@ -1892,59 +1892,48 @@ fn json_decoder() -> Arc<crate::KafkaDecoder> {
     )
 }
 
-/// D-M21c.5 (as executed): a Debezium truncate has no key, so a topic whose newest message is
-/// one takes its schema from the keyed message before it, its identifier the key's.
-#[tokio::test]
-async fn a_truncate_last_in_its_topic_leaves_the_identifier_to_the_key_before_it() {
-    require_it!();
-    let prefix = unique("ktrunc");
-    let topic = format!("{prefix}.public.orders");
-    create(&topic, 1).await;
-    let row = |field: &str| {
-        json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": field, "fields": [
-            {"type": "int64", "optional": false, "field": "id"},
-            {"type": "string", "optional": true, "field": "v"},
-        ]})
-    };
-    let value = |op: &str, after: Value| {
-        json!({
-            "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Envelope"), "fields": [
-                row("before"), row("after"), {"type": "string", "optional": false, "field": "op"},
-            ]},
-            "payload": {"before": null, "after": after, "op": op},
-        })
-        .to_string()
-    };
-    let key = json!({
+/// A Debezium JSON change event's value on `topic`: its row `columns` (`(name, type)`, `id`
+/// NOT NULL), `op` and `after`.
+fn dbz_value(topic: &str, op: &str, columns: &[(&str, &str)], after: Value) -> String {
+    let fields: Vec<Value> = columns
+        .iter()
+        .map(|(n, t)| json!({"type": t, "optional": *n != "id", "field": n}))
+        .collect();
+    let row = |field: &str| json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": field, "fields": fields});
+    json!({
+        "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Envelope"), "fields": [
+            row("before"), row("after"), {"type": "string", "optional": false, "field": "op"},
+        ]},
+        "payload": {"before": null, "after": after, "op": op},
+    })
+    .to_string()
+}
+
+/// A Debezium JSON key on `topic`: `id int64`.
+fn dbz_key(topic: &str, id: i64) -> String {
+    json!({
         "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Key"), "fields": [
             {"type": "int64", "optional": false, "field": "id"},
         ]},
-        "payload": {"id": 1},
+        "payload": {"id": id},
     })
-    .to_string();
-    let p = producer();
-    let insert = value("c", json!({"id": 1, "v": "a"}));
-    p.send(
-        FutureRecord::to(&topic)
-            .partition(0)
-            .key(&key)
-            .payload(&insert),
-        T,
-    )
-    .await
-    .map_err(|(e, _)| e)
-    .unwrap();
-    let truncate = value("t", Value::Null);
-    p.send(
-        FutureRecord::<str, str>::to(&topic)
-            .partition(0)
-            .payload(&truncate),
-        T,
-    )
-    .await
-    .map_err(|(e, _)| e)
-    .unwrap();
-    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    .to_string()
+}
+
+/// Sends `value` to `topic`'s `partition`, with `key` or none.
+async fn send_dbz(p: &FutureProducer, topic: &str, partition: i32, key: Option<&str>, value: &str) {
+    let mut record = FutureRecord::<str, str>::to(topic)
+        .partition(partition)
+        .payload(value);
+    if let Some(k) = key {
+        record = record.key(k);
+    }
+    p.send(record, T).await.map_err(|(e, _)| e).unwrap();
+}
+
+/// The one table `resolve_tables` gives, nothing halted or skipped: its columns' names and its
+/// identifier.
+async fn resolved_one(c: &KafkaConnector) -> (Vec<String>, Vec<String>) {
     let resolved = c.resolve_tables().await.unwrap();
     assert!(
         resolved.halted.is_empty() && resolved.skipped.is_empty(),
@@ -1953,14 +1942,66 @@ async fn a_truncate_last_in_its_topic_leaves_the_identifier_to_the_key_before_it
     let [schema] = &resolved.tables[..] else {
         panic!("{resolved:?}")
     };
-    assert_eq!(schema.identifier(), ["id"]);
+    (
+        schema.columns().iter().map(|c| c.name.clone()).collect(),
+        schema.identifier().to_vec(),
+    )
+}
+
+/// D-M21c.5 (as executed): the columns are the newest message's, the Data-Flow spec's; a
+/// Debezium truncate has no key, so the identifier is the key schema of the keyed message before
+/// it.
+#[tokio::test]
+async fn a_truncate_last_in_its_topic_leaves_the_identifier_to_the_key_before_it() {
+    require_it!();
+    let prefix = unique("ktrunc");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let insert = dbz_value(
+        &topic,
+        "c",
+        &[("id", "int64"), ("v", "string")],
+        json!({"id": 1, "v": "a"}),
+    );
+    send_dbz(&p, &topic, 0, Some(&dbz_key(&topic, 1)), &insert).await;
+    // The truncate's writer has a column more: its columns, not the insert's, are the table's.
+    let columns = [("id", "int64"), ("v", "string"), ("w", "int32")];
+    let truncate = dbz_value(&topic, "t", &columns, Value::Null);
+    send_dbz(&p, &topic, 0, None, &truncate).await;
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
     assert_eq!(
-        schema
-            .columns()
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>(),
-        ["id", "v"]
+        resolved_one(&c).await,
+        (vec!["id".into(), "v".into(), "w".into()], vec!["id".into()])
+    );
+    delete(&topic).await;
+}
+
+/// D-M21c.5 (as executed), across partitions: an older keyed message on one and a newer
+/// unkeyed one on another give the newer one's columns and the older one's key.
+#[tokio::test]
+async fn the_columns_are_the_newest_message_s_and_the_key_the_newest_keyed_one_s() {
+    require_it!();
+    let prefix = unique("kmixed");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 2).await;
+    let p = producer();
+    let older = dbz_value(
+        &topic,
+        "c",
+        &[("id", "int64"), ("v", "string")],
+        json!({"id": 1, "v": "a"}),
+    );
+    send_dbz(&p, &topic, 0, Some(&dbz_key(&topic, 1)), &older).await;
+    // A later timestamp than the first's.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let columns = [("id", "int64"), ("v", "string"), ("w", "int32")];
+    let newer = dbz_value(&topic, "c", &columns, json!({"id": 2, "v": "b", "w": 7}));
+    send_dbz(&p, &topic, 1, None, &newer).await;
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    assert_eq!(
+        resolved_one(&c).await,
+        (vec!["id".into(), "v".into(), "w".into()], vec!["id".into()])
     );
     delete(&topic).await;
 }

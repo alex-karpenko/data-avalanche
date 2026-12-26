@@ -16,7 +16,7 @@ use data_avalanche_kafka::{
     RegisteredSchema, RegistryConfig, RegistryError, SchemaRegistry, SchemaType, SubjectStrategy,
 };
 
-use crate::decode::{DecodeFailure, Decoded, Decoder, RawMessage, Reading};
+use crate::decode::{DecodeFailure, Decoded, Decoder, Newest, RawMessage, Reading};
 
 /// How a topic's messages are encoded.
 #[derive(Debug, Clone)]
@@ -224,17 +224,12 @@ impl KafkaDecoder {
         Ok(identifier)
     }
 
-    /// The fields of the registry's latest key schema of `topic`; `None` without one, or when
-    /// `tables.primary_key` names the table's identifier (the key schema isn't asked for).
+    /// The fields of the registry's latest key schema of `topic`; `None` without one.
     async fn registered_key(
         &self,
         registry: &SchemaRegistry,
-        table: &TableRef,
         topic: &str,
     ) -> Result<Option<Vec<String>>, DecodeFailure> {
-        if self.configured_key(table).is_some() {
-            return Ok(None);
-        }
         let (_, subject) = subjects(registry.strategy(), self.config.options.envelope, topic);
         let Some(s) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
@@ -244,14 +239,14 @@ impl KafkaDecoder {
         }))
     }
 
-    /// The registry's latest value schema of `topic` as the table's columns, and its key
-    /// schema's fields; `None` without a value schema.
-    async fn registered(
+    /// The registry's latest value schema of `topic` as the table's columns; `None` without
+    /// one.
+    async fn registered_columns(
         &self,
         registry: &SchemaRegistry,
         table: &TableRef,
         topic: &str,
-    ) -> Result<Option<(Vec<ColumnSchema>, Option<Vec<String>>)>, DecodeFailure> {
+    ) -> Result<Option<Vec<ColumnSchema>>, DecodeFailure> {
         let (subject, _) = subjects(registry.strategy(), self.config.options.envelope, topic);
         let Some(value) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
@@ -260,8 +255,37 @@ impl KafkaDecoder {
             Parsed::Avro(a) => row_columns(a.connect(), &self.options(table)),
         }
         .map_err(halt)?;
-        let key = self.registered_key(registry, table, topic).await?;
-        Ok(Some((columns, key)))
+        Ok(Some(columns))
+    }
+
+    /// The key schema's fields the table's identifier comes from when `tables.primary_key`
+    /// doesn't name it (`None` then, unasked): `message_key`, the newest message's, else the
+    /// newest keyed message's, else (a registry) the latest key subject's.
+    async fn key(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        message_key: Option<Vec<String>>,
+        keyed: Option<RawMessage<'_>>,
+    ) -> Result<Option<Vec<String>>, DecodeFailure> {
+        if self.configured_key(table).is_some() {
+            return Ok(None);
+        }
+        if message_key.is_some() {
+            return Ok(message_key);
+        }
+        if let Some(m) = keyed {
+            // Its key alone: the value may be another writer's, or none (a tombstone).
+            let only_key = RawMessage { value: None, ..m };
+            let (read, _) = self.read(table, &only_key).await?;
+            if read.key.is_some() {
+                return Ok(read.key);
+            }
+        }
+        match &self.registry {
+            Some(registry) => self.registered_key(registry, topic).await,
+            None => Ok(None),
+        }
     }
 }
 
@@ -326,37 +350,32 @@ impl Decoder for KafkaDecoder {
         &self,
         table: &TableRef,
         topic: &str,
-        newest: Option<RawMessage<'_>>,
+        newest: Newest<'_>,
     ) -> Result<Option<TableSchema>, SourceError> {
         let failed = |f| source_error(table, f);
-        let from_message = match newest {
+        let from_message = match newest.value {
             Some(m) => {
                 let (read, _) = self.read(table, &m).await.map_err(failed)?;
                 read.columns.map(|c| (c, read.key))
             }
             None => None,
         };
-        let (columns, key) = match (from_message, &self.registry) {
-            // A message without a key (a keyless topic's) says nothing of the key schema: the
-            // registry's latest says whether there is one.
-            (Some((columns, None)), Some(registry)) => {
-                let key = self
-                    .registered_key(registry, table, topic)
-                    .await
-                    .map_err(failed)?;
-                (columns, key)
-            }
+        let (columns, message_key) = match (from_message, &self.registry) {
             (Some(read), _) => read,
             (None, Some(registry)) => match self
-                .registered(registry, table, topic)
+                .registered_columns(registry, table, topic)
                 .await
                 .map_err(failed)?
             {
-                Some(registered) => registered,
+                Some(columns) => (columns, None),
                 None => return Ok(None),
             },
             (None, None) => return Ok(None),
         };
+        let key = self
+            .key(table, topic, message_key, newest.keyed)
+            .await
+            .map_err(failed)?;
         let halted = |reason| SourceError::TableHalt {
             table: table.clone(),
             reason,
@@ -456,12 +475,11 @@ mod tests {
         value: &str,
         d: &KafkaDecoder,
     ) -> Result<Option<TableSchema>, SourceError> {
-        d.schema(
-            table,
-            "dbz.public.orders",
-            Some(raw(None, value.as_bytes())),
-        )
-        .await
+        let newest = Newest {
+            value: Some(raw(None, value.as_bytes())),
+            keyed: None,
+        };
+        d.schema(table, "dbz.public.orders", newest).await
     }
 
     /// Without a key schema a table has no identifier: a mirror pipeline's halts, a changelog

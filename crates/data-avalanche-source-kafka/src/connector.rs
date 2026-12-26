@@ -20,9 +20,10 @@ use data_avalanche_core::{
 use data_avalanche_kafka::{KafkaClient, RESERVED};
 use rdkafka::Message;
 use rdkafka::config::ClientConfig;
+use rdkafka::message::OwnedMessage;
 
 use crate::consumer::{self, Control, Found, Stats};
-use crate::decode::{Decoder, RawMessage};
+use crate::decode::{Decoder, Newest, RawMessage};
 use crate::stream::{KafkaStream, REPLAY_POLL, StreamSetup};
 use crate::template::TopicTemplate;
 
@@ -346,9 +347,9 @@ impl KafkaConnector {
         Ok((partitions, marks))
     }
 
-    /// Each table's schema at start, from its topic's newest message with a value, else the
-    /// registry (D-M21c.5): a table whose topic gives neither is skipped, one that can't be
-    /// replicated halted.
+    /// Each table's schema at start, from its topic's newest messages (with a value, and with a
+    /// key), else the registry (D-M21c.5): a table whose topic gives no schema is skipped, one
+    /// that can't be replicated halted.
     async fn schemas(
         &self,
         found: Vec<(TableRef, String)>,
@@ -370,17 +371,12 @@ impl KafkaConnector {
         )
         .await?;
         for (t, topic) in found {
-            let raw = newest.get(&topic).and_then(|m| {
-                Some(RawMessage {
-                    topic: &topic,
-                    partition: u32::try_from(m.partition()).ok()?,
-                    offset: u64::try_from(m.offset()).ok()?,
-                    timestamp_ms: m.timestamp().to_millis(),
-                    key: m.key(),
-                    value: m.payload(),
-                })
-            });
-            match self.decoder.schema(&t, &topic, raw).await {
+            let at = newest.get(&topic);
+            let newest = Newest {
+                value: at.and_then(|n| raw(&topic, n.value.as_deref())),
+                keyed: at.and_then(|n| raw(&topic, n.keyed.as_deref())),
+            };
+            match self.decoder.schema(&t, &topic, newest).await {
                 Ok(Some(s)) => out.tables.push(s),
                 Ok(None) => {
                     let why = format!(
@@ -980,6 +976,19 @@ impl SourceConnector for KafkaConnector {
             *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Live::of(kafka, &p.tables);
         }
     }
+}
+
+/// A message a start read, as a decoder reads it.
+fn raw<'a>(topic: &'a str, m: Option<&'a OwnedMessage>) -> Option<RawMessage<'a>> {
+    let m = m?;
+    Some(RawMessage {
+        topic,
+        partition: u32::try_from(m.partition()).ok()?,
+        offset: u64::try_from(m.offset()).ok()?,
+        timestamp_ms: m.timestamp().to_millis(),
+        key: m.key(),
+        value: m.payload(),
+    })
 }
 
 #[cfg(test)]

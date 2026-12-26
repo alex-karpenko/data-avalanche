@@ -11,7 +11,7 @@ use data_avalanche_codec::decode::DecodeOptions;
 use data_avalanche_core::{HaltReason, Op, TableRef};
 use data_avalanche_kafka::{RegistryConfig, RegistryError, SchemaRegistry, SchemaType};
 use data_avalanche_source_kafka::{
-    DecodeFailure, Decoded, Decoder, DecoderConfig, Encoding, KafkaDecoder, RawMessage,
+    DecodeFailure, Decoded, Decoder, DecoderConfig, Encoding, KafkaDecoder, Newest, RawMessage,
 };
 use data_avalanche_testkit::require_it;
 use serde_json::Value;
@@ -97,9 +97,20 @@ async fn through_the_registry(
         })
         .collect();
     // The schema at start: from the registry alone, and from the newest message.
-    let from_registry = decoder.schema(&table, &topic, None).await.unwrap().unwrap();
+    let from_registry = decoder
+        .schema(&table, &topic, Newest::default())
+        .await
+        .unwrap()
+        .unwrap();
     let from_message = decoder
-        .schema(&table, &topic, Some(raw(&topic, &lines[0], 0)))
+        .schema(
+            &table,
+            &topic,
+            Newest {
+                value: Some(raw(&topic, &lines[0], 0)),
+                keyed: None,
+            },
+        )
         .await
         .unwrap()
         .unwrap();

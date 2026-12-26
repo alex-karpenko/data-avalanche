@@ -134,6 +134,9 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   - `#[async_trait] pub trait Decoder: Send + Sync`:
     - `async fn schema(&self, table: &TableRef, topic: &str, newest: Option<RawMessage<'_>>) ->
       Result<Option<TableSchema>, SourceError>`;
+      > Deviation (execution): `newest` is `Newest<'_> { value: Option<RawMessage>, keyed:
+      > Option<RawMessage> }` (re-exported), the topic's newest message with a value and its
+      > newest with a key (D-M21c.5's deviation).
     - `async fn decode(&self, schema: &TableSchema, message: &RawMessage<'_>) -> Result<Reading,
       DecodeFailure>`.
   - `pub enum Encoding { Json, Avro(RegistryConfig), Protobuf(RegistryConfig) }`;
@@ -295,8 +298,9 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     `PHYSICAL_TABLE_FIELD`). Without either, a mirror pipeline's table halts `NO_IDENTIFIER`, and
     a changelog pipeline's is read keyless. `TableSchema::new` checks the identifier as for the
     other sources: present, NOT NULL, not floating-point, primitive.
-  > Deviation (execution): each partition's newest message is its last with a key and a value,
-  > else its last with a value — a Debezium truncate has no key.
+  > Deviation (execution): the columns are the spec's newest message's; the identifier's key
+  > schema is that message's key, else the newest keyed message's in the window (a Debezium
+  > truncate has no key), else the registry's latest key subject.
 - **D-M21c.6 — a schema change mid-stream is a signal.**
   - Each `Reading` carries the writer's columns (a JSON message parses its own; a registry
     message's are the parsed schema's).

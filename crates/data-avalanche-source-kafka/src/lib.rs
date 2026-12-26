@@ -17,7 +17,7 @@ mod stream;
 mod template;
 
 pub use connector::{KafkaConnector, OFFSET_OUT_OF_RANGE, SOURCE_CHANGED};
-pub use decode::{DecodeFailure, Decoded, Decoder, RawMessage, Reading};
+pub use decode::{DecodeFailure, Decoded, Decoder, Newest, RawMessage, Reading};
 pub use kafka_decoder::{DecoderConfig, Encoding, KafkaDecoder};
 pub use template::TopicTemplate;
 

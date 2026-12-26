@@ -561,50 +561,80 @@ pub(crate) async fn first_messages(
     .await
 }
 
-/// How many messages back from a partition's end [`newest_messages`] reads for one with a value.
+/// How many messages back from a partition's end [`newest_messages`] reads.
 pub(crate) const NEWEST_WINDOW: u64 = 64;
 
-/// Each partition's newest messages up to its end: its last with a key and a value, and its
-/// last with a value and no key after that one.
-struct Newest {
-    ends: BTreeMap<(String, u32), u64>,
-    done: BTreeSet<(String, u32)>,
-    keyed: BTreeMap<(String, u32), OwnedMessage>,
-    unkeyed: BTreeMap<(String, u32), OwnedMessage>,
+/// A topic's newest messages in its windows ([`newest_messages`]): the one its schema comes
+/// from, and the one its key schema comes from when that one has no key.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TopicNewest {
+    /// Each partition's last message with a value, the newest by timestamp across them.
+    pub value: Option<Arc<OwnedMessage>>,
+    /// Each partition's last message with a key, the newest by timestamp across them.
+    pub keyed: Option<Arc<OwnedMessage>>,
 }
 
-impl Newest {
+/// Each partition's last message with a value, and its last with a key, up to its end.
+#[derive(Default)]
+struct NewestRead {
+    ends: BTreeMap<(String, u32), u64>,
+    done: BTreeSet<(String, u32)>,
+    value: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+    keyed: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+}
+
+impl NewestRead {
     /// `key` read to its end: paused, so its later messages aren't fetched meanwhile.
     fn done(&mut self, c: &BaseConsumer, key: (String, u32)) {
+        if self.done.contains(&key) {
+            return;
+        }
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition(&key.0, key.1 as i32);
-        if self.done.insert(key)
-            && let Err(e) = c.pause(&tpl)
-        {
+        if let Err(e) = c.pause(&tpl) {
             tracing::warn!("reading the newest messages: pausing a partition read to its end: {e}");
         }
+        self.done.insert(key);
+    }
+
+    /// `m`, a message of partition `at` before its end: its newest with a value, with a key, or
+    /// both.
+    fn keep(&mut self, at: (String, u32), m: Arc<OwnedMessage>) {
+        if m.payload().is_some() {
+            self.value.insert(at.clone(), Arc::clone(&m));
+        }
+        if m.key().is_some() {
+            self.keyed.insert(at, m);
+        }
+    }
+
+    /// Each topic's newest message with a value and with a key, across its partitions.
+    fn topics(self) -> BTreeMap<String, TopicNewest> {
+        let mut out: BTreeMap<String, TopicNewest> = BTreeMap::new();
+        for (topic, m) in newest_by_topic(self.value) {
+            out.entry(topic).or_default().value = Some(m);
+        }
+        for (topic, m) in newest_by_topic(self.keyed) {
+            out.entry(topic).or_default().keyed = Some(m);
+        }
+        out
     }
 }
 
-impl PartitionRead for Newest {
+impl PartitionRead for NewestRead {
     fn message(&mut self, c: &BaseConsumer, m: &BorrowedMessage<'_>) {
         let (Ok(p), Ok(offset)) = (u32::try_from(m.partition()), u64::try_from(m.offset())) else {
             return;
         };
-        let key = (m.topic().to_owned(), p);
-        let Some(&end) = self.ends.get(&key) else {
+        let at = (m.topic().to_owned(), p);
+        let Some(&end) = self.ends.get(&at) else {
             return;
         };
-        if offset < end && m.payload().is_some() {
-            if m.key().is_some() {
-                self.unkeyed.remove(&key);
-                self.keyed.insert(key.clone(), m.detach());
-            } else {
-                self.unkeyed.insert(key.clone(), m.detach());
-            }
+        if offset < end && (m.payload().is_some() || m.key().is_some()) {
+            self.keep(at.clone(), Arc::new(m.detach()));
         }
         if offset + 1 >= end {
-            self.done(c, key);
+            self.done(c, at);
         }
     }
 
@@ -622,18 +652,18 @@ impl PartitionRead for Newest {
     }
 }
 
-/// The newest message with a value of each topic in `reads` (`topic, partition, low, end`), read
-/// by one consumer of its own (`cfg`): each partition from [`NEWEST_WINDOW`] messages before its
-/// end (or its start) up to its end. A partition's newest is its last message with a key and a
-/// value, else its last with a value (a Debezium truncate has no key, and would hide the key
-/// schema); across a topic's partitions a keyed one wins first, then the newest by timestamp. A
-/// topic with no such message in its windows is left out. A partition that doesn't reach its
-/// end within `wait` is `Transient`: its newest message is unknown, so the start is retried.
+/// The newest messages of each topic in `reads` (`topic, partition, low, end`), read by one
+/// consumer of its own (`cfg`): each partition from [`NEWEST_WINDOW`] messages before its end
+/// (or its start) up to its end. Per topic, [`TopicNewest`]: its newest message with a value
+/// (each partition's last, the newest by timestamp across them, the Data-Flow spec's), and its
+/// newest with a key, the same way (a Debezium truncate has no key). A topic with neither in its
+/// windows is left out. A partition that doesn't reach its end within `wait` is `Transient`: its
+/// newest messages are unknown, so the start is retried.
 pub(crate) async fn newest_messages(
     cfg: ClientConfig,
     reads: Vec<(String, u32, u64, u64)>,
     wait: Duration,
-) -> Result<BTreeMap<String, OwnedMessage>, SourceError> {
+) -> Result<BTreeMap<String, TopicNewest>, SourceError> {
     let reads: Vec<_> = reads
         .into_iter()
         .filter(|(_, _, low, end)| end > low)
@@ -648,14 +678,12 @@ pub(crate) async fn newest_messages(
             tpl.add_partition_offset(topic, *p as i32, Offset::Offset(from as i64))
                 .map_err(|e| classify(&e, "assign"))?;
         }
-        let newest = Newest {
+        let newest = NewestRead {
             ends: reads
                 .into_iter()
                 .map(|(topic, p, _, end)| ((topic, p), end))
                 .collect(),
-            done: BTreeSet::new(),
-            keyed: BTreeMap::new(),
-            unkeyed: BTreeMap::new(),
+            ..NewestRead::default()
         };
         let newest = read_partitions(&cfg, &tpl, wait, "the newest messages", newest)?;
         if !newest.complete() {
@@ -670,29 +698,20 @@ pub(crate) async fn newest_messages(
                 silent.join(", ")
             )));
         }
-        Ok(newest_of_topics(newest.keyed, newest.unkeyed))
+        Ok(newest.topics())
     })
     .await
 }
 
-/// Each topic's newest of its partitions' candidates: a keyed one first (`keyed`, else
-/// `unkeyed`, per partition), then the newest by timestamp, the lower partition on a tie.
-fn newest_of_topics<M: Message>(
-    keyed: BTreeMap<(String, u32), M>,
-    mut unkeyed: BTreeMap<(String, u32), M>,
-) -> BTreeMap<String, M> {
-    for (k, m) in keyed {
-        unkeyed.insert(k, m);
-    }
-    let rank = |m: &M| {
-        (
-            m.key().is_some(),
-            m.timestamp().to_millis().unwrap_or(i64::MIN),
-        )
-    };
-    let mut out: BTreeMap<String, M> = BTreeMap::new();
-    for ((topic, _), m) in unkeyed {
-        if out.get(&topic).is_none_or(|have| rank(&m) > rank(have)) {
+/// Each topic's newest of its partitions' messages `per_partition`, by timestamp, the lower
+/// partition on a tie.
+fn newest_by_topic(
+    per_partition: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+) -> BTreeMap<String, Arc<OwnedMessage>> {
+    let ts = |m: &OwnedMessage| m.timestamp().to_millis().unwrap_or(i64::MIN);
+    let mut out: BTreeMap<String, Arc<OwnedMessage>> = BTreeMap::new();
+    for ((topic, _), m) in per_partition {
+        if out.get(&topic).is_none_or(|have| ts(&m) > ts(have)) {
             out.insert(topic, m);
         }
     }
@@ -706,38 +725,52 @@ mod tests {
 
     use super::*;
 
-    /// A topic's newest message: a partition's keyed candidate wins over its unkeyed one, a keyed
-    /// partition over an unkeyed one, then the later timestamp.
+    /// A topic's two newest messages: each partition's last with a value and its last with a
+    /// key, each the newest by timestamp across the partitions. A truncate (a value, no key)
+    /// after an insert is the value's, the insert the key's; an older keyed message on one
+    /// partition and a newer unkeyed one on another split the same way; a tombstone (a key, no
+    /// value) is only the key's.
     #[test]
-    fn the_newest_message_is_a_keyed_one_first() {
+    fn the_newest_messages_are_the_last_with_a_value_and_the_last_with_a_key() {
         use rdkafka::Timestamp;
-        let m = |topic: &str, p: i32, ts: i64, key: bool| {
-            OwnedMessage::new(
-                Some(b"v".to_vec()),
+        let m = |topic: &str, p: i32, offset: i64, ts: i64, key: bool, value: bool| {
+            Arc::new(OwnedMessage::new(
+                value.then(|| b"v".to_vec()),
                 key.then(|| b"k".to_vec()),
                 topic.to_owned(),
                 Timestamp::CreateTime(ts),
                 p,
-                0,
+                offset,
                 None,
-            )
+            ))
         };
-        let keyed = BTreeMap::from([
-            (("a".to_owned(), 0), m("a", 0, 10, true)),
-            (("b".to_owned(), 0), m("b", 0, 10, true)),
-            (("b".to_owned(), 1), m("b", 1, 20, true)),
-        ]);
-        let unkeyed = BTreeMap::from([
-            (("a".to_owned(), 0), m("a", 0, 30, false)),
-            (("a".to_owned(), 1), m("a", 1, 40, false)),
-            (("c".to_owned(), 0), m("c", 0, 5, false)),
-        ]);
-        let out = newest_of_topics(keyed, unkeyed);
+        let mut r = NewestRead::default();
+        let mut keep = |m: Arc<OwnedMessage>| {
+            let at = (m.topic().to_owned(), u32::try_from(m.partition()).unwrap());
+            r.keep(at, m);
+        };
+        // An insert, then a truncate.
+        keep(m("a", 0, 0, 10, true, true));
+        keep(m("a", 0, 1, 20, false, true));
+        // An older keyed message on partition 0, a newer unkeyed one on partition 1.
+        keep(m("b", 0, 0, 10, true, true));
+        keep(m("b", 1, 0, 30, false, true));
+        // A tombstone alone.
+        keep(m("c", 0, 0, 5, true, false));
+        let out = r.topics();
+        let at = |m: &Option<Arc<OwnedMessage>>| m.as_ref().map(|m| (m.partition(), m.offset()));
         let got: Vec<_> = out
             .iter()
-            .map(|(t, m)| (t.as_str(), m.partition(), m.key().is_some()))
+            .map(|(t, n)| (t.as_str(), at(&n.value), at(&n.keyed)))
             .collect();
-        assert_eq!(got, [("a", 0, true), ("b", 1, true), ("c", 0, false)]);
+        assert_eq!(
+            got,
+            [
+                ("a", Some((0, 1)), Some((0, 0))),
+                ("b", Some((1, 0)), Some((0, 0))),
+                ("c", None, Some((0, 0))),
+            ]
+        );
     }
 
     #[test]
