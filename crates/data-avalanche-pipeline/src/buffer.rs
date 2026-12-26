@@ -383,6 +383,7 @@ impl TableBuffer {
                 let before =
                     self.conform(event.before.as_ref().expect("validated"), Image::Before)?;
                 let key = self.key(&before)?;
+                self.ordered(&key, event)?;
                 let row = self.row(RowKind::Delete, before, event);
                 self.put_open(key, row);
             }
@@ -428,6 +429,10 @@ impl TableBuffer {
                     // writes NULL for a moved key the target doesn't have yet (Data-Flow TOAST
                     // step 4; its metric comes with a later milestone).
                 }
+                self.ordered(&key, event)?;
+                if let Some(old) = &moved {
+                    self.ordered(old, event)?;
+                }
                 if let (Some(old), Some((_, before))) = (moved, before) {
                     let row = self.row(RowKind::Delete, before, event);
                     self.put_open(old, row);
@@ -438,6 +443,23 @@ impl TableBuffer {
         }
         self.open_events += 1;
         Ok(())
+    }
+
+    /// A key's buffered image and `event` must be ordered by `_seq` for keep-last to pick the
+    /// newer: a Kafka key read from two partitions of the topic within one flush isn't (KS-P1).
+    /// The table halts rather than guess which change came last.
+    fn ordered(&self, key: &Key, event: &CdcEvent) -> Result<(), AccumulatorError> {
+        match self.latest(key) {
+            Some(stored) if stored.seq.partial_cmp(&event.change_seq).is_none() => {
+                Err(self.halt(HaltReason::NotReplicable {
+                    reason: format!(
+                        "a key's changes came at {} and {}, whose order is unknown (a Kafka key in two partitions of its topic, after the topic's partitions were added or its key changed); re-snapshot the table",
+                        stored.seq, event.change_seq
+                    ),
+                }))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn put_open(&mut self, key: Key, row: CollapsedRow) {
@@ -732,6 +754,33 @@ mod tests {
         assert_eq!((rows[0].kind, rows[0].op), (RowKind::Upsert, Op::Update));
         assert_eq!(rows[0].values[1], text("c"));
         assert_eq!(rows[0].seq, SourceSeq::Pg(Lsn(3)));
+    }
+
+    /// KS-P1: a Kafka key's changes from two partitions have no order, so the table halts; within
+    /// one partition the later offset wins, across the two layers too.
+    #[test]
+    fn a_kafka_key_from_two_partitions_halts_the_table() {
+        let kafka = |partition, offset, e: CdcEvent| CdcEvent {
+            change_seq: SourceSeq::Kafka { partition, offset },
+            ..e
+        };
+        let mut b = buffer();
+        b.apply(&kafka(0, 5, insert(0, 1, "a"))).unwrap();
+        b.commit_txn();
+        b.apply(&kafka(0, 6, update(0, 1, text("b")))).unwrap();
+        b.apply(&kafka(1, 0, insert(0, 2, "c"))).unwrap();
+        assert_eq!(
+            halt_code(b.apply(&kafka(1, 1, update(0, 1, text("d"))))),
+            "TABLE_NOT_REPLICABLE"
+        );
+        assert_eq!(
+            halt_code(b.apply(&kafka(1, 2, delete(0, 1)))),
+            "TABLE_NOT_REPLICABLE"
+        );
+        let rows = flush(&mut b);
+        assert_eq!(rows.len(), 2);
+        let one = rows.iter().find(|r| r.values[0] == ColumnValue::Int64(1));
+        assert_eq!(one.unwrap().values[1], text("b"), "{rows:?}");
     }
 
     #[test]

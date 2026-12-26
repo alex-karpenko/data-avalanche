@@ -133,6 +133,8 @@ fn cells(rows: &[CollapsedRow], column: usize) -> Vec<&ColumnValue> {
 ///   `_seq`, which can tie with the rows an earlier run wrote the same way (the `_op` order then
 ///   decides); a moved start does the same. `_lsn` is the frontier. The binlog is in commit order,
 ///   so `_seq` alone orders it within one server's log.
+/// - Kafka: `_seq` is `known`, the last message's (`partition`, `offset`), else the lowest; `_lsn`
+///   is the frontier. A Kafka `_seq` orders changes only within one partition (DA-SRC-43).
 pub(crate) fn made_order(
     frontier: &SourcePosition,
     known: Option<SourceSeq>,
@@ -150,7 +152,14 @@ pub(crate) fn made_order(
                 index: 0,
             }),
         ),
-        _ => (
+        SourcePosition::Kafka(_) => (
+            frontier.clone(),
+            known.unwrap_or(SourceSeq::Kafka {
+                partition: 0,
+                offset: 0,
+            }),
+        ),
+        SourcePosition::MySqlGtid(_) | SourcePosition::MariaDbGtid(_) => (
             frontier.clone(),
             known.unwrap_or(SourceSeq::Binlog {
                 file_index: 0,
@@ -854,6 +863,17 @@ mod tests {
         assert_eq!(
             made_order(&gtid, None).1.lineage_text(),
             "0000000000:00000000000000000000:0000000000"
+        );
+        // Kafka: the last message's, else the lowest.
+        let kafka = SourcePosition::parse_tagged("kafka:t/0=5,t/1=3").unwrap();
+        let last = SourceSeq::Kafka {
+            partition: 1,
+            offset: 2,
+        };
+        assert_eq!(made_order(&kafka, Some(last)), (kafka.clone(), last));
+        assert_eq!(
+            made_order(&kafka, None).1.lineage_text(),
+            "0000000000:00000000000000000000"
         );
     }
 
