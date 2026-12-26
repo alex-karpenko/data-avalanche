@@ -12,9 +12,9 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 
 | Rule | Severity | Where | Rule text |
 |---|---|---|---|
-| <span id="v-001"></span>V-001 | error | `source` | After merge, the engine block matching type is present when that engine has required fields: postgres must be present; an absent mysql block means all defaults. (The foreign block: V-003.) |
+| <span id="v-001"></span>V-001 | error | `source` | After merge, the engine block matching type is present when that engine has required fields: postgres and kafka must be present; an absent mysql block means all defaults. (The foreign block: V-003.) |
 | <span id="v-002"></span>V-002 | error | `sink.iceberg.catalog` | Exactly one sub-block (glue/hive/rest); if type is set it must equal the present block. |
-| <span id="v-003"></span>V-003 | error | `source.{postgres,mysql}` | Engine block present must match type; the foreign engine block is forbidden. |
+| <span id="v-003"></span>V-003 | error | `source.{postgres,mysql,kafka}` | Engine block present must match type; the foreign engine block is forbidden. |
 | <span id="v-004"></span>V-004 | error | `top` | pipelines key present (may be {}). |
 | <span id="v-005"></span>V-005 | error | `top` | globals present. |
 | <span id="v-006"></span>V-006 | error | `globals.state.bucket` | Present. |
@@ -30,7 +30,7 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-016"></span>V-016 | error | `globals.api.auth` | ∈ {none, basic, jwt, oauth2}. |
 | <span id="v-017"></span>V-017 | error | `globals.log.level` | Valid level / EnvFilter syntax. |
 | <span id="v-018"></span>V-018 | error | `globals.log.format` | ∈ {json, compact, pretty}. |
-| <span id="v-019"></span>V-019 | error | `source.type` | ∈ {postgres, mysql}. |
+| <span id="v-019"></span>V-019 | error | `source.type` | ∈ {postgres, mysql, kafka}. |
 | <span id="v-020"></span>V-020 | error | `source.ssl_mode` | ∈ {disable, allow, prefer, require, verify-ca, verify-full}. |
 | <span id="v-021"></span>V-021 | error | `source.mysql.replication_type` | ∈ {binlog, gtid}. |
 | <span id="v-022"></span>V-022 | error | `tables.snapshots.mode (and overrides values)` | ∈ {never, initial, always, dump_always, dump_initial}. |
@@ -122,7 +122,7 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-114"></span>V-114 | error | `sink.delta.timestamp_ntz_as` | ∈ {timestamp_ntz, timestamp, string}. |
 | <span id="v-115"></span>V-115 | error | `sink.iceberg.catalog.type / sink.iceberg.catalog.hive` | hive → error: the pinned iceberg-rust HMS catalog cannot commit (update_table is FeatureUnsupported; DA-CAT-6). Lifted when a pinned … |
 | <span id="v-116"></span>V-116 | error | `sink.iceberg.catalog.rest.auth` | sigv4 → error: the pinned iceberg-rust REST client has no SigV4 signing (DA-CAT-7; upstream #3082/#3092). none/bearer/oauth2 unaffected; … |
-| <span id="v-117"></span>V-117 | error | `tables.include/exclude globs, when source.type = postgres` | Must be schema.table: one . between a non-empty schema part and a non-empty table part (globs allowed within each part). |
+| <span id="v-117"></span>V-117 | error | `tables.include/exclude globs, when source.type = postgres or kafka` | Must be schema.table: one . between a non-empty schema part and a non-empty table part (globs allowed within each part). |
 | <span id="v-118"></span>V-118 | error | `source.timeouts.snapshot` | ≥ 10s. |
 | <span id="v-119"></span>V-119 | error | `sink.delta.merge_memory_limit` | ≥ 16 MiB when set. |
 | <span id="v-120"></span>V-120 | error | `source.mysql.server_id` | ≥ 1 when set. Unique per source server (host + port) across pipelines, set or derived: two dumps under one id end each other. |
@@ -149,15 +149,15 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-141"></span>V-141 | error | `globals.sink.delta.merge_concurrency` | An integer is 1 – 1024 (0 would admit no MERGE; off is no limit). |
 | <span id="v-142"></span>V-142 | error | `sink.object_store.encoding` | ∈ {parquet, jsonl, jsona, cbor, avro, csv}. |
 | <span id="v-143"></span>V-143 | error | `sink.object_store.compression` | ∈ {none, gzip, zstd}; gzip or zstd only with encoding jsonl, jsona, cbor or csv (parquet compresses inside the file, avro is written uncompressed). |
-| <span id="v-144"></span>V-144 | error | `sink.kafka.brokers` | At least one host:port. |
+| <span id="v-144"></span>V-144 | error | `sink.kafka.brokers, source.kafka.brokers` | At least one host:port. |
 | <span id="v-145"></span>V-145 | error | `state.bucket with sink.type kafka` | Required (on the pipeline or in defaults): a Kafka sink has no bucket to co-locate the pipeline's state under. |
 | <span id="v-146"></span>V-146 | error | `sink.bucket with sink.type kafka` | Not allowed: the sink writes topics. |
 | <span id="v-147"></span>V-147 | error | `sink.prefix with sink.type kafka` | 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-': the prefix is {prefix} in the topics' names (by default &lt;prefix&gt;.&lt;schema&gt;.&lt;table&gt;) and starts the default markers topic's. |
-| <span id="v-148"></span>V-148 | error | `sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}. |
-| <span id="v-149"></span>V-149 | error | `sink.kafka.sasl, sink.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. |
+| <span id="v-148"></span>V-148 | error | `sink.kafka.security_protocol, sasl.mechanism, compression, encoding, schema_registry.subject_strategy / source.kafka.security_protocol, sasl.mechanism` | security_protocol ∈ {plaintext, ssl, sasl_plaintext, sasl_ssl}; sasl.mechanism ∈ {plain, scram-sha-256, scram-sha-512}; compression ∈ {none, gzip, snappy, lz4, zstd}; encoding ∈ {json, avro, protobuf}; schema_registry.subject_strategy ∈ {topic, record, topic_record}. |
+| <span id="v-149"></span>V-149 | error | `sink.kafka.sasl, sink.kafka.tls, source.kafka.sasl, source.kafka.tls` | sasl is required with sasl_plaintext and sasl_ssl (sasl_ssl is the default) and not allowed otherwise; it needs user and password or credentials_file (not both). tls is allowed only with ssl and sasl_ssl; cert and key go together. |
 | <span id="v-150"></span>V-150 | error | `sink.kafka.properties` | No key the sink sets (bootstrap.servers, transactional.id, enable.idempotence, acks, partitioner, compression.type, compression.codec, message.max.bytes, transaction.timeout.ms, security.protocol, isolation.level, enable.auto.commit, enable.partition.eof, group.id), none of their librdkafka aliases (metadata.broker.list, request.required.acks, auto.commit.enable), no key with sasl or ssl in its name (enable.ssl.certificate.verification among them), and no plugin.library.paths. |
 | <span id="v-151"></span>V-151 | error | `sink.kafka.max_message_bytes, transaction_timeout, partitions, replication_factor` | max_message_bytes 1KiB – 1000000000 bytes (librdkafka's message.max.bytes range); transaction_timeout 1s – 15m; partitions and replication_factor ≥ 1 when set. |
-| <span id="v-152"></span>V-152 | warning | `sink.kafka.sasl.mechanism plain with security_protocol sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. |
+| <span id="v-152"></span>V-152 | warning | `sink.kafka.sasl.mechanism / source.kafka.sasl.mechanism, plain with security_protocol sasl_plaintext` | Warns: PLAIN sends the password itself, so without TLS it crosses the network unencrypted. |
 | <span id="v-153"></span>V-153 | error | `sink.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-'; not empty; without "_data_avalanche_" (reserved for markers topics). |
 | <span id="v-154"></span>V-154 | error | `sink.kafka.markers_topic` | 1–249 of a-z, A-Z, 0-9, '.', '_' and '-', containing "_data_avalanche_". |
 | <span id="v-155"></span>V-155 | error | `sink.kafka.markers_topic across pipelines` | Two kafka pipelines on one cluster never share a markers topic (its default is &lt;prefix&gt;._data_avalanche_markers): a broker in both brokers lists, in any order and whatever its host's case, marks one cluster. Lists with no broker in common may still reach one cluster (they are only where the clients start), which the config can't tell: give such pipelines their own markers topics too. |
@@ -167,3 +167,10 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-159"></span>V-159 | error | `sink.prefix, when sink.kafka.encoding = avro or protobuf` | Each dot-separated part of the prefix (by default the pipeline's id) is a name, a letter or '_' then letters, digits and '_': the prefix names the tables' schemas, &lt;prefix&gt;.&lt;schema&gt;.&lt;table&gt;.Envelope, or .Value in mirror (an Avro record's full name, a Protobuf package). |
 | <span id="v-160"></span>V-160 | error | `sink.kafka.schema_registry.subject_strategy with tables sharing a topic` | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. |
 | <span id="v-161"></span>V-161 | error | `sink.kafka.tombstones, when sink.write_mode = mirror` | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. |
+| <span id="v-162"></span>V-162 | error | `source.host, port, db, user, password, credentials_file, ssl_mode, ssl_cert, ssl_key, ssl_ca, when source.type = kafka` | Not allowed: a Kafka source reads brokers (source.kafka), not a database. |
+| <span id="v-163"></span>V-163 | error | `source.kafka.offset_reset_action` | ∈ {error, re_snapshot}. |
+| <span id="v-164"></span>V-164 | error | `source.kafka.topic` | A template of {prefix}, {schema}, {table} and a-z, A-Z, 0-9, '.', '_', '-', naming {schema} and {table} once each (a topic's name gives its table); without "_data_avalanche_". |
+| <span id="v-165"></span>V-165 | error | `source.kafka.prefix` | Required when source.kafka.topic names {prefix} (the default does) and not allowed otherwise; 1–200 characters of a-z, A-Z, 0-9, '.', '_' and '-'. |
+| <span id="v-166"></span>V-166 | error | `source.kafka.properties` | No key the source sets (bootstrap.servers, group.id, enable.auto.commit, enable.auto.offset.store, auto.offset.reset, isolation.level, enable.partition.eof, statistics.interval.ms, security.protocol), none of their librdkafka aliases (metadata.broker.list, auto.commit.enable), no key with sasl or ssl in its name, and no plugin.library.paths. |
+| <span id="v-167"></span>V-167 | error | `source.kafka.heartbeat` | 1s – 10m. |
+| <span id="v-168"></span>V-168 | error | `source.toast_strategy = re_query, when source.type = kafka` | Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4). |

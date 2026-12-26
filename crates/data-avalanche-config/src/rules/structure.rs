@@ -9,6 +9,7 @@ use crate::enums::{
 use crate::leaf::Leaf;
 use crate::path::YamlPath;
 use crate::raw::*;
+use crate::units::HostPort;
 
 pub(crate) fn check(raw: &RawConfig, merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
     let root = At::config(YamlPath::root());
@@ -217,21 +218,44 @@ fn schema_registry(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     }
 }
 
-/// V-144, V-149 and V-152: the brokers, the security settings each protocol needs, and PLAIN
-/// without TLS.
+/// The sink's registry, then its client (V-144, V-149, V-152).
 fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
     schema_registry(k, at, ctx);
+    kafka_client(
+        "sink.kafka",
+        Client {
+            brokers: &k.brokers,
+            security_protocol: &k.security_protocol,
+            sasl: &k.sasl,
+            tls: &k.tls,
+        },
+        at,
+        ctx,
+    );
+}
+
+/// A Kafka client's leaves, wherever its block is (`sink.kafka`, `source.kafka`).
+struct Client<'a> {
+    brokers: &'a Option<Vec<Leaf<HostPort>>>,
+    security_protocol: &'a Option<Leaf<KafkaSecurity>>,
+    sasl: &'a Option<RawSasl>,
+    tls: &'a Option<RawKafkaTls>,
+}
+
+/// V-144, V-149 and V-152 on the client of `block`: the brokers, the security settings each
+/// protocol needs, and PLAIN without TLS.
+fn kafka_client(block: &str, k: Client<'_>, at: &At, ctx: &mut Ctx) {
     if k.brokers.as_ref().is_none_or(Vec::is_empty) {
         ctx.error(
             "V-144",
             &at.key("brokers"),
             None,
-            "sink.kafka.brokers needs at least one host:port",
+            format!("{block}.brokers needs at least one host:port"),
         );
     }
-    let protocol = match &k.security_protocol {
+    let protocol = match k.security_protocol {
         None => Some(KafkaSecurity::SaslSsl),
-        Some(_) => ctx.peek(&k.security_protocol),
+        Some(_) => ctx.peek(k.security_protocol),
     };
     let Some(protocol) = protocol else {
         return;
@@ -243,11 +267,11 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
         KafkaSecurity::SaslSsl => (true, true),
     };
     // A templated protocol shows as its `${VAR}` text, never the value it resolved to (§11.1).
-    let name = match &k.security_protocol {
+    let name = match k.security_protocol {
         Some(l) if is_templated(l) => format!("{:?} (resolved value hidden)", l.text()),
         _ => protocol.as_str().to_owned(),
     };
-    match (&k.sasl, uses_sasl) {
+    match (k.sasl, uses_sasl) {
         (None, true) => ctx.error(
             "V-149",
             &at.key("sasl"),
@@ -258,7 +282,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
             "V-149",
             &at.key("sasl"),
             None,
-            format!("sink.kafka.sasl applies only to security_protocol sasl_plaintext or sasl_ssl, not {name}"),
+            format!("{block}.sasl applies only to security_protocol sasl_plaintext or sasl_ssl, not {name}"),
         ),
         (Some(sasl), true) => {
             let s_at = at.key("sasl");
@@ -280,33 +304,33 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
                     "V-149",
                     &s_at,
                     None,
-                    "sink.kafka.sasl takes user and password, or credentials_file, not both",
+                    format!("{block}.sasl takes user and password, or credentials_file, not both"),
                 ),
                 (false, false) => ctx.error(
                     "V-149",
                     &s_at,
                     None,
-                    "sink.kafka.sasl needs user and password, or credentials_file",
+                    format!("{block}.sasl needs user and password, or credentials_file"),
                 ),
                 (true, false) if sasl.user.is_none() || sasl.password.is_none() => ctx.error(
                     "V-149",
                     &s_at,
                     None,
-                    "sink.kafka.sasl needs both user and password",
+                    format!("{block}.sasl needs both user and password"),
                 ),
                 _ => {}
             }
         }
         (None, false) => {}
     }
-    if let Some(tls) = &k.tls {
+    if let Some(tls) = k.tls {
         if !uses_tls {
             ctx.error(
                 "V-149",
                 &at.key("tls"),
                 None,
                 format!(
-                    "sink.kafka.tls applies only to security_protocol ssl or sasl_ssl, not {name}"
+                    "{block}.tls applies only to security_protocol ssl or sasl_ssl, not {name}"
                 ),
             );
         } else if tls.cert.is_some() != tls.key.is_some() {
@@ -314,7 +338,7 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) {
                 "V-149",
                 &at.key("tls"),
                 None,
-                "sink.kafka.tls.cert and key go together: a client certificate needs its key",
+                format!("{block}.tls.cert and key go together: a client certificate needs its key"),
             );
         }
     }
@@ -372,6 +396,15 @@ fn required_fields(p: &RawPipeline, at: &At, ctx: &mut Ctx) {
 }
 
 fn source(s: &RawSource, at: &At, ctx: &mut Ctx) {
+    let kind = if s.kind.is_none() {
+        Some(SourceType::Postgres)
+    } else {
+        ctx.peek(&s.kind)
+    };
+    if kind == Some(SourceType::Kafka) {
+        kafka_source(s, at, ctx);
+        return;
+    }
     // V-008, V-009
     if missing(ctx, &s.host, &at.key("host")) {
         ctx.error(
@@ -404,15 +437,11 @@ fn source(s: &RawSource, at: &At, ctx: &mut Ctx) {
         }
     }
     // V-001, V-003, V-011
-    let kind = if s.kind.is_none() {
-        Some(SourceType::Postgres)
-    } else {
-        ctx.peek(&s.kind)
-    };
     let Some(kind) = kind else { return };
-    let (own, foreign, own_present, foreign_present) = match kind {
-        SourceType::Postgres => ("postgres", "mysql", s.postgres.is_some(), s.mysql.is_some()),
-        SourceType::Mysql => ("mysql", "postgres", s.mysql.is_some(), s.postgres.is_some()),
+    let (own, own_present) = match kind {
+        SourceType::Postgres => ("postgres", s.postgres.is_some()),
+        SourceType::Mysql => ("mysql", s.mysql.is_some()),
+        SourceType::Kafka => unreachable!("checked above"),
     };
     // Every `mysql` field has a default, so only a missing `postgres` block is an error (D-M1.5).
     if !own_present && kind == SourceType::Postgres {
@@ -423,14 +452,7 @@ fn source(s: &RawSource, at: &At, ctx: &mut Ctx) {
             "source.type is postgres but there is no source.postgres block (publication and slot are required)",
         );
     }
-    if foreign_present {
-        ctx.error(
-            "V-003",
-            &at.key(foreign),
-            None,
-            format!("source.{foreign} is not allowed when source.type is {own}"),
-        );
-    }
+    foreign_engine_blocks(s, own, at, ctx);
     if let (SourceType::Postgres, Some(pg)) = (kind, &s.postgres) {
         let pg_at = at.key("postgres");
         for (key, leaf) in [("publication", &pg.publication), ("slot", &pg.slot)] {
@@ -443,6 +465,96 @@ fn source(s: &RawSource, at: &At, ctx: &mut Ctx) {
                 );
             }
         }
+    }
+}
+
+/// V-003: an engine block other than `own`'s.
+fn foreign_engine_blocks(s: &RawSource, own: &str, at: &At, ctx: &mut Ctx) {
+    for (name, present) in [
+        ("postgres", s.postgres.is_some()),
+        ("mysql", s.mysql.is_some()),
+        ("kafka", s.kafka.is_some()),
+    ] {
+        if present && name != own {
+            ctx.error(
+                "V-003",
+                &at.key(name),
+                None,
+                format!("source.{name} is not allowed when source.type is {own}"),
+            );
+        }
+    }
+}
+
+/// A Kafka source: V-162 (no database keys), V-001 and V-003 (its block), the client (V-144,
+/// V-149, V-152) and V-165 (`prefix` iff the topic template names `{prefix}`).
+fn kafka_source(s: &RawSource, at: &At, ctx: &mut Ctx) {
+    let database_keys = [
+        ("host", s.host.is_some()),
+        ("port", s.port.is_some()),
+        ("db", s.db.is_some()),
+        ("user", s.user.is_some()),
+        ("password", s.password.is_some()),
+        ("credentials_file", s.credentials_file.is_some()),
+        ("ssl_mode", s.ssl_mode.is_some()),
+        ("ssl_cert", s.ssl_cert.is_some()),
+        ("ssl_key", s.ssl_key.is_some()),
+        ("ssl_ca", s.ssl_ca.is_some()),
+    ];
+    for (key, present) in database_keys {
+        if present {
+            ctx.error(
+                "V-162",
+                &at.key(key),
+                None,
+                format!("source.{key} is not allowed when source.type is kafka: the source reads brokers (source.kafka), not a database"),
+            );
+        }
+    }
+    foreign_engine_blocks(s, "kafka", at, ctx);
+    let Some(k) = &s.kafka else {
+        ctx.error(
+            "V-001",
+            &at.key("kafka"),
+            None,
+            "source.type is kafka but there is no source.kafka block (brokers are required)",
+        );
+        return;
+    };
+    let k_at = at.key("kafka");
+    kafka_client(
+        "source.kafka",
+        Client {
+            brokers: &k.brokers,
+            security_protocol: &k.security_protocol,
+            sasl: &k.sasl,
+            tls: &k.tls,
+        },
+        &k_at,
+        ctx,
+    );
+    // V-165: the prefix fills `{prefix}`; the default template has it.
+    let template = match &k.topic {
+        None => Some(crate::resolved::KAFKA_SOURCE_TOPIC_DEFAULT.to_owned()),
+        Some(l) => ctx.text(l, &k_at.key("topic")),
+    };
+    let Some(template) = template else { return };
+    let named = template.contains("{prefix}");
+    let has = !missing(ctx, &k.prefix, &k_at.key("prefix"));
+    if named && !has {
+        ctx.error(
+            "V-165",
+            &k_at.key("prefix"),
+            None,
+            "source.kafka.prefix is required: source.kafka.topic (by default {prefix}.{schema}.{table}) names {prefix}, the topic prefix Debezium's topic.prefix gives",
+        );
+    } else if !named && has {
+        ctx.error(
+            "V-165",
+            &k_at.key("prefix"),
+            k.prefix.as_ref().and_then(|l| l.loc()),
+            "source.kafka.prefix is set but source.kafka.topic doesn't name {prefix}",
+        );
     }
 }
 

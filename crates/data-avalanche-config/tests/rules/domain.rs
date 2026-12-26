@@ -3,7 +3,8 @@
 use serde_json::{Value, json};
 
 use crate::cases::{
-    Case, Edit, Expect::*, case, mysql_delta, pg_delta, pg_iceberg, pg_kafka, pg_object,
+    Case, Edit, Expect::*, case, kafka_delta, mysql_delta, pg_delta, pg_iceberg, pg_kafka,
+    pg_object,
 };
 
 fn catalog(value: Value) -> Value {
@@ -12,6 +13,11 @@ fn catalog(value: Value) -> Value {
 
 fn kafka(key: &str, value: Value) -> Value {
     pg_kafka().set(&format!("/pipelines/p/sink/kafka/{key}"), value)
+}
+
+/// The Kafka source's base with `source.kafka.<key>` set.
+fn source_kafka(key: &str, value: Value) -> Value {
+    kafka_delta().set(&format!("/pipelines/p/source/kafka/{key}"), value)
 }
 
 /// A Kafka sink writing Avro, its registry at `http://registry:8081`.
@@ -189,6 +195,114 @@ pub fn cases() -> Vec<Case> {
             "a topic per table under the topic strategy",
             avro,
         ),
+        // the Kafka source (§9.2.3)
+        case("V-162", Error, "kafka with a host", || {
+            kafka_delta().set("/pipelines/p/source/host", json!("db"))
+        }),
+        case("V-162", Error, "kafka with a password", || {
+            kafka_delta().set("/pipelines/p/source/password", json!("${PW}"))
+        }),
+        case("V-162", Silent, "kafka without database keys", kafka_delta),
+        case("V-001", Error, "kafka without its block", || {
+            kafka_delta().del("/pipelines/p/source/kafka")
+        }),
+        case("V-003", Error, "kafka with a postgres block", || {
+            kafka_delta().set(
+                "/pipelines/p/source/postgres",
+                json!({ "publication": "a", "slot": "b" }),
+            )
+        }),
+        case("V-144", Error, "a kafka source without brokers", || {
+            source_kafka("brokers", json!([]))
+        }),
+        case(
+            "V-149",
+            Error,
+            "a kafka source over sasl_ssl without sasl",
+            || kafka_delta().del("/pipelines/p/source/kafka/sasl"),
+        ),
+        case("V-149", Silent, "a kafka source over plaintext", || {
+            kafka_delta().del("/pipelines/p/source/kafka/sasl").set(
+                "/pipelines/p/source/kafka/security_protocol",
+                json!("plaintext"),
+            )
+        }),
+        case(
+            "V-152",
+            Warning,
+            "a kafka source's plain password unencrypted",
+            || {
+                source_kafka("security_protocol", json!("sasl_plaintext"))
+                    .set("/pipelines/p/source/kafka/sasl/mechanism", json!("plain"))
+            },
+        ),
+        case("V-148", Error, "a kafka source's protocol tls", || {
+            source_kafka("security_protocol", json!("tls"))
+        }),
+        case("V-163", Error, "offset_reset_action latest", || {
+            source_kafka("offset_reset_action", json!("latest"))
+        }),
+        case("V-163", Silent, "offset_reset_action re_snapshot", || {
+            source_kafka("offset_reset_action", json!("re_snapshot"))
+        }),
+        case("V-164", Error, "a source topic without {table}", || {
+            source_kafka("topic", json!("{prefix}.{schema}"))
+        }),
+        case(
+            "V-164",
+            Error,
+            "a source topic naming {table} twice",
+            || source_kafka("topic", json!("{schema}.{table}.{table}")),
+        ),
+        case(
+            "V-164",
+            Error,
+            "a source topic with the markers' name",
+            || source_kafka("topic", json!("{prefix}._data_avalanche_.{schema}.{table}")),
+        ),
+        case("V-164", Silent, "a source topic without {prefix}", || {
+            source_kafka("topic", json!("cdc.{schema}.{table}"))
+                .del("/pipelines/p/source/kafka/prefix")
+        }),
+        case("V-165", Error, "no prefix for the default topic", || {
+            kafka_delta().del("/pipelines/p/source/kafka/prefix")
+        }),
+        case("V-165", Error, "a prefix the topic doesn't name", || {
+            source_kafka("topic", json!("cdc.{schema}.{table}"))
+        }),
+        case("V-165", Error, "a prefix with a space", || {
+            source_kafka("prefix", json!("a b"))
+        }),
+        case(
+            "V-165",
+            Silent,
+            "the default topic with its prefix",
+            kafka_delta,
+        ),
+        case("V-166", Error, "a source property the source sets", || {
+            source_kafka("properties", json!({ "auto.offset.reset": "earliest" }))
+        }),
+        case("V-166", Error, "a source ssl property", || {
+            source_kafka("properties", json!({ "ssl.ca.location": "x" }))
+        }),
+        case("V-166", Silent, "a source client.id", || {
+            source_kafka("properties", json!({ "client.id": "cdc" }))
+        }),
+        case("V-167", Error, "a heartbeat of 20m", || {
+            source_kafka("heartbeat", json!("20m"))
+        }),
+        case("V-167", Silent, "a heartbeat of 5s", || {
+            source_kafka("heartbeat", json!("5s"))
+        }),
+        case("V-168", Error, "re_query on a kafka source", || {
+            kafka_delta().set("/pipelines/p/source/toast_strategy", json!("re_query"))
+        }),
+        case("V-168", Silent, "re_query on postgres", || {
+            pg_delta().set("/pipelines/p/source/toast_strategy", json!("re_query"))
+        }),
+        case("V-117", Error, "a kafka include without a schema", || {
+            kafka_delta().set("/pipelines/p/tables/include", json!(["orders"]))
+        }),
         // the Kafka sink (§9.4.5)
         case("V-144", Error, "no brokers", || kafka("brokers", json!([]))),
         case("V-144", Silent, "two brokers", pg_kafka),

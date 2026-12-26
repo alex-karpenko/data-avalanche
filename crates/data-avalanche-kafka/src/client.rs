@@ -182,6 +182,53 @@ impl KafkaClient {
 mod tests {
     use super::*;
 
+    /// M21b: the config's client, here a `source.kafka` block, becomes the client's settings
+    /// whole: the brokers in order, the protocol, SASL, the TLS PEMs and the properties.
+    #[test]
+    fn from_config_takes_every_setting() {
+        let yaml = r#"
+config_version: 1
+globals: { state: { bucket: app-state } }
+pipelines:
+  p:
+    id: p
+    source:
+      type: kafka
+      kafka:
+        brokers: ["k2:9093", "k1:9092"]
+        prefix: dbz
+        sasl: { mechanism: scram-sha-256, user: cdc, password: pw }
+        tls: { ca: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" }
+        properties: { client.id: cdc }
+    tables: { include: [public.*] }
+    sink: { type: delta, bucket: lake }
+"#;
+        let c = data_avalanche_config::load_str(
+            yaml,
+            &BTreeMap::new(),
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        )
+        .unwrap_or_else(|r| panic!("{r:?}"))
+        .config;
+        let source = c.pipelines["p"].source.kafka.clone().unwrap();
+        let k = KafkaClient::from_config(&source.client);
+        assert_eq!(k.brokers, ["k2:9093", "k1:9092"]);
+        assert_eq!(k.security, Security::SaslSsl);
+        let sasl = k.sasl.as_ref().unwrap();
+        assert_eq!(
+            (sasl.mechanism, sasl.user.as_str(), sasl.password.as_str()),
+            (SaslMechanism::ScramSha256, "cdc", "pw")
+        );
+        assert!(
+            k.tls
+                .ca
+                .as_deref()
+                .is_some_and(|ca| ca.contains("BEGIN CERTIFICATE"))
+        );
+        assert_eq!((k.tls.cert.as_deref(), k.tls.key.as_deref()), (None, None));
+        assert_eq!(k.properties["client.id"], "cdc");
+    }
+
     #[test]
     fn the_default_is_sasl_over_tls_with_the_system_s_roots() {
         let mut c = KafkaClient::new(vec!["k1:9092".into(), "k2:9092".into()]);

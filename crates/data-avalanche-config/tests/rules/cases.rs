@@ -125,8 +125,21 @@ pub fn pg_kafka() -> Value {
         .set("/pipelines/p/state", json!({ "bucket": "state" }))
 }
 
+/// Kafka (Debezium's topics of prefix `shop`) → Delta, pipeline `p`.
+pub fn kafka_delta() -> Value {
+    pg_delta().set(
+        "/pipelines/p/source",
+        json!({ "type": "kafka", "kafka": {
+            "brokers": ["kafka-1:9092"],
+            "prefix": "shop",
+            "sasl": { "user": "cdc", "password": "${PW}" },
+        } }),
+    )
+}
+
 pub fn bases() -> Vec<(&'static str, Value)> {
     vec![
+        ("kafka_delta", kafka_delta()),
         ("pg_delta", pg_delta()),
         ("mysql_delta", mysql_delta()),
         ("pg_iceberg", pg_iceberg()),

@@ -1249,10 +1249,10 @@ mod tests {
         other.source.port += 1;
         assert!(!shares(&x, &other));
         let mut other = pg(|p| p.publication = "x_pub".into());
-        other.source.host = "10.0.0.9".into();
+        other.source.host = Some("10.0.0.9".into());
         assert!(!shares(&x, &other));
         let mut other = pg(|p| p.slot = "x_slot".into());
-        other.source.db = "other".into();
+        other.source.db = Some("other".into());
         assert!(!shares(&x, &other));
         // MySQL has no slot: the same server is no share; its sink and its state are.
         let mysql = |p: &Pipeline| {

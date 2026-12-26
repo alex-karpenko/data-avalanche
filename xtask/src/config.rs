@@ -96,6 +96,18 @@ const BLOCKS: &[(&str, &str)] = &[
         "The MySQL or MariaDB binlog stream (`type: mysql`).",
     ),
     (
+        "pipelines.*.source.kafka",
+        "Change topics (`type: kafka`): Debezium's, or another pipeline's Kafka sink's, each topic a table, read with `isolation.level=read_committed` from offsets the pipeline's own state keeps.",
+    ),
+    (
+        "pipelines.*.source.kafka.sasl",
+        "SASL authentication, for `security_protocol` `sasl_plaintext` or `sasl_ssl`.",
+    ),
+    (
+        "pipelines.*.source.kafka.tls",
+        "TLS material (PEM), for `security_protocol` `ssl` or `sasl_ssl`.",
+    ),
+    (
         "pipelines.*.tables",
         "Which tables replicate, and per-table settings. Per-table keys name the table exactly: `schema.table` on PostgreSQL, the bare name on MySQL.",
     ),

@@ -450,7 +450,8 @@ walk_fields!(RawSource {
     timeouts,
     toast_strategy,
     postgres,
-    mysql
+    mysql,
+    kafka
 });
 walk_fields!(RawSink {
     kind,

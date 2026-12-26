@@ -257,6 +257,24 @@ pub(crate) struct RawSource {
     pub toast_strategy: L<ToastStrategy>,
     pub postgres: Option<RawPostgres>,
     pub mysql: Option<RawMysql>,
+    pub kafka: Option<RawSourceKafka>,
+}
+
+/// `source.kafka` (§9.2.3): the client's leaves as `sink.kafka` has them, then the source's own.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSourceKafka {
+    pub brokers: Option<Vec<Leaf<HostPort>>>,
+    pub topic: L<String>,
+    pub prefix: L<String>,
+    pub security_protocol: L<KafkaSecurity>,
+    pub sasl: Option<RawSasl>,
+    pub tls: Option<RawKafkaTls>,
+    pub group_id: L<String>,
+    pub commit_offsets: L<bool>,
+    pub offset_reset_action: L<OffsetResetAction>,
+    pub heartbeat: L<Duration>,
+    pub properties: Option<BTreeMap<String, Leaf<String>>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

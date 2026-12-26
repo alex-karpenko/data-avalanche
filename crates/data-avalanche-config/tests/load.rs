@@ -48,7 +48,10 @@ fn spec_example_resolves() {
     let orders = &cfg.pipelines["orders_pg"];
     assert_eq!(orders.name, "orders-pg");
     assert_eq!(orders.source.port, 5432);
-    assert_eq!(orders.source.credentials.password().expose(), "orders-pw");
+    assert_eq!(
+        orders.source.credentials().unwrap().password().expose(),
+        "orders-pw"
+    );
     assert_eq!(
         orders.source.postgres.as_ref().unwrap().heartbeat,
         Duration::from_secs(60)
@@ -92,7 +95,7 @@ fn spec_example_resolves() {
     assert_eq!(events.source.port, 3306);
     assert!(events.source.postgres.is_none());
     assert!(
-        matches!(&events.source.credentials, Credentials::File { user, .. } if user == "events")
+        matches!(events.source.credentials(), Ok(Credentials::File { user, .. }) if user == "events")
     );
     assert_eq!(
         events.source.mysql.as_ref().unwrap().replication_type,

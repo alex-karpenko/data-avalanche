@@ -82,12 +82,13 @@ impl fmt::Debug for Connector {
 impl Connector {
     pub(crate) fn new(source: &Source) -> Result<Self, SourceError> {
         let ssl = ssl_opts(source).map_err(SourceError::Permanent)?;
+        let credentials = source.credentials().map_err(SourceError::Permanent)?;
         let opts = OptsBuilder::default()
-            .ip_or_hostname(source.host.clone())
+            .ip_or_hostname(source.host().to_owned())
             .tcp_port(source.port)
-            .db_name(Some(source.db.clone()))
-            .user(Some(source.credentials.user()))
-            .pass(Some(source.credentials.password().expose()))
+            .db_name(Some(source.db().to_owned()))
+            .user(Some(credentials.user()))
+            .pass(Some(credentials.password().expose()))
             .init(SESSION_SETUP.to_vec())
             .ssl_opts(ssl);
         Ok(Self {

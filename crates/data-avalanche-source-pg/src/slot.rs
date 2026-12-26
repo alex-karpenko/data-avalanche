@@ -936,7 +936,7 @@ impl PgConnector {
             }
             on_source_change(
                 slot.as_ref(),
-                &self.pipeline.source.db,
+                self.pipeline.source.db(),
                 self.slot_name(),
                 self.pg.slot_management,
             )
@@ -944,7 +944,7 @@ impl PgConnector {
             decide(
                 checkpoint,
                 slot.as_ref(),
-                &self.pipeline.source.db,
+                self.pipeline.source.db(),
                 self.slot_name(),
                 self.pg.slot_management,
                 self.live().slot_on_orphan,

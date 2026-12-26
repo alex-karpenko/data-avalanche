@@ -73,12 +73,13 @@ impl Connector {
                 control_tls(source).map_err(SourceError::Permanent)?,
             )),
         };
+        let credentials = source.credentials().map_err(SourceError::Permanent)?;
         Ok(Self {
-            host: source.host.clone(),
+            host: source.host().to_owned(),
             port: source.port,
-            db: source.db.clone(),
-            user: source.credentials.user().to_owned(),
-            password: source.credentials.password().expose().to_owned(),
+            db: source.db().to_owned(),
+            user: credentials.user().to_owned(),
+            password: credentials.password().expose().to_owned(),
             ssl_mode: source.ssl_mode,
             timeouts: source.timeouts.clone(),
             files,

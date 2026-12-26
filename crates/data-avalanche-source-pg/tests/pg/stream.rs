@@ -737,13 +737,13 @@ async fn the_slot_s_stale_reader_is_ended() {
     .await
     .expect("another replication role");
     let mut p = pipeline(&n, &["*"], "", "");
-    p.source.credentials = data_avalanche_config::Credentials::Inline {
+    p.source.credentials = Some(data_avalanche_config::Credentials::Inline {
         user: "it_other_reader".into(),
         password: data_avalanche_config::Secret::new(
             "other",
             &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
         ),
-    };
+    });
     let mut foreign = connector(&p).open_stream(&from, &tables).await.unwrap();
     each(&a, &[format!("INSERT INTO {}.a VALUES (2)", n.schema)]).await;
     collect(&mut foreign, 1, 20).await;
