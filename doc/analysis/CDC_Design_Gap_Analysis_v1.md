@@ -2227,11 +2227,19 @@ and applied before the code. Probe K8 (`prototypes/stream-capability/`) came fir
   order across partitions (a panic in most shuffles of 21 rows), sorted by `SourceSeq::total_cmp`
   now; I1, the stream's position moves past commit markers at each heartbeat, so it reaches a
   transactional topic's end (a rescan's finding applies, the lag is 0); I2–I5, the start's checks
-  above and the fingerprint a replay's last message gives; I6, the KS-P1 halt's reason; I7, the
+  above and the fingerprint a replay's last message gives; a second fix wave (N1, N2) for the
+  re-review's findings, below; I6, the KS-P1 halt's reason; I7, the
   reads go past the consumer group's failures. Limits recorded:
-  - a partition without a fingerprint isn't checked, warned at the start: one at its end after a
-    recovery or a first start until its next message, so an idle one under `snapshots.mode:
-    never` stays unchecked (R12, beside D-M21b.2's limits);
+  - a partition without a fingerprint isn't checked, warned at the start (a `dump_*` table's
+    topic isn't): one at its end after a recovery without a replay until its next message, so
+    an idle one under `snapshots.mode: never` stays unchecked (R12, beside D-M21b.2's limits);
+  - past a commit marker the start reads the message before it (fix wave 2, R15: the re-review's
+    N1, the identity of an idle transactional partition went unchecked); left as warnings: an
+    aborted transaction at the tail (more than one marker before the position), and a topic
+    created again and written past the marker before the start (another timestamp there reads
+    as compaction);
+  - an offset past the log's end is "created again, or its log truncated" (an unclean leader
+    election truncates too); a topic-level metadata error fails only a read of that topic (R16);
   - a key in two partitions halts its table, and a re-snapshot replays the same order and halts
     again (I6): the recovery is M21c's `source` order, the docs M21d's;
   - a table excluded, then included again after retention passed, keeps its stale offsets: the

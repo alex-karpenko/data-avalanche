@@ -200,6 +200,10 @@ then a Kafka pipeline's config validates, and its start is refused with one clea
   - `KAFKA_SOURCE_CHANGED`: either `the checkpoint was read on <identity>, the brokers are
     <identity>`, or `<topic>/<p>: the message at offset <n> has timestamp <t>, not <ts>: the
     topic was deleted and created again` (`no message at offset <n>` when none comes);
+    *superseded in part by the review (see Deviations, I2/I3, fix wave 2): "no message" is now
+    an offset past the log's end, `…: no message at offset <n> (the log ends at <end>): the
+    topic was deleted and created again, or its log truncated`; a read with no answer is
+    `Transient`;*
   - both are exported from `data-avalanche-source-kafka` as `OFFSET_OUT_OF_RANGE` and
     `SOURCE_CHANGED`.
 
@@ -210,11 +214,13 @@ then a Kafka pipeline's config validates, and its start is refused with one clea
 
   A fingerprint whose message is gone (another offset comes first) warns `<topic>/<p>: the
   message at offset <n> is gone (compacted?), the next is at <o>: the topic's identity isn't
-  checked`, and the start resumes.
+  checked`, and the start resumes. *(Since the review, the message before such an offset is
+  read too: see Deviations, R15.)*
 - **The KS-P1 halt:** `HaltReason::NotReplicable` (`TABLE_NOT_REPLICABLE`), reason verbatim:
   `a key's changes came at <seq> and <seq>, whose order is unknown (a Kafka key in two partitions
   of its topic, after the topic's partitions were added or its key changed); re-snapshot the
-  table`.
+  table`. *Superseded by the review (Deviations, I6): a re-snapshot replays the same order, so
+  the reason no longer advises one.*
 - **Unchanged:**
   - every PostgreSQL and MySQL path, apart from the accessors;
   - the sinks;
@@ -972,8 +978,8 @@ Found while the tasks ran (2026-12-26); the whole-branch review will append its 
     rdkafka's `Drop` polls until closed): `the_consumers_close_off_the_runtime`,
     `a_consumer_is_dropped_off_the_runtime_s_thread`, `without_a_runtime_a_consumer_is_dropped_in_place`;
   - R8: a non-fatal librdkafka error event (transport, resolve, all brokers down) is read past,
-    not an error that ends the stream; `message_at` (the start's fingerprint read) reads past it
-    too. `recovers` decides, the auth codes and fatal errors still fail:
+    not an error that ends the stream; the start's fingerprint read (`message_at`, since the
+    review `first_messages`) reads past it too. `recovers` decides, the auth codes and fatal errors still fail:
     `a_broker_down_doesn_t_end_the_stream`, `only_what_librdkafka_recovers_from_is_read_past`;
   - R7: a position lost mid-stream halts under `offset_reset_action: error` (Data-Flow 2c, config
     §9.2.3: "a lost position is an error, never a jump"; `reset_position` returns
@@ -1006,8 +1012,9 @@ The whole-branch review's fix wave (2026-12-26; rulings R9–R14 in the ledger):
 - **I2, I3 (R10):** a stored offset past the log's end is `KAFKA_SOURCE_CHANGED` (as is a
   partition the topic no longer has), checked before the range; a fingerprint read that gets no
   answer within `timeouts.command` is `Transient`, not "created again"; a marker at `next − 1`
-  decides nothing (a warning): `a_topic_created_again_shorter_is_another_source`,
-  `only_a_message_read_at_the_offset_decides`, `a_fingerprint_on_a_commit_marker_decides_nothing`.
+  decides nothing (a warning; fix wave 2 reads the message before it):
+  `a_topic_created_again_shorter_is_another_source`, `only_a_message_read_at_the_offset_decides`,
+  the commit-marker test.
 - **I4:** `reset_position` compares the lost checkpoint's cluster with the brokers' first: on
   another, `SourceChanged` under `re_snapshot` (the start runs again), a `KAFKA_SOURCE_CHANGED`
   halt under `error` (the core contract: only a source configured to recover returns
@@ -1041,6 +1048,32 @@ The whole-branch review's fix wave (2026-12-26; rulings R9–R14 in the ledger):
   stream closed); the wording (M15); a comment in `structure.rs` (M16). M17 (R13) and the dump
   skip in `open` (R14, a comment) are records only.
 
+Fix wave 2 (2026-12-26; the re-review's N1, N2 and record drift, rulings R15–R17):
+
+- **N1 (R15):** with the position past a commit marker (R9), a start's read at `next − 1` found
+  the marker and only warned, so an idle transactional partition's identity went unchecked (a
+  topic created again by a producer of the same shape would resume silently). Where that offset
+  holds no message, the message before it is read once more: every offset between the
+  fingerprinted message and the position was passed without a message, so a message exactly at
+  `next − 2` is the fingerprinted one. The same timestamp resumes; another is
+  `KAFKA_SOURCE_CHANGED`, but only when the consumer read past `next − 1` with nothing after it.
+  With a later message there, the offset may as well have been compacted away, so another
+  timestamp stays the warning. A replay that ends by its tick gives the position its last
+  replayed message's timestamp, so a first start of a transactional topic is fingerprinted
+  too. Tests: `a_fingerprint_behind_a_commit_marker_is_checked` (the real timestamp, and a wrong
+  one, before and after a message follows the marker), `a_replay_of_a_transactional_topic_leaves_a_fingerprint`,
+  `the_message_before_a_marker_is_the_fingerprinted_one`. Left, each a warning: an aborted
+  transaction at the tail (more than one marker before the position), and a topic created again
+  and written past the marker before the start.
+- **N2 (R16):** a topic-level metadata error fails only a caller that reads that topic (the
+  tables' topics; in `resolve_tables`, the template's), so an unrelated topic's error stops
+  neither a start nor the watchdog's read: `a_topic_the_broker_can_t_describe_fails_only_its_own_read`.
+- **R17:** an offset past the log's end reads "…: the topic was deleted and created again, or
+  its log truncated" (an unclean leader election truncates too); no "has no fingerprint" warning
+  for a `dump_*` table's topic, which stays in the position unread (the extended
+  `a_checkpoint_of_another_cluster_is_another_source`); the Global Constraints' superseded texts
+  are marked where they stand.
+
 ## Carried
 
 - **To M21c:**
@@ -1056,8 +1089,10 @@ The whole-branch review's fix wave (2026-12-26; rulings R9–R14 in the ledger):
 - **To M21d:**
   - the E2E runs, among them a broker with ACLs: the reads past a group authorization failure
     (R11, 🧪);
-  - the docs site's Kafka source page (the fingerprint's limits: a message compacted away, a
-    commit marker at `next − 1`, a partition without one, MirrorMaker; retention and the
+  - the docs site's Kafka source page (the fingerprint's limits: a message compacted away, an
+    aborted transaction at the tail, a topic created again and written past a commit marker, a
+    partition without one, MirrorMaker; an offset past the log's end also after an unclean
+    leader election; retention and the
     replay; `read_committed` producers; the KS-P1 halt, which a re-snapshot doesn't clear, I6;
     a table excluded and included again after retention passed keeps its stale offsets and the
     start's range check halts the whole pipeline, R13);
