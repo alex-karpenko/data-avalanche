@@ -16,6 +16,12 @@ pub mod binlog;
 
 pub use binlog::{BinlogFilePos, BinlogPosError, parse_binlog_index};
 
+pub mod kafka;
+
+pub use kafka::{
+    KafkaOffsets, KafkaOffsetsParseError, PartitionOffset, TOPIC_NAME_MAX, topic_name_error,
+};
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
@@ -23,7 +29,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-/// A source position in one of the four engine dialects (roadmap §3.2). `committed_position`
+/// A source position in one of the five engine dialects (roadmap §3.2). `committed_position`
 /// markers and state files store it as a self-describing tagged string (D-IMPL-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourcePosition {
@@ -31,6 +37,8 @@ pub enum SourcePosition {
     MySqlGtid(GtidSet),
     MariaDbGtid(MariaGtidState),
     BinlogFile(BinlogFilePos),
+    /// Kafka: each partition's next offset (DA-SRC-43).
+    Kafka(KafkaOffsets),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -53,6 +61,7 @@ impl SourcePosition {
             Self::MySqlGtid(_) => "mysql-gtid",
             Self::MariaDbGtid(_) => "mariadb-gtid",
             Self::BinlogFile(_) => "binlog",
+            Self::Kafka(_) => "kafka",
         }
     }
 
@@ -72,7 +81,8 @@ impl SourcePosition {
     }
 
     /// True when `other` is already included in `self` (PG/binlog: `>=`; GTID: subset;
-    /// MariaDB: every domain at an equal or later sequence).
+    /// MariaDB: every domain at an equal or later sequence; Kafka: every partition at an equal or
+    /// later offset).
     pub fn covers(&self, other: &Self) -> Result<bool, PositionError> {
         match (self, other) {
             (Self::Pg(a), Self::Pg(b)) => Ok(a >= b),
@@ -81,6 +91,7 @@ impl SourcePosition {
             (Self::BinlogFile(a), Self::BinlogFile(b)) => {
                 Ok(Self::binlog_order(a, b)? != Ordering::Less)
             }
+            (Self::Kafka(a), Self::Kafka(b)) => Ok(a.covers(b)),
             _ => Err(self.mismatch(other)),
         }
     }
@@ -89,7 +100,9 @@ impl SourcePosition {
     /// (Data-Flow, S-M19a.3, S-M18e.2): PostgreSQL strictly past the commit LSN (a delivered
     /// transaction's end can equal the next one's commit LSN, probe K11, DA-SINK-21);
     /// file/position mode strictly past `txn`, the transaction's start, as a stored position never
-    /// falls inside a transaction; GTIDs when the set holds the GTID.
+    /// falls inside a transaction; GTIDs when the set holds the GTID; Kafka when the position
+    /// covers the message's partition past it (a transaction is one message, its identity the
+    /// offset after it).
     pub fn landed(&self, txn: &Self) -> Result<bool, PositionError> {
         match (self, txn) {
             (Self::Pg(a), Self::Pg(b)) => Ok(a > b),
@@ -97,7 +110,8 @@ impl SourcePosition {
                 Ok(Self::binlog_order(a, b)? == Ordering::Greater)
             }
             (Self::MySqlGtid(_), Self::MySqlGtid(_))
-            | (Self::MariaDbGtid(_), Self::MariaDbGtid(_)) => self.covers(txn),
+            | (Self::MariaDbGtid(_), Self::MariaDbGtid(_))
+            | (Self::Kafka(_), Self::Kafka(_)) => self.covers(txn),
             _ => Err(self.mismatch(txn)),
         }
     }
@@ -115,6 +129,7 @@ impl SourcePosition {
                 };
                 Ok(Self::BinlogFile(later.clone()))
             }
+            (Self::Kafka(a), Self::Kafka(b)) => Ok(Self::Kafka(a.union(b))),
             _ => Err(self.mismatch(other)),
         }
     }
@@ -132,18 +147,21 @@ impl SourcePosition {
                 };
                 Ok(Self::BinlogFile(earlier.clone()))
             }
+            (Self::Kafka(a), Self::Kafka(b)) => Ok(Self::Kafka(a.intersect(b))),
             _ => Err(self.mismatch(other)),
         }
     }
 
     /// The position in its dialect's own text form, without the tag: `0/16B3748`, a canonical
-    /// GTID set, `0-1-42`, `mysql-bin.000003:154`. The `_lsn` lineage column holds this.
+    /// GTID set, `0-1-42`, `mysql-bin.000003:154`, `orders/0=42@1798274027656`. The `_lsn` lineage
+    /// column holds this.
     pub fn untagged(&self) -> String {
         match self {
             Self::Pg(v) => v.to_string(),
             Self::MySqlGtid(v) => v.to_string(),
             Self::MariaDbGtid(v) => v.to_string(),
             Self::BinlogFile(v) => v.to_string(),
+            Self::Kafka(v) => v.to_string(),
         }
     }
 
@@ -174,6 +192,10 @@ impl SourcePosition {
                 .parse()
                 .map(Self::BinlogFile)
                 .map_err(|e| err(e.to_string())),
+            "kafka" => rest
+                .parse()
+                .map(Self::Kafka)
+                .map_err(|e: KafkaOffsetsParseError| err(e.reason)),
             other => Err(err(format!("unknown dialect {other:?}"))),
         }
     }
@@ -186,6 +208,7 @@ impl fmt::Display for SourcePosition {
             Self::MySqlGtid(v) => write!(f, "mysql-gtid:{v}"),
             Self::MariaDbGtid(v) => write!(f, "mariadb-gtid:{v}"),
             Self::BinlogFile(v) => write!(f, "binlog:{v}"),
+            Self::Kafka(v) => write!(f, "kafka:{v}"),
         }
     }
 }
@@ -228,6 +251,7 @@ mod tests {
             &format!("mysql-gtid:{A}:1-5"),
             "mariadb-gtid:0-1-42",
             "binlog:mysql-bin.000003:154",
+            "kafka:shop.public.orders/0=42@1798274027656,shop.public.orders/1=7",
         ] {
             let p = pos(tagged);
             assert_eq!(p.to_string(), tagged);
@@ -243,6 +267,7 @@ mod tests {
             (&format!("mysql-gtid:{A}:1-5"), &format!("{A}:1-5")),
             ("mariadb-gtid:0-1-42", "0-1-42"),
             ("binlog:mysql-bin.000003:154", "mysql-bin.000003:154"),
+            ("kafka:t/0=42@17,t/1=7", "t/0=42@17,t/1=7"),
         ] {
             assert_eq!(pos(tagged).untagged(), untagged);
         }
@@ -418,5 +443,25 @@ mod tests {
         assert_eq!(json, "\"pg:0/16B3748\"");
         assert_eq!(serde_json::from_str::<SourcePosition>(&json).unwrap(), p);
         assert!(serde_json::from_str::<SourcePosition>("\"nope:1\"").is_err());
+    }
+
+    #[test]
+    fn a_kafka_position_combines_only_with_a_kafka_position() {
+        let k = pos("kafka:t/0=5,t/1=3");
+        assert_eq!(k.dialect(), "kafka");
+        assert!(k.covers(&pos("kafka:t/0=5")).unwrap());
+        assert!(!k.covers(&pos("kafka:t/2=1")).unwrap());
+        assert!(k.landed(&pos("kafka:t/1=3")).unwrap());
+        assert!(!k.landed(&pos("kafka:t/1=4")).unwrap());
+        assert_eq!(
+            k.union(&pos("kafka:t/1=9")).unwrap(),
+            pos("kafka:t/0=5,t/1=9")
+        );
+        assert_eq!(
+            k.intersect(&pos("kafka:t/1=1")).unwrap(),
+            pos("kafka:t/1=1")
+        );
+        assert!(k.covers(&pos("pg:0/1")).is_err());
+        assert!("kafka:t/x=1".parse::<SourcePosition>().is_err());
     }
 }

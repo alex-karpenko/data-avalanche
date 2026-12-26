@@ -45,11 +45,12 @@ pub use sink::{
     TableFacts, TableSpec, TransformKind, TxnPin, WriteMode,
 };
 pub use source::{
-    ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KeysetCursor, MySqlDetail,
-    PgDetail, Preflight, Prepared, PublicationDetail, Replay, ReplayChunk, RescanReport,
-    ResolvedTables, RetainedLog, SchemaHint, ServerIdentity, SlotDetail, SnapshotRead,
-    SnapshotReason, SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError,
-    SourceOrigin, StartPlan, StreamItem, XidSnapshot, identifier_values,
+    ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KafkaDetail,
+    KafkaPartitionDetail, KafkaTopicDetail, KeysetCursor, MySqlDetail, PgDetail, Preflight,
+    Prepared, PublicationDetail, Replay, ReplayChunk, RescanReport, ResolvedTables, RetainedLog,
+    SchemaHint, ServerIdentity, SlotDetail, SnapshotRead, SnapshotReason, SourceCapabilities,
+    SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin, StartPlan, StreamItem,
+    XidSnapshot, identifier_values,
 };
 pub use table::{
     INTERNAL_COLUMN_PREFIX, LINEAGE_COLUMNS, TableRef, differ_by_case_alone,

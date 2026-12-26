@@ -636,7 +636,9 @@ fn at(source: &DebeziumSource, seq: &str, txn: Option<&LogTxn>) -> Result<At, Co
             let gtid = txn.and_then(|t| match &t.txn {
                 SourcePosition::MySqlGtid(set) => Some(set.to_string()),
                 SourcePosition::MariaDbGtid(state) => Some(state.to_string()),
-                SourcePosition::Pg(_) | SourcePosition::BinlogFile(_) => None,
+                SourcePosition::Pg(_)
+                | SourcePosition::BinlogFile(_)
+                | SourcePosition::Kafka(_) => None,
             });
             Ok(At::Binlog {
                 server_id,

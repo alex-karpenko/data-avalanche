@@ -252,9 +252,9 @@ impl MySqlConnector {
                     _ => unreachable!("parsed in the MariaDB GTID dialect"),
                 }
             }
-            SourcePosition::Pg(_) => Err(SourceError::Permanent(format!(
-                "position {checkpoint} isn't a MySQL position"
-            ))),
+            SourcePosition::Pg(_) | SourcePosition::Kafka(_) => Err(SourceError::Permanent(
+                format!("position {checkpoint} isn't a MySQL position"),
+            )),
         }
     }
 }
