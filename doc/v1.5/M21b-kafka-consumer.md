@@ -1121,9 +1121,9 @@ Fix wave 3 (2026-12-26; the wave-2 re-review, rulings R18, R19):
     than one offset without a message before the position (an aborted transaction's records,
     or a second marker), a compacted topic created again and written past a commit
     marker, the `cleanup.policy` read and its limits (optional DESCRIBE_CONFIGS, the present
-    policy only), a partition without one, MirrorMaker; an offset past the log's end also after an unclean
-    leader election; retention and the
-    replay; `read_committed` producers; the KS-P1 halt, which a re-snapshot doesn't clear, I6;
+    policy only), a partition without one, MirrorMaker; an offset past the log's end also after
+    an unclean leader election; retention and the replay; `read_committed` producers; the KS-P1
+    halt, which a re-snapshot doesn't clear, I6;
     a table excluded and included again after retention passed keeps its stale offsets and the
     start's range check halts the whole pipeline, R13);
   - the upgrade runbook: a Kafka pipeline can't roll back to 1.4.

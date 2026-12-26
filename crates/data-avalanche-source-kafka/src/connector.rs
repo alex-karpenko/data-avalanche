@@ -486,8 +486,9 @@ impl KafkaConnector {
             }
         }
         // Only on such a mismatch: the topics' cleanup.policy, one read for all. A policy that
-        // can't be read leaves the warning.
-        if !unless.is_empty() {
+        // can't be read leaves the warning. Not when a silent partition makes this a retry
+        // anyway (`Transient` below): the outcome would be dropped.
+        if !unless.is_empty() && silent.is_empty() {
             let topics: BTreeSet<String> = unless.iter().map(|(t, ..)| t.clone()).collect();
             let policies = consumer::cleanup_policies(
                 self.client.config(),
@@ -979,7 +980,8 @@ mod tests {
 
     /// Read again at `last − 1` after nothing at `last`: only a message exactly there decides,
     /// and another timestamp only when the consumer had read past `last` with no message after
-    /// it (a commit marker; a later message leaves compaction possible) (R15).
+    /// it (a commit marker). A mismatch behind a later message is decided by the topic's
+    /// `cleanup.policy` (`Verdict::UnlessCompacted`, R15, R18).
     #[test]
     fn the_message_before_a_marker_is_the_fingerprinted_one() {
         let at = |offset, timestamp| Found::Message { offset, timestamp };
