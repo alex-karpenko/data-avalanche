@@ -281,9 +281,39 @@ impl SourceCapabilities {
 pub enum SnapshotRead {
     /// Keyset chunks ([`SourceConnector::read_chunk`]), reconciled with the stream: a database.
     Keyset,
-    /// The table's log replayed from its start inside the stream: a source whose log is the
+    /// The table's log replayed from its start inside the stream
+    /// ([`SourceConnector::open_replaying`]), in [`ReplayChunk`]s: a source whose log is the
     /// table's history (a Kafka topic).
     Replay,
+}
+
+/// One table's replay, asked of [`SourceConnector::open_replaying`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replay {
+    /// The table, as the pipeline knows it: the replay's events conform to it.
+    pub schema: TableSchema,
+    /// The cursor of the last chunk the pipeline holds ([`ReplayChunk::next`]); `None` replays
+    /// from the log's start.
+    pub after: Option<String>,
+    /// The table is streamed after its replay: its live changes follow the replay's end. `false`
+    /// for a `dump_*` table and a job's copy, whose changes after the replay aren't read.
+    pub then_stream: bool,
+    /// At most this many events per chunk (`snapshots.chunk_size`).
+    pub limit: usize,
+}
+
+/// A run of a table's replayed log ([`StreamItem::Replay`]): row events in log order, at most
+/// [`Replay::limit`]. The pipeline places them at its frontier as snapshot output, whatever
+/// positions and `_seq` they carry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayChunk {
+    pub table: TableRef,
+    /// The table's events; never a truncate.
+    pub events: Vec<CdcEvent>,
+    /// Where the replay resumes after this chunk (opaque to the pipeline, which keeps it);
+    /// `None` on the last chunk, which is empty: the replay reached the position the stream
+    /// opened at, or for a table that position doesn't hold, the log's end when it opened.
+    pub next: Option<String>,
 }
 
 /// What a chunk's rows reflect.
@@ -388,6 +418,10 @@ pub enum StreamItem {
     Commit(TransactionBoundary),
     /// The source's position while no transaction is open (PostgreSQL keep-alive).
     KeepAlive(SourcePosition),
+    /// A replayed run of a table's log ([`SourceConnector::open_replaying`]), between
+    /// transactions. A table's chunks come in order; its live changes, if it is streamed, only
+    /// after its last.
+    Replay(ReplayChunk),
 }
 
 /// The tables channel D found changed since `known` (`Schema_Change…` §3).
@@ -593,6 +627,24 @@ pub trait SourceConnector: Send + Sync {
         from: &Checkpoint,
         tables: &[TableSchema],
     ) -> Result<Box<dyn ChangeStream>, SourceError>;
+
+    /// [`Self::open_stream`], with `replays` run in the stream first: each table's log from its
+    /// start (or after its cursor) up to where the stream opens, as [`StreamItem::Replay`]
+    /// chunks. Called with replays only on a source whose snapshot is
+    /// [`SnapshotRead::Replay`]; a keyset source refuses them.
+    async fn open_replaying(
+        &self,
+        from: &Checkpoint,
+        tables: &[TableSchema],
+        replays: &[Replay],
+    ) -> Result<Box<dyn ChangeStream>, SourceError> {
+        if replays.is_empty() {
+            return self.open_stream(from, tables).await;
+        }
+        Err(SourceError::Permanent(
+            "this source's snapshot reads keyset chunks: it replays no table".into(),
+        ))
+    }
 
     /// Ends the session that holds the stream position for another reader, when the source can
     /// tell it is the pipeline's own: a holder that stopped without closing its connection, or
@@ -920,6 +972,25 @@ mod tests {
                 "toast_strategy re_query isn't supported by this source: it can't read rows back by key"
             )
         );
+    }
+
+    /// A keyset source opens a stream without replays, and refuses one with them.
+    #[test]
+    fn a_keyset_source_refuses_a_replay() {
+        let source = OneTxn;
+        let from = Checkpoint::from(SourcePosition::Pg(Lsn(0x10)));
+        assert!(block_on(source.open_replaying(&from, &[], &[])).is_ok());
+        let replay = Replay {
+            schema: schema(),
+            after: None,
+            then_stream: true,
+            limit: 10,
+        };
+        match block_on(source.open_replaying(&from, &[], &[replay])) {
+            Err(SourceError::Permanent(why)) => assert!(why.contains("keyset"), "{why}"),
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("a keyset source replays nothing"),
+        }
     }
 
     #[test]

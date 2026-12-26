@@ -22,6 +22,12 @@
 //!   while the log grows, so the source's position runs ahead of what they delivered.
 //!   [`FakeSource::flood_stream`] makes the streams always ready, like a replication channel
 //!   with a backlog.
+//! - [`FakeSource::replaying`] makes it a log source (a Kafka topic per table, D-M21a.2): its
+//!   snapshot replays each table's logged changes from the log's start up to where the stream
+//!   opens ([`SourceConnector::open_replaying`]), in chunks whose cursor counts the table's
+//!   events, then an empty last chunk. It reads no keyset chunk and no row back by key (both
+//!   refused, `Permanent`). [`FakeSource::load`]ed rows aren't in the log, so a replay doesn't
+//!   see them.
 //!
 //! Keys are integer or text identifier columns. The fake trusts its tests: a change of a key a
 //! stalled transaction holds, or a key that isn't an integer or text, panics.
@@ -34,11 +40,11 @@ use async_trait::async_trait;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ChangeStream, Checkpoint, Chunk, ChunkVisibility, ColumnSchema, ColumnValue,
-    HaltReason, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, RescanReport, ResolvedTables,
-    RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead,
-    SnapshotReason, SourceCapabilities, SourceConnector, SourceDetail, SourceError, SourceOrigin,
-    SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef, TableSchema, TransactionBoundary,
-    XidSnapshot, identifier_values,
+    HaltReason, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, Replay, ReplayChunk,
+    RescanReport, ResolvedTables, RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint,
+    ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities, SourceConnector,
+    SourceDetail, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem,
+    TableRef, TableSchema, TransactionBoundary, XidSnapshot, identifier_values,
 };
 use tokio::sync::Notify;
 
@@ -305,6 +311,8 @@ struct Db {
     estimates: BTreeMap<TableRef, u64>,
     /// [`FakeSource::replaying`].
     capabilities: SourceCapabilities,
+    /// What each `open_replaying` with replays was asked.
+    replays: Vec<Vec<Replay>>,
 }
 
 /// The scripted source. Cloning shares the database.
@@ -400,6 +408,7 @@ impl FakeSource {
                 fetch_rows: true,
                 unchanged_values: true,
             },
+            replays: vec![],
         };
         for t in tables {
             db.create(t);
@@ -410,20 +419,45 @@ impl FakeSource {
         }
     }
 
+    /// The stream `open_stream` opens.
+    fn stream(&self, from: &Checkpoint, tables: &[TableSchema]) -> Result<FakeStream, SourceError> {
+        self.take_fault(Method::OpenStream)?;
+        {
+            let mut db = self.db();
+            db.source_change(from, false)?;
+            db.opened.push(from.clone());
+        }
+        Ok(FakeStream {
+            source: self.clone(),
+            gtid: self.db().gtid,
+            after: lsn(&from.position),
+            next_entry: 0,
+            pending: VecDeque::new(),
+            known: tables
+                .iter()
+                .map(|t| (t.table().clone(), shape(t.columns(), false)))
+                .collect(),
+        })
+    }
+
     fn db(&self) -> MutexGuard<'_, Db> {
         self.db
             .lock()
             .expect("no test panics while holding the lock")
     }
 
-    /// A log source from now on: its snapshot replays the log (Task 2 builds the replay), and it
-    /// can't read rows back by key.
+    /// A log source from now on: snapshots replay the log, rows can't be read back by key.
     pub fn replaying(&self) {
         self.db().capabilities = SourceCapabilities {
             snapshot: SnapshotRead::Replay,
             fetch_rows: false,
             unchanged_values: true,
         };
+    }
+
+    /// The replays each stream opened with, in order (only those that had some).
+    pub fn replays(&self) -> Vec<Vec<Replay>> {
+        self.db().replays.clone()
     }
 
     /// Rows present before the pipeline starts: in the table, not in the log.
@@ -830,6 +864,46 @@ impl FakeSource {
 }
 
 impl Db {
+    /// `r`'s chunks: the table's logged row changes up to `to`, after its cursor (the number of
+    /// its events already replayed), `r.limit` at a time, then an empty last chunk.
+    fn replay(&self, r: &Replay, to: Lsn) -> Vec<ReplayChunk> {
+        let table = r.schema.table();
+        let skip: usize = r
+            .after
+            .as_deref()
+            .map_or(0, |c| c.parse().expect("the fake's replay cursor"));
+        let events: Vec<CdcEvent> = self
+            .wal
+            .iter()
+            .filter(|e| e.end() <= to)
+            .flat_map(|e| match e {
+                WalEntry::Txn { changes, .. } => changes.as_slice(),
+                WalEntry::KeepAlive(_) => &[],
+            })
+            .filter_map(|c| match c {
+                WalChange::Change { event, .. } if event.table == *table => Some(event.clone()),
+                _ => None,
+            })
+            .skip(skip)
+            .collect();
+        let limit = r.limit.max(1);
+        let mut chunks: Vec<ReplayChunk> = events
+            .chunks(limit)
+            .enumerate()
+            .map(|(i, c)| ReplayChunk {
+                table: table.clone(),
+                events: c.to_vec(),
+                next: Some((skip + i * limit + c.len()).to_string()),
+            })
+            .collect();
+        chunks.push(ReplayChunk {
+            table: table.clone(),
+            events: vec![],
+            next: None,
+        });
+        chunks
+    }
+
     /// The PostgreSQL source's server check (DA-SRC-20) of a checkpoint `at`, read on another
     /// server: a halt after [`FakeSource::halt_on_source_change`]; otherwise at a start
     /// (`at_start`) `Ok(true)`, a source-change start, and at a reconnect `SourceChanged`. A
@@ -1372,6 +1446,11 @@ impl SourceConnector for FakeSource {
         after: Option<&KeysetCursor>,
         limit: usize,
     ) -> Result<Chunk, SourceError> {
+        if self.db().capabilities.snapshot == SnapshotRead::Replay {
+            return Err(SourceError::Permanent(
+                "the fake log source reads no chunk".into(),
+            ));
+        }
         self.take_fault(Method::ReadChunk)?;
         let (rows, visibility) = {
             let mut db = self.db();
@@ -1432,6 +1511,11 @@ impl SourceConnector for FakeSource {
     }
 
     async fn fetch_rows(&self, table: &TableSchema, keys: &[Row]) -> Result<Vec<Row>, SourceError> {
+        if !self.db().capabilities.fetch_rows {
+            return Err(SourceError::Permanent(
+                "the fake log source reads no row back".into(),
+            ));
+        }
         *self.db().fetches.entry(table.table().clone()).or_default() += 1;
         self.take_fault(Method::FetchRows)?;
         let visible = self.db().visible(table.table());
@@ -1446,23 +1530,34 @@ impl SourceConnector for FakeSource {
         from: &Checkpoint,
         tables: &[TableSchema],
     ) -> Result<Box<dyn ChangeStream>, SourceError> {
-        self.take_fault(Method::OpenStream)?;
-        {
-            let mut db = self.db();
-            db.source_change(from, false)?;
-            db.opened.push(from.clone());
+        Ok(Box::new(self.stream(from, tables)?))
+    }
+
+    async fn open_replaying(
+        &self,
+        from: &Checkpoint,
+        tables: &[TableSchema],
+        replays: &[Replay],
+    ) -> Result<Box<dyn ChangeStream>, SourceError> {
+        if replays.is_empty() {
+            return self.open_stream(from, tables).await;
         }
-        Ok(Box::new(FakeStream {
-            source: self.clone(),
-            gtid: self.db().gtid,
-            after: lsn(&from.position),
-            next_entry: 0,
-            pending: VecDeque::new(),
-            known: tables
+        if self.db().capabilities.snapshot != SnapshotRead::Replay {
+            return Err(SourceError::Permanent("the fake replays nothing".into()));
+        }
+        let chunks = {
+            let mut db = self.db();
+            db.replays.push(replays.to_vec());
+            let to = lsn(&from.position);
+            replays
                 .iter()
-                .map(|t| (t.table().clone(), shape(t.columns(), false)))
-                .collect(),
-        }))
+                .flat_map(|r| db.replay(r, to))
+                .map(StreamItem::Replay)
+                .collect::<Vec<_>>()
+        };
+        let mut stream = self.stream(from, tables)?;
+        stream.pending.extend(chunks);
+        Ok(Box::new(stream))
     }
 
     async fn end_other_reader(&self) -> Result<bool, SourceError> {
@@ -1808,6 +1903,59 @@ mod tests {
         let b = ServerIdentity::Mariadb { server_id: 2 };
         src.set_server(Some(b.clone()));
         assert_eq!(src.reset_position(&at).await.unwrap().server, Some(b));
+    }
+
+    /// D-M21a.2: a replaying fake replays a table's logged changes up to the position its
+    /// stream opens at, `limit` at a time, after the cursor it is given, then an empty last
+    /// chunk; then the live stream.
+    #[tokio::test]
+    async fn a_replaying_source_replays_the_log_up_to_the_open_position() {
+        let src = FakeSource::new(vec![schema()]);
+        src.replaying();
+        assert_eq!(src.capabilities().snapshot, SnapshotRead::Replay);
+        src.commit(FakeTxn::new().insert(&t(), row(1, "a")));
+        src.commit(
+            FakeTxn::new()
+                .update(&t(), row(1, "b"))
+                .insert(&t(), row(2, "c")),
+        );
+        let to = Checkpoint::from(src.wal_end());
+        src.commit(FakeTxn::new().delete(&t(), key(2)));
+        let replay = |after: Option<&str>| Replay {
+            schema: schema(),
+            after: after.map(str::to_owned),
+            then_stream: true,
+            limit: 2,
+        };
+        let mut s = src
+            .open_replaying(&to, &[schema()], &[replay(None)])
+            .await
+            .unwrap();
+        let got = items(&mut s, 5).await;
+        let chunk = |i: usize| match &got[i] {
+            StreamItem::Replay(c) => (
+                c.events.iter().map(|e| e.op).collect::<Vec<_>>(),
+                c.next.clone(),
+            ),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(chunk(0), (vec![Op::Insert, Op::Update], Some("2".into())));
+        assert_eq!(chunk(1), (vec![Op::Insert], Some("3".into())));
+        assert_eq!(chunk(2), (vec![], None));
+        assert!(
+            matches!(&got[3], StreamItem::Begin { .. }),
+            "then the live delete"
+        );
+        assert!(matches!(&got[4], StreamItem::Change(e) if e.op == Op::Delete));
+        let mut s = src
+            .open_replaying(&to, &[schema()], &[replay(Some("2"))])
+            .await
+            .unwrap();
+        let got = items(&mut s, 2).await;
+        assert!(
+            matches!(&got[0], StreamItem::Replay(c) if c.events.len() == 1 && c.next.as_deref() == Some("3"))
+        );
+        assert_eq!(src.replays().len(), 2);
     }
 
     #[tokio::test]

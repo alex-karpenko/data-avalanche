@@ -719,6 +719,12 @@ impl<'c> Session<'c> {
                 self.requery.clear();
                 self.last_seq = None;
             }
+            StreamItem::Replay(chunk) => {
+                return Err(protocol(format!(
+                    "a replay chunk of {} from a stream opened without replays",
+                    chunk.table
+                )));
+            }
             StreamItem::Change(e) => {
                 if self.core.settings.re_query {
                     self.note_unchanged(&e);

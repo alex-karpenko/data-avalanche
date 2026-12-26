@@ -1128,6 +1128,7 @@ mod tests {
                 chunk_size: 2,
                 rows_done: 2,
                 collation: None,
+                replay: None,
             }),
             row_count: None,
             completed_at: None,
@@ -2043,6 +2044,7 @@ mod tests {
             chunk_size: 2,
             rows_done: 2,
             collation: None,
+            replay: None,
         };
         for (table, cursor, run) in [("a", Some(misfit), Some("old")), ("b", None, None)] {
             w.source.load(&t(table), rows(1..=3));
@@ -2110,6 +2112,7 @@ mod tests {
                 chunk_size: 2,
                 rows_done: 2,
                 collation: None,
+                replay: None,
             }),
             row_count: None,
             completed_at: None,
@@ -2170,6 +2173,7 @@ mod tests {
                 chunk_size: 2,
                 rows_done,
                 collation: None,
+                replay: None,
             }),
             row_count: None,
             completed_at: None,
@@ -2192,6 +2196,7 @@ mod tests {
             chunk_size: 2,
             rows_done: 4,
             collation: None,
+            replay: None,
         };
         let chunk = |run: &str, rows_before: u64, cursor: String| SnapshotStep::Chunk {
             run: run.into(),
@@ -2284,6 +2289,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,
