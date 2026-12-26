@@ -968,13 +968,13 @@ Found while the tasks ran (2026-12-26); the whole-branch review will append its 
   the next resolve. The test is `a_reload_reaches_the_reloadable_settings`. The spike's detail
   struct `Live` is renamed `Progress`.
 - **Task 5's fixes:**
-  - the stream's and the control consumer are dropped off the runtime (`Detached`; rdkafka's
-    `Drop` polls until closed): `the_consumers_close_off_the_runtime`,
+  - the stream consumer and the control consumer are dropped off the runtime (`Detached`;
+    rdkafka's `Drop` polls until closed): `the_consumers_close_off_the_runtime`,
     `a_consumer_is_dropped_off_the_runtime_s_thread`, `without_a_runtime_a_consumer_is_dropped_in_place`;
   - R8: a non-fatal librdkafka error event (transport, resolve, all brokers down) is read past,
-    not an error that ends the stream or fails `message_at`; `recovers` decides, the auth codes
-    and fatal errors still fail: `a_broker_down_doesn_t_end_the_stream`,
-    `only_what_librdkafka_recovers_from_is_read_past`;
+    not an error that ends the stream; `message_at` (the start's fingerprint read) reads past it
+    too. `recovers` decides, the auth codes and fatal errors still fail:
+    `a_broker_down_doesn_t_end_the_stream`, `only_what_librdkafka_recovers_from_is_read_past`;
   - R7: a position lost mid-stream halts under `offset_reset_action: error` (Data-Flow 2c, config
     §9.2.3: "a lost position is an error, never a jump"; `reset_position` returns
     `KAFKA_OFFSET_OUT_OF_RANGE`), where the spike re-snapshotted regardless:
@@ -983,11 +983,63 @@ Found while the tasks ran (2026-12-26); the whole-branch review will append its 
   - a table replayed and then streamed is in both `tables` and the replays (the session's call
     shape), and the spike assigned it twice (librdkafka's `INVALID_ARG`): it is assigned once now,
     and the tests pass it in `tables` as the session does;
+  - the stream's consumer is wrapped in `Detached` as soon as `open` creates it, so an error in
+    the cursor, an assignment or a pause drops it on the blocking pool too;
   - the replay's position poll runs on its 200 ms tick only (D-M21b.12), not after every message;
   - `parse_cursor` is strict (a partition twice, or a part that isn't `p=o`, is an error naming
     it): `a_replay_cursor_names_each_partition_once`;
   - the transactional-tail test's last two messages are one transaction (the marker last), so the
     tick ends the replay in a fixed order.
+
+The whole-branch review's fix wave (2026-12-26; rulings R9–R14 in the ledger):
+
+- **C1:** a flush sorted its rows with `partial_cmp(..).unwrap_or(Equal)`, which isn't an order
+  across a Kafka table's partitions: Rust's sort panicked or misordered (21 rows over two
+  partitions panicked in most shuffles). `SourceSeq::total_cmp` (dialect, then partition and
+  offset; `partial_cmp`'s where that is defined) sorts them now:
+  `a_flush_orders_kafka_rows_of_two_partitions`.
+- **I1 (R9):** the stream's position stopped at a transactional topic's last message, one short
+  of its end (the commit marker), so a rescan's finding never applied and the lag stayed 1. At
+  each heartbeat a streamed partition moves to its consumer's position past the markers (a
+  `KeepAlive`, the last message's fingerprint kept). `current_position` leaves out a finished
+  dump's or copy's topic: `the_stream_s_position_moves_past_a_commit_marker`, the dump test.
+- **I2, I3 (R10):** a stored offset past the log's end is `KAFKA_SOURCE_CHANGED` (as is a
+  partition the topic no longer has), checked before the range; a fingerprint read that gets no
+  answer within `timeouts.command` is `Transient`, not "created again"; a marker at `next − 1`
+  decides nothing (a warning): `a_topic_created_again_shorter_is_another_source`,
+  `only_a_message_read_at_the_offset_decides`, `a_fingerprint_on_a_commit_marker_decides_nothing`.
+- **I4:** `reset_position` compares the lost checkpoint's cluster with the brokers' first: on
+  another, `SourceChanged` under `re_snapshot` (the start runs again), a `KAFKA_SOURCE_CHANGED`
+  halt under `error` (the core contract: only a source configured to recover returns
+  `SourceChanged`): `a_checkpoint_of_another_cluster_is_another_source`.
+- **I5 (R12):** a replay that ends on its last message gives the position that message's
+  timestamp (a `KeepAlive` after the last chunk); `KafkaOffsets::union` and the accumulator's
+  keep-alive take a fingerprint that arrives at the same offset; a partition without one is
+  warned at the start. Left: an idle partition after a recovery without a replay (`snapshots.mode:
+  never`) has none until its next message (a limit beside D-M21b.2's):
+  `a_replay_ends_on_its_last_message_and_keeps_its_fingerprint`,
+  `union_takes_a_fingerprint_at_the_same_offset`,
+  `a_kafka_keepalive_adds_a_fingerprint_at_the_same_offsets`.
+- **I6:** the KS-P1 halt's reason no longer advises a re-snapshot (a replayed message keeps its
+  `_seq`, D-M21b.7, so it halts again): "…; a re-snapshot replays the same messages, so the table
+  can't be mirrored from this topic as it is". The Global Constraints' text is superseded.
+- **I7 (R11):** a group authorization failure and the group coordinator's errors are read past
+  (the read never needs the group); the control consumer has no `group.id`; a failed commit is
+  logged, also from librdkafka's commit callback. 🧪 against a broker with ACLs: M21d.
+- **Minors:** the changed text prints a timestamp, not `Some(..)` (M1); a replay's halt has the
+  message's timestamp (M2); a topic-level metadata error is `Transient`, and the heartbeat looks
+  at every table's topic (M3); a partition added mid-replay is paused (M4); a failed discovery is
+  a warning, retried at the next heartbeat (M5); the detail's position is updated in place (M6);
+  the fingerprints are read by one consumer and the watermarks 16 at a time (M7); a lost
+  position names the stream's position (M8); a refused assignment, pause or argument halts
+  (M9); the control consumer's events are drained (M10); `reset_position` reads the stored
+  topics as they are (M11); the metric labels take `Source::location_parts` (M12); one poison
+  style (M13); the tests listed in M14 (KS-P1's other two call sites, `made_order`'s `_lsn`,
+  `union`'s absent side, `ServerIdentity::Kafka`'s JSON, a tombstone and a bad message live, a
+  cluster mismatch, a commit marker under a fingerprint, `commit_offsets` turned off live, a table
+  the checkpoint doesn't name, a bad message mid-replay, a replay ended by its last message; every
+  stream closed); the wording (M15); a comment in `structure.rs` (M16). M17 (R13) and the dump
+  skip in `open` (R14, a comment) are records only.
 
 ## Carried
 
@@ -997,12 +1049,17 @@ Found while the tasks ran (2026-12-26); the whole-branch review will append its 
     (`origin: None`), so the sink binds none and the codec's Kafka arm writes no `source` block;
     whether the upstream's block passes through is the decoder's question;
   - `augment`;
-  - the Debezium `source` block as an order for KS-P1;
+  - the Debezium `source` block as an order for KS-P1: the halt's recovery, which a re-snapshot
+    isn't (it replays the same order, I6);
   - a replayed truncate or schema change (D-M21a.7);
   - `Unchanged` in a replay (M21a's note).
 - **To M21d:**
-  - the E2E runs;
-  - the docs site's Kafka source page (the fingerprint's limits, retention and the replay,
-    `read_committed` producers);
+  - the E2E runs, among them a broker with ACLs: the reads past a group authorization failure
+    (R11, 🧪);
+  - the docs site's Kafka source page (the fingerprint's limits: a message compacted away, a
+    commit marker at `next − 1`, a partition without one, MirrorMaker; retention and the
+    replay; `read_committed` producers; the KS-P1 halt, which a re-snapshot doesn't clear, I6;
+    a table excluded and included again after retention passed keeps its stale offsets and the
+    start's range check halts the whole pipeline, R13);
   - the upgrade runbook: a Kafka pipeline can't roll back to 1.4.
 - **To M21e:** the console's `SourceDetail::Kafka` (the API sends it from Task 5 on).
