@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-26
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -299,7 +299,7 @@ sink:
 | `preflight` | brokers reachable, the cluster id, topics exist, ACLs (describe/read), registry reachable |
 | `resolve_tables` | topics by `include` regex → `TableRef` (by naming template, e.g. `prefix.schema.table`). Schema from the registry's latest version, the embedded JSON schema, or declared `tables.columns` |
 | `prepare` | Checkpoint = stored offsets. None stored → `initial`: earliest (a compacted topic is a snapshot), or `never`: latest. A partition added since → its earliest |
-| `read_chunk`, `fetch_rows`, `in_flight` | **unsupported**, declared in `SourceCapabilities`. `re_query` is refused at config or start (new V-rule). A snapshot (the first start, or a job) is a re-read from the earliest offset instead (§7.1) |
+| `read_chunk`, `fetch_rows`, `in_flight` | **unsupported**, declared in `SourceCapabilities` (M21a). A snapshot (the first start, or a job) is a replay of the topic inside the stream instead (`SnapshotRead::Replay`, M21a; §7.1). `re_query` is refused at start where rows can't be read back (M21a), and a V-rule comes with the source block (M21b) |
 | `describe_tables` | the job's topics, by name, with their schemas (registry or declared) |
 | `open_stream` | consumer with manual `assign` + `seek` (**no consumer-group rebalancing**: our lease assigns the pipeline), `read_committed` |
 | `next` | decode message → `CdcEvent` (Debezium envelope → op, before, after; row envelope → upsert, or delete on a tombstone). Each poll batch is synthesized as a `Begin … Commit`, with commit position = offsets after it |
@@ -331,11 +331,17 @@ sink:
 
 A snapshot of a Kafka-sourced table means re-reading every message its topic still holds, from the earliest retained offset, and transferring all of it to the sink (Oleksii, 2026-12-13). It applies to the first start (`snapshots.mode: initial`) and to an on-demand snapshot job.
 
-**How a job would run:**
-- The job takes its tables' partitions and their **high watermarks at the job's start**. A second consumer reads from each partition's earliest offset up to that mark, then the job is done. The live stream goes on meanwhile.
-- **Mirror sinks:** the job's events and the stream's are both collapsed keep-last by `_seq`. For the same key in the same partition, the job's (older) offsets always lose to the stream's (newer), so the stream's state wins. This holds only within a partition (KS-P1).
-- **Append sinks:** the job's events are emitted with their original ops, flagged as snapshot output. Like a snapshot set today, the per-transaction guard never drops them, because the marker already covers those offsets.
-- **The job's position** is per-partition progress, kept in the job's state document as chunk cursors are today. A restarted job resumes from it.
+**How the re-read runs: the stream rewinds** (D-M21a.2, Oleksii, 2026-12-26; `doc/v1.5/M21a-source-capabilities.md`):
+- The stream opens with the tables to replay, each from its earliest retained offset (or after the cursor its last durable chunk left). It brings each table's events in log order, in chunks between transactions, up to the position the stream opened at. An empty last chunk follows, then the table's live changes.
+- The chunks are change sets of their own at the frontier, flagged `snapshot`, with their ops and commit times kept. Per-key order holds, so the table converges without a reconcile.
+- **The job's position** is the replay's cursor, kept in the snapshot document as a keyset cursor is. A restarted job resumes after it.
+
+**Why not a second consumer.** The first design (this section before 2026-12-26) read the old messages with a second consumer beside the live stream, and collapsed both keep-last by `_seq`. That holds only within one partition's offsets, and it is wrong for mirror sinks: Delta's MERGE (`crates/data-avalanche-sink-delta/src/write.rs`, `merge`) and an upsert topic overwrite unconditionally. An old message emitted after the live stream's newer one for the same key lands last and reverts the row for good.
+
+**What the rewind costs:**
+- While a table replays, its mirror shows the log's past row versions until the replay catches up.
+- A `truncate` job rebuilds the table from empty.
+- The table's live changes wait for its replay. Other tables stream on.
 
 **What "everything not expired" leaves out:**
 - **Delete-retention topics:** messages past `retention.ms` are gone. A mirror target keeps rows whose last change expired, and rows deleted before the retained window are still deleted. Offer the job's existing `truncate` option (DA-SNAP-15): truncate, then re-read, gives "exactly what the topic still holds".
