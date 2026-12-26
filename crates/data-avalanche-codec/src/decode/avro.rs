@@ -52,7 +52,7 @@ impl AvroSchema {
             .map_err(|e| DecodeError::Malformed(format!("an Avro schema that isn't JSON: {e}")))?;
         let mut p = Parser::default();
         let root = p.node(&v, "")?;
-        let connect = p.connect(root)?;
+        let connect = p.connect(root, &mut Vec::new())?;
         Ok(Self {
             nodes: p.nodes,
             root,
@@ -68,17 +68,22 @@ impl AvroSchema {
     fn datum(&self, at: usize, r: &mut Reader<'_>) -> Result<Datum, DecodeError> {
         Ok(match &self.nodes[at].kind {
             Kind::Null => Datum::Null,
-            Kind::Boolean => Datum::Bool(r.byte()? != 0),
-            Kind::Int | Kind::Long => Datum::Int(r.long()?),
+            Kind::Boolean => match r.byte()? {
+                0 => Datum::Bool(false),
+                1 => Datum::Bool(true),
+                _ => return Err(malformed("an Avro boolean that isn't 0 or 1")),
+            },
+            Kind::Int => {
+                let v = r.long()?;
+                i32::try_from(v).map_err(|_| malformed("an Avro int outside 32 bits"))?;
+                Datum::Int(v)
+            }
+            Kind::Long => Datum::Int(r.long()?),
             Kind::Float => Datum::Float32(f32::from_le_bytes(r.take(4)?.try_into().expect("4"))),
             Kind::Double => Datum::Float64(f64::from_le_bytes(r.take(8)?.try_into().expect("8"))),
             Kind::Bytes => Datum::Bytes(r.bytes()?.to_vec()),
             Kind::Fixed(n) => Datum::Bytes(r.take(*n)?.to_vec()),
-            Kind::String => Datum::String(
-                std::str::from_utf8(r.bytes()?)
-                    .map_err(|_| malformed("an Avro string that isn't UTF-8"))?
-                    .to_owned(),
-            ),
+            Kind::String => Datum::String(r.string()?),
             Kind::Record(_, fields) => Datum::Struct(
                 fields
                     .iter()
@@ -105,9 +110,7 @@ impl AvroSchema {
             Kind::Map(values) => {
                 let mut out = Vec::new();
                 r.blocks(|r| {
-                    let key = std::str::from_utf8(r.bytes()?)
-                        .map_err(|_| malformed("an Avro map key that isn't UTF-8"))?
-                        .to_owned();
+                    let key = r.string()?;
                     out.push((Datum::String(key), self.datum(*values, r)?));
                     Ok(())
                 })?;
@@ -125,6 +128,9 @@ impl AvroSchema {
 }
 
 /// The 4-byte registry id after Confluent's magic byte, and the bytes after it.
+///
+/// # Errors
+/// [`DecodeError::Malformed`] for bytes without the magic byte `0` and a 4-byte id.
 pub fn framed(bytes: &[u8]) -> Result<(u32, &[u8]), DecodeError> {
     match bytes {
         [0, a, b, c, d, rest @ ..] => Ok((u32::from_be_bytes([*a, *b, *c, *d]), rest)),
@@ -185,12 +191,21 @@ impl Reader<'_> {
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7F) << shift;
+            if shift == 63 && b > 1 {
+                return Err(malformed("an Avro varint past 64 bits"));
+            }
             if b & 0x80 == 0 {
                 #[expect(clippy::cast_possible_wrap, reason = "zigzag decoding")]
                 return Ok(((v >> 1) as i64) ^ -((v & 1) as i64));
             }
         }
         Err(malformed("an Avro varint past 64 bits"))
+    }
+
+    fn string(&mut self) -> Result<String, DecodeError> {
+        std::str::from_utf8(self.bytes()?)
+            .map(str::to_owned)
+            .map_err(|_| malformed("an Avro string that isn't UTF-8"))
     }
 
     fn bytes(&mut self) -> Result<&[u8], DecodeError> {
@@ -214,6 +229,11 @@ impl Reader<'_> {
                     .checked_neg()
                     .ok_or_else(|| malformed("an Avro block count"))?;
                 self.long()?;
+            }
+            // Every item takes a byte, but a zero-width one (an empty record): a count past the
+            // input left is refused, so a few bytes can't ask for an endless run.
+            if u64::try_from(n).map_or(true, |n| n > self.bytes.len() as u64) {
+                return Err(malformed("an Avro block with more items than bytes left"));
             }
             for _ in 0..n {
                 item(self)?;
@@ -252,11 +272,19 @@ impl Parser {
                     // `{"type": {...}}`: the inner schema.
                     return self.node(t, namespace);
                 };
-                let props = o.clone();
+                // Only what `connect` reads: a record's nested `fields` stay out of every copy.
+                let props: serde_json::Map<String, Value> = o
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.starts_with("connect.")
+                            || matches!(k.as_str(), "logicalType" | "scale" | "precision")
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 match t.as_str() {
                     "record" | "error" => {
                         let (full, ns) = full_name(o, namespace)?;
-                        // Reserve the name first: a record may refer to itself.
+                        // Reserve the name first, so a field can refer to it (`connect` then refuses the cycle).
                         let at = self.push(Kind::Record(full.clone(), vec![]), props);
                         self.named.insert(full.clone(), at);
                         let mut fields = vec![];
@@ -284,8 +312,9 @@ impl Parser {
                             .and_then(Value::as_array)
                             .ok_or_else(|| malformed("an Avro enum without symbols"))?
                             .iter()
-                            .filter_map(|s| s.as_str().map(str::to_owned))
-                            .collect();
+                            .map(|s| s.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| malformed("an Avro enum symbol that isn't a string"))?;
                         let at = self.push(Kind::Enum(symbols), props);
                         self.named.insert(full, at);
                         Ok(at)
@@ -358,7 +387,7 @@ impl Parser {
     }
 
     /// Node `at` as Kafka Connect's `AvroData` reads it.
-    fn connect(&self, at: usize) -> Result<ConnectSchema, DecodeError> {
+    fn connect(&self, at: usize, visiting: &mut Vec<usize>) -> Result<ConnectSchema, DecodeError> {
         let node = &self.nodes[at];
         let prop = |k: &str| node.props.get(k).and_then(Value::as_str);
         let mut parameters: BTreeMap<String, String> = node
@@ -416,22 +445,28 @@ impl Parser {
             Kind::String | Kind::Enum(_) => ConnectType::String,
             Kind::Record(full, fields) => {
                 name.get_or_insert_with(|| full.clone());
-                ConnectType::Struct(
-                    fields
-                        .iter()
-                        .map(|(n, f)| {
-                            Ok(ConnectField {
-                                name: n.clone(),
-                                schema: self.connect(*f)?,
-                            })
+                if visiting.contains(&at) {
+                    return Err(malformed(
+                        "a recursive Avro schema: Kafka Connect has no recursive types",
+                    ));
+                }
+                visiting.push(at);
+                let fields = fields
+                    .iter()
+                    .map(|(n, f)| {
+                        Ok(ConnectField {
+                            name: n.clone(),
+                            schema: self.connect(*f, visiting)?,
                         })
-                        .collect::<Result<_, DecodeError>>()?,
-                )
+                    })
+                    .collect::<Result<_, DecodeError>>()?;
+                visiting.pop();
+                ConnectType::Struct(fields)
             }
-            Kind::Array(items) => ConnectType::Array(Box::new(self.connect(*items)?)),
+            Kind::Array(items) => ConnectType::Array(Box::new(self.connect(*items, visiting)?)),
             Kind::Map(values) => ConnectType::Map(
                 Box::new(ConnectSchema::new(ConnectType::String)),
-                Box::new(self.connect(*values)?),
+                Box::new(self.connect(*values, visiting)?),
             ),
             Kind::Union(branches) => {
                 let others: Vec<usize> = branches
@@ -441,11 +476,11 @@ impl Parser {
                     .collect();
                 return match others.as_slice() {
                     [one] if others.len() < branches.len() => {
-                        let mut s = self.connect(*one)?;
+                        let mut s = self.connect(*one, visiting)?;
                         s.optional = true;
                         Ok(s)
                     }
-                    [one] => self.connect(*one),
+                    [one] => self.connect(*one, visiting),
                     _ => Err(malformed("an Avro union of more than null and one type")),
                 };
             }
@@ -537,6 +572,75 @@ mod tests {
                 "fields": []}},
             {"name": "y", "type": "Inner"}]}"#;
         assert!(AvroSchema::parse(text).is_err());
+        // The enclosing namespace wins over a global type of the same short name.
+        let text = r#"{"type": "record", "name": "Outer", "namespace": "a", "fields": [
+            {"name": "g", "type": {"type": "record", "name": "T", "namespace": "",
+                "fields": [{"name": "global", "type": "int"}]}},
+            {"name": "n", "type": {"type": "record", "name": "T", "namespace": "a",
+                "fields": [{"name": "nested", "type": "int"}]}},
+            {"name": "short", "type": "T"}]}"#;
+        let s = AvroSchema::parse(text).unwrap();
+        let f = s.connect().fields();
+        assert_eq!(f[2].schema, f[1].schema);
+        assert_ne!(f[2].schema, f[0].schema);
+    }
+
+    #[test]
+    fn a_recursive_record_is_refused() {
+        let text = r#"{"type":"record","name":"N","fields":[{"name":"next","type":["null","N"]}]}"#;
+        assert_eq!(
+            AvroSchema::parse(text).unwrap_err(),
+            DecodeError::Malformed(
+                "a recursive Avro schema: Kafka Connect has no recursive types".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_datum_with_trailing_bytes_is_refused() {
+        let s = AvroSchema::parse(r#""long""#).unwrap();
+        let ok = avro_message(
+            None,
+            Some((&s, &[0, 0, 0, 0, 1, 2])),
+            &DecodeOptions::default(),
+        );
+        // A long isn't a change event, but the datum itself is read first.
+        assert!(matches!(ok, Err(DecodeError::Malformed(m)) if m.contains("change event")));
+        let err = avro_message(
+            None,
+            Some((&s, &[0, 0, 0, 0, 1, 2, 0xFF])),
+            &DecodeOptions::default(),
+        );
+        assert!(
+            matches!(err, Err(DecodeError::Malformed(m)) if m.contains("after the Avro datum"))
+        );
+    }
+
+    #[test]
+    fn hostile_input_is_bounded_or_refused() {
+        // An array of empty records claiming 2^61 items in ten bytes.
+        let s = AvroSchema::parse(
+            r#"{"type":"array","items":{"type":"record","name":"E","fields":[]}}"#,
+        )
+        .unwrap();
+        let mut r = Reader {
+            bytes: &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        };
+        assert!(s.datum(s.root, &mut r).is_err());
+        // A tenth varint byte past 1, an int past 32 bits, a boolean of 2.
+        let mut r = Reader {
+            bytes: &[0xFF; 9].iter().chain(&[2]).copied().collect::<Vec<_>>(),
+        };
+        assert!(r.long().is_err());
+        let long = AvroSchema::parse(r#""int""#).unwrap();
+        let mut r = Reader {
+            bytes: &[0x80, 0x80, 0x80, 0x80, 0x20],
+        }; // 2^32
+        assert!(long.datum(long.root, &mut r).is_err());
+        let b = AvroSchema::parse(r#""boolean""#).unwrap();
+        assert!(b.datum(b.root, &mut Reader { bytes: &[2] }).is_err());
+        // Enum symbols must be strings.
+        assert!(AvroSchema::parse(r#"{"type":"enum","name":"E","symbols":["a",1]}"#).is_err());
     }
 
     #[test]
