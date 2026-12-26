@@ -19,7 +19,7 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicRe
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Value, json};
 
@@ -202,6 +202,17 @@ fn producer() -> FutureProducer {
         .unwrap()
 }
 
+/// A transactional producer, its transactions initialized.
+fn transactional_producer(prefix: &str) -> FutureProducer {
+    let p: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", BROKER)
+        .set("transactional.id", format!("{prefix}-tx"))
+        .create()
+        .unwrap();
+    p.init_transactions(T).unwrap();
+    p
+}
+
 async fn send(p: &FutureProducer, topic: &str, partition: i32, value: Value) {
     p.send(
         FutureRecord::to(topic)
@@ -368,8 +379,13 @@ async fn a_first_start_replays_the_topic_then_streams_it() {
         then_stream: true,
         limit: 2,
     };
+    // As the session calls it: a table streamed after its replay is in `tables` too.
     let mut s = c
-        .open_replaying(&Checkpoint::from(from.clone()), &[], &[replay])
+        .open_replaying(
+            &Checkpoint::from(from.clone()),
+            &[schema_of(&table)],
+            &[replay],
+        )
         .await
         .unwrap();
     // 5 events in chunks of at most 2, then the empty last one.
@@ -587,6 +603,10 @@ async fn an_offset_retention_deleted_is_out_of_range() {
     delete(&topic).await;
 }
 
+/// A table streams while another replays: its change comes before the replay's last chunk. The
+/// replayed table's own live change waits for that chunk, and comes once. Each replayed
+/// partition ends with a committed transaction, so its replay ends only at the stream's position
+/// tick (only the transaction's marker is left past its last message, K8a).
 #[tokio::test]
 async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
     require_it!();
@@ -598,9 +618,15 @@ async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
     create(&live, 1).await;
     create(&replayed, 2).await;
     let p = producer();
-    for i in 0..40 {
+    for i in 0..38 {
         send(&p, &replayed, i % 2, json!({"op": "c", "id": i})).await;
     }
+    let tx = transactional_producer(&prefix);
+    tx.begin_transaction().unwrap();
+    for i in 38..40 {
+        send(&tx, &replayed, i % 2, json!({"op": "c", "id": i})).await;
+    }
+    tx.commit_transaction(T).unwrap();
     let c = connector(&pipeline(&prefix, "public.*", ""));
     let (lt, rt) = (
         TableRef::new("public", "live"),
@@ -610,10 +636,11 @@ async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
     let StartPlan::Snapshot { from, .. } = prepared.plan else {
         panic!()
     };
+    // As the session calls it: the replayed table, streamed after, is in `tables` too.
     let mut s = c
         .open_replaying(
             &Checkpoint::from(from),
-            &[schema_of(&lt)],
+            &[schema_of(&lt), schema_of(&rt)],
             &[Replay {
                 schema: schema_of(&rt),
                 after: None,
@@ -627,10 +654,11 @@ async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
     send(&p, &live, 0, json!({"op": "c", "id": 100})).await;
     send(&p, &replayed, 0, json!({"op": "u", "id": 0, "v": "after"})).await;
     let mut saw_last = false;
-    let mut live_ids = Vec::new();
+    let mut replayed_events = 0;
+    let mut live_before_last = Vec::new();
     let mut replayed_live = Vec::new();
     let deadline = tokio::time::Instant::now() + T;
-    while !(saw_last && replayed_live.len() == 1 && live_ids.len() == 1) {
+    while !(saw_last && replayed_live.len() == 1 && live_before_last.len() == 1) {
         let item = tokio::time::timeout_at(deadline, s.next())
             .await
             .unwrap()
@@ -638,9 +666,11 @@ async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
         match item {
             StreamItem::Replay(c) => {
                 assert!(!saw_last, "a chunk after the last");
+                assert!(c.events.len() <= 4, "{c:?}");
+                replayed_events += c.events.len();
                 saw_last = c.next.is_none();
             }
-            StreamItem::Change(e) if e.table == lt => live_ids.push(e.xid),
+            StreamItem::Change(e) if e.table == lt => live_before_last.push(!saw_last),
             StreamItem::Change(e) => {
                 assert!(
                     saw_last,
@@ -651,7 +681,22 @@ async fn a_table_streams_while_another_replays_and_the_replayed_one_waits() {
             _ => {}
         }
     }
+    assert_eq!(replayed_events, 40, "every message replayed");
+    assert_eq!(
+        live_before_last,
+        [true],
+        "the streamed table's change came before the replay's last chunk"
+    );
     assert_eq!(replayed_live, [Op::Update]);
+    // Nothing more: the replayed table's update came once.
+    let drain = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(item) = tokio::time::timeout_at(drain, s.next()).await {
+        let item = item.unwrap();
+        assert!(
+            !matches!(item, StreamItem::Change(_) | StreamItem::Replay(_)),
+            "{item:?} after the update"
+        );
+    }
     s.close().await.unwrap();
     delete(&live).await;
     delete(&replayed).await;

@@ -93,13 +93,24 @@ impl Replaying {
     }
 }
 
-/// A replay cursor (`0=42,1=7`): each partition's next offset.
+/// A replay cursor (`0=42,1=7`): each partition's next offset, each partition once.
 fn parse_cursor(text: &str) -> Result<BTreeMap<u32, u64>, SourceError> {
-    let bad = || SourceError::Permanent(format!("replay cursor {text:?} isn't a Kafka one"));
+    let bad = |part: &str, why: &str| {
+        SourceError::Permanent(format!(
+            "replay cursor {text:?} isn't a Kafka one: {part:?} {why}"
+        ))
+    };
     let mut out = BTreeMap::new();
     for part in text.split(',').filter(|s| !s.is_empty()) {
-        let (p, o) = part.split_once('=').ok_or_else(bad)?;
-        out.insert(p.parse().map_err(|_| bad())?, o.parse().map_err(|_| bad())?);
+        let not = || bad(part, "isn't <partition>=<next offset>");
+        let (p, o) = part.split_once('=').ok_or_else(not)?;
+        let (p, o) = (
+            p.parse::<u32>().map_err(|_| not())?,
+            o.parse::<u64>().map_err(|_| not())?,
+        );
+        if out.insert(p, o).is_some() {
+            return Err(bad(part, "names its partition again"));
+        }
     }
     Ok(out)
 }
@@ -126,10 +137,12 @@ pub(crate) struct KafkaStream {
 
 impl KafkaStream {
     pub(crate) fn open(s: StreamSetup) -> Result<Self, SourceError> {
-        let consumer: StreamConsumer<StatsContext> = s
-            .config
-            .create_with_context(StatsContext(s.stats))
-            .map_err(|e| SourceError::Permanent(format!("the Kafka consumer: {e}")))?;
+        // Wrapped at once, so an error below drops it on the blocking pool too.
+        let consumer: Detached<StreamConsumer<StatsContext>> = Detached::new(
+            s.config
+                .create_with_context(StatsContext(s.stats))
+                .map_err(|e| SourceError::Permanent(format!("the Kafka consumer: {e}")))?,
+        );
         let mut tpl = TopicPartitionList::new();
         let mut assigned: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         let mut position = s.from.clone();
@@ -139,8 +152,18 @@ impl KafkaStream {
             tpl.add_partition_offset(topic, p as i32, Offset::Offset(at as i64))
                 .map_err(|e| classify(&e, "assign"))
         };
+        // A table streamed after its replay comes in `live_tables` too (the session's call): its
+        // replay assigns its partitions, once, and streams it after its last chunk.
+        let replayed: BTreeSet<String> = s
+            .replays
+            .iter()
+            .map(|r| s.template.topic(r.schema.table()))
+            .collect();
         for schema in &s.live_tables {
             let topic = s.template.topic(schema.table());
+            if replayed.contains(&topic) {
+                continue;
+            }
             for p in s.partitions.get(&topic).into_iter().flatten() {
                 add(&mut tpl, &topic, *p, s.from.next(&topic, *p))?;
                 assigned.entry(topic.clone()).or_default().insert(*p);
@@ -221,7 +244,7 @@ impl KafkaStream {
         replay_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         s.progress.lock().expect("progress").position = Some(position.clone());
         let mut stream = Self {
-            consumer: Detached::new(consumer),
+            consumer,
             control: s.control,
             decoder: s.decoder,
             schemas,
@@ -236,7 +259,7 @@ impl KafkaStream {
             live: s.live,
             progress: s.progress,
         };
-        stream.finish_replays()?;
+        stream.end_finished()?;
         Ok(stream)
     }
 
@@ -402,10 +425,9 @@ impl KafkaStream {
     }
 
     /// Marks done the replaying partitions whose position reached their end (only transaction
-    /// markers were left), then ends each finished replay: its last events, its empty last chunk,
-    /// then its held messages and its partitions streamed, or for a table that isn't streamed
-    /// after its replay, unassigned.
-    fn finish_replays(&mut self) -> Result<(), SourceError> {
+    /// markers were left). On the replay's tick only: `position()` is a round trip to
+    /// librdkafka's thread, too dear for every message.
+    fn poll_positions(&mut self) -> Result<(), SourceError> {
         if self.replays.is_empty() {
             return Ok(());
         }
@@ -428,6 +450,13 @@ impl KafkaStream {
                 pause(&self.consumer, topic, &BTreeSet::from([p]))?;
             }
         }
+        Ok(())
+    }
+
+    /// Ends each finished replay: its last events, its empty last chunk, then its held messages
+    /// and its partitions streamed, or for a table that isn't streamed after its replay,
+    /// unassigned.
+    fn end_finished(&mut self) -> Result<(), SourceError> {
         let finished: Vec<String> = self
             .replays
             .iter()
@@ -545,7 +574,8 @@ impl ChangeStream for KafkaStream {
             tokio::select! {
                 biased;
                 _ = self.replay_poll.tick(), if !self.replays.is_empty() => {
-                    self.finish_replays()?;
+                    self.poll_positions()?;
+                    self.end_finished()?;
                 }
                 _ = self.heartbeat.tick() => {
                     self.discover().await?;
@@ -626,12 +656,46 @@ impl KafkaStream {
         };
         if self.replays.contains_key(&topic) {
             self.replayed(&topic, held)?;
-            self.finish_replays()
+            self.end_finished()
         } else if self.streamed.contains(&topic) {
             self.emit(&topic, held);
             Ok(())
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use data_avalanche_core::SourceError;
+
+    use super::parse_cursor;
+
+    /// A replay cursor is each partition's next offset, each partition once; a bad one names the
+    /// part it can't read.
+    #[test]
+    fn a_replay_cursor_names_each_partition_once() {
+        assert_eq!(parse_cursor("").unwrap(), BTreeMap::new());
+        assert_eq!(
+            parse_cursor("0=2,1=3").unwrap(),
+            BTreeMap::from([(0, 2), (1, 3)])
+        );
+        for (text, part) in [
+            ("x", "x"),
+            ("0=", "0="),
+            ("-1=2", "-1=2"),
+            ("0=1,0=2", "0=2"),
+        ] {
+            match parse_cursor(text) {
+                Err(SourceError::Permanent(m)) => assert!(
+                    m.contains(&format!("{text:?}")) && m.contains(&format!("{part:?}")),
+                    "{text}: {m}"
+                ),
+                other => panic!("{text}: {other:?}"),
+            }
         }
     }
 }
