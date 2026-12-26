@@ -375,17 +375,23 @@ impl Source {
     /// Where the source reads, for logs and the lineage's `_source_db`: a database source's
     /// `host/db`, a Kafka source's first broker and its topic prefix (`k1:9092/shop`).
     pub fn location(&self) -> String {
+        let (host, db) = self.location_parts();
+        format!("{host}/{db}")
+    }
+
+    /// [`Self::location`]'s two halves: the host (a Kafka source's first broker) and the
+    /// database (its topic prefix). The metric labels `source_host` and `source_db` are these.
+    pub fn location_parts(&self) -> (String, String) {
         match &self.kafka {
-            Some(k) => format!(
-                "{}/{}",
+            Some(k) => (
                 k.client
                     .brokers
                     .first()
                     .map(ToString::to_string)
                     .unwrap_or_default(),
-                k.prefix.as_deref().unwrap_or_default()
+                k.prefix.clone().unwrap_or_default(),
             ),
-            None => format!("{}/{}", self.host(), self.db()),
+            None => (self.host().to_owned(), self.db().to_owned()),
         }
     }
 }

@@ -444,22 +444,12 @@ fn undoes(removed: &Pipeline, current: &Pipeline) -> bool {
 
 /// A pipeline's series labels.
 fn labels(p: &Pipeline) -> PipelineLabels {
+    // A Kafka source's first broker and its topic prefix, as its `_source_db` names them.
+    let (source_host, source_db) = p.source.location_parts();
     PipelineLabels {
         pipeline: p.name.clone(),
-        // A Kafka source's first broker and its topic prefix, as its `_source_db` names them.
-        source_host: match &p.source.kafka {
-            Some(k) => k
-                .client
-                .brokers
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            None => p.source.host().to_owned(),
-        },
-        source_db: match &p.source.kafka {
-            Some(k) => k.prefix.clone().unwrap_or_default(),
-            None => p.source.db().to_owned(),
-        },
+        source_host,
+        source_db,
         sink_type: p.sink.kind.as_str().to_owned(),
     }
 }

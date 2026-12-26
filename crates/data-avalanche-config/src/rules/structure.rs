@@ -401,6 +401,8 @@ fn source(s: &RawSource, at: &At, ctx: &mut Ctx) {
     } else {
         ctx.peek(&s.kind)
     };
+    // A Kafka source has none of the database checks below. A check that holds for every source
+    // goes before this return, or into `kafka_source` too.
     if kind == Some(SourceType::Kafka) {
         kafka_source(s, at, ctx);
         return;

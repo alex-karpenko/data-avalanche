@@ -313,6 +313,11 @@ pipelines:
         assert_eq!(s.heartbeat, Duration::from_secs(9));
         assert_eq!(s.max_wal_lag_bytes, None);
         assert_eq!(s.lineage.source_db, "k1:9092/dbz");
+        // The metric labels' source_host and source_db: the location's halves.
+        assert_eq!(
+            c.pipelines["p"].source.location_parts(),
+            ("k1:9092".to_owned(), "dbz".to_owned())
+        );
         assert_eq!(
             s.mode(&TableRef::new("public", "orders")),
             SnapshotMode::Never
