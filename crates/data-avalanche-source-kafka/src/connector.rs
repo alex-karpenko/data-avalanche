@@ -54,12 +54,25 @@ pub(crate) enum Verdict {
     Unchecked(String),
     /// No message at the offset: the message before it may be the fingerprinted one, past a
     /// commit marker the stream's position passed (R9), and is read next ([`walked_back`]).
-    /// `decides`: only when the consumer read past the offset with no message after it (only
-    /// markers there); with a later message, the offset may as well be compacted away, so only
-    /// the same timestamp decides. `why` is the warning when nothing does.
+    /// `decides`: the read past the offset met only control records first, which is sound for a
+    /// log that isn't compacted (on a compacted one, in theory, the cleaned-away message could be
+    /// followed by a control record: a needless halt). With a later message first, the offset
+    /// may as well be a message compacted away, and the topic's `cleanup.policy` decides
+    /// ([`Verdict::UnlessCompacted`]). `why` is the warning when nothing does.
     Behind { why: String, decides: bool },
+    /// Another timestamp at `next − 2`, with a later message past the empty offset: another
+    /// source unless the topic is compacted (then the empty offset may be a message cleaned
+    /// away, and the one read isn't the fingerprinted one). The topic's `cleanup.policy` decides
+    /// (R18): `changed` is the halt's text so far; `why` the warning when the policy says
+    /// compact, or can't be read.
+    UnlessCompacted { changed: String, why: String },
     /// The broker gave no answer in time: the start is retried.
     NoAnswer,
+}
+
+/// Whether a `cleanup.policy` compacts (`compact`, `compact,delete`).
+pub(crate) fn compacting(policy: &str) -> bool {
+    policy.split(',').any(|p| p.trim() == "compact")
 }
 
 /// What reading `topic/p` at `last` (the position's `next − 1`, inside the log) found, against
@@ -95,8 +108,9 @@ pub(crate) fn verdict(topic: &str, p: u32, last: u64, ts: i64, found: Option<&Fo
 /// What reading `topic/p` again at `last − 1` found, after [`Verdict::Behind`] at `last`. Every
 /// offset between the fingerprinted message and the position was passed without a message (the
 /// stream's position proves it), so a message exactly at `last − 1` is the fingerprinted one:
-/// its timestamp is the same, or (when `decides`) another source's. Anything else is `why`, the
-/// warning: a marker or an aborted transaction there too.
+/// its timestamp is the same, or another source's (when `decides`; otherwise unless the topic is
+/// compacted). Anything else is `why`, the warning: another offset without a message there too
+/// (an aborted transaction's records, or a second marker).
 pub(crate) fn walked_back(
     topic: &str,
     p: u32,
@@ -111,11 +125,17 @@ pub(crate) fn walked_back(
             offset,
             timestamp: Some(t),
         }) if *offset == before && *t == ts => Verdict::Same,
-        Some(Found::Message { offset, timestamp }) if *offset == before && decides => {
+        Some(Found::Message { offset, timestamp }) if *offset == before => {
             let t = timestamp.map_or_else(|| "none".to_owned(), |t| t.to_string());
-            Verdict::Changed(format!(
-                "{topic}/{p}: the message at offset {before} has timestamp {t}, not {ts}: the topic was deleted and created again"
-            ))
+            let changed =
+                format!("{topic}/{p}: the message at offset {before} has timestamp {t}, not {ts}");
+            if decides {
+                Verdict::Changed(format!(
+                    "{changed}: the topic was deleted and created again"
+                ))
+            } else {
+                Verdict::UnlessCompacted { changed, why }
+            }
         }
         None => Verdict::NoAnswer,
         _ => Verdict::Unchecked(why),
@@ -356,15 +376,19 @@ impl KafkaConnector {
     /// - the fingerprint: the message at `next − 1`, read again by one consumer for every
     ///   partition, has another timestamp (`changed`). Where that offset holds no message (a
     ///   commit marker the stream's position passed), the message before it is read once more
-    ///   (R15). One that can't decide, and a partition without a fingerprint (but a dump's,
-    ///   `unread`), are warnings. A read the broker doesn't answer within the command timeout
-    ///   is `Transient`: the watermarks put the offset inside the log.
+    ///   (R15; with a later message there, the topic's `cleanup.policy` decides, R18). One that
+    ///   can't decide, and a partition without a fingerprint, are warnings.
+    ///
+    /// A `dump_*` table's topic (`dumps`) stays in the position with an offset that never
+    /// advances: neither below the log's start nor without a fingerprint is it reported (R17,
+    /// R19). A read the broker doesn't answer within the command timeout is `Transient`: the
+    /// watermarks put the offset inside the log.
     async fn check(
         &self,
         stored: &KafkaOffsets,
         partitions: &BTreeMap<String, Vec<u32>>,
         marks: &BTreeMap<(String, u32), (u64, u64)>,
-        unread: &BTreeSet<String>,
+        dumps: &BTreeSet<String>,
     ) -> Result<Findings, SourceError> {
         let mut out = Findings::default();
         let mut reads = Vec::new();
@@ -391,10 +415,14 @@ impl KafkaConnector {
                     continue;
                 }
                 if at.next < low {
-                    out.range.push(format!(
-                        "{topic}/{p} at offset {} is outside its log ({low}..{end})",
-                        at.next
-                    ));
+                    // A dump's offset never advances: a finished dump isn't read again, and one
+                    // restarted replays from the log's start at least (R19).
+                    if !dumps.contains(topic) {
+                        out.range.push(format!(
+                            "{topic}/{p} at offset {} is outside its log ({low}..{end})",
+                            at.next
+                        ));
+                    }
                     continue;
                 }
                 let Some(last) = at.next.checked_sub(1).filter(|l| *l >= low) else {
@@ -403,7 +431,7 @@ impl KafkaConnector {
                 match at.fingerprint {
                     Some(ts) => reads.push((topic.clone(), *p, last, ts, low)),
                     // A dump's topic stays in the position, unread: nothing to warn of.
-                    None if !unread.contains(topic) => out.warnings.push(format!(
+                    None if !dumps.contains(topic) => out.warnings.push(format!(
                         "{topic}/{p} has no fingerprint: the topic's identity isn't checked"
                     )),
                     None => {}
@@ -426,7 +454,10 @@ impl KafkaConnector {
             match verdict(&topic, p, last, ts, found.get(&(topic.clone(), p))) {
                 Verdict::Same => {}
                 Verdict::Changed(why) => out.changed.push(why),
-                Verdict::Unchecked(why) => out.warnings.push(why),
+                // `verdict` gives no `UnlessCompacted`: that is the walk-back's.
+                Verdict::Unchecked(why) | Verdict::UnlessCompacted { why, .. } => {
+                    out.warnings.push(why);
+                }
                 Verdict::Behind { why, decides } if last > low => {
                     behind.push((topic, p, last, ts, (why, decides)));
                 }
@@ -444,12 +475,33 @@ impl KafkaConnector {
             wait,
         )
         .await?;
+        let mut unless = Vec::new();
         for (topic, p, last, ts, why) in behind {
             match walked_back(&topic, p, last, ts, why, found.get(&(topic.clone(), p))) {
                 Verdict::Same => {}
                 Verdict::Changed(why) => out.changed.push(why),
                 Verdict::NoAnswer => silent.push(format!("{topic}/{p} at offset {}", last - 1)),
+                Verdict::UnlessCompacted { changed, why } => unless.push((topic, changed, why)),
                 Verdict::Unchecked(why) | Verdict::Behind { why, .. } => out.warnings.push(why),
+            }
+        }
+        // Only on such a mismatch: the topics' cleanup.policy, one read for all. A policy that
+        // can't be read leaves the warning.
+        if !unless.is_empty() {
+            let topics: BTreeSet<String> = unless.iter().map(|(t, ..)| t.clone()).collect();
+            let policies = consumer::cleanup_policies(
+                self.client.config(),
+                topics.into_iter().collect(),
+                wait,
+            )
+            .await;
+            for (topic, changed, why) in unless {
+                match policies.get(&topic) {
+                    Some(policy) if !policy.is_empty() && !compacting(policy) => out.changed.push(format!(
+                        "{changed}, and the topic isn't compacted (cleanup.policy {policy}): the topic was deleted and created again"
+                    )),
+                    _ => out.warnings.push(why),
+                }
             }
         }
         if !silent.is_empty() {
@@ -671,10 +723,13 @@ impl SourceConnector for KafkaConnector {
             .ends_of(stored.topics().map(str::to_owned).collect())
             .await?;
         if action == OffsetResetAction::Error {
-            // Its warnings aren't shown: nothing to leave out.
-            let Findings { range, changed, .. } = self
-                .check(stored, &partitions, &marks, &BTreeSet::new())
-                .await?;
+            let dumps: BTreeSet<String> = stored
+                .topics()
+                .filter(|t| matches!(self.table_of(t), Some(Ok(table)) if self.is_dump(&table)))
+                .map(str::to_owned)
+                .collect();
+            let Findings { range, changed, .. } =
+                self.check(stored, &partitions, &marks, &dumps).await?;
             return Err(if !changed.is_empty() {
                 unresumable(SOURCE_CHANGED, &changed)
             } else if !range.is_empty() {
@@ -949,9 +1004,28 @@ mod tests {
                     .into()
             )
         );
+        // A later message after the empty offset: another timestamp is another source only
+        // for a topic that isn't compacted, which its cleanup.policy says (R18).
         assert_eq!(
             back(false, Some(at(40, Some(7)))),
-            Verdict::Unchecked("warned".into())
+            Verdict::UnlessCompacted {
+                changed: "t/3: the message at offset 40 has timestamp 7, not 1000".into(),
+                why: "warned".into()
+            }
         );
+    }
+
+    /// A policy with `compact` in it compacts; one that can't be read decides nothing.
+    #[test]
+    fn a_cleanup_policy_compacts_when_it_says_compact() {
+        for (policy, compacts) in [
+            ("delete", false),
+            ("compact", true),
+            ("compact,delete", true),
+            ("delete, compact", true),
+            ("", false),
+        ] {
+            assert_eq!(compacting(policy), compacts, "{policy:?}");
+        }
     }
 }

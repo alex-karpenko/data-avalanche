@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use data_avalanche_core::SourceError;
 use data_avalanche_kafka::KafkaClient;
-use rdkafka::client::ClientContext;
+use rdkafka::admin::{AdminClient, AdminOptions, OwnedResourceSpecifier, ResourceSpecifier};
+use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
@@ -386,6 +387,50 @@ impl Control {
         })
         .await
     }
+}
+
+/// Each topic's `cleanup.policy`, read by one admin request (`cfg`: the client's settings). A
+/// topic whose policy can't be read (DESCRIBE_CONFIGS refused, a timeout, no policy in the
+/// answer) is left out, logged: the caller decides nothing for it. The admin client is dropped on
+/// the blocking pool: its drop joins its thread.
+pub(crate) async fn cleanup_policies(
+    cfg: ClientConfig,
+    topics: Vec<String>,
+    wait: Duration,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let admin: Detached<AdminClient<DefaultClientContext>> = match cfg.create() {
+        Ok(a) => Detached::new(a),
+        Err(e) => {
+            tracing::warn!("the topics' cleanup.policy is unread: the Kafka admin client: {e}");
+            return out;
+        }
+    };
+    let specs: Vec<ResourceSpecifier<'_>> =
+        topics.iter().map(|t| ResourceSpecifier::Topic(t)).collect();
+    let opts = AdminOptions::new()
+        .request_timeout(Some(wait))
+        .operation_timeout(Some(wait));
+    match admin.describe_configs(&specs, &opts).await {
+        Ok(results) => {
+            for r in results {
+                match r {
+                    Ok(resource) => {
+                        if let (OwnedResourceSpecifier::Topic(topic), Some(policy)) = (
+                            &resource.specifier,
+                            resource.get("cleanup.policy").and_then(|e| e.value.clone()),
+                        ) {
+                            out.insert(topic.clone(), policy);
+                        }
+                    }
+                    Err(code) => tracing::warn!("a topic's cleanup.policy is unread: {code}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("the topics' cleanup.policy is unread: {e}"),
+    }
+    admin.close().await;
+    out
 }
 
 /// What a read from an offset found first.

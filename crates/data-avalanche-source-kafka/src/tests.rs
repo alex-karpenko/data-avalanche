@@ -176,11 +176,17 @@ fn admin() -> AdminClient<DefaultClientContext> {
 }
 
 async fn create(topic: &str, partitions: i32) {
+    create_with(topic, partitions, &[]).await;
+}
+
+/// [`create`] with topic settings.
+async fn create_with(topic: &str, partitions: i32, settings: &[(&str, &str)]) {
+    let mut new = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
+    for (k, v) in settings {
+        new = new.set(k, v);
+    }
     let r = admin()
-        .create_topics(
-            &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
-            &AdminOptions::new().request_timeout(Some(T)),
-        )
+        .create_topics(&[new], &AdminOptions::new().request_timeout(Some(T)))
         .await
         .unwrap();
     for r in r {
@@ -1279,13 +1285,26 @@ async fn a_checkpoint_of_another_cluster_is_another_source() {
 /// A fingerprint whose offset holds a transaction's commit marker: the stream's position passed
 /// the marker, so the message before it is the fingerprinted one, and the start reads that one
 /// (R15). The same timestamp resumes; another is another source. Once a message follows the
-/// marker, a wrong timestamp can't be told from compaction: a warning.
+/// marker, a wrong timestamp could be compaction's doing: the topic's `cleanup.policy` decides,
+/// and this one deletes (R18).
 #[tokio::test]
 async fn a_fingerprint_behind_a_commit_marker_is_checked() {
+    fingerprint_behind_a_marker("kfpmark", &[]).await;
+}
+
+/// [`a_fingerprint_behind_a_commit_marker_is_checked`] on a compacted topic: once a message
+/// follows the marker, a wrong timestamp can't be told from compaction, a warning (R18).
+#[tokio::test]
+async fn a_compacted_topic_s_mismatch_behind_a_marker_only_warns() {
+    fingerprint_behind_a_marker("kfpcompact", &[("cleanup.policy", "compact")]).await;
+}
+
+async fn fingerprint_behind_a_marker(name: &str, settings: &[(&str, &str)]) {
     require_it!();
-    let prefix = unique("kfpmark");
+    let compacted = !settings.is_empty();
+    let prefix = unique(name);
     let topic = format!("{prefix}.public.orders");
-    create(&topic, 1).await;
+    create_with(&topic, 1, settings).await;
     let c = connector(&pipeline(&prefix, "public.*", ""));
     let table = TableRef::new("public", "orders");
     let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
@@ -1329,14 +1348,25 @@ async fn a_fingerprint_behind_a_commit_marker_is_checked() {
     let prepared = prepare(cp(ts)).await.unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
     assert!(prepared.warnings.is_empty(), "{prepared:?}");
-    let prepared = prepare(cp(ts + 1)).await.unwrap();
-    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
-    assert_eq!(
-        prepared.warnings,
-        [format!(
-            "{topic}/0: the message at offset 1 is gone (compacted?), the next is at 2: the topic's identity isn't checked"
-        )]
-    );
+    if compacted {
+        let prepared = prepare(cp(ts + 1)).await.unwrap();
+        assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+        assert_eq!(
+            prepared.warnings,
+            [format!(
+                "{topic}/0: the message at offset 1 is gone (compacted?), the next is at 2: the topic's identity isn't checked"
+            )]
+        );
+    } else {
+        let e = prepare(cp(ts + 1)).await.unwrap_err();
+        assert!(
+            matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!(
+                "{SOURCE_CHANGED}: {topic}/0: the message at offset 0 has timestamp {ts}, not {}, and the topic isn't compacted (cleanup.policy delete)",
+                ts + 1
+            ))),
+            "{e:?}"
+        );
+    }
     delete(&topic).await;
 }
 
@@ -1673,5 +1703,49 @@ async fn a_replay_ends_on_its_last_message_and_keeps_its_fingerprint() {
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
     assert!(prepared.warnings.is_empty(), "{prepared:?}");
     s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// A `dump_*` table's topic stays in the stored position, its offset never advanced (a finished
+/// dump is never read again; one restarted replays from the log's start at least): retention
+/// passing it is no lost position (R19). The session gives `prepare` every resolved table, a
+/// dump's too (`worker.rs`, `refs`).
+#[tokio::test]
+async fn a_dump_s_stale_offset_isn_t_out_of_range() {
+    require_it!();
+    let prefix = unique("kdumpstale");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    for i in 0..6 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let mut del = TopicPartitionList::new();
+    del.add_partition_offset(&topic, 0, Offset::Offset(4))
+        .unwrap();
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+    let mut dumped = pipeline(&prefix, "public.*", "");
+    dumped
+        .tables
+        .snapshots
+        .overrides
+        .insert("public.orders".into(), SnapshotMode::DumpInitial);
+    let c = connector(&dumped);
+    let mut stored = KafkaOffsets::new();
+    stored.set(&topic, 0, at(2, None));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let table = TableRef::new("public", "orders");
+    let prepared = c
+        .prepare(Some(&cp), std::slice::from_ref(&table))
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert!(prepared.warnings.is_empty(), "{prepared:?}");
     delete(&topic).await;
 }
