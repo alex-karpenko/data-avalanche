@@ -26,7 +26,7 @@ its own PR, and nothing is tagged until the last one merges.
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 and 1.4.0 built its sinks (`doc/v1.3/`, `doc/v1.4/`); §7 is this release's |
 | [`M21a-source-capabilities.md`](M21a-source-capabilities.md) | M21a: `SourceCapabilities`, and a log source's snapshot replayed in its stream (DA-SRC-42; D-M21a.2, the rewind) | Merged 2026-12-26 (#122) |
-| [`M21b-kafka-consumer.md`](M21b-kafka-consumer.md) | M21b: the Kafka source up to the decoder: `source.type: kafka`, the consumer, `SourcePosition::Kafka` with fingerprints, the start's checks, the replay, partitions added, `SourceDetail::Kafka`; the start refused until M21c (DA-SRC-43; D-M21b.1, D-M21b.2; probe K8) | Plan approved 2026-12-26; spec patches S-M21b.1–6 applied |
+| [`M21b-kafka-consumer.md`](M21b-kafka-consumer.md) | M21b: the Kafka source up to the decoder: `source.type: kafka`, the consumer, `SourcePosition::Kafka` with fingerprints, the start's checks, the replay, partitions added, `SourceDetail::Kafka`; the start refused until M21c (DA-SRC-43; D-M21b.1, D-M21b.2; probe K8) | Landed on its branch 2026-12-26 (Tasks 1–7; the whole-branch review and the PR are next); spec patches S-M21b.1–6 applied |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).

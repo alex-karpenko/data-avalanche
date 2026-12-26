@@ -245,7 +245,7 @@ Both lines are in scope (Oleksii, 2026-12-13), for the sink and the source. What
 | Transactions | since 0.11; no per-transaction epoch bump | KIP-890's server-side defense: the producer epoch bumps after each commit or abort (KAFKA-14562, fix 4.0.0) | on 3.x a zombie's late produce can land in the next transaction of the same producer id: our marker's `owner_epoch` and the lease stay the second fence. A 3.9 KRaft report of transactions stuck in `PrepareCommit` (KAFKA-18957) makes K2/K4 on 3.9 mandatory. **Measured 2026-12-23 (K2, K4):** Kafka 3.9.2 gave the same codes as 4.4.0 on every fencing, crash and late-send probe (`Fenced`, `InvalidProducerEpoch`), and the same stall; no stuck transaction was reported (inferred from every run completing; not stated in the README) |
 | Client protocol floor | old clients accepted | 4.0 drops very old request versions (KIP-896) **(to verify)** | librdkafka 2.x speaks both. No impact unless pinned old |
 | Consumer groups | classic protocol | KIP-848 protocol (optional) | none: the source assigns partitions itself, with no group membership |
-| Topic ids (KIP-516) | yes (2.8+) | yes | `ServerIdentity::Kafka`'s topic ids work on both |
+| Topic ids (KIP-516) | yes (2.8+) | yes | the source keeps no topic ids: a fingerprint instead (§7, D-M21b.2) |
 | 2PC (KIP-939) | no | 4.1+, opt-in | not needed: our marker lives in the same Kafka transaction |
 
 **Testing:** 4.x on every change, 3.9 weekly, as the source versions are tested (`Source_Version_Support.md`). Probes K1–K4 and K8 run on both (K1–K4 ran on both, and on Redpanda, 2026-12-23; K8 on both and on Redpanda, 2026-12-26).
@@ -298,7 +298,7 @@ sink:
 |---|---|
 | `preflight` | brokers reachable, the cluster id, topics exist, ACLs (describe/read), registry reachable |
 | `resolve_tables` | topics by `include` regex → `TableRef` (by naming template, e.g. `prefix.schema.table`). Schema from the registry's latest version, the embedded JSON schema, or declared `tables.columns` |
-| `prepare` | Checkpoint = stored offsets. None stored → `initial`: earliest (a compacted topic is a snapshot), or `never`: latest. A partition added since → its earliest |
+| `prepare` | The checkpoint is `replication/position.json` (`Store::Position`: a tagged position, the server, a `_seq`; D-M21b.5). None stored → a first-start snapshot: the position is each partition's end when the stream opens, and each table replays its topic from the start (§7.1). Stored → the start's checks, in this order: the cluster id, each partition's fingerprint, then the range (D-M21b.9); a failing check is `SOURCE_CHANGED` or `OFFSET_OUT_OF_RANGE`, and `offset_reset_action` picks `error` (halt) or `re_snapshot` (start again at the ends, tables replayed). A partition the checkpoint lacks, in a topic it names, is at offset 0; a topic it doesn't name is added (replayed) |
 | `read_chunk`, `fetch_rows`, `in_flight` | **unsupported**, declared in `SourceCapabilities` (M21a). A snapshot (the first start, or a job) is a replay of the topic inside the stream instead (`SnapshotRead::Replay`, M21a; §7.1). `re_query` is refused at start where rows can't be read back (M21a), and a V-rule comes with the source block (M21b) |
 | `describe_tables` | the job's topics, by name, with their schemas (registry or declared) |
 | `open_stream` | consumer with manual `assign` + `seek` (**no consumer-group rebalancing**: our lease assigns the pipeline), `read_committed` |
@@ -311,14 +311,17 @@ sink:
 | `teardown` | nothing (optionally delete the group id) |
 
 **Positions:**
-- `SourcePosition::Kafka(BTreeMap<topic, BTreeMap<partition, next_offset>>)`, written as tagged text `kafka:{topic}/{p}={o},…`.
-- `covers`: pointwise ≥ (an absent partition = 0). `union`: max. `intersect`: min (the laggard checkpoint).
-- `ServerIdentity::Kafka { cluster_id, topic_ids }`: a re-created topic (new topic id, KIP-516) counts as a source change.
+- `SourcePosition::Kafka(KafkaOffsets)`: per topic and partition, the next offset and a fingerprint, written as tagged text `kafka:{topic}/{p}={o}[@{timestamp}],…` (`crates/data-avalanche-core/src/position/kafka.rs`; as built, M21b).
+- `covers`: pointwise ≥ (an absent partition = 0). `union`: the later place per partition, its fingerprint with it. `intersect`: min (the laggard checkpoint).
+- **The fingerprint replaces topic ids** (D-M21b.2, probe K8): a partition's fingerprint is the timestamp of the last message read, and a start reads that message again. A topic deleted and created again differs there (or has no message there) and counts as a source change. Topic ids (KIP-516) exist only through raw FFI (`rd_kafka_DescribeTopics`) and the workspace forbids `unsafe`. Limits: a message compacted away can't decide (a warning), and a topic copied again with its producer timestamps kept (MirrorMaker) passes as the same.
+- `ServerIdentity::Kafka { cluster_id }`: a second check, not the identity (D-M21b.3, K8f: two default `apache/kafka` deployments share an id). It catches a pipeline pointed at another kind of cluster.
+- `SourceSeq::Kafka { partition, offset }` orders only within a partition (`partial_cmp` is `None` across two). Each message is its own transaction (D-M21b.4): `Begin.txn` is the partition's position after it, `Commit.commit_pos` the stream's whole position.
 
 **Kafka-source pitfalls:**
 - **KS-P1 Collapse needs `_seq` comparable per key.** (partition, offset) compares only within a partition. If a key appears in two partitions (a repartitioned topic, a changed key), the order is unknown.
   - With a Debezium payload, use the source-native order from the `source` block (PG `lsn`, MySQL `file/pos`/`gtid`) as `_seq`.
   - Otherwise, halt a key seen in two partitions within a flush.
+  - **As built (M21b, D-M21b.6):** the halt. The buffer checks both layers (open and committed), before changing anything, when a key's buffered image and the next change have no order, and halts the table with `TABLE_NOT_REPLICABLE` (an existing code, so a 1.5 halt document stays readable by 1.4). Using the `source` block's order is M21c's (D-M21b.16). Known limit: across flushes the order isn't checked, and the later arrival wins, as after any partition change.
 - **KS-P2 No source transactions across partitions.** A Debezium transaction spans topics, and partitions arrive interleaved. Per-table mirror commits don't need atomicity, so this is fine for mirror. Debezium's transaction-metadata topic could regroup transactions later (out of scope for v1 of the source).
 - **KS-P3 Schemaless JSON.** Types are guessed per message, so declared schemas or the registry are required. Inference is refused.
 - **KS-P4 Debezium decode is the inverse of the Hop-3c table.** Every semantic type must be decoded: base64 decimals, `VariableScaleDecimal`, `ZonedTimestamp`, and placeholder values (→ `Unchanged`). Reuse the codec crate in reverse.

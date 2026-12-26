@@ -949,6 +949,46 @@ Measured there, 2026-12-26:
 - [ ] **Step 2:** check every `file:line` and section reference the edits add (grep).
 - [ ] **Step 3: Commit** `gap: v1 §111 — M21b, the Kafka source's consumer; DA-SRC-43 🔄 [skip ci]`.
 
+## Deviations during execution
+
+Found while the tasks ran (2026-12-26); the whole-branch review will append its own.
+
+- **Task 1 / 4 (R1):** `crates/data-avalanche-api/src/snapshots.rs` went with Task 4, not Task 1:
+  its hunks need `SourceType::Kafka` and `Source::db()`, which Task 4 adds.
+- **Task 5 (R3):** no `members` line in the root `Cargo.toml` (`members = crates/*`) and no
+  workspace dependency for `data-avalanche-source-kafka`: nothing depends on it until M21c.
+- **Task 3:** the wiring crate needed no `Cargo.toml` change (it reaches `from_config` through
+  the sink's re-export). The sink's own topic-name test went with the copy it tested; core's
+  covers `topic_name_error`.
+- **Task 4 / 5 (R5, R6):** the spec (§9.2.3) classes `source.kafka.commit_offsets`,
+  `offset_reset_action` and `heartbeat` as **R**, which the plan and the spike lacked. Task 4's
+  fix round adds the three classes (`mutability.rs`). `KafkaConnector` has a `Live` (as
+  PostgreSQL's does) and `reconfigure`: `heartbeat` from the next stream, `commit_offsets` at each
+  `acknowledge`, `offset_reset_action` from the next `prepare`, `tables.include`/`exclude` from
+  the next resolve. The test is `a_reload_reaches_the_reloadable_settings`. The spike's detail
+  struct `Live` is renamed `Progress`.
+- **Task 5's fixes:**
+  - the stream's and the control consumer are dropped off the runtime (`Detached`; rdkafka's
+    `Drop` polls until closed): `the_consumers_close_off_the_runtime`,
+    `a_consumer_is_dropped_off_the_runtime_s_thread`, `without_a_runtime_a_consumer_is_dropped_in_place`;
+  - R8: a non-fatal librdkafka error event (transport, resolve, all brokers down) is read past,
+    not an error that ends the stream or fails `message_at`; `recovers` decides, the auth codes
+    and fatal errors still fail: `a_broker_down_doesn_t_end_the_stream`,
+    `only_what_librdkafka_recovers_from_is_read_past`;
+  - R7: a position lost mid-stream halts under `offset_reset_action: error` (Data-Flow 2c, config
+    §9.2.3: "a lost position is an error, never a jump"; `reset_position` returns
+    `KAFKA_OFFSET_OUT_OF_RANGE`), where the spike re-snapshotted regardless:
+    `an_offset_retention_deleted_is_out_of_range`.
+- **Task 6's fixes:**
+  - a table replayed and then streamed is in both `tables` and the replays (the session's call
+    shape), and the spike assigned it twice (librdkafka's `INVALID_ARG`): it is assigned once now,
+    and the tests pass it in `tables` as the session does;
+  - the replay's position poll runs on its 200 ms tick only (D-M21b.12), not after every message;
+  - `parse_cursor` is strict (a partition twice, or a part that isn't `p=o`, is an error naming
+    it): `a_replay_cursor_names_each_partition_once`;
+  - the transactional-tail test's last two messages are one transaction (the marker last), so the
+    tick ends the replay in a fixed order.
+
 ## Carried
 
 - **To M21c:**
