@@ -159,9 +159,10 @@ fn debezium_json_reads_back_as_our_own() {
                     found.push(format!("{server} {side} {column}"));
                     let known = match (server, side, column.as_str()) {
                         ("mysql", _, "c_bool") => {
+                            // MySQL's BOOLEAN is a tinyint: 1 is true.
                             matches!(
                                 (&theirs, &ours),
-                                (ColumnValue::Int16(_), ColumnValue::Bool(_))
+                                (ColumnValue::Int16(i), ColumnValue::Bool(b)) if (*i != 0) == *b
                             )
                         }
                         ("mysql", _, "c_ubigint") => {
@@ -172,11 +173,17 @@ fn debezium_json_reads_back_as_our_own() {
                             (&theirs, &ours),
                             (ColumnValue::Text(_), ColumnValue::Array { .. })
                         ),
-                        ("pg-keyed", "before", _) => {
-                            op_is_delete(top)
+                        // Debezium's delete before-image carries `n` 0 and `a` [] for the columns
+                        // it didn't have; ours is null.
+                        ("pg-keyed", "before", "n") => {
+                            top == Op::Delete
                                 && ours == ColumnValue::Null
-                                && (theirs == ColumnValue::Int32(0)
-                                    || matches!(&theirs, ColumnValue::Array { values, .. } if values.is_empty()))
+                                && theirs == ColumnValue::Int32(0)
+                        }
+                        ("pg-keyed", "before", "a") => {
+                            top == Op::Delete
+                                && ours == ColumnValue::Null
+                                && matches!(&theirs, ColumnValue::Array { values, .. } if values.is_empty())
                         }
                         _ => false,
                     };
@@ -200,14 +207,15 @@ fn debezium_json_reads_back_as_our_own() {
             }
             _ => {
                 assert!(found.iter().all(|f| f.contains("before")));
-                assert!(!found.is_empty(), "the keyed delete's before-image differs");
+                for c in ["n", "a"] {
+                    assert!(
+                        found.iter().any(|f| f.ends_with(&format!(" {c}"))),
+                        "{server}: {c} is expected to differ"
+                    );
+                }
             }
         }
     }
-}
-
-fn op_is_delete(op: Op) -> bool {
-    op == Op::Delete
 }
 
 #[test]
@@ -230,6 +238,14 @@ fn json_upserts_read_back() {
                 assert!(after.is_none());
                 let before = before.as_ref().unwrap();
                 assert_eq!(before.columns().collect::<Vec<_>>(), ["id"], "{server}");
+                let id = &raw["key"]["payload"]["id"];
+                let got = match before.get("id") {
+                    Some(ColumnValue::Int16(i)) => i64::from(*i),
+                    Some(ColumnValue::Int32(i)) => i64::from(*i),
+                    Some(ColumnValue::Int64(i)) => *i,
+                    other => panic!("{server}: the id is {other:?}"),
+                };
+                assert_eq!(got, id.as_i64().unwrap(), "{server}: the key's id");
                 deletes += 1;
             } else {
                 assert_eq!(op, Op::Update, "{server}");
@@ -256,16 +272,31 @@ fn err(key: Option<Value>, value: Option<Value>) -> DecodeError {
 
 #[test]
 fn schemaless_json_is_refused() {
-    for e in [
-        err(None, Some(json!({"id": 1}))),
-        err(None, Some(json!({"schema": null, "payload": {"id": 1}}))),
-        err(Some(json!(1)), Some(json!({"id": 1}))),
-    ] {
-        let DecodeError::Malformed(text) = &e else {
-            panic!("{e:?}")
-        };
-        assert!(text.contains("schemas.enable"), "{text}");
-    }
+    let text = |e: DecodeError| match e {
+        DecodeError::Malformed(t) => t,
+        other => panic!("{other:?}"),
+    };
+    let value = json!({
+        "schema": {"type": "struct", "optional": false, "fields": [
+            {"type": "int64", "optional": false, "field": "id"},
+        ]},
+        "payload": {"id": 1},
+    });
+    assert_eq!(
+        text(err(None, Some(json!({"id": 1})))),
+        "the value has no schema: a JSON topic needs its messages' schemas (JsonConverter's schemas.enable)"
+    );
+    assert!(
+        text(err(
+            None,
+            Some(json!({"schema": null, "payload": {"id": 1}}))
+        ))
+        .starts_with("the value has no schema")
+    );
+    // A scalar key, beside a value that has its schema: the key is what is refused.
+    let key = text(err(Some(json!(1)), Some(value)));
+    assert!(key.starts_with("the key has no schema"), "{key}");
+    assert!(key.contains("schemas.enable"), "{key}");
     let tombstone = json_message(
         None,
         Some(br#"{"schema": {"type": "struct", "fields": []}, "payload": null}"#),
@@ -375,7 +406,7 @@ fn a_decimal_beyond_38_digits_follows_the_overflow_action() {
             Some(&ColumnValue::Numeric(Decimal::parse("1").unwrap()))
         );
         assert!(matches!(
-            m.columns.unwrap()[0].value_type,
+            m.columns.clone().unwrap()[0].value_type,
             ColumnValueType::Numeric {
                 precision: 38,
                 scale: 0
@@ -500,4 +531,129 @@ fn an_upsert_row_rewritten_as_deleted_is_a_delete() {
         .map(|c| c.name)
         .collect();
     assert_eq!(names, ["id", "v"]);
+}
+
+#[test]
+fn a_debezium_value_that_isnt_a_change_event_is_refused() {
+    let scalar = json!({"schema": {"type": "int64", "optional": false}, "payload": 1});
+    let e = err(None, Some(scalar));
+    assert!(
+        matches!(&e, DecodeError::Malformed(t) if t.contains("isn't a change event")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_scalar_key_schema_names_no_fields() {
+    let key = json!({"schema": {"type": "int64", "optional": false}, "payload": 7});
+    let value = upsert_row(&[(
+        json!({"type": "int64", "optional": false, "field": "id"}),
+        json!(7),
+    )]);
+    let m = json_message(
+        Some(key.to_string().as_bytes()),
+        Some(&value),
+        &upsert_opts(),
+    )
+    .unwrap();
+    assert_eq!(m.key, None);
+}
+
+#[test]
+fn a_missing_field_takes_its_default_else_its_nullness() {
+    let schema = |fields: Value| json!({"type": "struct", "optional": false, "name": "t.Value", "fields": fields});
+    let read = |fields: Value, payload: Value| {
+        let v = json!({"schema": schema(fields), "payload": payload});
+        json_message(None, Some(v.to_string().as_bytes()), &upsert_opts())
+    };
+    let id = json!({"type": "int64", "optional": false, "field": "id"});
+    // A default stands in for the field.
+    let m = read(
+        json!([id, {"type": "int32", "optional": false, "default": 5, "field": "n"}]),
+        json!({"id": 1}),
+    )
+    .unwrap();
+    assert_eq!(after(&m).get("n"), Some(&ColumnValue::Int32(5)));
+    // An optional field without one is null.
+    let m = read(
+        json!([id, {"type": "int32", "optional": true, "field": "n"}]),
+        json!({"id": 1}),
+    )
+    .unwrap();
+    assert_eq!(after(&m).get("n"), Some(&ColumnValue::Null));
+    // A required one is an error.
+    let e = read(
+        json!([id, {"type": "int32", "optional": false, "field": "n"}]),
+        json!({"id": 1}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, DecodeError::Malformed(t) if t.contains("n: a required field is missing")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_decimal_precision_of_zero_is_refused_and_arrays_of_bytes_have_no_text() {
+    let value = |field: Value, payload: Value| upsert_row(&[(field, payload)]);
+    let zero = value(
+        json!({
+            "type": "bytes", "optional": true, "field": "d",
+            "name": "org.apache.kafka.connect.data.Decimal", "version": 1,
+            "parameters": {"scale": "0", "connect.decimal.precision": "0"},
+        }),
+        json!("AQ=="),
+    );
+    for action in [NumericOverflow::String, NumericOverflow::Error] {
+        let opts = DecodeOptions {
+            numeric_overflow: action,
+            ..upsert_opts()
+        };
+        let e = json_message(None, Some(&zero), &opts).unwrap_err();
+        assert!(matches!(e, DecodeError::Malformed(_)), "{e:?}");
+    }
+    let bytes = value(
+        json!({
+            "type": "array", "optional": true, "field": "a",
+            "items": {"type": "bytes", "optional": true},
+        }),
+        json!(["AQ=="]),
+    );
+    let opts = DecodeOptions {
+        column_types: [("a".to_owned(), L::String)].into(),
+        ..upsert_opts()
+    };
+    let e = json_message(None, Some(&bytes), &opts).unwrap_err();
+    assert!(
+        matches!(&e, DecodeError::Value { detail, .. } if detail.contains("a byte column has no text")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn an_array_of_decimals_carries_the_columns_precision() {
+    let value = upsert_row(&[(
+        json!({
+            "type": "array", "optional": true, "field": "a",
+            "items": {
+                "type": "bytes", "optional": true,
+                "name": "org.apache.kafka.connect.data.Decimal", "version": 1,
+                "parameters": {"scale": "2", "connect.decimal.precision": "10"},
+            },
+        }),
+        json!(["AQ=="]),
+    )]);
+    let m = json_message(None, Some(&value), &upsert_opts()).unwrap();
+    let want = ColumnValueType::Numeric {
+        precision: 10,
+        scale: 2,
+    };
+    assert_eq!(
+        m.columns.clone().unwrap()[0].value_type,
+        ColumnValueType::Array(Box::new(want.clone()))
+    );
+    assert!(matches!(
+        after(&m).get("a"),
+        Some(ColumnValue::Array { element_type, .. }) if *element_type == want
+    ));
 }

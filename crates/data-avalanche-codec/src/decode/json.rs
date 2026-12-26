@@ -128,12 +128,17 @@ pub(crate) fn connect_schema(v: &Value) -> Result<ConnectSchema, DecodeError> {
                 .collect()
         })
         .unwrap_or_else(BTreeMap::new);
-    Ok(ConnectSchema {
+    let mut schema = ConnectSchema {
         kind,
         optional: o.get("optional").and_then(Value::as_bool).unwrap_or(false),
         name: o.get("name").and_then(Value::as_str).map(str::to_owned),
         parameters,
-    })
+        default: None,
+    };
+    if let Some(default) = o.get("default").filter(|d| !d.is_null()) {
+        schema.default = Some(datum(&schema, default.clone(), "default")?);
+    }
+    Ok(schema)
 }
 
 /// `v` as `s` describes it.
@@ -219,7 +224,18 @@ fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
                         } else {
                             format!("{at}.{}", f.name)
                         };
-                        datum(&f.schema, o.remove(&f.name).unwrap_or(Value::Null), &at)
+                        match o.remove(&f.name) {
+                            Some(x) => datum(&f.schema, x, &at),
+                            // A field the message leaves out: its default, else null if it is
+                            // optional.
+                            None => match &f.schema.default {
+                                Some(d) => Ok(d.clone()),
+                                None if f.schema.optional => Ok(Datum::Null),
+                                None => Err(DecodeError::Malformed(format!(
+                                    "{at}: a required field is missing"
+                                ))),
+                            },
+                        }
                     })
                     .collect::<Result<_, _>>()?,
             ),

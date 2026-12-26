@@ -35,6 +35,10 @@ pub use debezium_protobuf::{
     DebeziumProtobuf, ProtobufSchemas, UpsertProtobuf, debezium_protobuf,
     debezium_protobuf_schemas, upsert_protobuf, upsert_protobuf_schemas,
 };
+pub use decode::{
+    Body, ChangeMessage, ConnectField, ConnectSchema, ConnectType, DELETED_FIELD, Datum,
+    DecodeError, DecodeOptions, Envelope, NumericOverflow, PHYSICAL_TABLE_FIELD, UNAVAILABLE,
+};
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;
 pub use row::{row_batches, row_schema};

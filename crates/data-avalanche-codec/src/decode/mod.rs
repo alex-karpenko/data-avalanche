@@ -73,7 +73,7 @@ pub enum DecodeError {
 pub struct ChangeMessage {
     pub body: Body,
     /// The row's columns, as the writer's schema gives them; `None` when the message has no row
-    /// schema (a tombstone, a truncate).
+    /// schema (a tombstone, an upsert topic's delete).
     pub columns: Option<Vec<ColumnSchema>>,
     /// The key's fields, as the writer's key schema names them; `None` without a key schema
     /// (a keyless table, a truncate).
@@ -142,13 +142,11 @@ pub(crate) fn message(
     value: Side,
     opts: &DecodeOptions,
 ) -> Result<ChangeMessage, DecodeError> {
-    let key_fields = key.as_ref().map(|(s, _)| {
-        s.fields()
-            .iter()
-            .filter(|f| f.name != PHYSICAL_TABLE_FIELD)
-            .map(|f| f.name.clone())
-            .collect::<Vec<_>>()
-    });
+    // A key that isn't a struct (a scalar key) names no fields: the `primary_key` override decides.
+    let key_fields = key
+        .as_ref()
+        .filter(|(s, _)| matches!(s.kind, ConnectType::Struct(_)))
+        .map(|(s, _)| self::key_fields(s));
     match opts.envelope {
         Envelope::Debezium => debezium(key_fields, value, opts),
         Envelope::Upsert => upsert(key, key_fields, value, opts),
@@ -160,22 +158,33 @@ fn debezium(
     value: Side,
     opts: &DecodeOptions,
 ) -> Result<ChangeMessage, DecodeError> {
-    let Some((schema, Datum::Struct(values))) = value else {
-        return Ok(ChangeMessage {
-            body: Body::Tombstone,
-            columns: None,
-            key,
-            commit_ts_micros: None,
-        });
+    let (schema, mut values) = match value {
+        None => {
+            return Ok(ChangeMessage {
+                body: Body::Tombstone,
+                columns: None,
+                key,
+                commit_ts_micros: None,
+            });
+        }
+        Some((schema, Datum::Struct(values))) => (schema, values),
+        Some(_) => return Err(malformed("a Debezium value isn't a change event")),
     };
-    let get = |name: &str| schema.field(name).map(|(i, f)| (f, &values[i]));
-    let op = match get("op") {
+    fn field<'a>(
+        schema: &'a ConnectSchema,
+        values: &'a [Datum],
+        name: &str,
+    ) -> Option<(&'a ConnectField, &'a Datum)> {
+        schema.field(name).map(|(i, f)| (f, &values[i]))
+    }
+    let op = match field(&schema, &values, "op") {
         Some((_, Datum::String(op))) => op.clone(),
         _ => return Err(malformed("a Debezium change event without its op")),
     };
-    let commit_ts_micros = get("source").and_then(|(f, d)| source_time(&f.schema, d));
-    let row_schema = get("after")
-        .or_else(|| get("before"))
+    let commit_ts_micros =
+        field(&schema, &values, "source").and_then(|(f, d)| source_time(&f.schema, d));
+    let row_schema = field(&schema, &values, "after")
+        .or_else(|| field(&schema, &values, "before"))
         .map(|(f, _)| f.schema.clone());
     let op = match op.as_str() {
         "c" => Op::Insert,
@@ -202,11 +211,14 @@ fn debezium(
         ));
     };
     let columns = columns(&row_schema, opts)?;
-    let image = |name: &str| -> Result<Option<Row>, DecodeError> {
-        match get(name) {
-            None | Some((_, Datum::Null)) => Ok(None),
-            Some((_, Datum::Struct(v))) => row(&columns, v.clone()).map(Some),
-            Some(_) => Err(malformed(&format!("{name} isn't a row"))),
+    let mut image = |name: &str| -> Result<Option<Row>, DecodeError> {
+        let Some((i, _)) = schema.field(name) else {
+            return Ok(None);
+        };
+        match std::mem::replace(&mut values[i], Datum::Null) {
+            Datum::Null => Ok(None),
+            Datum::Struct(v) => row(&columns, v).map(Some),
+            _ => Err(malformed(&format!("{name} isn't a row"))),
         }
     };
     let (before, after) = (image("before")?, image("after")?);

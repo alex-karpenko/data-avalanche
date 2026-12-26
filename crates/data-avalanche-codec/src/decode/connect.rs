@@ -24,6 +24,8 @@ pub struct ConnectSchema {
     /// struct's record name.
     pub name: Option<String>,
     pub parameters: BTreeMap<String, String>,
+    /// The schema's default, which stands for a field missing from a message.
+    pub default: Option<Datum>,
 }
 
 /// A Connect type. A struct's fields are in order.
@@ -57,6 +59,7 @@ impl ConnectSchema {
             optional: false,
             name: None,
             parameters: BTreeMap::new(),
+            default: None,
         }
     }
 
@@ -106,14 +109,19 @@ pub(crate) enum Conv {
     Bytes,
     /// Connect's `Decimal`: the unscaled value's two's complement.
     Decimal {
+        precision: u8,
         scale: i8,
     },
     /// A `Decimal` beyond 38 digits, under `numeric_overflow_action: string`: its text.
     DecimalText {
         scale: i8,
     },
-    /// Debezium's `VariableScaleDecimal` (`{scale, value}`): its text.
-    VariableDecimal,
+    /// Debezium's `VariableScaleDecimal` (`{scale, value}`): its text. The indexes are those of
+    /// its `scale` and `value` fields.
+    VariableDecimal {
+        scale: usize,
+        value: usize,
+    },
     Date,
     /// A time of day or an interval, in milliseconds, microseconds or nanoseconds.
     Time(i64),
@@ -145,7 +153,9 @@ pub(crate) fn column(
     let (t, logical, conv) = match opts.column_types.get(name) {
         None => (t.clone(), canonical_logical(&t), conv),
         Some(LogicalType::String) => {
-            if t == ColumnValueType::Bytes {
+            if t == ColumnValueType::Bytes
+                || t == ColumnValueType::Array(Box::new(ColumnValueType::Bytes))
+            {
                 return Err(DecodeError::Value {
                     column: name.to_owned(),
                     detail: "column_type_overrides string: a byte column has no text form".into(),
@@ -223,6 +233,9 @@ fn json_text(values: Vec<ColumnValue>) -> serde_json::Value {
                 C::Int16(i) => i.into(),
                 C::Int32(i) => i.into(),
                 C::Int64(i) => i.into(),
+                C::Float32(f) => {
+                    serde_json::Number::from_f64(f64::from(f)).map_or(J::Null, J::Number)
+                }
                 C::Float64(f) => serde_json::Number::from_f64(f).map_or(J::Null, J::Number),
                 C::Array { values, .. } => json_text(values),
                 C::Json(j) => j,
@@ -257,7 +270,12 @@ fn column_type(
                 .or_else(|| param(s, "precision"))
                 .unwrap_or(i64::from(MAX_DECIMAL_PRECISION));
             let scale = i8::try_from(scale).map_err(|_| value(column, "a decimal's scale"))?;
-            if precision > i64::from(MAX_DECIMAL_PRECISION) || precision <= 0 {
+            if precision <= 0 {
+                return Err(DecodeError::Malformed(format!(
+                    "column {column:?}: a decimal's precision {precision}"
+                )));
+            }
+            if precision > i64::from(MAX_DECIMAL_PRECISION) {
                 return match opts.numeric_overflow {
                     NumericOverflow::String => out(V::Text, Conv::DecimalText { scale }),
                     NumericOverflow::Error => Err(DecodeError::Overflow {
@@ -266,10 +284,19 @@ fn column_type(
                 };
             }
             let precision = u8::try_from(precision).expect("at most 38");
-            out(V::Numeric { precision, scale }, Conv::Decimal { scale })
+            out(
+                V::Numeric { precision, scale },
+                Conv::Decimal { precision, scale },
+            )
         }
-        ("io.debezium.data.VariableScaleDecimal", ConnectType::Struct(_)) => {
-            out(V::Text, Conv::VariableDecimal)
+        ("io.debezium.data.VariableScaleDecimal", ConnectType::Struct(fields)) => {
+            let at = |n: &str| fields.iter().position(|f| f.name == n);
+            let (Some(scale), Some(value)) = (at("scale"), at("value")) else {
+                return Err(DecodeError::Malformed(format!(
+                    "column {column:?}: a VariableScaleDecimal without its scale and value"
+                )));
+            };
+            out(V::Text, Conv::VariableDecimal { scale, value })
         }
         ("io.debezium.time.Date" | "org.apache.kafka.connect.data.Date", ConnectType::Int32) => {
             out(V::Date, Conv::Date)
@@ -421,7 +448,7 @@ fn cell(column: &str, conv: &Conv, d: Datum) -> Result<ColumnValue, DecodeError>
             Datum::Bytes(b) => C::Bytes(b),
             d => return Err(mismatch(column, conv, &d)),
         },
-        Conv::Decimal { scale } => match d {
+        Conv::Decimal { scale, .. } => match d {
             Datum::Bytes(b) => C::Numeric(Decimal::new(
                 unscaled(&b).ok_or_else(|| DecodeError::Overflow {
                     column: column.to_owned(),
@@ -434,9 +461,11 @@ fn cell(column: &str, conv: &Conv, d: Datum) -> Result<ColumnValue, DecodeError>
             Datum::Bytes(b) => C::Text(big_decimal_text(&b, i64::from(*scale))),
             d => return Err(mismatch(column, conv, &d)),
         },
-        Conv::VariableDecimal => match d {
-            Datum::Struct(f) => match f.as_slice() {
-                [Datum::Int(scale), Datum::Bytes(v)] => C::Text(big_decimal_text(v, *scale)),
+        Conv::VariableDecimal { scale, value } => match d {
+            Datum::Struct(f) => match (f.get(*scale), f.get(*value)) {
+                (Some(Datum::Int(scale)), Some(Datum::Bytes(v))) => {
+                    C::Text(big_decimal_text(v, *scale))
+                }
                 _ => return Err(fit("a VariableScaleDecimal")),
             },
             d => return Err(mismatch(column, conv, &d)),
@@ -504,10 +533,10 @@ fn element_type(c: &Conv) -> ColumnValueType {
         Conv::Int64 => V::Int64,
         Conv::Float32 => V::Float32,
         Conv::Float64 => V::Float64,
-        Conv::Text | Conv::DecimalText { .. } | Conv::VariableDecimal => V::Text,
+        Conv::Text | Conv::DecimalText { .. } | Conv::VariableDecimal { .. } => V::Text,
         Conv::Bytes => V::Bytes,
-        Conv::Decimal { scale } => V::Numeric {
-            precision: MAX_DECIMAL_PRECISION,
+        Conv::Decimal { precision, scale } => V::Numeric {
+            precision: *precision,
             scale: *scale,
         },
         Conv::Date => V::Date,
@@ -657,8 +686,34 @@ mod tests {
         assert_eq!(big_decimal_text(&[0x05], 3), "0.005");
         assert_eq!(big_decimal_text(&[], 0), "0");
         assert_eq!(big_decimal_text(&[0x01], -2), "100");
-        let twenty = [0x01; 20];
-        assert!(big_decimal_text(&twenty, 0).len() > 38);
+        // 17 bytes: 2^128 at scale 3, and its negation.
+        let mut big = vec![0x01];
+        big.extend([0; 16]);
+        assert_eq!(
+            big_decimal_text(&big, 3),
+            "340282366920938463463374607431768211.456"
+        );
+        // -2^128 in 17 bytes of two's complement: 0xFF, then 16 zeros.
+        let mut neg = vec![0xFF];
+        neg.extend([0; 16]);
+        assert_eq!(
+            big_decimal_text(&neg, 3),
+            "-340282366920938463463374607431768211.456"
+        );
+        // -(2^128 + 1): 0xFE, then 15 0xFF and a 0xFF.
+        let mut neg1 = vec![0xFE];
+        neg1.extend([0xFF; 16]);
+        assert_eq!(
+            big_decimal_text(&neg1, 3),
+            "-340282366920938463463374607431768211.457"
+        );
+        // 17 bytes, the sign byte 0x00 before a top bit: 2^128 - 1.
+        let mut max = vec![0x00];
+        max.extend([0xFF; 16]);
+        assert_eq!(
+            big_decimal_text(&max, 3),
+            "340282366920938463463374607431768211.455"
+        );
     }
 
     #[test]
