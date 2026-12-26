@@ -92,7 +92,7 @@ retries for up to 5 s.
 The source is PostgreSQL (`postgres-19`, or `DATA_AVALANCHE_PG_PORT`), or with
 `DATA_AVALANCHE_E2E_SOURCE=mysql` the target `DATA_AVALANCHE_MYSQL` names (the table above, default
 `mysql-97`). A scenario of one source only skips itself on the other. `ci.yml` runs the suite on
-PostgreSQL 19 in the integration job and on `mysql-97`, `mysql-97-nogtid` and `mariadb-123` in
+PostgreSQL 19 in its `e2e-postgres` job and on `mysql-97`, `mysql-97-nogtid` and `mariadb-123` in
 its `e2e-mysql` job; `weekly.yml` runs it on PostgreSQL 15–18, on `mysql-84`, `mysql-84-nogtid`,
 `mariadb-118`, `mariadb-123-binlog`, `mariadb-123-innodb`, `mariadb-114` and `mariadb-1011`:
 
@@ -147,7 +147,7 @@ the pipeline to it: the start halts with `WAL_SOURCE_CHANGED`, and under
 `source_change_action: re_snapshot` it re-snapshots from the promoted server. The replica is made
 from the primary's base backup at its first start. The scenario promotes it, so the pair serves
 one run: recreate both before the next (the scenario fails with this hint when the replica isn't
-in recovery). CI's integration job starts the pair fresh and sets `DATA_AVALANCHE_PG_REPLICA`, so
+in recovery). CI's `e2e-postgres` job starts the pair fresh and sets `DATA_AVALANCHE_PG_REPLICA`, so
 it runs the scenario.
 
 The failover-slot scenario (M12d, DA-SRC-33) runs on the second pair: the pipeline's slot is a
@@ -223,7 +223,9 @@ Bucket requirements:
 | `DATA_AVALANCHE_GCS_BUCKET` | repository **variable** | The CI bucket name (not secret). Prefer a bucket separate from local development. |
 
 `ci.yml` runs on pull requests only: opening a PR and every push to its head branch run it; a push
-to a branch with no open PR, and a merge to `main`, run nothing. Pull requests from forks receive no
+to a branch with no open PR runs nothing. A merge to `main` runs `cache.yml`, which builds what
+`ci.yml`'s jobs build and runs no tests: it saves the Rust build cache under `main`, the one ref
+every pull request can restore from, and `ci.yml`'s jobs restore it and save nothing. Pull requests from forks receive no
 secrets. The workflow detects the empty secret, sets `DATA_AVALANCHE_SKIP_GCS=1` and emits a notice,
 so fork PRs test S3/Azure only; a maintainer re-runs GCS from a same-repository branch before
 merging. On a same-repository pull request, a missing `GCP_SA_KEY` secret or
