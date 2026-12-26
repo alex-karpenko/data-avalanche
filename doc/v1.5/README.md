@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-26
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -25,9 +25,10 @@ its own PR, and nothing is tagged until the last one merges.
 | File | What it is | Status |
 |---|---|---|
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 and 1.4.0 built its sinks (`doc/v1.3/`, `doc/v1.4/`); §7 is this release's |
+| [`M21a-source-capabilities.md`](M21a-source-capabilities.md) | M21a: `SourceCapabilities`, and a log source's snapshot replayed in its stream (DA-SRC-42; D-M21a.2, the rewind) | Landed on the branch 2026-12-26 (Tasks 1–4; PR pending) |
 
-No plan is written yet. Each is written, replayed in a scratch worktree and approved before it
-runs (`doc/v1.0/README.md`).
+Each plan is written, replayed in a scratch worktree and approved before it runs
+(`doc/v1.0/README.md`).
 
 ## For 1.5.0
 
@@ -37,8 +38,9 @@ are working names; each plan settles its own.
 1. **M21a, `SourceCapabilities`** (DA-SRC-42). `SourceConnector` is database-shaped: a Kafka
    source has no keyset snapshot (`read_chunk`), no `fetch_rows`, no catalog and no server-side
    acknowledgment. Each source declares what it can do, as sinks do (`SinkCapabilities`), and the
-   pipeline refuses at start what its source can't: snapshot jobs and `re_query` among them
-   (Q-SS-7: the on-demand snapshot is refused in the first release).
+   start refuses what its source can't: `re_query` where rows can't be read back. A snapshot of a
+   log source is the full re-read of its topic inside the stream (Q-SS-7, D-M21a.2, D-M21a.6),
+   every mode and job included.
 2. **M21b, the consumer, offsets and positions** (DA-SRC-43). Probe K8 first (assign and seek,
    `OffsetOutOfRange`, a topic created again, a partition added). `rdkafka` (the sink's client,
    its settings shaped for the source in M20c, D-M20c.18), manual `assign` and `seek` with no
@@ -126,4 +128,3 @@ Carried, not planned:
 - **S-M20g.1's pause step** (a shared topic's way out pauses the pipeline first): a spec wording
   to propose separately.
 - **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds; not in 1.5.0.
-- **DA-SNAP-25 and DA-SNAP-26**, the two open v1 rows (§100.1).

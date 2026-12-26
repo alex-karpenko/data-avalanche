@@ -358,8 +358,25 @@ impl<'c> Session<'c> {
         for table in snaps.tables() {
             core.snapshot_started.entry(table.clone()).or_insert(now);
         }
-        let live: Vec<TableSchema> = schemas.values().cloned().collect();
-        let stream = match core.source.open_stream(&from, &live).await {
+        // A replay source's running snapshots replay in the stream; a table that isn't
+        // streamed after its replay (a dump, a copy) isn't opened for its live changes.
+        let replays = snaps.replays(&read, s.chunk_size);
+        let live: Vec<TableSchema> = schemas
+            .values()
+            .filter(|t| {
+                !replays
+                    .iter()
+                    .any(|r| !r.then_stream && r.schema.table() == t.table())
+            })
+            .cloned()
+            .collect();
+        snaps.opened(&replays);
+        let opened = if replays.is_empty() {
+            core.source.open_stream(&from, &live).await
+        } else {
+            core.source.open_replaying(&from, &live, &replays).await
+        };
+        let stream = match opened {
             Ok(stream) => stream,
             Err(e) => return Ok(Err(e)),
         };
@@ -720,6 +737,12 @@ impl<'c> Session<'c> {
                 self.last_seq = None;
             }
             StreamItem::Change(e) => {
+                if self.snaps.replaying(&e.table) {
+                    return Err(protocol(format!(
+                        "a live change of {} before its replay's last chunk",
+                        e.table
+                    )));
+                }
                 if self.core.settings.re_query {
                     self.note_unchanged(&e);
                 }
@@ -731,6 +754,11 @@ impl<'c> Session<'c> {
                 self.apply(&e, now)?;
             }
             StreamItem::Truncate { tables, seq } => loop {
+                if let Some(t) = tables.iter().find(|t| self.snaps.replaying(t)) {
+                    return Err(protocol(format!(
+                        "a live truncate of {t} before its replay's last chunk"
+                    )));
+                }
                 self.snaps.truncated(&tables);
                 match self
                     .acc
@@ -766,6 +794,12 @@ impl<'c> Session<'c> {
             }
             StreamItem::KeepAlive(p) => {
                 self.acc.keepalive(&p, now)?;
+                return self.boundary(now).await;
+            }
+            StreamItem::Replay(chunk) => {
+                if let Some(end) = self.replay_chunk(chunk)? {
+                    return Ok(Some(end));
+                }
                 return self.boundary(now).await;
             }
         }

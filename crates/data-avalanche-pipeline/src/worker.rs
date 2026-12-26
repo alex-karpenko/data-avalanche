@@ -569,6 +569,10 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             s.sink_kind
         )));
     }
+    // The source's capability assertion (Phase 0 step 4), before anything is written.
+    if let Some(why) = core.source.capabilities().refusal(s.re_query) {
+        return Err(WorkerError::Refused(why));
+    }
     let sink_type = s.sink_kind.as_str();
     core.may_write()?;
     match core.docs.open(&s.pipeline_id, sink_type).await {
@@ -2267,6 +2271,58 @@ mod tests {
         }
     }
 
+    /// Phase 0 step 4 (D-M21a.1): `toast_strategy: re_query` on a source that can send an
+    /// unchanged value but can't read a row back by key is refused before anything is written.
+    #[tokio::test]
+    async fn re_query_on_a_source_that_can_t_read_rows_back_is_refused() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        let p = Yaml {
+            source: "\n      toast_strategy: re_query",
+            ..Yaml::default()
+        }
+        .build();
+        let (mut core, _control, _status) = w.core(&p, &[]);
+        match start(&mut core, None).await {
+            Err(WorkerError::Refused(why)) => assert_eq!(
+                why,
+                "toast_strategy re_query isn't supported by this source: it can't read rows back by key"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.docs.slot().await.unwrap().is_none(), "nothing written");
+    }
+
+    /// D-M21a.2: a log source's first start replays each table's log up to the position it
+    /// starts streaming from, and then streams it; no keyset chunk is read.
+    #[tokio::test]
+    async fn a_log_source_s_first_start_replays_the_log_then_streams() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "x"))
+                .insert(&t("a"), row(2, "x")),
+        );
+        w.source.commit(FakeTxn::new().update(&t("a"), row(1, "y")));
+        let (end, st) = run(&w, &mode("mode: initial"), async |status| {
+            streamed(&status, &w).await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "s")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        assert_eq!(end.unwrap(), Exit::Drained);
+        assert_eq!(w.ids("a"), [1, 2, 9]);
+        assert_eq!(w.text("a", "doc")[0].as_deref(), Some("y"));
+        assert_eq!(w.source.reads(&t("a")), 0);
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(
+            (doc.status, doc.row_count),
+            (SnapshotStatus::Completed, Some(3))
+        );
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+    }
+
     #[tokio::test]
     async fn an_iceberg_pipeline_is_refused_in_v1() {
         let w = World::new(&["a"]);
@@ -2453,6 +2509,62 @@ mod tests {
         want.push(("D".to_owned(), 2));
         want.extend(r(&[4, 5, 6]));
         assert_eq!(events(&w, "a"), want);
+    }
+
+    /// DA-SINK-23 for a replay (D-M21a.2): a crash after a replayed chunk's append, before its
+    /// progress is saved. The restart resumes the replay after the chunk the table holds: each
+    /// event lands once, with its op.
+    #[tokio::test]
+    async fn a_replay_chunk_appended_before_a_crash_lands_once() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "x"))
+                .insert(&t("a"), row(2, "x"))
+                .insert(&t("a"), row(3, "x")),
+        );
+        w.source.commit(FakeTxn::new().update(&t("a"), row(2, "y")));
+        let p = changelog("mode: initial, chunk_size: 2");
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+        let end = run_with(&p, crashing, async |_| {
+            wait_until("a chunk is appended", || !w.sink.log(&t("a")).is_empty()).await;
+        })
+        .await;
+        assert!(
+            matches!(
+                end,
+                Err(WorkerError::Crashed(HookPoint::SinkCommitted { .. }))
+            ),
+            "{end:?}"
+        );
+        let ev = |e: &[(&str, i64)]| {
+            e.iter()
+                .map(|(op, id)| ((*op).to_owned(), *id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(&w, "a"),
+            ev(&[("I", 1), ("I", 2)]),
+            "the first chunk landed"
+        );
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.cursor, None, "its progress didn't");
+        let (end, _) = run(&w, &p, async |status| {
+            wait_until("the snapshot is done", || {
+                let st = status.borrow();
+                st.snapshots.is_empty() && st.checkpoint.is_some()
+            })
+            .await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(
+            events(&w, "a"),
+            ev(&[("I", 1), ("I", 2), ("I", 3), ("U", 2)])
+        );
     }
 
     /// A MySQL (GTID) changelog or mirror pipeline `p` over the fake's `public.*`.

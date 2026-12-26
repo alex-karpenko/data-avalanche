@@ -486,6 +486,7 @@ mod tests {
             chunk_size: 10,
             rows_done: 20,
             collation: None,
+            replay: None,
         });
         assert_eq!(
             progress(&a, &none, Some(&running)),

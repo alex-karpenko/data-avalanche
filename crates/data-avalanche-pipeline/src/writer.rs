@@ -868,6 +868,7 @@ mod tests {
                 chunk_size: 1,
                 rows_done,
                 collation: None,
+                replay: None,
             }),
             ..snapshot_doc(t)
         }

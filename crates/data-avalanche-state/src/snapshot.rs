@@ -43,6 +43,11 @@ pub struct SnapshotCursor {
     /// The binary collation the keyset ordering is pinned to (`C`, `utf8mb4_bin`); `None` when no
     /// key column is text.
     pub collation: Option<String>,
+    /// A replayed snapshot's cursor (D-M21a.3), as its source wrote it: `key` is empty and
+    /// `chunk_size` the replay's chunk limit. Written only for a source whose snapshot replays
+    /// its log: a 1.4 reader refuses unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -547,11 +552,38 @@ mod tests {
                 chunk_size: 10_000,
                 rows_done: 4_530_000,
                 collation: None,
+                replay: None,
             }),
             row_count: None,
             completed_at: None,
             run: None,
         }
+    }
+
+    /// D-M21a.3: a keyset cursor is written as 1.4 wrote it, with no `replay` key (a 1.4 node
+    /// refuses unknown fields); a replay's cursor round-trips; 1.4's JSON reads with none.
+    #[test]
+    fn a_keyset_cursor_is_written_as_1_4_wrote_it() {
+        let cursor = |replay: Option<&str>| SnapshotCursor {
+            key: vec![],
+            chunk_size: 2,
+            rows_done: 0,
+            collation: None,
+            replay: replay.map(str::to_owned),
+        };
+        let keyset = serde_json::to_value(cursor(None)).unwrap();
+        assert_eq!(
+            keyset,
+            json!({"key": [], "chunk_size": 2, "rows_done": 0, "collation": null})
+        );
+        let replay = cursor(Some("7"));
+        let text = serde_json::to_string(&replay).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SnapshotCursor>(&text).unwrap(),
+            replay
+        );
+        let old: SnapshotCursor = serde_json::from_value(keyset).unwrap();
+        assert_eq!(old, cursor(None));
     }
 
     #[test]

@@ -449,6 +449,77 @@ mod tests {
         assert!(st.warnings.is_empty(), "{:?}", st.warnings);
     }
 
+    /// D-M21a.2: a job on a log source re-reads the table's log from its start: changes the
+    /// stream never carried (made before the pipeline's first start) reach the sink.
+    #[tokio::test]
+    async fn a_job_on_a_log_source_replays_the_table_s_log() {
+        let w = World::new(&["a", "b"]);
+        w.source.replaying();
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "early"))
+                .insert(&t("a"), row(2, "early")),
+        );
+        established(&w).await;
+        assert!(
+            w.ids("a").is_empty(),
+            "never: the log before the start isn't read"
+        );
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(3, "streamed")));
+        ask(&w, "p~1", &["a"]).await;
+        let (end, st) = run(&w, &never(10), async |status| {
+            wait_until("the log lands", || w.ids("a") == [1, 2, 3]).await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        assert_eq!(end.unwrap(), Exit::Drained);
+        assert_eq!(snapshot_status(&w, "a").await, SnapshotStatus::Completed);
+        let replays = w.source.replays();
+        assert_eq!(replays.len(), 1, "{replays:?}");
+        assert_eq!(
+            replays[0][0].schema.table(),
+            &t("a"),
+            "only the job's table"
+        );
+        assert!(replays[0][0].then_stream);
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+    }
+
+    /// A copy on a log source replays its table's log and isn't streamed after it.
+    #[tokio::test]
+    async fn a_copy_on_a_log_source_replays_and_isn_t_streamed() {
+        let w = World::new(&["a", "x"]);
+        w.source.replaying();
+        w.source.outside_config(&t("x"));
+        w.source.commit(FakeTxn::new().insert(&t("x"), row(1, "x")));
+        established(&w).await;
+        ask(&w, "p~1", &["x"]).await;
+        let (end, _) = run(&w, &never(2), async |status| {
+            wait_until("the copy is done", || {
+                status.borrow().snapshots.is_empty() && w.ids("x") == [1]
+            })
+            .await;
+            w.source
+                .commit(FakeTxn::new().update(&t("x"), row(1, "changed")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(
+            w.text("x", "doc"),
+            [Some("x".into())],
+            "a copy isn't streamed"
+        );
+        assert!(!w.source.replays()[0][0].then_stream);
+        // The copy isn't opened for its live changes.
+        let opened = w.source.opened_tables();
+        assert!(
+            opened.iter().all(|o| !o.contains(&t("x"))),
+            "x isn't streamed: {opened:?}"
+        );
+    }
+
     /// DA-SRC-32: a source change repositions every table the lake holds, a job's copy too,
     /// which the pipeline neither resolves nor caches: its marker leaves the old server's
     /// positions, so a later copy or stream of it isn't skipped below them.
@@ -1017,6 +1088,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,
@@ -1127,6 +1199,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,
@@ -1368,6 +1441,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,
@@ -1613,6 +1687,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,
@@ -1830,6 +1905,7 @@ mod tests {
                     chunk_size: 2,
                     rows_done: 2,
                     collation: None,
+                    replay: None,
                 }),
                 row_count: None,
                 completed_at: None,

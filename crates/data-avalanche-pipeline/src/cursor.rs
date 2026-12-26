@@ -37,6 +37,7 @@ pub(crate) fn to_doc(
         chunk_size,
         rows_done,
         collation: cursor.collation.clone(),
+        replay: None,
     })
 }
 

@@ -51,8 +51,8 @@ pub struct SplitInfo {
 /// - identifier values are never NULL;
 /// - the range doesn't run backwards, `last_change` is inside it, and a slice's range ends at its
 ///   `txn_start`;
-/// - a snapshot set only upserts: no deletes, not a slice, and a truncate only without rows (a
-///   job's truncate, DA-SNAP-15).
+/// - a snapshot set is not a slice, and carries a truncate only without rows (a job's truncate,
+///   DA-SNAP-15); a keyset chunk's only upserts, a replayed log's deletes too (D-M21a.2).
 #[derive(Debug, Clone)]
 pub struct TableChangeSet {
     pub table: TableRef,
@@ -186,13 +186,13 @@ impl TableChangeSet {
                 )));
             }
         }
+        // A replayed log's set carries its deletes (D-M21a.2); a keyset chunk's, upserts only.
         if self.snapshot
             && (self.split.is_some()
-                || self.delete_rows() > 0
-                || (self.truncate && self.upsert_rows() > 0))
+                || (self.truncate && self.upsert_rows() + self.delete_rows() > 0))
         {
             return Err(err(
-                "a snapshot set carries upserts only: no deletes or slice, and a truncate only without rows".into(),
+                "a snapshot set is no slice, and carries a truncate only without rows".into(),
             ));
         }
         if let Some(split) = &self.split
@@ -385,8 +385,12 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_set_only_upserts() {
+    fn a_snapshot_set_is_no_slice_and_truncates_only_without_rows() {
         let mut c = cs(vec![upserts(&[1], None)], vec![]);
+        c.snapshot = true;
+        c.validate().unwrap();
+        // A replayed log's set (D-M21a.2) carries its deletes.
+        let mut c = cs(vec![upserts(&[1], None)], vec![deletes(&[Some(2)])]);
         c.snapshot = true;
         c.validate().unwrap();
         // A job's truncate (DA-SNAP-15): a snapshot set that empties the table, without rows.
@@ -401,7 +405,6 @@ mod tests {
             detail(c)
         };
         for d in [
-            refused(|c| c.deletes = vec![deletes(&[Some(2)])]),
             refused(|c| c.truncate = true),
             refused(|c| {
                 c.split = Some(SplitInfo {
@@ -410,8 +413,14 @@ mod tests {
                     slice: 1,
                 });
             }),
+            {
+                let mut c = cs(vec![], vec![deletes(&[Some(2)])]);
+                c.snapshot = true;
+                c.truncate = true;
+                detail(c)
+            },
         ] {
-            assert!(d.contains("upserts only"), "{d}");
+            assert!(d.contains("a snapshot set is no slice"), "{d}");
         }
     }
 
