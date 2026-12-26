@@ -2231,13 +2231,23 @@ and applied before the code. Probe K8 (`prototypes/stream-capability/`) came fir
   re-review's findings, below; I6, the KS-P1 halt's reason; I7, the
   reads go past the consumer group's failures. Limits recorded:
   - a partition without a fingerprint isn't checked, warned at the start (a `dump_*` table's
-    topic isn't): one at its end after a recovery without a replay until its next message, so
-    an idle one under `snapshots.mode: never` stays unchecked (R12, beside D-M21b.2's limits);
+    topic isn't): one at its end after a recovery without a replay, a first start under
+    `snapshots.mode: never`, or a replay that delivered no message, until its next message, so
+    an idle one stays unchecked (R12, beside D-M21b.2's limits);
   - past a commit marker the start reads the message before it (fix wave 2, R15: the re-review's
-    N1, the identity of an idle transactional partition went unchecked); left as warnings: an
-    aborted transaction at the tail (more than one marker before the position), and a topic
-    created again and written past the marker before the start (another timestamp there reads
-    as compaction);
+    N1, the identity of an idle transactional partition went unchecked). Another timestamp
+    there halts when the read met only control records first, which is sound for a log that
+    isn't compacted; when a later message came first, the topic's `cleanup.policy` decides
+    (fix wave 3, R18: a policy without `compact` halts; a compacted topic or an unread policy,
+    DESCRIBE_CONFIGS being optional, warns). Left as warnings: more than one offset without a
+    message before the position (an aborted transaction's records, or a second marker), and a
+    compacted topic created again and written past the marker before the start. Left as a
+    possible needless halt: a compacted transactional topic whose stream's last message was
+    cleaned away with a control record the next surviving one, and a topic compacted and then
+    switched to `delete` (the policy proves only the present);
+  - a `dump_*` table's topic stays in the position, its offset never advancing: it isn't
+    range-checked below the log's start (R19; the session gives `prepare` every resolved table,
+    a dump's too);
   - an offset past the log's end is "created again, or its log truncated" (an unclean leader
     election truncates too); a topic-level metadata error fails only a read of that topic (R16);
   - a key in two partitions halts its table, and a re-snapshot replays the same order and halts

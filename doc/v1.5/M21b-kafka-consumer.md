@@ -1056,15 +1056,17 @@ Fix wave 2 (2026-12-26; the re-review's N1, N2 and record drift, rulings R15–R
   holds no message, the message before it is read once more: every offset between the
   fingerprinted message and the position was passed without a message, so a message exactly at
   `next − 2` is the fingerprinted one. The same timestamp resumes; another is
-  `KAFKA_SOURCE_CHANGED`, but only when the consumer read past `next − 1` with nothing after it.
-  With a later message there, the offset may as well have been compacted away, so another
-  timestamp stays the warning. A replay that ends by its tick gives the position its last
+  `KAFKA_SOURCE_CHANGED` when the read past `next − 1` met only control records first (sound
+  for a log that isn't compacted). With a later message first, the offset may as well have been
+  compacted away, so another timestamp stayed the warning (fix wave 3 adds the
+  `cleanup.policy` read). A replay that ends by its tick gives the position its last
   replayed message's timestamp, so a first start of a transactional topic is fingerprinted
   too. Tests: `a_fingerprint_behind_a_commit_marker_is_checked` (the real timestamp, and a wrong
   one, before and after a message follows the marker), `a_replay_of_a_transactional_topic_leaves_a_fingerprint`,
-  `the_message_before_a_marker_is_the_fingerprinted_one`. Left, each a warning: an aborted
-  transaction at the tail (more than one marker before the position), and a topic created again
-  and written past the marker before the start.
+  `the_message_before_a_marker_is_the_fingerprinted_one`. Left, each a warning: more than one
+  offset without a message before the position (an aborted transaction's records, or a second
+  marker), and a topic created again and written past the marker before the start (fix wave 3
+  narrows this to a compacted topic).
 - **N2 (R16):** a topic-level metadata error fails only a caller that reads that topic (the
   tables' topics; in `resolve_tables`, the template's), so an unrelated topic's error stops
   neither a start nor the watchdog's read: `a_topic_the_broker_can_t_describe_fails_only_its_own_read`.
@@ -1073,6 +1075,32 @@ Fix wave 2 (2026-12-26; the re-review's N1, N2 and record drift, rulings R15–R
   for a `dump_*` table's topic, which stays in the position unread (the extended
   `a_checkpoint_of_another_cluster_is_another_source`); the Global Constraints' superseded texts
   are marked where they stand.
+
+Fix wave 3 (2026-12-26; the wave-2 re-review, rulings R18, R19):
+
+- **R18:** another timestamp at `next − 2`, with a later message past the empty `next − 1`, is
+  decided by the topic's `cleanup.policy`, read only then, by one DESCRIBE_CONFIGS for every such
+  topic (`consumer::cleanup_policies`, the sink's `cleanup_policy` pattern copied, its admin
+  client dropped off the runtime). A policy without `compact` is `KAFKA_SOURCE_CHANGED`
+  ("…, and the topic isn't compacted (cleanup.policy delete): the topic was deleted and created
+  again"); a compacted topic, or any failure to read the policy (the request refused, a
+  timeout, no policy in the answer), keeps the warning, never `Transient`, never a halt. The
+  branch where the read met only control records first decides as before. Tests:
+  `a_fingerprint_behind_a_commit_marker_is_checked` (a `delete` topic halts),
+  `a_compacted_topic_s_mismatch_behind_a_marker_only_warns`,
+  `the_message_before_a_marker_is_the_fingerprinted_one`,
+  `a_cleanup_policy_compacts_when_it_says_compact`. Limits recorded: the policy proves only the
+  present (a topic compacted, then switched to `delete`, could halt needlessly); on the
+  control-record branch, a compacted transactional topic whose stream's last message was
+  cleaned away, the next surviving record a control record, could halt needlessly (in theory);
+  DESCRIBE_CONFIGS is optional (without its ACL the mismatch stays a warning).
+- **R19:** a `dump_*` table's topic isn't range-checked below the log's start (a finished dump
+  is never read again; one restarted replays from `max(cursor, low)`). The past-the-end and
+  fingerprint checks stay. The session gives `prepare` every resolved table, a dump's too
+  (`worker.rs`, `refs` from `resolved_tables`): `a_dump_s_stale_offset_isn_t_out_of_range`.
+- **Records:** the precision of the limits above, in research §7 and tracker §111; the
+  tracker's partitions without a fingerprint name a first start under `snapshots.mode: never`
+  and a replay that delivered no message again.
 
 ## Carried
 
@@ -1089,9 +1117,11 @@ Fix wave 2 (2026-12-26; the re-review's N1, N2 and record drift, rulings R15–R
 - **To M21d:**
   - the E2E runs, among them a broker with ACLs: the reads past a group authorization failure
     (R11, 🧪);
-  - the docs site's Kafka source page (the fingerprint's limits: a message compacted away, an
-    aborted transaction at the tail, a topic created again and written past a commit marker, a
-    partition without one, MirrorMaker; an offset past the log's end also after an unclean
+  - the docs site's Kafka source page (the fingerprint's limits: a message compacted away, more
+    than one offset without a message before the position (an aborted transaction's records,
+    or a second marker), a compacted topic created again and written past a commit
+    marker, the `cleanup.policy` read and its limits (optional DESCRIBE_CONFIGS, the present
+    policy only), a partition without one, MirrorMaker; an offset past the log's end also after an unclean
     leader election; retention and the
     replay; `read_committed` producers; the KS-P1 halt, which a re-snapshot doesn't clear, I6;
     a table excluded and included again after retention passed keeps its stale offsets and the
