@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-27
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -27,7 +27,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`../research/Sources_and_Sinks_Expansion.md`](../research/Sources_and_Sinks_Expansion.md) | New sinks and sources, the changelog path, the serialization layer, the probes, the rollout | Done 2026-12-13 (#67); Q-SS-1…11 decided. 1.3.0 and 1.4.0 built its sinks (`doc/v1.3/`, `doc/v1.4/`); §7 is this release's |
 | [`M21a-source-capabilities.md`](M21a-source-capabilities.md) | M21a: `SourceCapabilities`, and a log source's snapshot replayed in its stream (DA-SRC-42; D-M21a.2, the rewind) | Merged 2026-12-26 (#122) |
 | [`M21b-kafka-consumer.md`](M21b-kafka-consumer.md) | M21b: the Kafka source up to the decoder: `source.type: kafka`, the consumer, `SourcePosition::Kafka` with fingerprints, the start's checks, the replay, partitions added, `SourceDetail::Kafka`; the start refused until M21c (DA-SRC-43; D-M21b.1, D-M21b.2; probe K8) | Merged 2026-12-26 (#123); spec patches S-M21b.1–7 applied |
-| [`M21c-kafka-decode.md`](M21c-kafka-decode.md) | M21c: the decoders and the registry: Debezium's envelope and upsert topics in JSON (with its schemas), Avro and Protobuf; the schema at start and its changes signalled; the replay read into the table's schema; the start lifted (DA-SRC-42, DA-SRC-43; D-M21c.1, D-M21c.12) | Plan approved 2026-12-26; spec patches S-M21c.1–4 applied |
+| [`M21c-kafka-decode.md`](M21c-kafka-decode.md) | M21c: the decoders and the registry: Debezium's envelope and upsert topics in JSON (with its schemas), Avro and Protobuf; the schema at start and its changes signalled; the replay read into the table's schema; the start lifted (DA-SRC-42, DA-SRC-43; D-M21c.1, D-M21c.12) | Executed 2026-12-27 (tasks 1–8) on `feat/claude/m21c-kafka-decode`; the plan's execution deviations are recorded in it (D-M21c.5's newest-message columns, the registry's own error text); the whole-branch review and the PR follow; spec patches S-M21c.1–4 applied. Gap v1 §112 |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -54,8 +54,8 @@ are working names; each plan settles its own.
    last stable offset), read at each heartbeat like PostgreSQL's and MySQL's.
 3. **M21c, the decode and the registry.** Debezium's envelope (JSON, Avro, Protobuf) and the `row`
    envelope into `CdcEvent`: the inverse of `Type_Mapping.md`'s Hop 3c (KS-P4), the codec's
-   golden files read back. Schemas from the registry (the sink's client, M20d) or declared;
-   schemaless inference refused (KS-P3); the key from the registry or `tables.primary_key`
+   golden files read back. Schemas from the registry (the sink's client, M20d) or the JSON
+   message's own; no declared columns (D-M21c.1); schemaless inference refused (KS-P3); the key from the registry or `tables.primary_key`
    (KS-P5). A changed schema id is a schema signal.
 4. **M21d, delivery of the source.** E2E Debezium → Delta (and → object store), the compose's
    Debezium Connect for the tests, the CI legs, the docs site's Kafka source page, the upgrade

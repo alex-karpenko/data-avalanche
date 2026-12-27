@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-27
 domain: Data Types
-tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert]
+tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert, kafka-source]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19]
 sources: []
 ---
@@ -892,6 +892,72 @@ are `upsert_json`, `upsert_avro` and `upsert_protobuf` (with `upsert_avro_schema
 - **No truncate.** An upsert topic has no message for a truncate: it halts the table
   `SINK_REJECTED` (D-M20f.2). Kafka can't clear a topic, and a mirror doesn't know every key it
   holds.
+
+### Hop 1 for a Kafka source (M21c, 1.5.0; DA-SRC-42, KS-P4)
+
+A Kafka source's values are decoded by the inverse of Hop 3c (`data-avalanche-codec`'s `decode`
+module; the encoders' golden files test it both ways). The column types come from the writer's
+Connect schema, which a JSON message carries (`schemas.enable=true`; a schemaless message halts
+the table, KS-P3, D-M21c.1) and an Avro or Protobuf message reads from the registry by its id.
+Nullability is the Connect schema's `optional`. There are no declared columns.
+
+| Connect type, semantic name | Column type |
+|---|---|
+| `int8`, `int16` | `Int16` |
+| `int32`, `int64` | `Int32`, `Int64` |
+| `float`, `double` | `Float32`, `Float64` |
+| `boolean` | `Bool` |
+| `string` | `Text` |
+| `bytes` | `Bytes` |
+| `Decimal` (bytes) | `Numeric(p, s)`: `p` from `connect.decimal.precision`, else 38 |
+| `Decimal` with `p` > 38 | under `numeric_overflow_action: string`, `Text`; under `error`, `NUMERIC_OVERFLOW` |
+| `VariableScaleDecimal` | `Text`, the decimal's digits |
+| `Date` (Debezium's or Connect's) | `Date` |
+| `Time`, `MicroTime`, `NanoTime` | `Time` |
+| `Timestamp`, `MicroTimestamp`, `NanoTimestamp` | timestamp without zone |
+| `ZonedTimestamp` | timestamp with zone (the ISO text, parsed by `jiff`) |
+| `Uuid` | `Uuid` |
+| `Json` | `Json` |
+| a struct or a map | `Json` (bytes as base64) |
+| an array of primitives | `Array` of the element's type |
+| an array of arrays or structs | `Json` |
+| any other semantic name | its Connect base type |
+
+- **The placeholder.** Debezium's `__debezium_unavailable_value` is `ColumnValue::Unchanged`, in
+  each form a column type gives it: the text, its bytes, a one-element list of the text, or the
+  bytes as numbers.
+- **The envelopes** (`source.kafka.envelope`, D-M21c.3). `debezium`: `c` Insert, `u` Update, `d`
+  Delete, `r` Snapshot (an upsert as a live change), `t` Truncate; a tombstone is skipped; the
+  columns are `after`'s schema, else `before`'s. `upsert`: a row is an Update, a tombstone is a
+  Delete whose before-image is the key's fields, and a row whose `__deleted` is `"true"` is a
+  Delete (`__deleted` is never a column).
+- **Overrides** (`tables.column_type_overrides`, D-M21c.10) apply as the database sources' do:
+  `string` is the value's text (numbers, decimals and UUIDs as text, dates and times as ISO text,
+  a timestamp with zone with a `Z`, JSON as its text, a list as a JSON array; a byte column has no
+  text and halts `SCHEMA_MISMATCH`); a type Hop 2 already stores keeps the value; a lossless
+  conversion (`ColumnValue::convert`) converts it; any other override halts the table at
+  schema resolution (`SCHEMA_MISMATCH`).
+- **What Protobuf loses** (D-M21c.11, K12). Confluent's Protobuf converter drops Connect's
+  semantic names: a date arrives as `int32`, timestamps as `int64`, and `timestamptz`, `uuid` and
+  `jsonb` as `string`. They land as those types; reading an `int32` back as a date would be an
+  override beyond Hop 2's conversions (carried past 1.5.0). Also unmapped:
+  - Google's wrapper types (`wrapper.for.nullables`), `google.protobuf.Timestamp` and
+    `google.type.*` read as structs, so as `Json`;
+  - a real `oneof` reads as optional fields;
+  - a `map<..., confluent.type.Decimal>` value has no `field_meta`, so its declared scale is 0 and
+    a value at another scale is refused;
+  - with the converter's default `optional.for.nullables=false`, plain proto3 fields read as
+    required (K12 ran with `true`).
+- **Hostile schemas.** Avro and Protobuf schemas are bounded: a recursive schema, one past 100,000
+  nodes or 64 levels, and a Protobuf file set past 1,000,000 nodes in all are refused. An unset
+  required Protobuf decimal is refused too.
+- **A replayed delete's before-image.** A replayed message's row is projected onto the table's
+  schema (D-M21c.7), so a replayed upsert-topic delete's before-image is full width with nulls,
+  where the live one is key-only. A changelog sink's before-image differs between a replay and the
+  live stream.
+- **Avro names and subjects.** An Avro record name can't hold `-`. Under `subject_strategy:
+  record` or `topic_record`, a topic like `db-1.public.t` names a record Debezium sanitises, so
+  the subject won't match: use `topic`, or Debezium's sanitised names.
 
 ---
 
