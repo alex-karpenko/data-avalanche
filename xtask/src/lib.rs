@@ -13,6 +13,7 @@ mod config;
 pub mod deps;
 mod examples;
 mod halts;
+mod limits;
 mod metrics;
 mod rules;
 mod types;
@@ -49,6 +50,7 @@ pub fn generated() -> Vec<(PathBuf, String)> {
         (reference.join("metrics.md"), metrics::page()),
         (reference.join("type-mapping.md"), types::page()),
         (reference.join("supported-versions.md"), versions::page()),
+        (reference.join("limits.md"), limits::page()),
         (PathBuf::from("docs/public/openapi.json"), api::document()),
     ]
 }

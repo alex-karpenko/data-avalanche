@@ -14,8 +14,9 @@ pub enum DocDefault {
     None,
     /// The value the resolved config applies, spelled as it would be written.
     Value(&'static str),
-    /// A default said in words: one that depends on other keys, or that the resolved config
-    /// holds as the block's absence (`tls: null` for `tls.enabled: false`).
+    /// A default said in words: `required …` for a key a rule requires (always, or in the case
+    /// named), one that depends on other keys, or one that the resolved config holds as the
+    /// block's absence (`tls: null` for `tls.enabled: false`).
     Note(&'static str),
 }
 
@@ -39,7 +40,7 @@ const fn f(path: &'static str, default: DocDefault, doc: &'static str) -> FieldD
 pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "config_version",
-        Required,
+        Note("required"),
         "The file's format version. Required; the only version is `1`.",
     ),
     // ---- globals (config §6) ----
@@ -50,7 +51,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.state.bucket",
-        Required,
+        Note("required"),
         "The bucket of the cluster's own state: the anchor, config generations, membership and the pipelines' leases.",
     ),
     f(
@@ -521,12 +522,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.postgres.publication",
-        Required,
+        Note("required with type: postgres"),
         "The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive.",
     ),
     f(
         "pipelines.*.source.postgres.slot",
-        Required,
+        Note("required with type: postgres"),
         "The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines.",
     ),
     f(
@@ -676,7 +677,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.url",
-        Note("required with avro or protobuf"),
+        Note("required with encoding avro or protobuf"),
         "The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment.",
     ),
     f(
@@ -721,7 +722,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.tables.include",
-        Required,
+        Note("required"),
         "The tables to replicate, as globs: `schema.table` on PostgreSQL (`public.*`), bare names on MySQL (`orders`, `payment_*`). `*` stays within one name. Required, non-empty.",
     ),
     f(
@@ -786,7 +787,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.type",
-        Required,
+        Note("required"),
         "The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
     ),
     f(
@@ -1121,7 +1122,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.url",
-        Required,
+        Note("required with encoding avro or protobuf"),
         "The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried.",
     ),
     f(
@@ -1201,7 +1202,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.state.bucket",
-        Note("sink.bucket"),
+        Note("required with sink.type kafka; else `sink.bucket`"),
         "The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket.",
     ),
     f(

@@ -361,3 +361,47 @@ pub(crate) fn page() -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use data_avalanche_config::RULES;
+
+    use super::*;
+
+    /// A key a rule requires ("Present …", "Required …") says so in its Default: `—` would read
+    /// as "no default", not "you must give it".
+    #[test]
+    fn required_keys_say_so() {
+        let docs: BTreeMap<&str, _> = FIELD_DOCS.iter().map(|d| (d.path, d)).collect();
+        let requiring: Vec<&str> = RULES
+            .iter()
+            .filter(|r| r.text.starts_with("Present") || r.text.starts_with("Required"))
+            .map(|r| r.id)
+            .collect();
+        let mut checked = 0;
+        for (id, target) in targets() {
+            let RuleTarget::Key(path) = target else {
+                continue;
+            };
+            if !requiring.contains(&id) {
+                continue;
+            }
+            checked += 1;
+            let default = default_of(docs[path.as_str()].default);
+            assert!(
+                default.starts_with("required"),
+                "{path} ({id}): its Default is {default:?}, not `required …`"
+            );
+        }
+        assert!(checked >= 7, "{checked} keys checked");
+        // V-156 names the registry's block; its `url` is what must be given.
+        for side in ["sink", "source"] {
+            let url = format!("pipelines.*.{side}.kafka.schema_registry.url");
+            assert_eq!(
+                default_of(docs[url.as_str()].default),
+                "required with encoding avro or protobuf",
+                "{url}"
+            );
+        }
+    }
+}

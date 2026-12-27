@@ -16,7 +16,7 @@ The file's top level: its version, `globals`, and the `pipelines` map (`defaults
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `config_version` | integer | — | process restart | [V-014](/data-avalanche/reference/validation-rules/#v-014) | The file's format version. Required; the only version is `1`. |
+| `config_version` | integer | required | process restart | [V-014](/data-avalanche/reference/validation-rules/#v-014) | The file's format version. Required; the only version is `1`. |
 
 ## `globals`
 
@@ -32,7 +32,7 @@ Where the cluster keeps its own state.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `bucket` | string | — | process restart | [V-006](/data-avalanche/reference/validation-rules/#v-006) | The bucket of the cluster's own state: the anchor, config generations, membership and the pipelines' leases. |
+| `bucket` | string | required | process restart | [V-006](/data-avalanche/reference/validation-rules/#v-006) | The bucket of the cluster's own state: the anchor, config generations, membership and the pipelines' leases. |
 | `prefix` | string | `""` | process restart |  | The key prefix of the cluster's state under `bucket`; empty is the bucket's root. |
 
 ## `globals.api`
@@ -288,8 +288,8 @@ Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `publication` | string | — | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-059](/data-avalanche/reference/validation-rules/#v-059) | The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive. |
-| `slot` | string | — | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-058](/data-avalanche/reference/validation-rules/#v-058) | The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines. |
+| `publication` | string | required with type: postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-059](/data-avalanche/reference/validation-rules/#v-059) | The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive. |
+| `slot` | string | required with type: postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-058](/data-avalanche/reference/validation-rules/#v-058) | The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines. |
 | `auto_cleanup` | boolean | `true` | applied |  | Drop the slot and the publication when the pipeline is removed or its `id` changes. |
 | `heartbeat` | duration | `60s` | applied |  | How often the pipeline confirms its position to the server; a stream silent for three heartbeats, while the heartbeat's reads of the slot fail or find no reader, is reconnected. |
 | `slot_management` | `managed` \| `require_existing` | `managed` | pipeline restart | [V-102](/data-avalanche/reference/validation-rules/#v-102) [V-103](/data-avalanche/reference/validation-rules/#v-103) | `managed` creates the slot when absent; `require_existing` uses a slot a DBA created and needs `auto_cleanup: false` (a slot the DBA makes again is adopted or refused as `slot_on_orphan` says). |
@@ -365,7 +365,7 @@ Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `url` | string | required with avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment. |
+| `url` | string | required with encoding avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment. |
 | `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user, with `password`; or `credentials_file`. |
 | `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password. A secret: use `${VAR}`. |
 | `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file holding `user` and `password`. |
@@ -389,7 +389,7 @@ Which tables replicate, and per-table settings. Per-table keys name the table ex
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `include` | list of string, or `null` | — | pipeline restart, if the table set changes | [V-007](/data-avalanche/reference/validation-rules/#v-007) [V-064](/data-avalanche/reference/validation-rules/#v-064) [V-117](/data-avalanche/reference/validation-rules/#v-117) | The tables to replicate, as globs: `schema.table` on PostgreSQL (`public.*`), bare names on MySQL (`orders`, `payment_*`). `*` stays within one name. Required, non-empty. |
+| `include` | list of string, or `null` | required | pipeline restart, if the table set changes | [V-007](/data-avalanche/reference/validation-rules/#v-007) [V-064](/data-avalanche/reference/validation-rules/#v-064) [V-117](/data-avalanche/reference/validation-rules/#v-117) | The tables to replicate, as globs: `schema.table` on PostgreSQL (`public.*`), bare names on MySQL (`orders`, `payment_*`). `*` stays within one name. Required, non-empty. |
 | `exclude` | list of string, or `null` | `[]` | pipeline restart, if the table set changes |  | Globs subtracted from `include`, in the same form. |
 | `column_type_overrides.<key>` | map of logical type | — | pipeline restart | [V-078](/data-avalanche/reference/validation-rules/#v-078) | A column's target type, keyed `table.column`, in the sink-neutral grammar: `int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`… |
 | `numeric_overflow_action` | `string` \| `error` | `string` | pipeline restart | [V-082](/data-avalanche/reference/validation-rules/#v-082) [V-079](/data-avalanche/reference/validation-rules/#v-079) | A `numeric` wider than 38 digits: `string` writes its text; `error` halts the table. |
@@ -423,7 +423,7 @@ The table format and where the tables are written.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `type` | `iceberg` \| `delta` \| `object_store` \| `kafka` | — | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
+| `type` | `iceberg` \| `delta` \| `object_store` \| `kafka` | required | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
 | `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store and kafka | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted (on `kafka`, an upsert topic: each row keyed by its primary key, a delete a tombstone). `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
 | `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) [V-146](/data-avalanche/reference/validation-rules/#v-146) | The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics. |
 | `prefix` | string | the pipeline's id | pipeline restart | [V-147](/data-avalanche/reference/validation-rules/#v-147) [V-159](/data-avalanche/reference/validation-rules/#v-159) | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). With `sink.kafka.encoding` `avro` or `protobuf` the prefix also names the schemas (an Avro record's namespace, a Protobuf package), so each of its dot-separated parts is a name: a letter or `_`, then letters, digits and `_`. |
@@ -542,7 +542,7 @@ Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `url` | string | — | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried. |
+| `url` | string | required with encoding avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried. |
 | `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
 | `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
 | `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file of `{user, password}`, instead of `user` and `password`. |
@@ -566,7 +566,7 @@ Where the pipeline keeps its state, when not beside its tables.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `bucket` | string | sink.bucket | pipeline restart | [V-145](/data-avalanche/reference/validation-rules/#v-145) | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket. |
+| `bucket` | string | required with sink.type kafka; else `sink.bucket` | pipeline restart | [V-145](/data-avalanche/reference/validation-rules/#v-145) | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The state's prefix when `state.bucket` is set; `defaults.state.prefix` is its parent. |
 
 ## `pipelines.<name>.schema_evolution`

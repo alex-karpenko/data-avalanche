@@ -56,7 +56,7 @@ message Decimal {
 const DECIMAL: &str = "confluent.type.Decimal";
 
 /// The most Kafka Connect types all of one schema's messages expand to, together.
-const MAX_FILE_NODES: usize = 1_000_000;
+pub const MAX_FILE_NODES: usize = 1_000_000;
 
 /// The name the registry's text is compiled under.
 const SCHEMA_FILE: &str = "__data_avalanche_schema.proto";

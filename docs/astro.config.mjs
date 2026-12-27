@@ -29,6 +29,7 @@ export default defineConfig({
       sidebar: [
         { label: 'Overview', slug: 'index' },
         { label: 'Getting started', slug: 'getting-started' },
+        { label: 'Limitations', slug: 'limitations' },
         { label: 'Configuration', items: [{ autogenerate: { directory: 'configuration' } }] },
         { label: 'Architecture', items: [{ autogenerate: { directory: 'architecture' } }] },
         { label: 'Deployment', items: [{ autogenerate: { directory: 'deployment' } }] },

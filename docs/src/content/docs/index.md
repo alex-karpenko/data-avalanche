@@ -72,6 +72,9 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
 - **Tables without a primary key** replicate with a `tables.primary_key` override, or as a
   [changelog](/data-avalanche/configuration/sink/#tables-without-a-primary-key) from the stream on.
 
+[Limitations](/data-avalanche/limitations/) lists the rest: what each sink and source takes, and
+the bounds the code holds to.
+
 ## Where to go next
 
 - [Getting started](/data-avalanche/getting-started/): one pipeline from PostgreSQL to Delta.

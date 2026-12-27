@@ -1,0 +1,93 @@
+---
+title: Limitations
+description: What data-avalanche doesn't do, per sink and per source, and the bounds it holds to.
+sidebar:
+  order: 2
+---
+
+What data-avalanche doesn't do, gathered in one place. Each line links the page that says more.
+
+## Not built
+
+- **Apache Iceberg** is designed but ships in v2. A pipeline with `sink.type: iceberg` validates,
+  and is refused at start while the other pipelines run
+  ([its keys](/data-avalanche/reference/configuration/#pipelinesnamesinkiceberg-v2)).
+
+## Across tables
+
+- **No atomicity across tables.** Each table commits on its own: a Delta commit, a marker and its
+  files, or a Kafka transaction per table. A source transaction that wrote two tables may be seen
+  in one before the other
+  ([what a reader can rely on](/data-avalanche/architecture/delivery/#what-a-reader-can-rely-on)).
+
+## Per sink
+
+What each sink takes. A config that asks for more is refused
+([V-089](/data-avalanche/reference/validation-rules/#v-089) for the write mode,
+[V-086](/data-avalanche/reference/validation-rules/#v-086) for partitioning), and a pipeline's start
+checks its sink again.
+
+| | Delta Lake (`delta`) | Change files (`object_store`) | Kafka (`kafka`) |
+|---|---|---|---|
+| `sink.write_mode` | `mirror`, `changelog` | `changelog` only | `mirror`, `changelog` |
+| Schema change applied in place | add a column | add a column | add a column |
+| `tables.partitioning` | `identity` only | none | none |
+
+- **Other schema changes** aren't applied as such: a dropped column is kept (Delta) or
+  missing from later changes (files, Kafka), a rename adds the new name, and a type change halts
+  the table ([schema changes](/data-avalanche/architecture/schema-changes/#what-the-delta-table-does)).
+- **A Kafka mirror can't take a TRUNCATE.** Kafka can't empty a topic: the table halts
+  `SINK_REJECTED`, and a snapshot job with `"truncate": true` is refused
+  ([mirror mode](/data-avalanche/configuration/kafka/#mirror-mode-upsert-topics)).
+- **A table keeps its write mode.** A pipeline whose `write_mode` differs from its table's halts
+  that table ([changelog mode](/data-avalanche/configuration/sink/#changelog-mode)).
+
+## Per source
+
+PostgreSQL, MySQL and MariaDB copy a table's rows in keyset chunks beside the stream. The Kafka
+source differs:
+
+- **Its snapshot is a replay.** It has no table to copy: a snapshot reads the topic again from
+  its earliest retained message, so the copy holds what the topic still holds
+  ([snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
+- **No `toast_strategy: re_query`.** It can't read rows back by key, so the setting is refused
+  ([V-168](/data-avalanche/reference/validation-rules/#v-168)). A value Debezium left out
+  (`__debezium_unavailable_value`) keeps the table's earlier value
+  ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
+- **A topic created after the start is read from the next start.** The tables are resolved when
+  the pipeline starts: restart it once the topic exists
+  ([topics and tables](/data-avalanche/configuration/kafka-source/#topics-and-tables)).
+
+## Tables without a key
+
+- **Mirror mode doesn't track them.** On PostgreSQL, MySQL and MariaDB a pattern skips such a
+  table, and one named in `tables.include` halts `NO_IDENTIFIER`. A Kafka source's table halts
+  `NO_IDENTIFIER` when its messages' key has no fields
+  ([keys](/data-avalanche/configuration/kafka-source/#keys)). A `tables.primary_key` entry gives
+  either a key.
+- **Changelog mode logs them from the stream on.** The existing rows aren't copied: a snapshot
+  can't line a copied row up with the stream without a key. On PostgreSQL the table needs
+  `REPLICA IDENTITY FULL` (or `USING INDEX`)
+  ([tables without a primary key](/data-avalanche/configuration/sink/#tables-without-a-primary-key)).
+- **The Kafka sink can't write one to a compacted topic**, which refuses a message without a key:
+  the table halts `SINK_REJECTED`
+  ([change events](/data-avalanche/configuration/kafka/#change-events)).
+
+## Maintenance
+
+- **OPTIMIZE and VACUUM are left to you**, with your Delta engine (Spark, Databricks, Trino,
+  delta-rs tooling). data-avalanche writes Delta checkpoints and cleans up the expired
+  transaction log, nothing more ([Delta settings](/data-avalanche/configuration/sink/#delta-settings)).
+- **Change files are never compacted or expired.** That's a bucket lifecycle rule or a job of
+  yours ([the object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink)).
+
+## Security
+
+- **No Kerberos (GSSAPI) or OAUTHBEARER for Kafka**, AWS MSK's IAM sign-in among them. SASL is
+  `plain`, `scram-sha-256` or `scram-sha-512`, and `properties` can't set another SASL key
+  ([brokers and security](/data-avalanche/configuration/kafka/#brokers-and-security)).
+
+## Limits
+
+The fixed bounds (connections, request bodies, the live stream, the schema registry, the type
+grammar) and what happens past each are in the [limits reference](/data-avalanche/reference/limits/).

@@ -25,7 +25,7 @@ use crate::{Failure, Gate, Node, Principal};
 pub const MAX_NOTE: usize = 500;
 
 /// The largest request or answer body the recording reads.
-const MAX_BODY: usize = 1 << 20;
+pub const MAX_BODY: usize = 1 << 20;
 
 /// Refused attempts a node records at once, then one a second; past that they are only logged.
 pub const DENIALS_BURST: u32 = 30;
