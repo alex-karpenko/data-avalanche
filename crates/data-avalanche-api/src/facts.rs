@@ -4,6 +4,8 @@
 //! and the client's free-form `properties` are left out.
 
 use data_avalanche_config::{Cloud, Pipeline, SinkType, SourceType, StateLocation};
+use data_avalanche_core::kafka_transactional_id;
+use data_avalanche_storage::{colocated_state, explicit_state, join};
 use serde_json::{Value, json};
 
 /// The URL scheme of the cloud's object store, as the sinks' locations name it.
@@ -13,16 +15,6 @@ fn scheme(cloud: Cloud) -> &'static str {
         Cloud::Google => "gs",
         Cloud::Azure => "az",
     }
-}
-
-/// `parts`, non-empty ones, joined by `/`.
-fn join(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .map(|s| s.trim_matches('/'))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// A URL for the console: its scheme, host, port and path. Userinfo, a query and a fragment can
@@ -45,19 +37,18 @@ pub(crate) fn shown_url(raw: &str) -> String {
     }
 }
 
-/// Where the pipeline's state lives (config §9.6).
+/// Where the pipeline's state lives (config §9.6), by the storage crate's paths, as the worker
+/// opens it.
 pub(crate) fn state_location(cloud: Cloud, p: &Pipeline) -> String {
-    let path = match &p.state {
-        StateLocation::CoLocated => {
-            join(&[p.sink.store_bucket(), &p.sink.prefix, ".pipeline-state"])
-        }
+    let at = match &p.state {
+        StateLocation::CoLocated => colocated_state(p.sink.store_bucket(), &p.sink.prefix),
         StateLocation::Explicit {
             bucket,
             parent_prefix,
             prefix,
-        } => join(&[bucket, parent_prefix.as_deref().unwrap_or_default(), prefix]),
+        } => explicit_state(bucket, parent_prefix.as_deref(), prefix),
     };
-    format!("{}://{path}/", scheme(cloud))
+    format!("{}://{}/", scheme(cloud), join(&[&at.bucket, &at.root]))
 }
 
 /// The sink's facts, by its type, and the state's location.
@@ -89,7 +80,7 @@ pub(crate) fn sink(cloud: Cloud, p: &Pipeline) -> Value {
                 "markers_topic": k.markers_topic.clone().unwrap_or_else(|| {
                     format!("{}.{}", s.prefix, data_avalanche_config::KAFKA_MARKERS_SUFFIX)
                 }),
-                "transactional_id": format!("data-avalanche-{}", p.id),
+                "transactional_id": kafka_transactional_id(&p.id),
                 "encoding": k.encoding.as_str(),
                 "schemas": k.schemas,
                 "compression": k.compression.as_str(),
@@ -153,8 +144,12 @@ mod tests {
 
     /// Pipeline `p` on Google with `sink` and `source`; `state` is the pipeline's own state block.
     fn pipeline(sink: &str, source: &str, state: &str) -> (Cloud, Pipeline) {
+        pipeline_of(sink, source, state, "{ include: [\"public.*\"] }")
+    }
+
+    fn pipeline_of(sink: &str, source: &str, state: &str, tables: &str) -> (Cloud, Pipeline) {
         let yaml = format!(
-            "config_version: 1\nglobals: {{ cloud: google, state: {{ bucket: cluster }} }}\npipelines:\n  p:\n    id: p\n    source: {source}\n    tables: {{ include: [\"public.*\"] }}\n    sink: {sink}\n{state}"
+            "config_version: 1\nglobals: {{ cloud: google, state: {{ bucket: cluster }} }}\npipelines:\n  p:\n    id: p\n    source: {source}\n    tables: {tables}\n    sink: {sink}\n{state}"
         );
         let c = data_avalanche_config::load_str(
             &yaml,
@@ -175,9 +170,45 @@ mod tests {
         assert_eq!(v["location"], "gs://lake/cdc/shop/");
         assert_eq!(v["checkpoint_interval"], 10);
         assert_eq!(v["state"], "gs://lake/cdc/shop/.pipeline-state/");
+        assert_eq!(v["partitioned"], json!([]));
         let s = source(&p);
         assert_eq!(s["publication"], "pub1");
         assert_eq!(s["slot"], "slot1");
+        // The tables with a partitioning entry.
+        let (_, p) = pipeline_of(
+            "{ type: delta, bucket: lake }",
+            PG,
+            "",
+            "{ include: [\"public.*\"], partitioning: { public.orders: [ { column: region, transform: identity } ], public.items: [ { column: sku, transform: identity } ] } }",
+        );
+        assert_eq!(
+            sink(cloud, &p)["partitioned"],
+            json!(["public.items", "public.orders"])
+        );
+    }
+
+    /// The state's location is the one the worker opens (the storage crate's paths), and the
+    /// transactional id the Kafka sink's.
+    #[test]
+    fn the_state_and_the_transactional_id_are_the_worker_s() {
+        let (cloud, p) = pipeline(
+            "{ type: delta, bucket: lake, prefix: /cdc/ }",
+            PG,
+            "    state: { bucket: app-state, prefix: /da/p/ }\n",
+        );
+        let at = explicit_state("app-state", None, "/da/p/");
+        assert_eq!(
+            state_location(cloud, &p),
+            format!("gs://{}/{}/", at.bucket, at.root)
+        );
+        assert_eq!(state_location(cloud, &p), "gs://app-state/da/p/");
+        let (cloud, p) = pipeline("{ type: delta, bucket: lake, prefix: /cdc/ }", PG, "");
+        let at = colocated_state("lake", "/cdc/");
+        assert_eq!(
+            state_location(cloud, &p),
+            format!("gs://{}/{}/", at.bucket, at.root)
+        );
+        assert_eq!(kafka_transactional_id("p"), "data-avalanche-p");
     }
 
     #[test]
@@ -191,6 +222,11 @@ mod tests {
         assert_eq!(v["location"], "gs://lake/cdc/");
         assert_eq!(v["encoding"], "jsonl");
         assert_eq!(v["compression"], "zstd");
+        assert_eq!(
+            v["layout"],
+            "<schema>/<table>/dt=<day>/part-<sequence>-e<epoch>.<ext>"
+        );
+        assert_eq!(v["marker"], "<schema>/<table>/_data_avalanche/marker");
         assert_eq!(v["state"], "gs://app-state/da/");
     }
 
@@ -235,5 +271,10 @@ mod tests {
     fn a_url_is_shown_without_userinfo_query_or_fragment() {
         assert_eq!(shown_url("http://a:b@h:1/p?q=1#f"), "http://h:1/p");
         assert_eq!(shown_url("not a url@secret"), "not a url");
+        assert_eq!(
+            shown_url("mailto:x@y"),
+            "mailto:",
+            "no host: the scheme alone"
+        );
     }
 }

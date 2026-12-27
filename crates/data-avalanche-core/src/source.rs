@@ -535,7 +535,8 @@ pub struct PublicationDetail {
     pub tables: u64,
 }
 
-/// MySQL and MariaDB: the server's binlog position and how long it keeps its binlogs.
+/// MySQL and MariaDB: the server (its kind, id, GTID mode and row image), its binlog position and
+/// how long it keeps its binlogs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MySqlDetail {
     /// The server's write position: its executed GTID set, or its binlog file and offset.
@@ -549,6 +550,7 @@ pub struct MySqlDetail {
     pub gtid_mode: Option<String>,
     /// `binlog_row_image`: `FULL` is required (config §11.2).
     pub binlog_row_image: Option<String>,
+    /// `@@server_id`: the server's own id, not the pipeline's replica id (`source.mysql.server_id`).
     pub server_id: Option<u64>,
 }
 
