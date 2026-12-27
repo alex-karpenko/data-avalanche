@@ -2,7 +2,7 @@
 updated: 2026-12-27
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert, kafka-source]
-resolves: [G-18, DA-TYPE-8, DA-SINK-19]
+resolves: [G-18, DA-TYPE-8, DA-SINK-19, DA-SRC-42]
 sources: []
 ---
 
@@ -25,7 +25,9 @@ MySQL binlog (column type code)   ─┘                                   + log
 
 **Hop 1 (Decode):** our pgoutput decoder (over the `pgwire-replication` transport) and the
 `mysql_async` / `mysql_common` binlog row decoder (S-MY probes) decode the wire
-binary into `ColumnValue` variants. All source-specific type knowledge lives here.
+binary into `ColumnValue` variants. A Kafka source's `decode` (`data-avalanche-codec`) reads
+Connect-typed messages (JSON, Avro, Protobuf) the same way: see *Hop 1 for a Kafka source*
+below. All source-specific type knowledge lives here.
 
 **Hop 2 (Accumulate):** `BatchAccumulator` maps each `ColumnValue` variant to an Arrow
 `ArrayBuilder` and produces a typed `RecordBatch`. This hop must know the Arrow `DataType`
@@ -893,7 +895,9 @@ are `upsert_json`, `upsert_avro` and `upsert_protobuf` (with `upsert_avro_schema
   `SINK_REJECTED` (D-M20f.2). Kafka can't clear a topic, and a mirror doesn't know every key it
   holds.
 
-### Hop 1 for a Kafka source (M21c, 1.5.0; DA-SRC-42, KS-P4)
+---
+
+## Hop 1 for a Kafka source (M21c, 1.5.0; DA-SRC-42, KS-P4)
 
 A Kafka source's values are decoded by the inverse of Hop 3c (`data-avalanche-codec`'s `decode`
 module; the encoders' golden files test it both ways). The column types come from the writer's
@@ -909,7 +913,7 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
 | `boolean` | `Bool` |
 | `string` | `Text` |
 | `bytes` | `Bytes` |
-| `Decimal` (bytes) | `Numeric(p, s)`: `p` from `connect.decimal.precision`, else 38 |
+| `Decimal` (bytes) | `Numeric(p, s)`: `p` from `connect.decimal.precision`, else `precision`, else 38 |
 | `Decimal` with `p` > 38 | under `numeric_overflow_action: string`, `Text`; under `error`, `NUMERIC_OVERFLOW` |
 | `VariableScaleDecimal` | `Text`, the decimal's digits |
 | `Date` (Debezium's or Connect's) | `Date` |
@@ -920,7 +924,7 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
 | `Json` | `Json` |
 | a struct or a map | `Json` (bytes as base64) |
 | an array of primitives | `Array` of the element's type |
-| an array of arrays or structs | `Json` |
+| an array of arrays, structs, maps or `Json` | `Json` |
 | any other semantic name | its Connect base type |
 
 - **The placeholder.** Debezium's `__debezium_unavailable_value` is `ColumnValue::Unchanged`, in
@@ -948,16 +952,20 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
     a value at another scale is refused;
   - with the converter's default `optional.for.nullables=false`, plain proto3 fields read as
     required (K12 ran with `true`).
-- **Hostile schemas.** Avro and Protobuf schemas are bounded: a recursive schema, one past 100,000
-  nodes or 64 levels, and a Protobuf file set past 1,000,000 nodes in all are refused. An unset
-  required Protobuf decimal is refused too.
+- **Hostile schemas.** Avro and Protobuf schemas are bounded: a recursive schema, or one past
+  100,000 nodes or 64 levels, is refused. A Protobuf schema's messages are refused lazily, per
+  message, when a message of one is read (a recursive message nothing reads halts nothing), and
+  the messages of one schema together are capped at 1,000,000 nodes. An unset required Protobuf
+  decimal is refused too.
 - **A replayed delete's before-image.** A replayed message's row is projected onto the table's
-  schema (D-M21c.7), so a replayed upsert-topic delete's before-image is full width with nulls,
-  where the live one is key-only. A changelog sink's before-image differs between a replay and the
+  schema (D-M21c.7), so a replayed upsert-topic tombstone's before-image is full width with nulls,
+  where the live one is key-only (a live `__deleted: "true"` delete is full width already). A changelog sink's before-image differs between a replay and the
   live stream.
 - **Avro names and subjects.** An Avro record name can't hold `-`. Under `subject_strategy:
   record` or `topic_record`, a topic like `db-1.public.t` names a record Debezium sanitises, so
-  the subject won't match: use `topic`, or Debezium's sanitised names.
+  the subject won't match: use `topic`, or Debezium's sanitised names. This bites only where the
+  source builds a subject: the start's fallback to the registry (no value message in the window,
+  or no key from one). Messages are read by their schema id, so decoding is unaffected.
 
 ---
 

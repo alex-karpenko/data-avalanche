@@ -52,11 +52,12 @@ are working names; each plan settles its own.
    Debezium `source` block's order, or a halt on a key seen in two partitions. The source's
    `SourceDetail::Kafka` for the console (per-partition position, high watermark and lag; the
    last stable offset), read at each heartbeat like PostgreSQL's and MySQL's.
-3. **M21c, the decode and the registry.** Debezium's envelope (JSON, Avro, Protobuf) and the `row`
-   envelope into `CdcEvent`: the inverse of `Type_Mapping.md`'s Hop 3c (KS-P4), the codec's
-   golden files read back. Schemas from the registry (the sink's client, M20d) or the JSON
-   message's own; no declared columns (D-M21c.1); schemaless inference refused (KS-P3); the key from the registry or `tables.primary_key`
-   (KS-P5). A changed schema id is a schema signal.
+3. **M21c, the decode and the registry.** Debezium's envelope (JSON, Avro, Protobuf) and the
+   `upsert` envelope into `CdcEvent`: the inverse of `Type_Mapping.md`'s Hop 3c (KS-P4), the
+   codec's golden files read back. Schemas from the registry (the sink's client, M20d) or the
+   JSON message's own; no declared columns (D-M21c.1); schemaless inference refused (KS-P3); the
+   key from the registry or `tables.primary_key` (KS-P5). A message whose writer's columns
+   differ from the stream's is a schema signal.
 4. **M21d, delivery of the source.** E2E Debezium → Delta (and → object store), the compose's
    Debezium Connect for the tests, the CI legs, the docs site's Kafka source page, the upgrade
    runbook.
