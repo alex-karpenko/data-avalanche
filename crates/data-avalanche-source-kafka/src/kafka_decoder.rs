@@ -69,14 +69,6 @@ impl Parsed {
     }
 }
 
-/// A message's writer schema: its registry id, and the message of it (a Protobuf file's message
-/// the indexes name, by full name; `""` for Avro).
-type Writer = (u32, String);
-
-/// A table's row columns, by registry value schema id and the message of it (a Protobuf file's
-/// message the indexes name, by full name; `""` for Avro).
-type ColumnsById = HashMap<u32, HashMap<String, Arc<[ColumnSchema]>>>;
-
 /// A registry schema id's schema parsed, or why it was refused for good (the registry doesn't
 /// hold it, refused it, or it doesn't parse): an id's schema never changes, so neither is asked
 /// again. A registry that can't answer now isn't kept.
@@ -100,9 +92,6 @@ pub struct KafkaDecoder {
     parsed: Mutex<ById>,
     /// Each table's options: the pipeline's, with the table's column overrides and scalar key.
     options: Mutex<HashMap<TableRef, TableOptions>>,
-    /// Each table's row columns of a registry value schema, by the schema's id: a message's
-    /// columns are its writer's schema's (D-M21c.6), shared.
-    columns: Mutex<HashMap<TableRef, ColumnsById>>,
 }
 
 impl KafkaDecoder {
@@ -120,7 +109,6 @@ impl KafkaDecoder {
             registry,
             parsed: Mutex::new(HashMap::new()),
             options: Mutex::new(HashMap::new()),
-            columns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -248,68 +236,36 @@ impl KafkaDecoder {
         options
     }
 
-    /// `table`'s columns of registry value schema `writer` (its id, and the message of it): kept
-    /// from the first message read with it (`read`), then shared.
-    fn columns_of(
-        &self,
-        table: &TableRef,
-        (id, message): &Writer,
-        read: Vec<ColumnSchema>,
-    ) -> Arc<[ColumnSchema]> {
-        let mut all = self.columns.lock().unwrap_or_else(PoisonError::into_inner);
-        let of_id = all
-            .entry(table.clone())
-            .or_default()
-            .entry(*id)
-            .or_default();
-        if let Some(c) = of_id.get(message) {
-            return Arc::clone(c);
-        }
-        let c: Arc<[ColumnSchema]> = Arc::from(read);
-        of_id.insert(message.clone(), Arc::clone(&c));
-        c
-    }
-
-    /// `m` read with its writer's schemas, and its value's writer schema (`None` for JSON, or
-    /// without a value).
-    /// `identifier` is the table's resolved identifier (none at start), which names a scalar
-    /// key's column.
+    /// `m` read with its writer's schemas. A registry writer's messages share their columns: the
+    /// same `Arc` while the writer is (the codec's plans), which the stream compares by pointer
+    /// first. `identifier` is the table's resolved identifier (none at start), which names a
+    /// scalar key's column.
     async fn read(
         &self,
         table: &TableRef,
         identifier: &[String],
         m: &RawMessage<'_>,
-    ) -> Result<(ChangeMessage, Option<Writer>), DecodeFailure> {
+    ) -> Result<ChangeMessage, DecodeFailure> {
         let opts = self.options(table, identifier);
         let Some(registry) = &self.registry else {
-            return Ok((json_message(m.key, m.value, &opts).map_err(halt)?, None));
+            return json_message(m.key, m.value, &opts).map_err(halt);
         };
         let key = match m.key {
             Some(k) => Some((self.framed(registry, k).await?.1, k)),
             None => None,
         };
-        let (value_id, value) = match m.value {
-            Some(v) => {
-                let (id, p) = self.framed(registry, v).await?;
-                (Some(id), Some((p, v)))
-            }
-            None => (None, None),
+        let value = match m.value {
+            Some(v) => Some((self.framed(registry, v).await?.1, v)),
+            None => None,
         };
         let (key, value) = (key.as_ref(), value.as_ref());
-        let read = match &self.config.encoding {
+        match &self.config.encoding {
             Encoding::Protobuf(_) => {
                 protobuf_message(side(key, protobuf)?, side(value, protobuf)?, &opts)
             }
             _ => avro_message(side(key, avro)?, side(value, avro)?, &opts),
         }
-        .map_err(halt)?;
-        // The message of a Protobuf file its indexes name: another has other columns.
-        let message = match value.and_then(|(p, bytes)| Some((protobuf(p)?, *bytes))) {
-            Some((p, bytes)) => p.message_name(bytes).map_err(halt)?.to_owned(),
-            None => String::new(),
-        };
-        let writer = value_id.map(|id| (id, message));
-        Ok((read, writer))
+        .map_err(halt)
     }
 
     /// The schema id a framed side of a message names, and that schema parsed.
@@ -545,8 +501,8 @@ impl Decoder for KafkaDecoder {
         let failed = |f| source_error(table, f);
         let from_message = match newest.value {
             Some(m) => {
-                let (read, _) = self.read(table, &[], &m).await.map_err(failed)?;
-                read.columns.map(|c| (c, read.key))
+                let read = self.read(table, &[], &m).await.map_err(failed)?;
+                read.columns.map(|c| (c.to_vec(), read.key))
             }
             None => None,
         };
@@ -581,7 +537,7 @@ impl Decoder for KafkaDecoder {
         schema: &TableSchema,
         message: &RawMessage<'_>,
     ) -> Result<Reading, DecodeFailure> {
-        let (read, writer) = self
+        let read = self
             .read(schema.table(), schema.identifier(), message)
             .await?;
         let decoded = match read.body {
@@ -597,11 +553,10 @@ impl Decoder for KafkaDecoder {
             Body::Tombstone => Decoded::Skip,
         };
         null_identifier(schema, &decoded).map_err(DecodeFailure::Halt)?;
-        let columns = match (read.columns, writer) {
-            (Some(c), Some(w)) => Some(self.columns_of(schema.table(), &w, c)),
-            (c, _) => c.map(Arc::from),
-        };
-        Ok(Reading { decoded, columns })
+        Ok(Reading {
+            decoded,
+            columns: read.columns,
+        })
     }
 }
 
