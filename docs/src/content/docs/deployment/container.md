@@ -32,10 +32,10 @@ docker build -f deploy/docker/Dockerfile -t data-avalanche:dev .
 The image's build makes the [web console](/data-avalanche/deployment/console/) in a Node.js stage first,
 and the binary's build refuses to go on without it.
 
-The binary carries the [Kafka sink](/data-avalanche/configuration/kafka/): its build compiles
+The binary carries the [Kafka sink](/data-avalanche/configuration/kafka/) and the Kafka source: its build compiles
 librdkafka from source (with cmake, and the OpenSSL librdkafka uses for Kafka's TLS). A binary built
-without it (`cargo build --no-default-features`) refuses a `sink.type: kafka` pipeline at start,
-and runs the others.
+without it (`cargo build --no-default-features`) refuses a `sink.type: kafka` pipeline and a
+`source.type: kafka` pipeline at start, and runs the others.
 
 ## The command line
 

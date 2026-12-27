@@ -55,6 +55,11 @@ const SECRET_KEYS: &[(&str, Pem)] = &[
     ("pipelines.*.source.ssl_key", Pem::Inline),
     ("pipelines.*.source.kafka.sasl.password", Pem::No),
     ("pipelines.*.source.kafka.tls.key", Pem::Inline),
+    ("pipelines.*.source.kafka.schema_registry.password", Pem::No),
+    (
+        "pipelines.*.source.kafka.schema_registry.tls.key",
+        Pem::Inline,
+    ),
     ("pipelines.*.sink.kafka.sasl.password", Pem::No),
     ("pipelines.*.sink.kafka.tls.key", Pem::Inline),
     ("pipelines.*.sink.kafka.schema_registry.password", Pem::No),

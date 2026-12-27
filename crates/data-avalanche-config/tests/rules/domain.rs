@@ -41,6 +41,55 @@ fn registry(key: &str, value: Value) -> Value {
 
 pub fn cases() -> Vec<Case> {
     vec![
+        // the Kafka source's envelope, encoding and registry (§9.2.3, M21c)
+        case("V-148", Error, "a source envelope row", || {
+            source_kafka("envelope", json!("row"))
+        }),
+        case("V-148", Silent, "a source envelope upsert", || {
+            source_kafka("envelope", json!("upsert"))
+        }),
+        case("V-148", Error, "a source encoding thrift", || {
+            source_kafka("encoding", json!("thrift"))
+        }),
+        case("V-156", Error, "a source's avro without a registry", || {
+            source_kafka("encoding", json!("avro"))
+        }),
+        case("V-156", Error, "a source's registry with json", || {
+            source_kafka("schema_registry", json!({ "url": "http://registry:8081" }))
+        }),
+        case(
+            "V-156",
+            Silent,
+            "a source's protobuf with a registry",
+            || {
+                source_kafka("encoding", json!("protobuf")).set(
+                    "/pipelines/p/source/kafka/schema_registry",
+                    json!({ "url": "http://registry:8081" }),
+                )
+            },
+        ),
+        case(
+            "V-157",
+            Error,
+            "a source's registry url with a user",
+            || {
+                source_kafka("encoding", json!("avro")).set(
+                    "/pipelines/p/source/kafka/schema_registry",
+                    json!({ "url": "https://cdc:pw@registry" }),
+                )
+            },
+        ),
+        case(
+            "V-158",
+            Warning,
+            "a source's registry credentials over http",
+            || {
+                source_kafka("encoding", json!("avro")).set(
+                    "/pipelines/p/source/kafka/schema_registry",
+                    json!({ "url": "http://registry:8081", "user": "cdc", "password": "${PW}" }),
+                )
+            },
+        ),
         // the Kafka sink's registry (§9.4.5, M20d)
         case("V-148", Error, "encoding thrift", || {
             kafka("encoding", json!("thrift"))

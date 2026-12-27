@@ -14,14 +14,17 @@ use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, KafkaDetail, KafkaPartitionDetail, KafkaTopicDetail,
     KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables, RetainedLog, Row,
-    SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities,
-    SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan, TableRef, TableSchema,
+    SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason,
+    SourceCapabilities, SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan,
+    TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
+use rdkafka::Message;
 use rdkafka::config::ClientConfig;
+use rdkafka::message::OwnedMessage;
 
 use crate::consumer::{self, Control, Found, Stats};
-use crate::decode::Decoder;
+use crate::decode::{Decoder, Newest, RawMessage};
 use crate::stream::{KafkaStream, REPLAY_POLL, StreamSetup};
 use crate::template::TopicTemplate;
 
@@ -345,6 +348,51 @@ impl KafkaConnector {
         Ok((partitions, marks))
     }
 
+    /// Each table's schema at start, from its topic's newest messages (with a value, and with a
+    /// key), else the registry (D-M21c.5): a table whose topic gives no schema is skipped, one
+    /// that can't be replicated halted.
+    async fn schemas(
+        &self,
+        found: Vec<(TableRef, String)>,
+        out: &mut ResolvedTables,
+    ) -> Result<(), SourceError> {
+        if found.is_empty() {
+            return Ok(());
+        }
+        let (_, marks) = self
+            .ends_of(found.iter().map(|(_, topic)| topic.clone()).collect())
+            .await?;
+        let newest = consumer::newest_messages(
+            self.config(None),
+            marks
+                .iter()
+                .map(|((t, p), (low, end))| (t.clone(), *p, *low, *end))
+                .collect(),
+            self.control.timeout,
+        )
+        .await?;
+        for (t, topic) in found {
+            let at = newest.get(&topic);
+            let newest = Newest {
+                value: at.and_then(|n| raw(&topic, n.value.as_deref())),
+                keyed: at.and_then(|n| raw(&topic, n.keyed.as_deref())),
+            };
+            match self.decoder.schema(&t, &topic, newest).await {
+                Ok(Some(s)) => out.tables.push(s),
+                Ok(None) => {
+                    let why = format!(
+                        "its topic {topic} gives no schema: no message with a value, and no registered one"
+                    );
+                    tracing::warn!("table {t} is skipped: {why}");
+                    out.skipped.push((t, why));
+                }
+                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Each partition at its end: where a first start, or a recovery, streams from.
     fn at_ends(marks: &BTreeMap<(String, u32), (u64, u64)>) -> KafkaOffsets {
         let mut at = KafkaOffsets::new();
@@ -578,18 +626,14 @@ impl SourceConnector for KafkaConnector {
                     .push(format!("tables.include {p} matches no topic"));
             }
         }
-        for (t, topic) in found {
-            if !live.include.iter().any(|p| pattern_matches(p, &t))
-                || live.exclude.iter().any(|p| pattern_matches(p, &t))
-            {
-                continue;
-            }
-            match self.decoder.schema(&t, &topic).await {
-                Ok(s) => out.tables.push(s),
-                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
-                Err(e) => return Err(e),
-            }
-        }
+        let found: Vec<_> = found
+            .into_iter()
+            .filter(|(t, _)| {
+                live.include.iter().any(|p| pattern_matches(p, t))
+                    && !live.exclude.iter().any(|p| pattern_matches(p, t))
+            })
+            .collect();
+        self.schemas(found, &mut out).await?;
         Ok(out)
     }
 
@@ -598,18 +642,16 @@ impl SourceConnector for KafkaConnector {
         let wanted: Vec<String> = tables.iter().map(|t| self.topic(t)).collect();
         topics.readable(wanted.iter().map(String::as_str))?;
         let mut out = ResolvedTables::default();
+        let mut found = Vec::new();
         for t in tables {
             let topic = self.topic(t);
             if !topics.partitions.contains_key(&topic) {
                 out.skipped.push((t.clone(), format!("no topic {topic}")));
                 continue;
             }
-            match self.decoder.schema(t, &topic).await {
-                Ok(s) => out.tables.push(s),
-                Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
-                Err(e) => return Err(e),
-            }
+            found.push((t.clone(), topic));
         }
+        self.schemas(found, &mut out).await?;
         Ok(out)
     }
 
@@ -901,14 +943,32 @@ impl SourceConnector for KafkaConnector {
         Ok(Box::new(stream))
     }
 
+    /// A schema signal's columns as the table's new schema, with the cached identifier, and the
+    /// change from `cached` by name (D-M21c.6).
     async fn augment(
         &self,
-        _cached: &TableSchema,
-        _hint: &SchemaHint,
+        cached: &TableSchema,
+        hint: &SchemaHint,
     ) -> Result<(SchemaDelta, Option<TableSchema>), SourceError> {
-        Err(SourceError::Permanent(
-            "the Kafka source reads no schema change yet".into(),
-        ))
+        let SchemaHint::Columns(columns) = hint else {
+            return Err(SourceError::Permanent(
+                "a Kafka source's schema signal carries its columns".into(),
+            ));
+        };
+        let new = TableSchema::new(
+            cached.table().clone(),
+            columns.clone(),
+            cached.identifier().to_vec(),
+        )
+        .map_err(|reason| SourceError::TableHalt {
+            table: cached.table().clone(),
+            reason,
+        })?;
+        let delta = SchemaDelta {
+            table: cached.table().clone(),
+            changes: diff_by_name(cached, &new),
+        };
+        Ok((delta, Some(new)))
     }
 
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError> {
@@ -937,9 +997,99 @@ impl SourceConnector for KafkaConnector {
     }
 }
 
+/// `cached` → `new` as changes, columns matched by name: a message's schema carries no column
+/// identity, so a rename reads as a drop and an add (D-M21c.6). §7.2 classifies them as for any
+/// source.
+fn diff_by_name(cached: &TableSchema, new: &TableSchema) -> Vec<SchemaChange> {
+    let mut changes = vec![];
+    for c in cached.columns() {
+        let Some(n) = new.column(&c.name) else {
+            changes.push(SchemaChange::DropColumn(c.name.clone()));
+            continue;
+        };
+        if n.value_type != c.value_type || n.logical != c.logical {
+            changes.push(SchemaChange::ChangeType {
+                column: n.name.clone(),
+                from: c.clone(),
+                to: n.clone(),
+                narrowed: false,
+            });
+        }
+        match (c.nullable, n.nullable) {
+            (true, false) => changes.push(SchemaChange::SetNotNull(n.name.clone())),
+            (false, true) => changes.push(SchemaChange::DropNotNull(n.name.clone())),
+            _ => {}
+        }
+    }
+    changes.extend(
+        new.columns()
+            .iter()
+            .filter(|n| cached.column(&n.name).is_none())
+            .map(|n| SchemaChange::AddColumn(n.clone())),
+    );
+    changes
+}
+
+/// A message a start read, as a decoder reads it.
+fn raw<'a>(topic: &'a str, m: Option<&'a OwnedMessage>) -> Option<RawMessage<'a>> {
+    let m = m?;
+    Some(RawMessage {
+        topic,
+        partition: u32::try_from(m.partition()).ok()?,
+        offset: u64::try_from(m.offset()).ok()?,
+        timestamp_ms: m.timestamp().to_millis(),
+        key: m.key(),
+        value: m.payload(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use data_avalanche_core::{ColumnSchema, ColumnValueType as V};
+
     use super::*;
+
+    /// D-M21c.6: a message's columns carry no identity, so they match by name (a rename is a
+    /// drop and an add); a type and a nullability compare per column.
+    #[test]
+    fn augment_diffs_the_columns_by_name() {
+        let schema = |columns: Vec<ColumnSchema>| {
+            TableSchema::new(TableRef::new("public", "t"), columns, vec!["id".into()]).unwrap()
+        };
+        let id = || ColumnSchema::new("id", V::Int64, "int64").not_null();
+        let cached = schema(vec![
+            id(),
+            ColumnSchema::new("v", V::Text, "string"),
+            ColumnSchema::new("w", V::Int32, "int32"),
+        ]);
+        let new = schema(vec![
+            id(),
+            ColumnSchema::new("v", V::Int64, "int64"),
+            ColumnSchema::new("x", V::Text, "string"),
+        ]);
+        let changes = diff_by_name(&cached, &new);
+        assert!(
+            matches!(&changes[..], [
+                SchemaChange::ChangeType { column, narrowed: false, .. },
+                SchemaChange::DropColumn(w),
+                SchemaChange::AddColumn(x),
+            ] if column == "v" && w == "w" && x.name == "x"),
+            "{changes:?}"
+        );
+        let required = schema(vec![
+            id(),
+            ColumnSchema::new("w", V::Int32, "int32").not_null(),
+        ]);
+        let optional = schema(vec![id(), ColumnSchema::new("w", V::Int32, "int32")]);
+        assert_eq!(
+            diff_by_name(&required, &optional),
+            [SchemaChange::DropNotNull("w".into())]
+        );
+        assert_eq!(
+            diff_by_name(&optional, &required),
+            [SchemaChange::SetNotNull("w".into())]
+        );
+    }
 
     /// Only a message read at the offset decides: its timestamp is the fingerprint's or another;
     /// a later message or only a marker decides nothing; no answer is the broker's silence, not

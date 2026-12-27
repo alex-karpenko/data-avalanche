@@ -214,6 +214,7 @@ mod tests {
         assert_eq!(target("V-063"), [RuleTarget::Elsewhere]);
         // A list names each of its items, a later one beside the first item's key.
         let kafka = |k: &str| RuleTarget::Key(format!("pipelines.*.sink.kafka.{k}"));
+        let source = |k: &str| RuleTarget::Key(format!("pipelines.*.source.kafka.{k}"));
         assert_eq!(
             target("V-157"),
             [
@@ -222,6 +223,11 @@ mod tests {
                 kafka("schema_registry.password"),
                 kafka("schema_registry.credentials_file"),
                 RuleTarget::Block("pipelines.*.sink.kafka.schema_registry.tls".into()),
+                source("schema_registry.url"),
+                source("schema_registry.user"),
+                source("schema_registry.password"),
+                source("schema_registry.credentials_file"),
+                RuleTarget::Block("pipelines.*.source.kafka.schema_registry.tls".into()),
             ]
         );
         assert_eq!(
@@ -232,8 +238,11 @@ mod tests {
                 kafka("compression"),
                 kafka("encoding"),
                 kafka("schema_registry.subject_strategy"),
-                RuleTarget::Key("pipelines.*.source.kafka.security_protocol".into()),
-                RuleTarget::Key("pipelines.*.source.kafka.sasl.mechanism".into()),
+                source("security_protocol"),
+                source("sasl.mechanism"),
+                source("envelope"),
+                source("encoding"),
+                source("schema_registry.subject_strategy"),
             ]
         );
         assert_eq!(

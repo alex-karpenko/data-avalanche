@@ -1008,6 +1008,9 @@ fn source_kafka(
         OffsetResetAction::Error,
     );
     let heartbeat = or(ctx, &k.heartbeat, at, "heartbeat", Duration::from_secs(60));
+    let envelope = or(ctx, &k.envelope, at, "envelope", KafkaEnvelope::Debezium);
+    let (encoding, schema_registry) =
+        encoding_and_registry(&k.encoding, &k.schema_registry, at, ctx);
     Some(SourceKafka {
         client: client?,
         topic: topic?,
@@ -1016,6 +1019,9 @@ fn source_kafka(
         commit_offsets: commit_offsets?,
         offset_reset_action: offset_reset_action?,
         heartbeat: heartbeat?,
+        envelope: envelope?,
+        encoding: encoding?,
+        schema_registry: schema_registry?,
     })
 }
 
@@ -1323,15 +1329,8 @@ fn kafka(k: &RawKafka, at: &At, ctx: &mut Ctx) -> Option<Kafka> {
     let markers_topic = opt(ctx, &k.markers_topic, at, "markers_topic");
     let tombstones = or(ctx, &k.tombstones, at, "tombstones", true);
     let schemas = or(ctx, &k.schemas, at, "schemas", true);
-    let encoding = or(ctx, &k.encoding, at, "encoding", KafkaEncoding::Json);
-    let raw_registry = k.schema_registry.clone().unwrap_or_default();
-    let registry_at = at.key("schema_registry");
-    let schema_registry = if encoding.is_some_and(KafkaEncoding::registered) {
-        schema_registry(&raw_registry, &registry_at, ctx).map(Some)
-    } else {
-        touch_registry(&raw_registry, &registry_at, ctx);
-        Some(None)
-    };
+    let (encoding, schema_registry) =
+        encoding_and_registry(&k.encoding, &k.schema_registry, at, ctx);
     let compression = or(
         ctx,
         &k.compression,
@@ -1417,6 +1416,26 @@ fn schema_registry(r: &RawSchemaRegistry, at: &At, ctx: &mut Ctx) -> Option<Sche
         tls: tls?,
         subject_strategy: subject_strategy?,
     })
+}
+
+/// A Kafka block's `encoding` and its `schema_registry`: resolved with the encoding that reads
+/// the registry (`avro`, `protobuf`), only touched under `json` (V-156 refuses the block).
+fn encoding_and_registry(
+    encoding: &L<KafkaEncoding>,
+    registry: &Option<RawSchemaRegistry>,
+    at: &At,
+    ctx: &mut Ctx,
+) -> (Option<KafkaEncoding>, Option<Option<SchemaRegistry>>) {
+    let encoding = or(ctx, encoding, at, "encoding", KafkaEncoding::Json);
+    let raw = registry.clone().unwrap_or_default();
+    let registry_at = at.key("schema_registry");
+    let schema_registry = if encoding.is_some_and(KafkaEncoding::registered) {
+        schema_registry(&raw, &registry_at, ctx).map(Some)
+    } else {
+        touch_registry(&raw, &registry_at, ctx);
+        Some(None)
+    };
+    (encoding, schema_registry)
 }
 
 /// A registry block's leaves under `encoding: json` (V-156 refuses the block): `${VAR}`s still

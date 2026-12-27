@@ -1783,6 +1783,7 @@ dependencies = [
  "data-avalanche-sink-delta",
  "data-avalanche-sink-kafka",
  "data-avalanche-sink-object",
+ "data-avalanche-source-kafka",
  "data-avalanche-source-mysql",
  "data-avalanche-source-pg",
  "data-avalanche-state",
@@ -1901,6 +1902,7 @@ dependencies = [
  "csv",
  "data-avalanche-core",
  "data-avalanche-pipeline",
+ "jiff",
  "parquet",
  "prost-reflect",
  "protox",
@@ -1946,9 +1948,17 @@ dependencies = [
 name = "data-avalanche-kafka"
 version = "1.4.0"
 dependencies = [
+ "base64 0.23.1",
  "data-avalanche-config",
  "data-avalanche-core",
+ "data-avalanche-testkit",
+ "rcgen",
  "rdkafka",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]
@@ -2025,7 +2035,6 @@ dependencies = [
  "proptest",
  "prost-reflect",
  "protox",
- "rcgen",
  "rdkafka",
  "reqwest 0.13.5",
  "serde",
@@ -2068,6 +2077,8 @@ name = "data-avalanche-source-kafka"
 version = "1.4.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "data-avalanche-codec",
  "data-avalanche-config",
  "data-avalanche-core",
  "data-avalanche-kafka",

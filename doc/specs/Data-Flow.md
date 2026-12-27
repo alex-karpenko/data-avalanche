@@ -432,9 +432,10 @@ Consumer (source.kafka; one per stream, its partitions assigned by hand)
 │
 ├─► each message is one transaction:
 │   Begin   (txn = its partition at offset + 1)
+│   SchemaSignal (the message's writer columns differ from the table's: before its change)
 │   Change  (the decoder's: op, before, after, commit time — the source's, else the message's
-│            timestamp), or a skip (a tombstone, a heartbeat: the position advances), or the
-│            table's halt (a message that can't be decoded)
+│            timestamp), or a Truncate (Debezium's op t), or a skip (a Debezium tombstone:
+│            the position advances), or the table's halt (a message that can't be decoded)
 │   Commit  (the stream's position: every partition's next offset)
 │
 ├─► each heartbeat: the cluster's metadata; a partition added to a topic is assigned from
@@ -450,6 +451,34 @@ transaction's commit marker the offset moves on and the fingerprint stays the la
 partition read from its end has none until its next message (or its replay's last). An absent
 partition is at offset 0; one position covers another pointwise. The checkpoint is
 `replication/position.json` with the cluster id.
+
+**Decode.** A message is read in `source.kafka.envelope` and `encoding` through Kafka Connect's
+model (`research/Type_Mapping.md`, Hop 1 for a Kafka source).
+- `debezium`: `c`, `u`, `d` and `r` are an insert, an update, a delete and a snapshot row; `t`
+  is a truncate; a tombstone is skipped. The commit time is `source.ts_us`, else `source.ts_ms`.
+- `upsert`: a row is an upsert. A tombstone (its key's fields the before-image), or a row whose
+  `__deleted` is `"true"`, is a delete.
+- JSON carries its schemas (`schemas.enable`); a message without them halts its table
+  (`TABLE_NOT_REPLICABLE`). An Avro or Protobuf message names its writer's schema by its
+  registry id. A registry that can't answer ends the stream, which reopens from the durable
+  position; one that refuses halts the table.
+
+**Schemas.** A table's schema at start is its topic's newest message's (each partition's last
+message with a value, the newest by timestamp across them). Without one it is the registry's
+latest version of the topic's value subject. A topic with neither is skipped with a warning. The
+identifier is `tables.primary_key`, else the key schema's fields; without one, the table halts
+`NO_IDENTIFIER` in a mirror pipeline and is read keyless in a changelog one. Mid-stream, a
+message whose writer columns differ from the table's (by name, type or nullability) is preceded,
+in its transaction, by a schema signal of those columns. Columns match by name: a rename is a
+drop and an add.
+
+**Replay.** A replayed message is read into the table's schema as it resolved, by name:
+- a column the message lacks is null, and one the schema lacks is left out;
+- a narrower integer or float is widened, and another type halts the table (`SCHEMA_MISMATCH`).
+
+If the replay's last message still carries a column the schema lacks, the column was added after
+the resolve: the table halts (`SCHEMA_MISMATCH`), and a re-snapshot resolves it again. A truncate
+met in a replay halts the table (`TABLE_NOT_REPLICABLE`).
 
 **At start**, the stored position is checked, in order:
 1. the cluster id against the recorded one;
@@ -476,7 +505,9 @@ retried. A stream that loses its position mid-stream (retention passed it) is th
 needs a key's changes ordered: a key whose buffered image and next change come from two partitions
 of its topic (partitions added, or a key changed upstream) halts the table
 (`TABLE_NOT_REPLICABLE`) rather than keep whichever arrived last. Across flushes the later
-arrival wins.
+arrival wins. The halt says how to recover: mirror the table from a topic that keeps each key in
+one partition, or replicate it in changelog mode, which appends each partition's changes in
+order.
 
 ---
 

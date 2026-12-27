@@ -2,7 +2,7 @@
 //! cluster id, the messages at offsets. librdkafka's calls block, so they run on tokio's
 //! blocking pool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
+use rdkafka::message::{BorrowedMessage, OwnedMessage};
 use rdkafka::statistics::Statistics;
 use rdkafka::{Message, Offset, TopicPartitionList};
 
@@ -444,6 +445,94 @@ pub(crate) enum Found {
     Passed,
 }
 
+/// What a read of partitions on a consumer of its own keeps ([`read_partitions`]).
+trait PartitionRead {
+    /// A message the consumer returned.
+    fn message(&mut self, c: &BaseConsumer, m: &BorrowedMessage<'_>);
+    /// A partition's position after a poll: it moves past markers without a message.
+    fn position(&mut self, c: &BaseConsumer, topic: &str, partition: u32, at: u64);
+    /// Whether every partition is read.
+    fn complete(&self) -> bool;
+}
+
+/// Reads `tpl`'s partitions on one consumer of its own (`cfg`) into `reader`, until it is
+/// complete or `wait` passes; `what` names the read in its errors and warnings.
+fn read_partitions<R: PartitionRead>(
+    cfg: &ClientConfig,
+    tpl: &TopicPartitionList,
+    wait: Duration,
+    what: &str,
+    mut reader: R,
+) -> Result<R, SourceError> {
+    let c: BaseConsumer = cfg
+        .create()
+        .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
+    c.assign(tpl).map_err(|e| classify(&e, "assign"))?;
+    let deadline = Instant::now() + wait;
+    while !reader.complete() && Instant::now() < deadline {
+        match c.poll(Duration::from_millis(100)) {
+            Some(Ok(m)) => reader.message(&c, &m),
+            Some(Err(e)) if recovers(&e) => {
+                tracing::warn!("reading {what}: {e}: librdkafka retries");
+            }
+            // Retention passed the offset since the watermarks were read: the start runs again
+            // and reads them anew.
+            Some(Err(e)) if is_lost(&e) => {
+                return Err(SourceError::Transient(format!(
+                    "read {what}: {e}: the log's start moved past them"
+                )));
+            }
+            Some(Err(e)) => return Err(classify(&e, &format!("read {what}"))),
+            None => {}
+        }
+        let positions = c
+            .position()
+            .map_err(|e| classify(&e, "read the positions"))?;
+        for e in positions.elements() {
+            let (Ok(p), Offset::Offset(at)) = (u32::try_from(e.partition()), e.offset()) else {
+                continue;
+            };
+            reader.position(&c, e.topic(), p, u64::try_from(at).unwrap_or(0));
+        }
+    }
+    Ok(reader)
+}
+
+/// The first message at or after each wanted offset, or [`Found::Passed`].
+struct Firsts {
+    want: BTreeMap<(String, u32), u64>,
+    out: BTreeMap<(String, u32), Found>,
+}
+
+impl PartitionRead for Firsts {
+    fn message(&mut self, _: &BaseConsumer, m: &BorrowedMessage<'_>) {
+        if let Ok(p) = u32::try_from(m.partition()) {
+            let key = (m.topic().to_owned(), p);
+            if self.want.contains_key(&key) && !self.out.contains_key(&key) {
+                let found = Found::Message {
+                    offset: u64::try_from(m.offset()).unwrap_or(0),
+                    timestamp: m.timestamp().to_millis(),
+                };
+                self.out.insert(key, found);
+            }
+        }
+    }
+
+    /// Only markers past an offset: the consumer's position moves without a message.
+    fn position(&mut self, _: &BaseConsumer, topic: &str, partition: u32, at: u64) {
+        let key = (topic.to_owned(), partition);
+        if let Some(&offset) = self.want.get(&key)
+            && at > offset
+        {
+            self.out.entry(key).or_insert(Found::Passed);
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.out.len() >= self.want.len()
+    }
+}
+
 /// The first message at or after each `(topic, partition, offset)`, read by one consumer of its
 /// own (`cfg`), or [`Found::Passed`]. A partition that gives no answer within `wait` is left out.
 pub(crate) async fn first_messages(
@@ -455,67 +544,208 @@ pub(crate) async fn first_messages(
         return Ok(BTreeMap::new());
     }
     blocking(move || {
-        let c: BaseConsumer = cfg
-            .create()
-            .map_err(|e| SourceError::Permanent(format!("the Kafka client: {e}")))?;
         let mut tpl = TopicPartitionList::new();
         for (topic, p, offset) in &reads {
             tpl.add_partition_offset(topic, *p as i32, Offset::Offset(*offset as i64))
                 .map_err(|e| classify(&e, "assign"))?;
         }
-        c.assign(&tpl).map_err(|e| classify(&e, "assign"))?;
-        let want: BTreeMap<(String, u32), u64> = reads
-            .into_iter()
-            .map(|(topic, p, offset)| ((topic, p), offset))
-            .collect();
-        let mut out = BTreeMap::new();
-        let end = Instant::now() + wait;
-        while out.len() < want.len() && Instant::now() < end {
-            match c.poll(Duration::from_millis(100)) {
-                Some(Ok(m)) => {
-                    if let Ok(p) = u32::try_from(m.partition()) {
-                        let key = (m.topic().to_owned(), p);
-                        if want.contains_key(&key) && !out.contains_key(&key) {
-                            let found = Found::Message {
-                                offset: u64::try_from(m.offset()).unwrap_or(0),
-                                timestamp: m.timestamp().to_millis(),
-                            };
-                            out.insert(key, found);
-                        }
-                    }
-                }
-                Some(Err(e)) if recovers(&e) => {
-                    tracing::warn!("reading the fingerprints: {e}: librdkafka retries");
-                }
-                // Retention passed the offset since the watermarks were read: the start runs
-                // again and reads them anew.
-                Some(Err(e)) if is_lost(&e) => {
-                    return Err(SourceError::Transient(format!(
-                        "read the fingerprints: {e}: the log's start moved past them"
-                    )));
-                }
-                Some(Err(e)) => return Err(classify(&e, "read the fingerprints")),
-                None => {}
-            }
-            // Only markers past an offset: the consumer's position moves without a message.
-            let positions = c
-                .position()
-                .map_err(|e| classify(&e, "read the positions"))?;
-            for e in positions.elements() {
-                let (Ok(p), Offset::Offset(at)) = (u32::try_from(e.partition()), e.offset()) else {
-                    continue;
-                };
-                let key = (e.topic().to_owned(), p);
-                if let Some(&offset) = want.get(&key)
-                    && u64::try_from(at).unwrap_or(0) > offset
-                {
-                    out.entry(key).or_insert(Found::Passed);
-                }
-            }
-        }
-        Ok(out)
+        let firsts = Firsts {
+            want: reads
+                .into_iter()
+                .map(|(topic, p, offset)| ((topic, p), offset))
+                .collect(),
+            out: BTreeMap::new(),
+        };
+        Ok(read_partitions(&cfg, &tpl, wait, "the fingerprints", firsts)?.out)
     })
     .await
+}
+
+/// How many messages back from a partition's end [`newest_messages`] reads.
+pub(crate) const NEWEST_WINDOW: u64 = 64;
+
+/// A topic's newest messages in its windows ([`newest_messages`]): the one its schema comes
+/// from, and the one its key schema comes from when that one has no key.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TopicNewest {
+    /// Each partition's last message with a value, the newest by timestamp across them.
+    pub value: Option<Arc<OwnedMessage>>,
+    /// Each partition's last message with a key, the newest by timestamp across them.
+    pub keyed: Option<Arc<OwnedMessage>>,
+}
+
+/// Each partition's last message with a value, and its last with a key, up to its end.
+#[derive(Default)]
+struct NewestRead {
+    ends: BTreeMap<(String, u32), u64>,
+    done: BTreeSet<(String, u32)>,
+    value: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+    keyed: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+}
+
+impl NewestRead {
+    /// `key` read to its end: paused, so its later messages aren't fetched meanwhile.
+    fn done(&mut self, c: &BaseConsumer, key: (String, u32)) {
+        if self.done.contains(&key) {
+            return;
+        }
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(&key.0, key.1 as i32);
+        if let Err(e) = c.pause(&tpl) {
+            tracing::warn!("reading the newest messages: pausing a partition read to its end: {e}");
+        }
+        self.done.insert(key);
+    }
+
+    /// `m`, a message of partition `at` before its end: its newest with a value, with a key, or
+    /// both.
+    fn keep(&mut self, at: (String, u32), m: Arc<OwnedMessage>) {
+        if m.payload().is_some() {
+            self.value.insert(at.clone(), Arc::clone(&m));
+        }
+        if m.key().is_some() {
+            self.keyed.insert(at, m);
+        }
+    }
+
+    /// Each topic's newest message with a value and with a key, across its partitions.
+    fn topics(self) -> BTreeMap<String, TopicNewest> {
+        let mut out: BTreeMap<String, TopicNewest> = BTreeMap::new();
+        for (topic, m) in newest_by_topic(self.value) {
+            out.entry(topic).or_default().value = Some(m);
+        }
+        for (topic, m) in newest_by_topic(self.keyed) {
+            out.entry(topic).or_default().keyed = Some(m);
+        }
+        out
+    }
+}
+
+impl PartitionRead for NewestRead {
+    fn message(&mut self, c: &BaseConsumer, m: &BorrowedMessage<'_>) {
+        let (Ok(p), Ok(offset)) = (u32::try_from(m.partition()), u64::try_from(m.offset())) else {
+            return;
+        };
+        let at = (m.topic().to_owned(), p);
+        let Some(&end) = self.ends.get(&at) else {
+            return;
+        };
+        if offset < end && (m.payload().is_some() || m.key().is_some()) {
+            self.keep(at.clone(), Arc::new(m.detach()));
+        }
+        if offset + 1 >= end {
+            self.done(c, at);
+        }
+    }
+
+    /// Only markers (or aborted messages) left before the end: the position reaches it without a
+    /// message.
+    fn position(&mut self, c: &BaseConsumer, topic: &str, partition: u32, at: u64) {
+        let key = (topic.to_owned(), partition);
+        if self.ends.get(&key).is_some_and(|&end| at >= end) {
+            self.done(c, key);
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.done.len() >= self.ends.len()
+    }
+}
+
+/// How many partitions' windows one read of [`newest_messages`] takes: each batch has its own
+/// wait, so a pipeline of many partitions isn't held to one deadline for all of them.
+pub(crate) const NEWEST_BATCH: usize = 256;
+
+/// The newest messages of each topic in `reads` (`topic, partition, low, end`), read by
+/// consumers of their own (`cfg`), [`NEWEST_BATCH`] partitions at a time: each partition from
+/// [`NEWEST_WINDOW`] messages before its end (or its start) up to its end. Per topic,
+/// [`TopicNewest`]: its newest message with a value (each partition's last, the newest by
+/// timestamp across them, the Data-Flow spec's), and its newest with a key, the same way (a
+/// Debezium truncate has no key). A topic with neither in its windows is left out. A partition
+/// that doesn't reach its end within `wait` (its batch's) is `Transient`: its newest messages are
+/// unknown, so the start is retried.
+pub(crate) async fn newest_messages(
+    cfg: ClientConfig,
+    reads: Vec<(String, u32, u64, u64)>,
+    wait: Duration,
+) -> Result<BTreeMap<String, TopicNewest>, SourceError> {
+    newest_messages_in(cfg, reads, wait, NEWEST_BATCH).await
+}
+
+/// [`newest_messages`], `batch` partitions at a time.
+pub(crate) async fn newest_messages_in(
+    cfg: ClientConfig,
+    reads: Vec<(String, u32, u64, u64)>,
+    wait: Duration,
+    batch: usize,
+) -> Result<BTreeMap<String, TopicNewest>, SourceError> {
+    let reads: Vec<_> = reads
+        .into_iter()
+        .filter(|(_, _, low, end)| end > low)
+        .collect();
+    if reads.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    blocking(move || {
+        let mut all = NewestRead::default();
+        for reads in reads.chunks(batch.max(1)) {
+            let newest = newest_batch(&cfg, reads, wait)?;
+            all.value.extend(newest.value);
+            all.keyed.extend(newest.keyed);
+        }
+        Ok(all.topics())
+    })
+    .await
+}
+
+/// One batch of [`newest_messages_in`], within `wait`.
+fn newest_batch(
+    cfg: &ClientConfig,
+    reads: &[(String, u32, u64, u64)],
+    wait: Duration,
+) -> Result<NewestRead, SourceError> {
+    let mut tpl = TopicPartitionList::new();
+    for (topic, p, low, end) in reads {
+        let from = end.saturating_sub(NEWEST_WINDOW).max(*low);
+        tpl.add_partition_offset(topic, *p as i32, Offset::Offset(from as i64))
+            .map_err(|e| classify(&e, "assign"))?;
+    }
+    let newest = NewestRead {
+        ends: reads
+            .iter()
+            .map(|(topic, p, _, end)| ((topic.clone(), *p), *end))
+            .collect(),
+        ..NewestRead::default()
+    };
+    let newest = read_partitions(cfg, &tpl, wait, "the newest messages", newest)?;
+    if !newest.complete() {
+        let silent: Vec<String> = newest
+            .ends
+            .keys()
+            .filter(|k| !newest.done.contains(*k))
+            .map(|(t, p)| format!("{t}/{p}"))
+            .collect();
+        return Err(SourceError::Transient(format!(
+            "read the newest messages: {} didn't reach the end within {wait:?}",
+            silent.join(", ")
+        )));
+    }
+    Ok(newest)
+}
+
+/// Each topic's newest of its partitions' messages `per_partition`, by timestamp, the lower
+/// partition on a tie.
+fn newest_by_topic(
+    per_partition: BTreeMap<(String, u32), Arc<OwnedMessage>>,
+) -> BTreeMap<String, Arc<OwnedMessage>> {
+    let ts = |m: &OwnedMessage| m.timestamp().to_millis().unwrap_or(i64::MIN);
+    let mut out: BTreeMap<String, Arc<OwnedMessage>> = BTreeMap::new();
+    for ((topic, _), m) in per_partition {
+        if out.get(&topic).is_none_or(|have| ts(&m) > ts(have)) {
+            out.insert(topic, m);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -524,6 +754,54 @@ mod tests {
     use std::thread::{self, ThreadId};
 
     use super::*;
+
+    /// A topic's two newest messages: each partition's last with a value and its last with a
+    /// key, each the newest by timestamp across the partitions. A truncate (a value, no key)
+    /// after an insert is the value's, the insert the key's; an older keyed message on one
+    /// partition and a newer unkeyed one on another split the same way; a tombstone (a key, no
+    /// value) is only the key's.
+    #[test]
+    fn the_newest_messages_are_the_last_with_a_value_and_the_last_with_a_key() {
+        use rdkafka::Timestamp;
+        let m = |topic: &str, p: i32, offset: i64, ts: i64, key: bool, value: bool| {
+            Arc::new(OwnedMessage::new(
+                value.then(|| b"v".to_vec()),
+                key.then(|| b"k".to_vec()),
+                topic.to_owned(),
+                Timestamp::CreateTime(ts),
+                p,
+                offset,
+                None,
+            ))
+        };
+        let mut r = NewestRead::default();
+        let mut keep = |m: Arc<OwnedMessage>| {
+            let at = (m.topic().to_owned(), u32::try_from(m.partition()).unwrap());
+            r.keep(at, m);
+        };
+        // An insert, then a truncate.
+        keep(m("a", 0, 0, 10, true, true));
+        keep(m("a", 0, 1, 20, false, true));
+        // An older keyed message on partition 0, a newer unkeyed one on partition 1.
+        keep(m("b", 0, 0, 10, true, true));
+        keep(m("b", 1, 0, 30, false, true));
+        // A tombstone alone.
+        keep(m("c", 0, 0, 5, true, false));
+        let out = r.topics();
+        let at = |m: &Option<Arc<OwnedMessage>>| m.as_ref().map(|m| (m.partition(), m.offset()));
+        let got: Vec<_> = out
+            .iter()
+            .map(|(t, n)| (t.as_str(), at(&n.value), at(&n.keyed)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some((0, 1)), Some((0, 0))),
+                ("b", Some((1, 0)), Some((0, 0))),
+                ("c", None, Some((0, 0))),
+            ]
+        );
+    }
 
     #[test]
     fn only_what_librdkafka_recovers_from_is_read_past() {

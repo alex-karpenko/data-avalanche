@@ -770,6 +770,13 @@ impl<'c> Session<'c> {
                 }
             },
             StreamItem::SchemaSignal { table, hint, .. } => {
+                // A replay reads its rows into the table's schema as it resolved (D-M21c.7): a
+                // signal would re-schema the table under its replayed rows.
+                if self.snaps.replaying(&table) {
+                    return Err(protocol(format!(
+                        "a schema signal of {table} before its replay's last chunk"
+                    )));
+                }
                 return self.schema_signal(table, hint).await;
             }
             // A table already halted (by the session, channel D or the writer) keeps its halt:

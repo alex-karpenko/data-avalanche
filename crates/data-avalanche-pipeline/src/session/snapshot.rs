@@ -964,7 +964,8 @@ mod tests {
     use data_avalanche_config::Pipeline;
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError, SourceSeq, StreamItem,
+        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SchemaHint, SinkError, SourceSeq,
+        StreamItem,
     };
     use data_avalanche_state::{CursorKey, SnapshotCursor};
     use data_avalanche_testkit::{FakeSource, FakeTxn, MemorySink, Method, SinkOp};
@@ -2541,6 +2542,45 @@ mod tests {
         w
     }
 
+    /// D-M21c.14: an unchanged value in a replayed update keeps the replay's earlier image's
+    /// value, in one chunk and across chunks; a key whose first replayed image is unchanged gets
+    /// null, as the live stream's carry-forward gives it.
+    #[tokio::test]
+    async fn an_unchanged_value_in_a_replay_keeps_the_earlier_one() {
+        for chunk_size in [1, 10] {
+            let w = World::new(&["a"]);
+            w.source.replaying();
+            let unchanged = |id| {
+                Row(vec![
+                    ("id".into(), ColumnValue::Int64(id)),
+                    ("doc".into(), ColumnValue::Unchanged),
+                ])
+            };
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), unchanged(1)));
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), unchanged(2)));
+            w.started(&["a"]).await;
+            w.request(&["a"]).await;
+            let (core, control, status) = w.core(&chunks_of(chunk_size), &["a"]);
+            let (end, _) = run(core, control, status, async |status| {
+                snapshot_done(&w, &status, "a").await;
+            })
+            .await;
+            assert!(
+                matches!(end, End::Exit(Exit::Drained)),
+                "chunk {chunk_size}: {end:?}"
+            );
+            assert_eq!(w.ids("a"), [1, 2], "chunk {chunk_size}");
+            assert_eq!(
+                w.text("a", "doc"),
+                [Some("x".into()), None],
+                "chunk {chunk_size}"
+            );
+        }
+    }
+
     /// D-M21a.2: a log source's snapshot reads no chunk. The stream replays the table's log up
     /// to where it opened, in chunks of `chunk_size` events, as snapshot output the guard keeps
     /// (the table's marker covers them); then the table streams.
@@ -2704,6 +2744,31 @@ mod tests {
         let why = fails(core).await;
         assert!(
             why.contains("a live truncate of public.a before its replay's last chunk"),
+            "{why}"
+        );
+    }
+
+    /// A schema signal of a replaying table before its last chunk: the replay reads its rows into
+    /// the table's schema as it resolved, so the signal is refused (D-M21c.7).
+    #[tokio::test]
+    async fn a_schema_signal_before_the_replay_s_last_chunk_is_a_protocol_error() {
+        let w = replay_world();
+        w.started(&["a"]).await;
+        w.request(&["a"]).await;
+        w.source.inject_item(
+            0,
+            StreamItem::SchemaSignal {
+                table: t("a"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                hint: SchemaHint::Columns(vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                ]),
+            },
+        );
+        let (core, _control, _status) = w.core(&chunks_of(2), &["a"]);
+        let why = fails(core).await;
+        assert!(
+            why.contains("a schema signal of public.a before its replay's last chunk"),
             "{why}"
         );
     }

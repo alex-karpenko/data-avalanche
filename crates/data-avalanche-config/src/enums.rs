@@ -167,6 +167,11 @@ impl KafkaEncoding {
     }
 }
 config_enum!(
+    /// `source.kafka.envelope`: the shape of a topic's messages (V-148): Debezium's change
+    /// event, or an upsert topic's row (a tombstone a delete).
+    KafkaEnvelope, rule = "V-148", { Debezium => "debezium", Upsert => "upsert" }
+);
+config_enum!(
     /// `sink.kafka.schema_registry.subject_strategy`: the subjects a table's schemas are
     /// registered under, as Confluent's serializers name them (V-148).
     SubjectStrategy, rule = "V-148", {

@@ -18,6 +18,7 @@ mod debezium_avro;
 mod debezium_json;
 mod debezium_protobuf;
 mod debezium_upsert;
+pub mod decode;
 mod encoding;
 mod error;
 mod json;
@@ -33,6 +34,11 @@ pub use debezium_json::{DebeziumJson, UpsertJson, debezium_json, upsert_json};
 pub use debezium_protobuf::{
     DebeziumProtobuf, ProtobufSchemas, UpsertProtobuf, debezium_protobuf,
     debezium_protobuf_schemas, upsert_protobuf, upsert_protobuf_schemas,
+};
+pub use decode::{
+    AvroSchema, Body, ChangeMessage, ConnectField, ConnectSchema, ConnectType, DELETED_FIELD,
+    Datum, DecodeError, DecodeOptions, Envelope, NumericOverflow, PHYSICAL_TABLE_FIELD,
+    ProtobufSchema, UNAVAILABLE,
 };
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;

@@ -454,7 +454,7 @@ impl TableBuffer {
             Some(stored) if stored.seq.partial_cmp(&event.change_seq).is_none() => {
                 Err(self.halt(HaltReason::NotReplicable {
                     reason: format!(
-                        "a key's changes came at {} and {}, whose order is unknown: the key is in two partitions of its topic (its partitions were added, or its key changed upstream); a re-snapshot replays the same messages, so the table can't be mirrored from this topic as it is",
+                        "a key's changes came at {} and {}, whose order is unknown: the key is in two partitions of its topic (its partitions were added, or its key changed upstream). A re-snapshot replays the same messages; to recover, mirror the table from a topic that keeps each key in one partition (its changes written to a new topic, as a new Debezium snapshot does), or replicate it with sink.write_mode: changelog, which appends every change in its partition's order",
                         stored.seq, event.change_seq
                     ),
                 }))
@@ -802,9 +802,11 @@ mod tests {
             }) => assert_eq!(
                 reason,
                 "a key's changes came at 0@5 and 1@0, whose order is unknown: the key is in two \
-                 partitions of its topic (its partitions were added, or its key changed upstream); \
-                 a re-snapshot replays the same messages, so the table can't be mirrored from this \
-                 topic as it is"
+                 partitions of its topic (its partitions were added, or its key changed upstream). \
+                 A re-snapshot replays the same messages; to recover, mirror the table from a \
+                 topic that keeps each key in one partition (its changes written to a new topic, \
+                 as a new Debezium snapshot does), or replicate it with sink.write_mode: \
+                 changelog, which appends every change in its partition's order"
             ),
             other => panic!("{other:?}"),
         }

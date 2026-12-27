@@ -328,6 +328,8 @@ Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v
 | `commit_offsets` | boolean | `true` | applied |  | Commit each durable position to `group_id`. `false` commits nothing; the pipeline resumes from its own state either way. |
 | `offset_reset_action` | `error` \| `re_snapshot` | `error` | applied | [V-163](/data-avalanche/reference/validation-rules/#v-163) | When the stored offsets can't be resumed (retention deleted the messages, the topic was deleted and created again, or another cluster answers): `error` halts; `re_snapshot` reads each table's topic again from its start, as `snapshots.mode` says for a recovery (none under `never`). |
 | `heartbeat` | duration | `60s` | applied | [V-167](/data-avalanche/reference/validation-rules/#v-167) | How often the stream looks for partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m. |
+| `envelope` | `debezium` \| `upsert` | `debezium` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The shape of the topics' messages: `debezium`, Debezium's change events (`op`, `before`, `after`, `source`): a tombstone is skipped, `op` `t` is a truncate; or `upsert`, an upsert topic's rows (Debezium's `ExtractNewRecordState`, or a Kafka sink's `mirror`): a row is an upsert, and a tombstone, or a row whose `__deleted` is `"true"`, is a delete. |
+| `encoding` | `json` \| `avro` \| `protobuf` | `json` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | The messages' format: `json` (Kafka Connect's `JsonConverter`, each message with its schema: `schemas.enable`), `avro` or `protobuf` (Confluent's converters: the writer's schema id in each message, its schema in `schema_registry`). A JSON message without its schema halts its table: the source doesn't guess types. |
 | `properties.<key>` | map of string | — | pipeline restart |  | A librdkafka consumer setting (`client.id`, `fetch.max.bytes`, …). The ones the source sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused. |
 
 ## `pipelines.<name>.source.kafka.sasl`
@@ -354,6 +356,32 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
 | `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
 | `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+
+## `pipelines.<name>.source.kafka.schema_registry`
+
+The schema registry the messages' schemas are read from, for `encoding: avro` or `protobuf`.
+
+Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v-156), [V-158](/data-avalanche/reference/validation-rules/#v-158).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `url` | string | required with avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment. |
+| `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user, with `password`; or `credentials_file`. |
+| `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password. A secret: use `${VAR}`. |
+| `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file holding `user` and `password`. |
+| `subject_strategy` | `topic` \| `record` \| `topic_record` | `topic` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the writers named their subjects (`topic`: `<topic>-key` and `<topic>-value`; `record`; `topic_record`): read for a table whose topic holds no message yet. |
+
+## `pipelines.<name>.source.kafka.schema_registry.tls`
+
+TLS material (PEM) for an `https://` registry.
+
+Rules for the whole block: [V-157](/data-avalanche/reference/validation-rules/#v-157).
+
+| Key | Type | Default | On reload | Rules | Description |
+|---|---|---|---|---|---|
+| `ca` | string | the system's roots | pipeline restart |  | The CA certificates the registry's certificate is checked against, for an `https://` URL. |
+| `cert` | string | none | pipeline restart |  | A client certificate, for an `https://` URL. |
+| `key` | string | none | pipeline restart |  | The client certificate's private key. |
 
 ## `pipelines.<name>.tables`
 
@@ -508,7 +536,7 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 
 ## `pipelines.<name>.sink.kafka.schema_registry`
 
-The schema registry, for `encoding: avro`.
+The schema registry, for `encoding: avro` or `protobuf`.
 
 Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v-156), [V-158](/data-avalanche/reference/validation-rules/#v-158).
 

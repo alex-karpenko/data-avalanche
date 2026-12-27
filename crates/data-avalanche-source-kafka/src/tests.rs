@@ -24,7 +24,10 @@ use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Value, json};
 
 use crate::connector::Live;
-use crate::{Decoded, Decoder, KafkaConnector, OFFSET_OUT_OF_RANGE, RawMessage, SOURCE_CHANGED};
+use crate::{
+    DecodeFailure, Decoded, Decoder, KafkaConnector, Newest, OFFSET_OUT_OF_RANGE, RawMessage,
+    Reading, SOURCE_CHANGED,
+};
 
 const BROKER: &str = "localhost:59092";
 const T: Duration = Duration::from_secs(30);
@@ -46,7 +49,12 @@ fn schema_of(table: &TableRef) -> TableSchema {
 
 #[async_trait]
 impl Decoder for Json {
-    async fn schema(&self, table: &TableRef, _topic: &str) -> Result<TableSchema, SourceError> {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        _topic: &str,
+        _newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
         if table.name.starts_with("unknown") {
             return Err(SourceError::TableHalt {
                 table: table.clone(),
@@ -55,15 +63,17 @@ impl Decoder for Json {
                 },
             });
         }
-        Ok(schema_of(table))
+        Ok(Some(schema_of(table)))
     }
 
-    fn decode(&self, _s: &TableSchema, m: &RawMessage<'_>) -> Result<Decoded, HaltReason> {
+    async fn decode(&self, _s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
         let Some(value) = m.value else {
-            return Ok(Decoded::Skip);
+            return Ok(Reading::of(Decoded::Skip));
         };
-        let v: Value = serde_json::from_slice(value).map_err(|e| HaltReason::NotReplicable {
-            reason: format!("not JSON: {e}"),
+        let v: Value = serde_json::from_slice(value).map_err(|e| {
+            DecodeFailure::Halt(HaltReason::NotReplicable {
+                reason: format!("not JSON: {e}"),
+            })
         })?;
         let row = |with_v: bool| {
             let mut r = vec![("id".to_owned(), C::Int64(v["id"].as_i64().unwrap_or(0)))];
@@ -75,7 +85,7 @@ impl Decoder for Json {
             }
             Row(r)
         };
-        Ok(match v["op"].as_str() {
+        Ok(Reading::of(match v["op"].as_str() {
             Some("c") => Decoded::Change {
                 op: Op::Insert,
                 before: None,
@@ -94,12 +104,15 @@ impl Decoder for Json {
                 after: None,
                 commit_ts_micros: None,
             },
+            Some("t") => Decoded::Truncate {
+                commit_ts_micros: None,
+            },
             _ => {
-                return Err(HaltReason::NotReplicable {
+                return Err(DecodeFailure::Halt(HaltReason::NotReplicable {
                     reason: "no op".into(),
-                });
+                }));
             }
-        })
+        }))
     }
 }
 
@@ -1748,4 +1761,908 @@ async fn a_dump_s_stale_offset_isn_t_out_of_range() {
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
     assert!(prepared.warnings.is_empty(), "{prepared:?}");
     delete(&topic).await;
+}
+
+/// A decoder whose first `decode` can't reach its registry: a retry, then [`Json`]'s answers.
+struct Flaky(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl Decoder for Flaky {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(DecodeFailure::Retry(SourceError::Transient(
+                "the schema registry doesn't answer".into(),
+            )));
+        }
+        Json.decode(s, m).await
+    }
+}
+
+/// D-M21c.9: a retry ends the stream with its error, and the message isn't skipped: no
+/// position before the error passes it, and the stream reopened at the last one delivers it.
+#[tokio::test]
+async fn a_retry_ends_the_stream_and_the_message_is_read_again() {
+    require_it!();
+    let prefix = unique("kretry");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(Flaky(std::sync::atomic::AtomicBool::new(false))),
+    )
+    .unwrap();
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let value = json!({"op": "c", "id": 1}).to_string();
+    let offset = producer()
+        .send(
+            FutureRecord::to(&topic)
+                .partition(0)
+                .key("1")
+                .payload(&value),
+            T,
+        )
+        .await
+        .map_err(|(e, _)| e)
+        .unwrap()
+        .offset;
+    let offset = u64::try_from(offset).unwrap();
+    let deadline = tokio::time::Instant::now() + T;
+    let mut durable = from.position.clone();
+    let e = loop {
+        match tokio::time::timeout_at(deadline, s.next())
+            .await
+            .expect("an answer")
+        {
+            Ok(StreamItem::KeepAlive(at)) => {
+                let next = kafka(&at).get(&topic, 0).map_or(0, |o| o.next);
+                assert!(
+                    next <= offset,
+                    "a keep-alive passed the undecoded message at {offset}: {at:?}"
+                );
+                durable = at;
+            }
+            Ok(other) => panic!("{other:?} before the retry"),
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, SourceError::Transient(_)), "{e:?}");
+    s.close().await.unwrap();
+    let mut s = c
+        .open_stream(&Checkpoint::from(durable), &[schema_of(&table)])
+        .await
+        .unwrap();
+    assert_eq!(ids(&take(&mut s, 1).await), [1]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// [`Json`]'s readings with the test tables' columns, and a skip (a tombstone) carrying other
+/// columns: what a [`Decoder`] may give, though [`crate::KafkaDecoder`]'s tombstones have none.
+struct SkipWithColumns;
+
+#[async_trait]
+impl Decoder for SkipWithColumns {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        let mut r = Json.decode(s, m).await?;
+        let columns = schema_of(s.table()).columns().to_vec();
+        r.columns = Some(if r.decoded == Decoded::Skip {
+            Arc::from(&columns[..1])
+        } else {
+            Arc::from(columns)
+        });
+        Ok(r)
+    }
+}
+
+/// A skip changes no schema: only a change's or a truncate's writer columns are compared, so the
+/// next change of the table's columns carries no signal.
+#[tokio::test]
+async fn a_skip_moves_no_schema() {
+    require_it!();
+    let prefix = unique("kskipcols");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(SkipWithColumns),
+    )
+    .unwrap();
+    let table = TableRef::new("public", "orders");
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let mut s = c.open_stream(&from, &[schema_of(&table)]).await.unwrap();
+    let p = producer();
+    send_tombstone(&p, &topic, 0).await;
+    send(&p, &topic, 0, json!({"op": "c", "id": 1, "v": "a"})).await;
+    let got = take(&mut s, 1).await;
+    assert!(
+        !got.iter()
+            .any(|i| matches!(i, StreamItem::SchemaSignal { .. })),
+        "{got:#?}"
+    );
+    assert_eq!(ids(&got), [1]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// D-M21c.5: a topic with no message and no registry to ask gives no schema: its table is
+/// skipped, the text saying why.
+#[tokio::test]
+async fn a_topic_without_messages_or_a_registry_is_skipped() {
+    require_it!();
+    let prefix = unique("kempty");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    let resolved = c.resolve_tables().await.unwrap();
+    assert!(
+        resolved.tables.is_empty() && resolved.halted.is_empty(),
+        "{resolved:?}"
+    );
+    assert_eq!(
+        resolved.skipped,
+        [(
+            TableRef::new("public", "orders"),
+            format!(
+                "its topic {topic} gives no schema: no message with a value, and no registered one"
+            ),
+        )]
+    );
+    let described = c
+        .describe_tables(&[TableRef::new("public", "orders")])
+        .await
+        .unwrap();
+    assert_eq!(described.skipped, resolved.skipped);
+    delete(&topic).await;
+}
+
+/// A [`crate::KafkaDecoder`] of JSON for a mirror pipeline, without `tables.primary_key`.
+fn json_decoder() -> Arc<crate::KafkaDecoder> {
+    Arc::new(
+        crate::KafkaDecoder::new(crate::DecoderConfig {
+            encoding: crate::Encoding::Json,
+            options: data_avalanche_codec::decode::DecodeOptions::default(),
+            primary_key: BTreeMap::new(),
+            column_types: BTreeMap::new(),
+            keyless: false,
+        })
+        .unwrap(),
+    )
+}
+
+/// A Debezium JSON change event's value on `topic`: its row `columns` (`(name, type)`, `id`
+/// NOT NULL), `op` and `after`.
+fn dbz_value(topic: &str, op: &str, columns: &[(&str, &str)], after: Value) -> String {
+    let fields: Vec<Value> = columns
+        .iter()
+        .map(|(n, t)| json!({"type": t, "optional": *n != "id", "field": n}))
+        .collect();
+    let row = |field: &str| json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": field, "fields": fields});
+    json!({
+        "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Envelope"), "fields": [
+            row("before"), row("after"), {"type": "string", "optional": false, "field": "op"},
+        ]},
+        "payload": {"before": null, "after": after, "op": op},
+    })
+    .to_string()
+}
+
+/// A Debezium JSON key on `topic`: `id int64`.
+fn dbz_key(topic: &str, id: i64) -> String {
+    json!({
+        "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Key"), "fields": [
+            {"type": "int64", "optional": false, "field": "id"},
+        ]},
+        "payload": {"id": id},
+    })
+    .to_string()
+}
+
+/// Sends `value` to `topic`'s `partition`, with `key` or none.
+async fn send_dbz(p: &FutureProducer, topic: &str, partition: i32, key: Option<&str>, value: &str) {
+    let mut record = FutureRecord::<str, str>::to(topic)
+        .partition(partition)
+        .payload(value);
+    if let Some(k) = key {
+        record = record.key(k);
+    }
+    p.send(record, T).await.map_err(|(e, _)| e).unwrap();
+}
+
+/// The one table `resolve_tables` gives, nothing halted or skipped: its columns' names and its
+/// identifier.
+async fn resolved_one(c: &KafkaConnector) -> (Vec<String>, Vec<String>) {
+    let resolved = c.resolve_tables().await.unwrap();
+    assert!(
+        resolved.halted.is_empty() && resolved.skipped.is_empty(),
+        "{resolved:?}"
+    );
+    let [schema] = &resolved.tables[..] else {
+        panic!("{resolved:?}")
+    };
+    (
+        schema.columns().iter().map(|c| c.name.clone()).collect(),
+        schema.identifier().to_vec(),
+    )
+}
+
+/// D-M21c.5 (as executed): the columns are the newest message's, the Data-Flow spec's; a
+/// Debezium truncate has no key, so the identifier is the key schema of the keyed message before
+/// it.
+#[tokio::test]
+async fn a_truncate_last_in_its_topic_leaves_the_identifier_to_the_key_before_it() {
+    require_it!();
+    let prefix = unique("ktrunc");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let insert = dbz_value(
+        &topic,
+        "c",
+        &[("id", "int64"), ("v", "string")],
+        json!({"id": 1, "v": "a"}),
+    );
+    send_dbz(&p, &topic, 0, Some(&dbz_key(&topic, 1)), &insert).await;
+    // The truncate's writer has a column more: its columns, not the insert's, are the table's.
+    let columns = [("id", "int64"), ("v", "string"), ("w", "int32")];
+    let truncate = dbz_value(&topic, "t", &columns, Value::Null);
+    send_dbz(&p, &topic, 0, None, &truncate).await;
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    assert_eq!(
+        resolved_one(&c).await,
+        (vec!["id".into(), "v".into(), "w".into()], vec!["id".into()])
+    );
+    delete(&topic).await;
+}
+
+/// D-M21c.5 (as executed), across partitions: an older keyed message on one and a newer
+/// unkeyed one on another give the newer one's columns and the older one's key.
+#[tokio::test]
+async fn the_columns_are_the_newest_message_s_and_the_key_the_newest_keyed_one_s() {
+    require_it!();
+    let prefix = unique("kmixed");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 2).await;
+    let p = producer();
+    let older = dbz_value(
+        &topic,
+        "c",
+        &[("id", "int64"), ("v", "string")],
+        json!({"id": 1, "v": "a"}),
+    );
+    send_dbz(&p, &topic, 0, Some(&dbz_key(&topic, 1)), &older).await;
+    // A later timestamp than the first's.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let columns = [("id", "int64"), ("v", "string"), ("w", "int32")];
+    let newer = dbz_value(&topic, "c", &columns, json!({"id": 2, "v": "b", "w": 7}));
+    send_dbz(&p, &topic, 1, None, &newer).await;
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    assert_eq!(
+        resolved_one(&c).await,
+        (vec!["id".into(), "v".into(), "w".into()], vec!["id".into()])
+    );
+    delete(&topic).await;
+}
+
+/// The start's newest messages read in batches (each its own wait) are the ones read at once:
+/// across a topic's partitions, the newest with a value and the newest with a key.
+#[tokio::test]
+async fn the_newest_messages_read_in_batches_are_the_same() {
+    require_it!();
+    let topic = unique("knewestbatch");
+    create(&topic, 3).await;
+    let p = producer();
+    // Partition 0: a keyed message; 1: a newer one without a key; 2: a tombstone, newest.
+    send_dbz(&p, &topic, 0, Some("k0"), "v0").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_dbz(&p, &topic, 1, None, "v1").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_tombstone(&p, &topic, 2).await;
+    let mut cfg = ClientConfig::new();
+    cfg.set("bootstrap.servers", BROKER)
+        .set("group.id", &topic)
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "error")
+        .set("isolation.level", "read_committed")
+        .set("enable.partition.eof", "false");
+    let reads: Vec<_> = (0..3).map(|p| (topic.clone(), p, 0, 1)).collect();
+    let at = |n: &crate::consumer::TopicNewest| {
+        use rdkafka::Message;
+        let at = |m: &Option<Arc<rdkafka::message::OwnedMessage>>| {
+            m.as_ref().map(|m| (m.partition(), m.offset()))
+        };
+        (at(&n.value), at(&n.keyed))
+    };
+    let mut got = vec![];
+    for batch in [1, crate::consumer::NEWEST_BATCH] {
+        let newest = crate::consumer::newest_messages_in(cfg.clone(), reads.clone(), T, batch)
+            .await
+            .unwrap();
+        got.push(at(&newest[&topic]));
+    }
+    assert_eq!(got, [(Some((1, 0)), Some((2, 0))); 2]);
+    delete(&topic).await;
+}
+
+/// A [`crate::KafkaDecoder`] of JSON upsert topics for a mirror pipeline, with `primary_key`.
+fn json_upsert_decoder(primary_key: &[(&str, &[&str])]) -> Arc<crate::KafkaDecoder> {
+    let options = data_avalanche_codec::decode::DecodeOptions {
+        envelope: data_avalanche_codec::decode::Envelope::Upsert,
+        ..Default::default()
+    };
+    Arc::new(
+        crate::KafkaDecoder::new(crate::DecoderConfig {
+            encoding: crate::Encoding::Json,
+            options,
+            primary_key: primary_key
+                .iter()
+                .map(|(t, k)| ((*t).to_owned(), k.iter().map(|c| (*c).to_owned()).collect()))
+                .collect(),
+            column_types: BTreeMap::new(),
+            keyless: false,
+        })
+        .unwrap(),
+    )
+}
+
+/// An upsert topic keyed by a scalar (`ExtractField$Key`), its newest keyed message a
+/// tombstone: without `tables.primary_key` its table has no identifier (`NO_IDENTIFIER`); with
+/// it, the table streams its rows as upserts and a tombstone as a delete of that column.
+#[tokio::test]
+async fn a_scalar_keyed_upsert_topic_streams_by_its_primary_key() {
+    require_it!();
+    let prefix = unique("kscalar");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let key = |id: i64| {
+        json!({"schema": {"type": "int64", "optional": false}, "payload": id}).to_string()
+    };
+    let row = |id: i64, v: &str| {
+        json!({
+            "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Value"), "fields": [
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": "string", "optional": true, "field": "v"},
+            ]},
+            "payload": {"id": id, "v": v},
+        })
+        .to_string()
+    };
+    let tombstone = |id: i64| {
+        let k = key(id);
+        let p = &p;
+        let topic = &topic;
+        async move {
+            p.send(FutureRecord::<str, str>::to(topic).partition(0).key(&k), T)
+                .await
+                .map_err(|(e, _)| e)
+                .unwrap();
+        }
+    };
+    send_dbz(&p, &topic, 0, Some(&key(1)), &row(1, "a")).await;
+    tombstone(1).await;
+    let table = TableRef::new("public", "orders");
+    let pipeline = pipeline(&prefix, "public.*", "");
+    let unkeyed = KafkaConnector::new(&pipeline, json_upsert_decoder(&[])).unwrap();
+    let resolved = unkeyed.resolve_tables().await.unwrap();
+    assert_eq!(resolved.halted, [(table.clone(), HaltReason::NoIdentifier)]);
+    let c = KafkaConnector::new(
+        &pipeline,
+        json_upsert_decoder(&[("public.orders", &["id"])]),
+    )
+    .unwrap();
+    let resolved = c.resolve_tables().await.unwrap();
+    let [schema] = &resolved.tables[..] else {
+        panic!("{resolved:?}")
+    };
+    assert_eq!(schema.identifier(), ["id"]);
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!("a first start snapshots")
+    };
+    let mut s = c
+        .open_stream(&Checkpoint::from(from), std::slice::from_ref(schema))
+        .await
+        .unwrap();
+    send_dbz(&p, &topic, 0, Some(&key(2)), &row(2, "b")).await;
+    tombstone(2).await;
+    let mut changes = vec![];
+    while changes.len() < 2 {
+        let item = tokio::time::timeout(T, s.next()).await.unwrap().unwrap();
+        if let StreamItem::Change(e) = item {
+            changes.push((e.op, e.before.clone(), e.after.clone()));
+        }
+    }
+    let id = |i: i64| Some(Row(vec![("id".to_owned(), C::Int64(i))]));
+    assert_eq!(changes[0].0, Op::Update);
+    assert_eq!(
+        changes[0].2.as_ref().unwrap().get("v"),
+        Some(&C::Text("b".into()))
+    );
+    assert_eq!(changes[1], (Op::Delete, id(2), None));
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// Debezium JSON events through [`crate::KafkaDecoder`] (`Encoding::Json`): `id int64` the key,
+/// `v string`, `w int32`, the source's commit time `source.ts_ms` 1_700_000_000_000.
+mod debezium_json {
+    use data_avalanche_core::{SchemaChange, SchemaHint};
+
+    use super::*;
+
+    const OLD: &[(&str, &str)] = &[("id", "int64"), ("v", "string")];
+    const NEW: &[(&str, &str)] = &[("id", "int64"), ("v", "string"), ("w", "int32")];
+    const TS_MS: i64 = 1_700_000_000_000;
+
+    fn field(name: &str, t: &str, optional: bool) -> Value {
+        json!({"type": t, "optional": optional, "field": name})
+    }
+
+    /// A Debezium JSON change event on `topic`, of row `columns` (`id` NOT NULL): its key (`None`
+    /// for a truncate, as Debezium writes one) and its value.
+    fn event(
+        topic: &str,
+        op: &str,
+        columns: &[(&str, &str)],
+        before: Value,
+        after: Value,
+    ) -> (Option<String>, String) {
+        let fields: Vec<Value> = columns
+            .iter()
+            .map(|(n, t)| field(n, t, *n != "id"))
+            .collect();
+        let row = |f: &str| json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": f, "fields": fields});
+        let value = json!({
+            "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Envelope"), "fields": [
+                row("before"), row("after"),
+                {"type": "struct", "optional": false, "field": "source", "fields": [field("ts_ms", "int64", false)]},
+                field("op", "string", false),
+            ]},
+            "payload": {"before": before, "after": after, "source": {"ts_ms": TS_MS}, "op": op},
+        });
+        let key = after.get("id").or(before.get("id")).map(|id| {
+            json!({
+                "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Key"), "fields": [field("id", "int64", false)]},
+                "payload": {"id": id},
+            })
+            .to_string()
+        });
+        (key, value.to_string())
+    }
+
+    async fn send_event(p: &FutureProducer, topic: &str, (key, value): (Option<String>, String)) {
+        send_dbz(p, topic, 0, key.as_deref(), &value).await;
+    }
+
+    async fn insert(p: &FutureProducer, topic: &str, columns: &[(&str, &str)], after: Value) {
+        send_event(p, topic, event(topic, "c", columns, Value::Null, after)).await;
+    }
+
+    fn connector(p: &Pipeline) -> KafkaConnector {
+        KafkaConnector::new(p, json_decoder()).unwrap()
+    }
+
+    /// The one table `resolve_tables` gives.
+    async fn resolved(c: &KafkaConnector) -> TableSchema {
+        let resolved = c.resolve_tables().await.unwrap();
+        assert!(
+            resolved.halted.is_empty() && resolved.skipped.is_empty(),
+            "{resolved:?}"
+        );
+        let [schema] = &resolved.tables[..] else {
+            panic!("{resolved:?}")
+        };
+        schema.clone()
+    }
+
+    /// `schema`'s table replayed from its topic's start, then streamed.
+    async fn replaying(c: &KafkaConnector, schema: &TableSchema) -> Box<dyn ChangeStream> {
+        let StartPlan::Snapshot { from, .. } = c
+            .prepare(None, std::slice::from_ref(schema.table()))
+            .await
+            .unwrap()
+            .plan
+        else {
+            panic!("a first start snapshots")
+        };
+        c.open_replaying(
+            &Checkpoint::from(from),
+            std::slice::from_ref(schema),
+            &[Replay {
+                schema: schema.clone(),
+                after: None,
+                then_stream: true,
+                limit: 10,
+            }],
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The replay's rows, through its last chunk.
+    async fn replayed_rows(s: &mut Box<dyn ChangeStream>) -> Vec<Row> {
+        let mut rows = vec![];
+        loop {
+            let item = take(s, 1).await.pop().unwrap();
+            let StreamItem::Replay(chunk) = item else {
+                panic!("{item:?} before the last chunk")
+            };
+            rows.extend(chunk.events.iter().map(|e| e.after.clone().unwrap()));
+            if chunk.next.is_none() {
+                return rows;
+            }
+        }
+    }
+
+    /// The next transaction's items, `Begin` through `Commit`, keep-alives left out.
+    async fn transaction(s: &mut Box<dyn ChangeStream>) -> Vec<StreamItem> {
+        let deadline = tokio::time::Instant::now() + T;
+        let mut out = vec![];
+        loop {
+            let item = tokio::time::timeout_at(deadline, s.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {out:#?}"))
+                .unwrap();
+            match item {
+                StreamItem::KeepAlive(_) if out.is_empty() => continue,
+                StreamItem::Commit(_) => {
+                    out.push(item);
+                    return out;
+                }
+                item => out.push(item),
+            }
+        }
+    }
+
+    /// Two `(id, v)` messages and one `(id, v, w)`: the newest decides the table's schema.
+    async fn three_messages(p: &FutureProducer, topic: &str) {
+        insert(p, topic, OLD, json!({"id": 1, "v": "a"})).await;
+        insert(p, topic, OLD, json!({"id": 2, "v": "b"})).await;
+        insert(p, topic, NEW, json!({"id": 3, "v": "c", "w": 7})).await;
+    }
+
+    /// D-M21c.5 and D-M21c.7: the table's schema is the newest message's, and a replay reads the
+    /// older messages into it, the column they lack null.
+    #[tokio::test]
+    async fn the_schema_at_start_is_the_newest_message_s_and_a_replay_reads_older_ones_into_it() {
+        require_it!();
+        let prefix = unique("kdbzstart");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        three_messages(&producer(), &topic).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let columns: Vec<_> = schema
+            .columns()
+            .iter()
+            .map(|c| (c.name.as_str(), c.value_type.clone(), c.nullable))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("id", V::Int64, false),
+                ("v", V::Text, true),
+                ("w", V::Int32, true)
+            ]
+        );
+        assert_eq!(schema.identifier(), ["id"]);
+        let mut s = replaying(&c, &schema).await;
+        let w: Vec<_> = replayed_rows(&mut s)
+            .await
+            .iter()
+            .map(|r| r.get("w").cloned())
+            .collect();
+        assert_eq!(w, [Some(C::Null), Some(C::Null), Some(C::Int32(7))]);
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.6: a live message whose writer's columns differ from the table's is preceded, in
+    /// its transaction, by a schema signal of them; the next one of the same columns isn't; the
+    /// signal's columns augment the table by name.
+    #[tokio::test]
+    async fn a_changed_writer_schema_is_signalled_before_its_change() {
+        require_it!();
+        let prefix = unique("kdbzsignal");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        three_messages(&p, &topic).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 3);
+        let update = |v: &str| event(&topic, "u", OLD, Value::Null, json!({"id": 3, "v": v}));
+        send_event(&p, &topic, update("d")).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::SchemaSignal { table, hint, .. },
+            StreamItem::Change(e),
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        assert_eq!((table, e.op), (schema.table(), Op::Update));
+        send_event(&p, &topic, update("e")).await;
+        let got = transaction(&mut s).await;
+        assert!(
+            matches!(&got[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)] if e.op == Op::Update),
+            "{got:#?}"
+        );
+        let (delta, new) = c.augment(&schema, hint).await.unwrap();
+        assert_eq!(delta.changes, [SchemaChange::DropColumn("w".into())]);
+        let SchemaHint::Columns(columns) = hint else {
+            panic!("{hint:?}")
+        };
+        let new = new.unwrap();
+        assert_eq!(
+            (new.columns(), new.identifier()),
+            (&columns[..], &["id".to_owned()][..])
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// Debezium's op `t` streams as the table's truncate, at the source's commit time.
+    #[tokio::test]
+    async fn a_truncate_streams_with_its_source_time() {
+        require_it!();
+        let prefix = unique("kdbztrunc");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let StartPlan::Snapshot { from, .. } = c
+            .prepare(None, std::slice::from_ref(schema.table()))
+            .await
+            .unwrap()
+            .plan
+        else {
+            panic!("a first start snapshots")
+        };
+        let mut s = c
+            .open_stream(&Checkpoint::from(from), std::slice::from_ref(&schema))
+            .await
+            .unwrap();
+        send_event(
+            &p,
+            &topic,
+            event(&topic, "t", OLD, Value::Null, Value::Null),
+        )
+        .await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin {
+                commit_ts_micros, ..
+            },
+            StreamItem::Truncate { tables, .. },
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        assert_eq!(*commit_ts_micros, 1_700_000_000_000_000);
+        assert_eq!(tables, std::slice::from_ref(schema.table()));
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.6 for a truncate: one whose writer's columns differ from the table's is preceded,
+    /// in its transaction, by a schema signal of them (the spec's "a message").
+    #[tokio::test]
+    async fn a_truncate_of_new_columns_is_signalled_before_it() {
+        require_it!();
+        let prefix = unique("kdbztruncnew");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let StartPlan::Snapshot { from, .. } = c
+            .prepare(None, std::slice::from_ref(schema.table()))
+            .await
+            .unwrap()
+            .plan
+        else {
+            panic!("a first start snapshots")
+        };
+        let mut s = c
+            .open_stream(&Checkpoint::from(from), std::slice::from_ref(&schema))
+            .await
+            .unwrap();
+        send_event(
+            &p,
+            &topic,
+            event(&topic, "t", NEW, Value::Null, Value::Null),
+        )
+        .await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::SchemaSignal {
+                hint: SchemaHint::Columns(columns),
+                ..
+            },
+            StreamItem::Truncate { tables, .. },
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "v", "w"]);
+        assert_eq!(tables, std::slice::from_ref(schema.table()));
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.8: a replay can't apply a truncate: the table halts, the text saying where.
+    #[tokio::test]
+    async fn a_truncate_in_a_replay_halts_the_table() {
+        require_it!();
+        let prefix = unique("kdbzrtrunc");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        send_event(
+            &p,
+            &topic,
+            event(&topic, "t", OLD, Value::Null, Value::Null),
+        )
+        .await;
+        insert(&p, &topic, OLD, json!({"id": 2, "v": "b"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::TableHalt {
+                table,
+                seq,
+                reason: HaltReason::NotReplicable { reason },
+            },
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        assert_eq!(table, schema.table());
+        assert_eq!(
+            *seq,
+            SourceSeq::Kafka {
+                partition: 0,
+                offset: 1
+            }
+        );
+        assert_eq!(
+            reason,
+            "its topic holds a truncate (partition 0, offset 1), which a replay can't apply; the \
+             table can be replayed once the topic's retention has passed it"
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.7: a column the replay's last message carries and the table's schema lacks was
+    /// added after the table resolved: the table halts in place of the replay's last chunk.
+    #[tokio::test]
+    async fn a_column_added_while_the_table_replays_halts_it() {
+        require_it!();
+        let prefix = unique("kdbzadded");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        insert(&p, &topic, OLD, json!({"id": 2, "v": "b"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        assert!(schema.column("w").is_none());
+        // Written after the resolve, before the replay's end.
+        insert(&p, &topic, NEW, json!({"id": 3, "v": "c", "w": 7})).await;
+        let mut s = replaying(&c, &schema).await;
+        let mut got = vec![];
+        let deadline = tokio::time::Instant::now() + T;
+        while !got
+            .iter()
+            .any(|i| matches!(i, StreamItem::TableHalt { .. }))
+        {
+            let item = tokio::time::timeout_at(deadline, s.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {got:#?}"))
+                .unwrap();
+            got.push(item);
+        }
+        // Whatever the stream had ready after the halt.
+        while let Ok(item) = tokio::time::timeout(Duration::from_millis(500), s.next()).await {
+            got.push(item.unwrap());
+        }
+        let halts: Vec<_> = got
+            .iter()
+            .filter_map(|i| match i {
+                StreamItem::TableHalt { seq, reason, .. } => Some((seq, reason)),
+                _ => None,
+            })
+            .collect();
+        let [(seq, HaltReason::SchemaMismatch { column, detail })] = &halts[..] else {
+            panic!("{got:#?}")
+        };
+        assert_eq!(
+            **seq,
+            SourceSeq::Kafka {
+                partition: 0,
+                offset: 2
+            }
+        );
+        assert_eq!(column, "w");
+        assert_eq!(
+            detail,
+            "the topic's newest messages carry it, and the table's schema resolved before them: \
+             a re-snapshot resolves it again"
+        );
+        assert!(
+            !got.iter()
+                .any(|i| matches!(i, StreamItem::Replay(c) if c.next.is_none())),
+            "no last chunk: {got:#?}"
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.1 (KS-P3): a JSON topic written without schemas halts its table at start, the text
+    /// naming `schemas.enable`; no columns are inferred.
+    #[tokio::test]
+    async fn a_schemaless_json_topic_halts_at_start() {
+        require_it!();
+        let prefix = unique("kdbzschemaless");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        send_dbz(&producer(), &topic, 0, None, &json!({"id": 1}).to_string()).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let resolved = c.resolve_tables().await.unwrap();
+        assert!(
+            resolved.tables.is_empty() && resolved.skipped.is_empty(),
+            "{resolved:?}"
+        );
+        let [(table, HaltReason::NotReplicable { reason })] = &resolved.halted[..] else {
+            panic!("{resolved:?}")
+        };
+        assert_eq!(*table, TableRef::new("public", "orders"));
+        assert_eq!(
+            reason,
+            "a message can't be read: the value has no schema: a JSON topic needs its messages' \
+             schemas (JsonConverter's schemas.enable)"
+        );
+        delete(&topic).await;
+    }
 }

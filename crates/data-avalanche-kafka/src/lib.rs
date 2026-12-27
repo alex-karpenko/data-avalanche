@@ -2,6 +2,11 @@
 //! Kafka client of data-avalanche connects with, and Kafka's topic names.
 
 mod client;
+mod registry;
 
 pub use client::{KafkaClient, RESERVED, Sasl, SaslMechanism, Security, Tls};
 pub use data_avalanche_core::position::{TOPIC_NAME_MAX, topic_name_error};
+pub use registry::{
+    BasicAuth, MAX_REFERENCES, REGISTRY_TIMEOUT, RegisteredSchema, RegistryConfig, RegistryError,
+    SchemaReference, SchemaRegistry, SchemaType, SubjectStrategy,
+};

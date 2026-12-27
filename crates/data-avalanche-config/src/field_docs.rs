@@ -665,6 +665,56 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         "How often the stream looks for partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m.",
     ),
     f(
+        "pipelines.*.source.kafka.envelope",
+        Value("debezium"),
+        "The shape of the topics' messages: `debezium`, Debezium's change events (`op`, `before`, `after`, `source`): a tombstone is skipped, `op` `t` is a truncate; or `upsert`, an upsert topic's rows (Debezium's `ExtractNewRecordState`, or a Kafka sink's `mirror`): a row is an upsert, and a tombstone, or a row whose `__deleted` is `\"true\"`, is a delete.",
+    ),
+    f(
+        "pipelines.*.source.kafka.encoding",
+        Value("json"),
+        "The messages' format: `json` (Kafka Connect's `JsonConverter`, each message with its schema: `schemas.enable`), `avro` or `protobuf` (Confluent's converters: the writer's schema id in each message, its schema in `schema_registry`). A JSON message without its schema halts its table: the source doesn't guess types.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.url",
+        Note("required with avro or protobuf"),
+        "The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.user",
+        Note("none"),
+        "Basic authentication's user, with `password`; or `credentials_file`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.password",
+        Note("none"),
+        "Basic authentication's password. A secret: use `${VAR}`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.credentials_file",
+        Note("none"),
+        "A JSON file holding `user` and `password`.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.tls.ca",
+        Note("the system's roots"),
+        "The CA certificates the registry's certificate is checked against, for an `https://` URL.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.tls.cert",
+        Note("none"),
+        "A client certificate, for an `https://` URL.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.tls.key",
+        Note("none"),
+        "The client certificate's private key.",
+    ),
+    f(
+        "pipelines.*.source.kafka.schema_registry.subject_strategy",
+        Value("topic"),
+        "How the writers named their subjects (`topic`: `<topic>-key` and `<topic>-value`; `record`; `topic_record`): read for a table whose topic holds no message yet.",
+    ),
+    f(
         "pipelines.*.source.kafka.properties.*",
         Required,
         "A librdkafka consumer setting (`client.id`, `fetch.max.bytes`, …). The ones the source sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
@@ -1247,6 +1297,18 @@ pipelines:
     source:
       type: kafka
       kafka: { brokers: ["k:9092"], prefix: shop, sasl: { user: u, password: p } }
+    tables: { include: ["public.*"] }
+    sink: { type: delta, bucket: lake }
+  avro_topics:
+    id: avro_topics
+    source:
+      type: kafka
+      kafka:
+        brokers: ["k:9092"]
+        prefix: shop
+        sasl: { user: u, password: p }
+        encoding: avro
+        schema_registry: { url: "https://r" }
     tables: { include: ["public.*"] }
     sink: { type: delta, bucket: lake }
   avro:

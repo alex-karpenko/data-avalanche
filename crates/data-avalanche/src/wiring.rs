@@ -21,10 +21,10 @@ use data_avalanche_storage::{Backend, BucketSpec, Timeouts, join, open_bucket};
 
 use crate::startup::backend;
 
-/// The Kafka source's refusal until its decoders land (M21c): the consumer, its positions and its
-/// replay are built (M21b), but nothing turns a message into a row yet.
-const KAFKA_SOURCE_UNDECODED: &str =
-    "source.type kafka can't start yet: the Kafka source has no message decoders in this build";
+/// A build without the `kafka` feature refuses a Kafka source's pipelines, as it does the sink's.
+#[cfg(not(feature = "kafka"))]
+const NO_KAFKA_SOURCE: &str =
+    "this build has no Kafka source (the `kafka` feature); other pipelines run";
 
 /// The Iceberg sink's refusal, for a worker's parts and a reader alike.
 const ICEBERG_IN_V2: &str = "the Iceberg sink ships in v2 (D-V1.4); other pipelines run";
@@ -97,7 +97,7 @@ fn pem(p: &Option<data_avalanche_config::Pem>) -> Option<String> {
     p.as_ref().map(|p| p.text.expose().to_owned())
 }
 
-/// The Kafka sink's registry (`sink.kafka.schema_registry`).
+/// A registry's settings (`sink.kafka.schema_registry`, `source.kafka.schema_registry`).
 #[cfg(feature = "kafka")]
 fn registry_config(
     r: &data_avalanche_config::SchemaRegistry,
@@ -121,6 +121,62 @@ fn registry_config(
             SubjectStrategy::TopicRecord => k::SubjectStrategy::TopicRecord,
         },
     }
+}
+
+/// The Kafka source of `p` (`source.kafka`): its topics' messages read in its `encoding` and
+/// `envelope` (D-M21c.1, D-M21c.3), with the pipeline's `tables` settings; a changelog pipeline
+/// reads a keyless topic (D-M21c.5). Building it connects to nothing.
+///
+/// # Errors
+/// The pipeline's source isn't Kafka, or the source can't be built.
+#[cfg(feature = "kafka")]
+fn kafka_source(p: &Pipeline) -> Result<Arc<dyn SourceConnector>, String> {
+    use data_avalanche_codec::decode::{DecodeOptions, Envelope, NumericOverflow};
+    use data_avalanche_config::{KafkaEncoding, KafkaEnvelope, NumericOverflowAction, WriteMode};
+    use data_avalanche_source_kafka as s;
+    let Some(k) = &p.source.kafka else {
+        return Err(format!("pipeline {}: the source isn't Kafka", p.name));
+    };
+    let registry = || {
+        k.schema_registry
+            .as_ref()
+            .map(registry_config)
+            .ok_or_else(|| {
+                format!(
+                    "pipeline {}: source.kafka.encoding {} without a schema_registry",
+                    p.name,
+                    k.encoding.as_str()
+                )
+            })
+    };
+    let encoding = match k.encoding {
+        KafkaEncoding::Json => s::Encoding::Json,
+        KafkaEncoding::Avro => s::Encoding::Avro(registry()?),
+        KafkaEncoding::Protobuf => s::Encoding::Protobuf(registry()?),
+    };
+    let decoder = s::KafkaDecoder::new(s::DecoderConfig {
+        encoding,
+        options: DecodeOptions {
+            envelope: match k.envelope {
+                KafkaEnvelope::Debezium => Envelope::Debezium,
+                KafkaEnvelope::Upsert => Envelope::Upsert,
+            },
+            numeric_overflow: match p.tables.numeric_overflow_action {
+                NumericOverflowAction::String => NumericOverflow::String,
+                NumericOverflowAction::Error => NumericOverflow::Error,
+            },
+            // Each table's, from `column_types` below.
+            column_types: Default::default(),
+            // Each table's, from its identifier.
+            scalar_key: None,
+        },
+        primary_key: p.tables.primary_key.clone(),
+        column_types: p.tables.column_type_overrides.clone(),
+        keyless: p.sink.write_mode == WriteMode::Changelog,
+    })
+    .map_err(|e| e.to_string())?;
+    let connector = s::KafkaConnector::new(p, Arc::new(decoder)).map_err(|e| e.to_string())?;
+    Ok(Arc::new(connector))
 }
 
 /// A Kafka client's settings (the config's `KafkaClient`): the sink's and the source's.
@@ -335,7 +391,10 @@ impl WorkerFactory for Factory {
         let source: Arc<dyn SourceConnector> = match p.source.kind {
             SourceType::Postgres => Arc::new(PgConnector::new(p).map_err(|e| e.to_string())?),
             SourceType::Mysql => Arc::new(MySqlConnector::new(p).map_err(|e| e.to_string())?),
-            SourceType::Kafka => return Err(KAFKA_SOURCE_UNDECODED.into()),
+            #[cfg(feature = "kafka")]
+            SourceType::Kafka => kafka_source(p)?,
+            #[cfg(not(feature = "kafka"))]
+            SourceType::Kafka => return Err(NO_KAFKA_SOURCE.into()),
         };
         Ok(Parts {
             source,
@@ -429,35 +488,67 @@ pipelines:
             .expect("the PostgreSQL parts");
     }
 
-    /// M21b: a `type: kafka` source loads and validates, but its start is refused until the
-    /// decoders land (M21c).
-    #[test]
-    fn a_kafka_source_is_refused_until_its_decoders_land() {
-        let yaml = r#"
+    /// A `type: kafka` pipeline of `source.kafka` settings `kafka` and `write_mode`.
+    fn kafka_source_config(kafka: &str, write_mode: &str) -> data_avalanche_config::ResolvedConfig {
+        let yaml = format!(
+            r#"
 config_version: 1
-globals: { state: { bucket: app-state } }
+globals: {{ state: {{ bucket: app-state }} }}
 pipelines:
   shop:
     id: shop
     source:
       type: kafka
-      kafka: { brokers: ["k1:9092"], prefix: dbz, security_protocol: plaintext }
+      kafka: {{ brokers: ["k1:9092"], prefix: dbz, security_protocol: plaintext{kafka} }}
     tables:
       include: [public.*]
-    sink: { type: delta, bucket: lake, delta: {} }
-"#;
-        let c = data_avalanche_config::load_str(
-            yaml,
+    sink: {{ type: delta, bucket: lake, write_mode: {write_mode}, delta: {{}} }}
+"#
+        );
+        data_avalanche_config::load_str(
+            &yaml,
             &std::collections::BTreeMap::new(),
             &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
         )
         .unwrap_or_else(|r| panic!("{r:?}"))
-        .config;
-        let factory = Factory::new(&c.globals).unwrap();
-        let Err(e) = factory.build(&c.pipelines["shop"]) else {
+        .config
+    }
+
+    /// A `type: kafka` source builds its connector (M21c lifts M21b's refusal), in JSON, Avro
+    /// and Protobuf, mirror and changelog; building connects to nothing.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn a_kafka_source_builds_its_connector() {
+        let avro = ", encoding: avro, schema_registry: { url: \"http://registry:8081\" }";
+        let protobuf = ", encoding: protobuf, schema_registry: { url: \"http://registry:8081\" }";
+        for (kafka, write_mode) in [
+            ("", "mirror"),
+            (avro, "changelog"),
+            (protobuf, "mirror"),
+            (protobuf, "changelog"),
+        ] {
+            let c = kafka_source_config(kafka, write_mode);
+            let factory = Factory::new(&c.globals).unwrap();
+            let parts = factory
+                .build(&c.pipelines["shop"])
+                .unwrap_or_else(|e| panic!("{kafka}: {e}"));
+            assert!(!parts.source.capabilities().fetch_rows, "{kafka}");
+        }
+    }
+
+    /// A build without the `kafka` feature refuses a Kafka source with one sentence, as it does
+    /// the sink.
+    #[cfg(not(feature = "kafka"))]
+    #[test]
+    fn a_build_without_kafka_refuses_a_kafka_source() {
+        let c = kafka_source_config("", "mirror");
+        let Err(e) = Factory::new(&c.globals)
+            .unwrap()
+            .build(&c.pipelines["shop"])
+        else {
             panic!("a Kafka source's parts")
         };
-        assert_eq!(e, KAFKA_SOURCE_UNDECODED);
+        assert_eq!(e, NO_KAFKA_SOURCE);
     }
 
     /// A `kafka` pipeline's sink settings reach the Kafka sink; the factory's writer and reader

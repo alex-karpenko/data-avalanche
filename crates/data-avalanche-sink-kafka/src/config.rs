@@ -7,7 +7,7 @@ use std::time::Duration;
 use data_avalanche_core::{TableRef, WriteMode};
 use rdkafka::config::ClientConfig;
 
-use crate::registry::RegistryConfig;
+use data_avalanche_kafka::RegistryConfig;
 use data_avalanche_kafka::{KafkaClient, RESERVED, topic_name_error};
 
 /// The suffix of the default markers topic, after the sink's prefix:

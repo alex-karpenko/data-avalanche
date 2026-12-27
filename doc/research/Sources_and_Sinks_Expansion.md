@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-27
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -297,16 +297,16 @@ sink:
 | Method | Kafka realization |
 |---|---|
 | `preflight` | brokers reachable, the cluster id, topics exist, ACLs (describe/read), registry reachable |
-| `resolve_tables` | topics by `include` regex → `TableRef` (by naming template, e.g. `prefix.schema.table`). Schema from the registry's latest version, the embedded JSON schema, or declared `tables.columns` |
+| `resolve_tables` | topics by `include` regex → `TableRef` (by naming template, e.g. `prefix.schema.table`). The schema is the topic's newest message's, else the registry's latest version; no declared columns (D-M21c.1; as built, below) |
 | `prepare` | The checkpoint is `replication/position.json` (`Store::Position`: a tagged position, the server, a `_seq`; D-M21b.5). None stored → a first-start snapshot: the position is each partition's end when the stream opens, and each table replays its topic from the start (§7.1). Stored → the start's checks (D-M21b.9, as fixed by M21b's review, R10): the cluster id first; then per partition an offset past the log's end (retention never shortens a log: the topic was created again, or its log truncated by an unclean leader election; a partition it had that is gone is the former), an offset before the log's start (the range), and the fingerprint, whose messages one consumer reads for every partition. A topic-level metadata error on one of the tables' topics makes the start transient; another topic's stops nothing (R16). Another source wins over the range: a failing check is `KAFKA_SOURCE_CHANGED` or `KAFKA_OFFSET_OUT_OF_RANGE`, and `offset_reset_action` picks `error` (halt) or `re_snapshot` (start again at the ends, tables replayed). A fingerprint read the broker doesn't answer within `timeouts.command` is transient (the start is retried): the watermarks put the offset inside the log, so silence isn't "no message". A partition the checkpoint lacks, in a topic it names, is at offset 0; a topic it doesn't name is added (replayed) |
 | `read_chunk`, `fetch_rows`, `in_flight` | **unsupported**, declared in `SourceCapabilities` (M21a). A snapshot (the first start, or a job) is a replay of the topic inside the stream instead (`SnapshotRead::Replay`, M21a; §7.1). `re_query` is refused at start where rows can't be read back (M21a), and a V-rule comes with the source block (M21b) |
-| `describe_tables` | the job's topics, by name, with their schemas (registry or declared) |
+| `describe_tables` | the job's topics, by name, with their schemas (the newest message's or the registry's) |
 | `open_stream` | consumer with manual `assign` + `seek` (**no consumer-group rebalancing**: our lease assigns the pipeline), `read_committed` |
-| `next` | decode message → `CdcEvent` (Debezium envelope → op, before, after; row envelope → upsert, or delete on a tombstone). Each poll batch is synthesized as a `Begin … Commit`, with commit position = offsets after it |
+| `next` | decode message → `CdcEvent` (Debezium envelope → op, before, after; upsert envelope → upsert, or delete on a tombstone or a row whose `__deleted` is `"true"`; M21c). Each message is its own transaction (`Begin … Commit`; D-M21b.4), the commit position the stream's offsets after it |
 | `acknowledge` | optional `commit_offsets` to a group id, only so lag tools see progress. Our state stays the truth |
 | `retained` / `detail` | per-partition lag (`high watermark − position`); `SourceDetail::Kafka` |
 | `current_position` | each partition's last stable offset (where a `read_committed` reader ends), for the topics the stream reads: a finished dump's or copy's topic is left out. A transactional topic's end is past its commit marker, which the consumer reads without returning: at each heartbeat the stream's position moves to the consumer's past the markers (a `KeepAlive`), so it reaches the end, and a rescan's finding applies (M21b's review, R9) |
-| `augment` / `rescan` | registry lookup by the new schema id (a schema id change in a message → `SchemaSignal`) |
+| `augment` / `rescan` | the writer's columns of a message that differ from the stream's → `SchemaSignal { Columns }` before its change; `augment` diffs them by name (M21c, below) |
 | `reset_position` | after `OffsetOutOfRange` (retention deleted the data). First the cluster id against the lost checkpoint's: on another cluster nothing is replaced (DA-SRC-20), `re_snapshot` runs the start again (`SourceChanged`, whose `prepare` recovers) and `error` halts `KAFKA_SOURCE_CHANGED`. Otherwise `offset_reset_action: error` halts with what the start's check finds, and `re_snapshot` puts the stored topics at their ends, like `binlog_purge_action` |
 | `teardown` | nothing (optionally delete the group id) |
 
@@ -324,17 +324,76 @@ sink:
 - **KS-P1 Collapse needs `_seq` comparable per key.** (partition, offset) compares only within a partition. If a key appears in two partitions (a repartitioned topic, a changed key), the order is unknown.
   - With a Debezium payload, use the source-native order from the `source` block (PG `lsn`, MySQL `file/pos`/`gtid`) as `_seq`.
   - Otherwise, halt a key seen in two partitions within a flush.
-  - **As built (M21b, D-M21b.6):** the halt. The buffer checks both layers (open and committed), before changing anything, when a key's buffered image and the next change have no order, and halts the table with `TABLE_NOT_REPLICABLE` (an existing code, so a 1.5 halt document stays readable by 1.4). Using the `source` block's order is M21c's (D-M21b.16). Known limits: across flushes the order isn't checked, and the later arrival wins, as after any partition change; and a re-snapshot doesn't recover the table, since a replayed message keeps its own `_seq` (D-M21b.7) and halts again, so the halt's reason says the table can't be mirrored from the topic as it is (M21b's review, I6; the recovery is M21c's `source` order, the docs M21d's).
+  - **As built (M21b, D-M21b.6):** the halt. The buffer checks both layers (open and committed), before changing anything, when a key's buffered image and the next change have no order, and halts the table with `TABLE_NOT_REPLICABLE` (an existing code, so a 1.5 halt document stays readable by 1.4). M21c kept the halt (D-M21c.12; Oleksii, 2026-12-26): the `source` block's order (PG `lsn`, MySQL `file/pos`/`gtid`) as `_seq` is past 1.5.0, and the halt's text says how to recover: mirror the table from a topic that keeps each key in one partition, or replicate it with `sink.write_mode: changelog`. Known limits: across flushes the order isn't checked, and the later arrival wins, as after any partition change; and a re-snapshot doesn't recover the table, since a replayed message keeps its own `_seq` (D-M21b.7) and halts again, so the halt's reason says the table can't be mirrored from the topic as it is (M21b's review, I6; the recovery is the halt's text, the docs M21d's, and the `source` block's order is past 1.5.0, D-M21c.12).
   - A flush's rows are sorted by a total order (`SourceSeq::total_cmp`: a Kafka table's partitions one after the other), never by `partial_cmp`, which isn't one across partitions (M21b's review, C1).
 - **KS-P2 No source transactions across partitions.** A Debezium transaction spans topics, and partitions arrive interleaved. Per-table mirror commits don't need atomicity, so this is fine for mirror. Debezium's transaction-metadata topic could regroup transactions later (out of scope for v1 of the source).
-- **KS-P3 Schemaless JSON.** Types are guessed per message, so declared schemas or the registry are required. Inference is refused.
-- **KS-P4 Debezium decode is the inverse of the Hop-3c table.** Every semantic type must be decoded: base64 decimals, `VariableScaleDecimal`, `ZonedTimestamp`, and placeholder values (→ `Unchanged`). Reuse the codec crate in reverse.
-- **KS-P5 The registry decides the key.** The `tables.primary_key` override is needed for row-envelope topics.
+- **KS-P3 Schemaless JSON.** Types are guessed per message, so schemas are required. Inference is refused. **As built (M21c, D-M21c.1):** the table halts `TABLE_NOT_REPLICABLE`, its text naming `schemas.enable`; there are no declared columns.
+- **KS-P4 Debezium decode is the inverse of the Hop-3c table.** Every semantic type must be decoded: base64 decimals, `VariableScaleDecimal`, `ZonedTimestamp`, and placeholder values (→ `Unchanged`). Reuse the codec crate in reverse. **As built (M21c):** the codec's `decode` module; the table is in `Type_Mapping.md` (Hop 1 for a Kafka source).
+- **KS-P5 The registry decides the key.** The `tables.primary_key` override is needed for row-envelope topics. **As built (M21c, D-M21c.5):** the identifier is the `tables.primary_key` entry, else the key schema's fields; a mirror pipeline's table without either halts `NO_IDENTIFIER`, a changelog pipeline's is read keyless.
 - **KS-P6 Debezium's own snapshot signals are a producer-side feature.** They don't reach us; our on-demand snapshot is the re-read of §7.1 (Q-SS-7).
 - **KS-P7 Exactly-once into Delta works naturally.** Offsets are deterministic positions, MERGE is idempotent, and the marker's pointwise `covers` is the guard.
 - **KS-P8 Producer-side aborted transactions** are skipped by `read_committed`. A hung producer stalls us (K-P3 from the other side): watch the last stable offset vs the high watermark and warn.
 - **KS-P9 The consumer group is for lag tools only** (D-M21b.10). librdkafka still looks for its coordinator for any consumer with a `group.id`, and puts a failure it doesn't retry (a group authorization failure) on the consumer's queue: the reads go past it with a warning, and a failed commit is logged. The control consumer (metadata, watermarks, the cluster id) has no group. 🧪 Unverified against a broker with ACLs (test-infra's is PLAINTEXT without them): M21d's E2E (M21b's review, R11).
 - **KS-P10 A table excluded, then included again after retention passed** keeps its old offsets in the stored position: the start's range check then halts (or under `re_snapshot` replays) the whole pipeline, where the one table's snapshot would do. A documented limit (M21b's review, R13; M21d's docs).
+
+### 7.0 As built (M21c, 1.5.0; DA-SRC-42, DA-SRC-43)
+
+`doc/v1.5/M21c-kafka-decode.md`; the registry client is in `data-avalanche-kafka`, the decoders in
+`data-avalanche-codec` (`decode`) and `KafkaDecoder` in `data-avalanche-source-kafka`.
+- **Schemas come with the message or from the registry** (D-M21c.1, Oleksii, 2026-12-26, over also
+  declaring columns). JSON carries its Connect schemas (`schemas.enable=true`); Avro and Protobuf
+  read the writer's schema by the message's id (Confluent's framing). The index's "or declared" is
+  dropped.
+- **The decode** (D-M21c.2, D-M21c.3): `source.kafka.envelope` (`debezium` | `upsert`) and
+  `encoding` (`json` | `avro` | `protobuf`) with `schema_registry` (the sink's block). Avro has a
+  binary decoder of our own over the schema text, since `arrow-avro` doesn't surface `connect.*`
+  attributes; Protobuf is `protox` and `prost-reflect`, with Confluent's `meta.proto` and
+  `decimal.proto` bundled and the missing `field_meta` import added (K12's goldens). An Avro
+  schema is read with its registry references too. Hostile schemas are bounded. Types:
+  `Type_Mapping.md`, Hop 1 for a Kafka source.
+- **A scalar key** (an upsert topic after `ExtractField$Key`) names no fields: the identifier is
+  `tables.primary_key` (else `NO_IDENTIFIER` in mirror, keyless in changelog), and with one
+  column a tombstone is a delete of it; a keyless table's tombstone halts `TABLE_NOT_REPLICABLE`
+  until `tables.primary_key` names its one column. A change whose identifier column is null
+  halts the table `NULL_IDENTIFIER`, in every encoding (a Protobuf NULL decimal under the
+  converter's default `optional.for.nullables=false` reads as null).
+- **A table's schema at start** (D-M21c.5): the writer's schema of the topic's newest message
+  (each partition read from 64 messages before its end, 256 partitions at a time, each batch
+  within `timeouts.command`; the newest by timestamp wins), else the
+  registry's latest version of the value's subject, else the table is skipped with a warning.
+  - *Deviation (execution):* the columns are the newest message's; the identifier's key is that
+    message's key schema, else the newest keyed message's (a Debezium truncate has no key), else
+    the registry's latest key subject. `Decoder::schema` takes `Newest { value, keyed }`.
+- **A schema change mid-stream** (D-M21c.6): the writer's columns differ from the stream's, so a
+  `SchemaSignal { Columns }` comes inside the message's transaction before its change; `augment`
+  diffs by name (add, drop, type, nullability; a rename is a drop and an add), and §7.2 of the
+  schema-change spec classifies them. A schema `TableSchema::new` refuses halts the table.
+  - *Limit (DA-SRC-44, open):* a multi-partition topic read with lag interleaves writers from
+    before and after an upstream `ALTER`, and each switch is a signal. An added column flaps add,
+    soft-drop, add (a flush and an evolve each time); a widening flapped back (`int64` →
+    `int32`) halts `UNSAFE_DDL`. Projecting an older writer, or signalling only toward a newer
+    one, needs a ruling on Data-Flow Phase 2c.
+- **A replay reads the table's schema as it resolved** (D-M21c.7): each message's row is projected
+  onto it by name (a missing column null, an extra one dropped, a narrower integer or `float32`
+  widened, anything else `SCHEMA_MISMATCH`). The replay's last message decides whether a missing
+  column was dropped or added since (the latter halts `SCHEMA_MISMATCH`). The session refuses a
+  `SchemaSignal` for a replaying table. `Unchanged` in a replay keeps the earlier image's value
+  (D-M21c.14).
+- **A truncate in a replay halts the table** (D-M21c.8, `TABLE_NOT_REPLICABLE`; carried past
+  1.5.0, Oleksii may overrule).
+- **Failures** (D-M21c.9): a malformed message halts `TABLE_NOT_REPLICABLE`; a value its column
+  can't take, `SCHEMA_MISMATCH`; a decimal past 38 digits under `error`, `NUMERIC_OVERFLOW`. A
+  registry that refuses (4xx but 408 and 429, an unknown id, a read's 2xx that isn't its JSON)
+  halts the table, and the refused id is kept, not asked again; one that can't answer ends the
+  stream `Transient`, reopened from the durable position. A received message is kept until it is
+  decoded (cancel safe). The halt's text is the registry error's own.
+- **KS-P1 keeps the halt; no `source` block passes through** (D-M21c.12, D-M21c.13): a Kafka
+  source into a `debezium` Kafka sink writes no `source` block.
+- **The wiring** (D-M21c.15): the binary depends on `data-avalanche-source-kafka` behind its
+  `kafka` feature; without it, a Kafka source is refused at start with one sentence, as the sink is.
+- **Carried past 1.5.0:** the `source` block's order, a truncate applied in a replay, the
+  upstream's `source` block passed through, Protobuf's lost semantic types read back by an override,
+  and Debezium's transaction topic (KS-P2).
 
 ### 7.1 The snapshot: a re-read from the beginning (Q-SS-7, decided)
 
