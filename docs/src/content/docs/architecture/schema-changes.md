@@ -52,9 +52,10 @@ under its new name, and a type change halts the table. See
 
 A [Kafka source](/data-avalanche/configuration/kafka-source/#schemas-and-their-changes) learns a
 change from the messages: a writer with a column added, a type the table can't hold or a NULL
-allowed changes the table as above. A writer that lacks only non-key columns (an older writer's
-message, read late from another partition) is read into the table's columns without a change, and
-a change keeps the columns the writer lacks: the table's columns only grow. So a column dropped
+allowed changes the table as above. A writer whose columns are all the table's (by name, of the
+same type or one the table's widens, nullable only where the table's is) and that lacks only
+non-key columns (an older writer's message, read late from another partition) is read into the
+table's columns without a change, and a change keeps the columns the writer lacks: the table's columns only grow. So a column dropped
 upstream stays in the table, null from then on, and a rename adds the new name, the old one
 staying, null.
 

@@ -999,7 +999,8 @@ impl SourceConnector for KafkaConnector {
 
 /// `cached` → `new` as changes, columns matched by name: a message's schema carries no column
 /// identity, so a rename reads as a drop and an add (D-M21c.6). §7.2 classifies them as for any
-/// source.
+/// source. The stream's union signal never lacks a kept column, so from a live stream a rename
+/// arrives as an add alone.
 fn diff_by_name(cached: &TableSchema, new: &TableSchema) -> Vec<SchemaChange> {
     let mut changes = vec![];
     for c in cached.columns() {

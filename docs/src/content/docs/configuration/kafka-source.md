@@ -134,11 +134,14 @@ as it does for any source ([Schema changes](/data-avalanche/architecture/schema-
 is a writer with:
 - a column the table lacks;
 - a column of a type the table's can't hold (not the same, nor a narrower integer or float);
-- a column nullable where the table's isn't;
-- or without one of the table's key columns: the table halts, as a key column can't be dropped.
+- or a column nullable where the table's isn't.
 
-The new schema is the writer's columns and the table's columns the writer lacks, those kept and
-nullable, so **the table's columns only grow**. A column dropped upstream stays in the table, null
+A writer without one of the table's key columns, or with a key column nullable, halts the table
+instead: the identifier can't be missing or nullable.
+
+The new schema is the table's columns in order (a column whose type the table holds keeps the
+table's type, nullable if either side is; one of another type takes the writer's; one the writer
+lacks is kept, nullable), then the writer's new columns, so **the table's columns only grow**. A column dropped upstream stays in the table, null
 in the rows written since, as Delta's mirror keeps a dropped column; drop it from the sink by hand
 if it should go. Columns match by name: a rename adds the new name, and the old one stays, null.
 
