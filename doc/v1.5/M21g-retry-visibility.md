@@ -53,7 +53,8 @@ Starlight in `docs/`. The Kafka tests run against a broker with an authorizer
 **Spec:**
 - `doc/specs/Data-Flow.md` §Error Paths & Recovery: "Transient: retry with backoff (1 s → 60 s,
   jittered), without limit; status DEGRADED while retrying" (Sink Commit Failure). It says nothing
-  of what the status shows while Phase 0 retries: **patched** by S-M21g.1 (below), on approval.
+  of what the status shows while Phase 0 retries: **patched** by S-M21g.1 (below), approved by
+  Oleksii 2026-12-28 with the plan.
 - `doc/research/Pipeline_Lifecycle_State_Machine.md` (M9a: `status.json` carries `degraded`);
   `doc/v1.4/M20c-kafka-sink.md` (D-M20c.5, the sink's error classes).
 - The gap tracker: DA-OPS-17 and DA-SINK-25 (§115.1).
@@ -145,7 +146,7 @@ Starlight in `docs/`. The Kafka tests run against a broker with an authorizer
 - **D-M21g.6 — The spec patch (Claude, for approval).** One paragraph at the head of Data-Flow's
   Error Paths & Recovery: what the status shows while anything retries (S-M21g.1).
 
-## Spec patches (for approval; applied in the spec commit after the plan's)
+## Spec patches (approved 2026-12-28; applied in the spec commit after the plan's)
 
 `doc/specs/Data-Flow.md`. The old text occurs once (V7).
 
