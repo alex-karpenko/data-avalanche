@@ -75,21 +75,23 @@ impl AvroSchema {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Each pass defines the references whose types are all defined; one that fails is undone
-        // and tried in the next pass, until a pass defines none.
+        // and tried in the next pass, until a pass defines none. Then the error is a reference's
+        // own (it is malformed) before one that only waits for a type no reference defined.
         while !left.is_empty() {
-            let mut failed = None;
+            let (mut own, mut waiting) = (None, None);
             let before = left.len();
             left.retain(|(name, v)| match p.attempt(v) {
                 Ok(()) => false,
-                Err(e) => {
-                    failed.get_or_insert_with(|| {
+                Err((e, undefined)) => {
+                    let slot = if undefined { &mut waiting } else { &mut own };
+                    slot.get_or_insert_with(|| {
                         DecodeError::Malformed(format!("the Avro reference {name:?}: {e}"))
                     });
                     true
                 }
             });
             if left.len() == before {
-                return Err(failed.expect("a reference failed"));
+                return Err(own.or(waiting).expect("a reference failed"));
             }
         }
         let v = json("an Avro schema", text)?;
@@ -289,13 +291,16 @@ struct Parser {
     named: HashMap<String, usize>,
     /// Each name defined, with what it named before: what [`Self::attempt`] undoes.
     defined: Vec<(String, Option<usize>)>,
+    /// Whether the last failure was a name no type defines (set where it is refused).
+    undefined: bool,
 }
 
 impl Parser {
-    /// `v`'s named types defined, or, when it can't be read (it uses a type not defined yet),
-    /// nothing: what it defined before failing is undone.
-    fn attempt(&mut self, v: &Value) -> Result<(), DecodeError> {
+    /// `v`'s named types defined, or, when it can't be read, nothing: what it defined before
+    /// failing is undone. The error says whether it only uses a type not defined yet.
+    fn attempt(&mut self, v: &Value) -> Result<(), (DecodeError, bool)> {
         let (nodes, defined) = (self.nodes.len(), self.defined.len());
+        self.undefined = false;
         match self.node(v, "") {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -307,7 +312,7 @@ impl Parser {
                     };
                 }
                 self.nodes.truncate(nodes);
-                Err(e)
+                Err((e, self.undefined))
             }
         }
     }
@@ -448,6 +453,7 @@ impl Parser {
                     .or_else(|| self.named.get(name))
                     .copied()
                     .ok_or_else(|| {
+                        self.undefined = true;
                         DecodeError::Malformed(format!("an Avro type {name:?} not defined"))
                     });
             }
@@ -723,6 +729,24 @@ mod tests {
                 "the Avro reference \"money\": an Avro type \"common.Unit\" not defined".into()
             )
         );
+    }
+
+    /// A reference that uses a malformed one is refused with the malformed one's own error, not
+    /// with the type it waits for.
+    #[test]
+    fn a_reference_s_own_error_is_reported_before_a_type_it_waits_for() {
+        let root = r#"{"type": "record", "name": "R", "fields": [{"name": "a", "type": "A"}]}"#;
+        let a = r#"{"type": "record", "name": "A", "fields": [{"name": "b", "type": "B"}]}"#;
+        let b = r#"{"type": "record", "name": "B"}"#;
+        let r = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+        for refs in [vec![r("a", a), r("b", b)], vec![r("b", b), r("a", a)]] {
+            assert_eq!(
+                AvroSchema::parse_with(root, &refs).unwrap_err(),
+                DecodeError::Malformed(
+                    "the Avro reference \"b\": an Avro record without fields".into()
+                )
+            );
+        }
     }
 
     #[test]

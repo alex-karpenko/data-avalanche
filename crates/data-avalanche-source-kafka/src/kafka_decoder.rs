@@ -474,10 +474,10 @@ fn one_name(key: &[String]) -> Option<&str> {
 }
 
 /// A change whose image holds a null in an identifier column (the after-image; a delete's
-/// before-image) is refused: its key would merge with another's, or none. Any encoding can
-/// carry one (a Protobuf decimal under the converter's default `optional.for.nullables=false`
-/// reads as null).
-fn null_identifier(schema: &TableSchema, decoded: &Decoded) -> Result<(), DecodeError> {
+/// before-image) halts its table `NULL_IDENTIFIER`, the buffers' own code: its key would merge
+/// with another's, or none. Any encoding can carry one (a Protobuf decimal under the
+/// converter's default `optional.for.nullables=false` reads as null).
+fn null_identifier(schema: &TableSchema, decoded: &Decoded) -> Result<(), HaltReason> {
     let Decoded::Change {
         op, before, after, ..
     } = decoded
@@ -493,9 +493,8 @@ fn null_identifier(schema: &TableSchema, decoded: &Decoded) -> Result<(), Decode
         .iter()
         .find(|c| row.get(c) == Some(&ColumnValue::Null))
     {
-        Some(column) => Err(DecodeError::Value {
+        Some(column) => Err(HaltReason::NullIdentifier {
             column: column.clone(),
-            detail: "an identifier column is null".into(),
         }),
         None => Ok(()),
     }
@@ -597,7 +596,7 @@ impl Decoder for KafkaDecoder {
             },
             Body::Tombstone => Decoded::Skip,
         };
-        null_identifier(schema, &decoded).map_err(halt)?;
+        null_identifier(schema, &decoded).map_err(DecodeFailure::Halt)?;
         let columns = match (read.columns, writer) {
             (Some(c), Some(w)) => Some(self.columns_of(schema.table(), &w, c)),
             (c, _) => c.map(Arc::from),
@@ -902,8 +901,34 @@ mod tests {
         }
     }
 
+    /// A keyless changelog pipeline reads a scalar-keyed upsert topic's rows, but a tombstone
+    /// has no column to delete: without a one-column `tables.primary_key` it halts the table
+    /// (`TABLE_NOT_REPLICABLE`), the text naming what to set.
+    #[tokio::test]
+    async fn a_keyless_table_s_scalar_keyed_tombstone_halts() {
+        let key = json!({"schema": {"type": "int64", "optional": false}, "payload": 1}).to_string();
+        let d = upsert_decoder(Encoding::Json, true, &[]);
+        let keyless = TableSchema::new(
+            TableRef::new("public", "orders"),
+            vec![ColumnSchema::new("id", ColumnValueType::Int64, "int64").not_null()],
+            vec![],
+        )
+        .unwrap();
+        match d
+            .decode(&keyless, &message(Some(key.as_bytes()), None))
+            .await
+        {
+            Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason })) => assert_eq!(
+                reason,
+                "a message can't be read: a tombstone whose key is a scalar, which names no \
+                 column: tables.primary_key must name its one column"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// A change whose image holds a null in an identifier column halts its table
-    /// (`SCHEMA_MISMATCH`, the column named): an insert's after-image, a delete's before-image.
+    /// (`NULL_IDENTIFIER`, the column named): an insert's after-image, a delete's before-image.
     /// A null elsewhere reads.
     #[tokio::test]
     async fn a_null_in_an_identifier_column_halts_the_table() {
@@ -930,12 +955,8 @@ mod tests {
         ] {
             let value = event(op, before, after);
             match d.decode(&schema, &raw(None, value.as_bytes())).await {
-                Err(DecodeFailure::Halt(HaltReason::SchemaMismatch { column, detail })) => {
-                    assert_eq!(
-                        (column.as_str(), detail.as_str()),
-                        ("id", "an identifier column is null"),
-                        "{op}"
-                    );
+                Err(DecodeFailure::Halt(HaltReason::NullIdentifier { column })) => {
+                    assert_eq!(column, "id", "{op}");
                 }
                 other => panic!("{op}: {other:?}"),
             }

@@ -313,8 +313,8 @@ fn scalar_tombstone(
 ) -> Result<ChangeMessage, DecodeError> {
     let Some(name) = &opts.scalar_key else {
         return Err(malformed(
-            "a tombstone whose key is a scalar, which names no column: tables.primary_key names \
-             its column",
+            "a tombstone whose key is a scalar, which names no column: tables.primary_key must \
+             name its one column",
         ));
     };
     let (_, conv) = column(name, schema, opts)?;

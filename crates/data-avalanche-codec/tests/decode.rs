@@ -594,8 +594,8 @@ fn a_scalar_keyed_tombstone_is_a_delete_of_the_scalar_key_column() {
     match json_message(Some(key.as_bytes()), None, &upsert_opts()) {
         Err(DecodeError::Malformed(t)) => assert_eq!(
             t,
-            "a tombstone whose key is a scalar, which names no column: tables.primary_key names \
-             its column"
+            "a tombstone whose key is a scalar, which names no column: tables.primary_key must \
+             name its one column"
         ),
         other => panic!("{other:?}"),
     }
