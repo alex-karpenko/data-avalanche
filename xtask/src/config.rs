@@ -364,36 +364,301 @@ pub(crate) fn page() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use data_avalanche_config::RULES;
 
     use super::*;
 
-    /// A key a rule requires ("Present …", "Required …") says so in its Default: `—` would read
-    /// as "no default", not "you must give it".
+    /// The words a rule's check uses when it may make a key required. Every rule whose text has
+    /// one is in [`REQUIRES`] or [`REQUIRES_NO_KEY`], so a new rule can't slip past unread.
+    const REQUIRING_WORDS: &[&str] = &[
+        "present",
+        "require",
+        "resolvable",
+        "need",
+        "at least one",
+        "together",
+        "must be set",
+        "must be given",
+        "mandatory",
+    ];
+
+    /// Each rule that makes keys required, in some case, and those keys: each one's Default
+    /// starts `required` and names the case.
+    const REQUIRES: &[(&str, &[&str])] = &[
+        ("V-006", &["globals.state.bucket"]),
+        ("V-007", &["pipelines.*.tables.include"]),
+        ("V-008", &["pipelines.*.source.host"]),
+        ("V-009", &["pipelines.*.source.db"]),
+        (
+            "V-010",
+            &[
+                "pipelines.*.source.user",
+                "pipelines.*.source.password",
+                "pipelines.*.source.credentials_file",
+            ],
+        ),
+        (
+            "V-011",
+            &[
+                "pipelines.*.source.postgres.publication",
+                "pipelines.*.source.postgres.slot",
+            ],
+        ),
+        ("V-012", &["pipelines.*.sink.bucket"]),
+        ("V-014", &["config_version"]),
+        (
+            "V-040",
+            &[
+                "pipelines.*.sink.iceberg.catalog.hive.user",
+                "pipelines.*.sink.iceberg.catalog.hive.password",
+                "pipelines.*.sink.iceberg.catalog.hive.credentials_file",
+            ],
+        ),
+        (
+            "V-041",
+            &[
+                "pipelines.*.sink.iceberg.catalog.hive.kerberos.principal",
+                "pipelines.*.sink.iceberg.catalog.hive.kerberos.keytab",
+            ],
+        ),
+        (
+            "V-044",
+            &[
+                "pipelines.*.sink.iceberg.catalog.rest.token",
+                "pipelines.*.sink.iceberg.catalog.rest.token_file",
+            ],
+        ),
+        (
+            "V-045",
+            &[
+                "pipelines.*.sink.iceberg.catalog.rest.oauth2.token_url",
+                "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_id",
+                "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_secret",
+                "pipelines.*.sink.iceberg.catalog.rest.oauth2.credentials_file",
+            ],
+        ),
+        (
+            "V-046",
+            &[
+                "pipelines.*.sink.iceberg.catalog.rest.sigv4.region",
+                "pipelines.*.sink.iceberg.catalog.rest.sigv4.service",
+            ],
+        ),
+        (
+            "V-049",
+            &[
+                "globals.api.user",
+                "globals.api.password",
+                "globals.api.credentials_file",
+            ],
+        ),
+        (
+            "V-050",
+            &["globals.api.jwt.issuer", "globals.api.jwt.jwks_url"],
+        ),
+        (
+            "V-051",
+            &[
+                "globals.api.oauth2.issuer",
+                "globals.api.oauth2.jwks_url",
+                "globals.api.oauth2.discovery_url",
+            ],
+        ),
+        ("V-053", &["globals.api.tls.cert", "globals.api.tls.key"]),
+        // Its text gives the id's form only; the check refuses a pipeline without one
+        // (`rules/identity.rs`, "pipeline id is required").
+        ("V-055", &["pipelines.*.id"]),
+        ("V-091", &["pipelines.*.sink.type"]),
+        ("V-096", &["globals.cluster.discovery_dns_name"]),
+        (
+            "V-107",
+            &[
+                "pipelines.*.tables.partitioning.*[].n",
+                "pipelines.*.tables.partitioning.*[].width",
+            ],
+        ),
+        ("V-133", &["globals.api.oauth2.client_id"]),
+        ("V-135", &["globals.console.session_key"]),
+        (
+            "V-136",
+            &["globals.console.public_url", "globals.api.oauth2.client_id"],
+        ),
+        (
+            "V-137",
+            &[
+                "globals.console.prometheus.url",
+                "globals.console.prometheus.basic.user",
+                "globals.console.prometheus.basic.password",
+            ],
+        ),
+        (
+            "V-144",
+            &[
+                "pipelines.*.sink.kafka.brokers",
+                "pipelines.*.source.kafka.brokers",
+            ],
+        ),
+        ("V-145", &["pipelines.*.state.bucket"]),
+        (
+            "V-149",
+            &[
+                "pipelines.*.sink.kafka.sasl.user",
+                "pipelines.*.sink.kafka.sasl.password",
+                "pipelines.*.sink.kafka.sasl.credentials_file",
+                "pipelines.*.sink.kafka.tls.cert",
+                "pipelines.*.sink.kafka.tls.key",
+                "pipelines.*.source.kafka.sasl.user",
+                "pipelines.*.source.kafka.sasl.password",
+                "pipelines.*.source.kafka.sasl.credentials_file",
+                "pipelines.*.source.kafka.tls.cert",
+                "pipelines.*.source.kafka.tls.key",
+            ],
+        ),
+        (
+            "V-156",
+            &[
+                "pipelines.*.sink.kafka.schema_registry.url",
+                "pipelines.*.source.kafka.schema_registry.url",
+            ],
+        ),
+        (
+            "V-157",
+            &[
+                "pipelines.*.sink.kafka.schema_registry.url",
+                "pipelines.*.sink.kafka.schema_registry.user",
+                "pipelines.*.sink.kafka.schema_registry.password",
+                "pipelines.*.sink.kafka.schema_registry.tls.cert",
+                "pipelines.*.sink.kafka.schema_registry.tls.key",
+                "pipelines.*.source.kafka.schema_registry.url",
+                "pipelines.*.source.kafka.schema_registry.user",
+                "pipelines.*.source.kafka.schema_registry.password",
+                "pipelines.*.source.kafka.schema_registry.tls.cert",
+                "pipelines.*.source.kafka.schema_registry.tls.key",
+            ],
+        ),
+        ("V-165", &["pipelines.*.source.kafka.prefix"]),
+    ];
+
+    /// Rules whose text has a word of [`REQUIRING_WORDS`] but require no key, and why.
+    const REQUIRES_NO_KEY: &[(&str, &str)] = &[
+        (
+            "V-001",
+            "a block: the source's engine block (its keys: V-011, V-144)",
+        ),
+        ("V-002", "a block: one catalog sub-block"),
+        ("V-003", "a block, matching source.type"),
+        ("V-004", "the top-level pipelines map"),
+        ("V-005", "the top-level globals block"),
+        ("V-013", "a block: the Iceberg catalog"),
+        ("V-020", "`require` is an ssl_mode value"),
+        ("V-028", "a value of globals.cloud"),
+        ("V-029", "a value of globals.cloud"),
+        (
+            "V-036",
+            "a warning on the flush triggers, which have defaults",
+        ),
+        ("V-047", "a value of globals.cloud"),
+        ("V-059", "a name that needs quoting warns"),
+        ("V-067", "the fields a credentials file holds"),
+        ("V-084", "a block: the sink's block of sink.type"),
+        ("V-102", "`require_existing` is a slot_management value"),
+        ("V-103", "a value of auto_cleanup"),
+        ("V-150", "names librdkafka's request.required.acks"),
+    ];
+
+    /// Keys the config requires without a V-rule: `required_fields` in `rules/structure.rs`
+    /// reports them missing as a parse error.
+    const PARSE_REQUIRED: &[&str] = &[
+        "pipelines.*.tables.partitioning.*[].column",
+        "pipelines.*.tables.partitioning.*[].transform",
+        "pipelines.*.sink.iceberg.catalog.glue.name",
+        "pipelines.*.sink.iceberg.catalog.hive.url",
+        "pipelines.*.sink.iceberg.catalog.rest.url",
+    ];
+
+    fn requiring(text: &str) -> bool {
+        let text = text.to_lowercase();
+        REQUIRING_WORDS.iter().any(|w| text.contains(w))
+    }
+
+    /// Every rule that may require a key is read: listed with its keys, or with why it requires
+    /// none. A new rule worded so fails here until it is placed.
+    #[test]
+    fn every_requiring_rule_is_placed() {
+        let with_keys: BTreeSet<&str> = REQUIRES.iter().map(|(id, _)| *id).collect();
+        let without: BTreeSet<&str> = REQUIRES_NO_KEY.iter().map(|(id, _)| *id).collect();
+        assert!(
+            with_keys.is_disjoint(&without),
+            "{:?}",
+            with_keys.intersection(&without)
+        );
+        for rule in RULES.iter().filter(|r| requiring(r.text)) {
+            assert!(
+                with_keys.contains(rule.id) || without.contains(rule.id),
+                "{}: {:?} may require a key: list it in REQUIRES or REQUIRES_NO_KEY",
+                rule.id,
+                rule.text
+            );
+        }
+        for id in with_keys.iter().chain(&without) {
+            assert!(RULES.iter().any(|r| r.id == *id), "{id}: no such rule");
+        }
+        for id in &without {
+            let rule = RULES.iter().find(|r| r.id == *id).unwrap();
+            assert!(
+                requiring(rule.text),
+                "{id}: no requiring word, drop it from REQUIRES_NO_KEY"
+            );
+        }
+    }
+
+    /// A key a rule requires says so in its Default (`required`, with its case): `—` would read
+    /// as "no default", not "you must give it". And a Default says `required` only for such a key.
     #[test]
     fn required_keys_say_so() {
         let docs: BTreeMap<&str, _> = FIELD_DOCS.iter().map(|d| (d.path, d)).collect();
-        let requiring: Vec<&str> = RULES
+        let required: BTreeSet<&str> = REQUIRES
             .iter()
-            .filter(|r| r.text.starts_with("Present") || r.text.starts_with("Required"))
-            .map(|r| r.id)
+            .flat_map(|(_, keys)| keys.iter().copied())
+            .chain(PARSE_REQUIRED.iter().copied())
             .collect();
-        let mut checked = 0;
+        for path in &required {
+            let doc = docs
+                .get(path)
+                .unwrap_or_else(|| panic!("{path}: no such key"));
+            let default = default_of(doc.default);
+            assert!(
+                default.starts_with("required"),
+                "{path}: its Default is {default:?}, not `required …`"
+            );
+        }
+        for d in FIELD_DOCS {
+            if default_of(d.default).starts_with("required") {
+                assert!(
+                    required.contains(d.path),
+                    "{}: says required, but no rule requires it",
+                    d.path
+                );
+            }
+        }
+        // A rule worded as a requirement of the key it names lists that key.
         for (id, target) in targets() {
             let RuleTarget::Key(path) = target else {
                 continue;
             };
-            if !requiring.contains(&id) {
-                continue;
+            let rule = RULES.iter().find(|r| r.id == id).unwrap();
+            let names_a_requirement = ["Present", "Required", "Resolvable", "At least one"]
+                .iter()
+                .any(|w| rule.text.starts_with(w));
+            if names_a_requirement {
+                assert!(
+                    required.contains(path.as_str()),
+                    "{id} requires {path}: list it in REQUIRES"
+                );
             }
-            checked += 1;
-            let default = default_of(docs[path.as_str()].default);
-            assert!(
-                default.starts_with("required"),
-                "{path} ({id}): its Default is {default:?}, not `required …`"
-            );
         }
-        assert!(checked >= 7, "{checked} keys checked");
         // V-156 names the registry's block; its `url` is what must be given.
         for side in ["sink", "source"] {
             let url = format!("pipelines.*.{side}.kafka.schema_registry.url");

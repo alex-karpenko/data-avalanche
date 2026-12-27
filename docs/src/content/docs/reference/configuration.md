@@ -46,9 +46,9 @@ Rules for the whole block: [V-065](/data-avalanche/reference/validation-rules/#v
 | `address` | host:port | `0.0.0.0:8080` | process restart |  | Where the management API, `/metrics` and the health probes listen. |
 | `advertise_url` | string | derived | process restart | [V-138](/data-avalanche/reference/validation-rules/#v-138) | Where the other nodes reach this node's API (`https://cdc-0.cdc.ns.svc:8080`), for a console page served by another node. Derived: `https` with `tls`, else `http`; `address`'s host, or the gossip's `advertise_addr` when it listens on all addresses; `address`'s port. With TLS, write a name the certificate covers. A host and port only, at most 255 characters (V-138). |
 | `auth` | `none` \| `basic` \| `jwt` \| `oauth2` | `none` | applied | [V-016](/data-avalanche/reference/validation-rules/#v-016) [V-049](/data-avalanche/reference/validation-rules/#v-049) [V-050](/data-avalanche/reference/validation-rules/#v-050) [V-051](/data-avalanche/reference/validation-rules/#v-051) [V-052](/data-avalanche/reference/validation-rules/#v-052) | How the API authenticates a caller: `none` (open), `basic` (one user, `admin`), or a bearer JWT (`jwt`, `oauth2`) whose roles map through `role_mapping`. The health probes and `/metrics` never ask. |
-| `user` | string | — | applied |  | The user for `auth: basic`, or give `credentials_file`. |
-| `password` | string | — | applied |  | The password for `auth: basic`; write it as `${VAR}`. |
-| `credentials_file` | string | — | applied |  | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
+| `user` | string | required with auth basic, without credentials_file | applied |  | The user for `auth: basic`, or give `credentials_file`. |
+| `password` | string | required with auth basic, without credentials_file | applied |  | The password for `auth: basic`; write it as `${VAR}`. |
+| `credentials_file` | string | required with auth basic, without user and password | applied |  | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
 | `role_mapping.<key>` | map of lists of string | each role maps to itself | applied |  | Maps the local roles `viewer`, `operator` and `admin` to the IdP's role names; a caller gets the highest role any of its roles maps to. |
 
 ## `globals.api.jwt`
@@ -57,9 +57,9 @@ Token verification for `auth: jwt`.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `issuer` | string | — | applied |  | The `iss` a token must carry (`auth: jwt`). |
+| `issuer` | string | required with api.auth jwt | applied |  | The `iss` a token must carry (`auth: jwt`). |
 | `audience` | string | — | applied |  | The `aud` a token must carry, when set. |
-| `jwks_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the issuer's signing keys. |
+| `jwks_url` | string | required with api.auth jwt | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the issuer's signing keys. |
 | `roles_claim` | string | `roles` | applied |  | The claim, a dotted JSON path, that holds the caller's roles. |
 
 ## `globals.api.oauth2`
@@ -68,12 +68,12 @@ Token verification for `auth: oauth2`, and the web console's sign-in client.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `issuer` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The `iss` a token must carry (`auth: oauth2`). |
+| `issuer` | string | required with api.auth oauth2 | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The `iss` a token must carry (`auth: oauth2`). |
 | `audience` | string | — | applied |  | The `aud` a token must carry, when set. |
-| `jwks_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the signing keys; optional when `discovery_url` is set. |
-| `discovery_url` | string | — | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The issuer's OpenID discovery document, which names its keys. |
+| `jwks_url` | string | required with api.auth oauth2, without discovery_url | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | Where the API fetches the signing keys; optional when `discovery_url` is set. |
+| `discovery_url` | string | required with api.auth oauth2, without jwks_url | applied | [V-125](/data-avalanche/reference/validation-rules/#v-125) | The issuer's OpenID discovery document, which names its keys. |
 | `roles_claim` | string | `roles` | applied |  | The claim, a dotted JSON path, that holds the caller's roles. |
-| `client_id` | string | — | applied |  | The web console's client at the identity provider, for its sign-in (authorization code with PKCE). Token verification doesn't use it. Needed for the console under `oauth2` (V-136). |
+| `client_id` | string | required with client_secret, scopes, or the console under api.auth oauth2 | applied |  | The web console's client at the identity provider, for its sign-in (authorization code with PKCE). Token verification doesn't use it. Needed for the console under `oauth2` (V-136). |
 | `client_secret` | string | — | applied | [V-133](/data-avalanche/reference/validation-rules/#v-133) | The console client's secret, only for a client the provider registered as confidential. A secret; needs `client_id` (V-133). |
 | `scopes` | list of string | openid, profile | applied | [V-133](/data-avalanche/reference/validation-rules/#v-133) | The scopes the console's sign-in asks for. Needs `client_id` (V-133). |
 | `idp_name` | string | the issuer's host name | applied |  | The provider's name on the console's sign-in page (`Continue with Company SSO`). |
@@ -85,8 +85,8 @@ TLS for the API's listener.
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `enabled` | boolean | false | process restart | [V-053](/data-avalanche/reference/validation-rules/#v-053) | Serve the API over TLS. Off when a proxy in front terminates TLS. |
-| `cert` | string | — | process restart |  | The server certificate: a path, inline PEM, or `${VAR}`. Required with `enabled`. |
-| `key` | string | — | process restart |  | The certificate's private key: a path, inline PEM, or `${VAR}`. Required with `enabled`. |
+| `cert` | string | required with enabled | process restart |  | The server certificate: a path, inline PEM, or `${VAR}`. Required with `enabled`. |
+| `key` | string | required with enabled | process restart |  | The certificate's private key: a path, inline PEM, or `${VAR}`. Required with `enabled`. |
 
 ## `globals.log`
 
@@ -113,7 +113,7 @@ Membership, the hash ring and the pipelines' leases.
 | `max_concurrent_takeovers` | integer | `4` | applied | [V-074](/data-avalanche/reference/validation-rules/#v-074) | How many pipelines a node starts at once when it takes over a dead node's. |
 | `drain_timeout` | duration | `60s` | applied |  | The longest a graceful hand-off may take (flush, commit, checkpoint, release) before the next owner replays from the last checkpoint instead. |
 | `discovery` | `static` \| `dns` | `static` | process restart | [V-095](/data-avalanche/reference/validation-rules/#v-095) [V-096](/data-avalanche/reference/validation-rules/#v-096) | How a node finds its peers: `static` from `memberlist.join_members`, `dns` from `discovery_dns_name`. |
-| `discovery_dns_name` | string | — | process restart |  | The name whose addresses are the peers (a Kubernetes headless Service). Required with `discovery: dns`. |
+| `discovery_dns_name` | string | required with discovery dns | process restart |  | The name whose addresses are the peers (a Kubernetes headless Service). Required with `discovery: dns`. |
 
 ## `globals.cluster.memberlist`
 
@@ -163,8 +163,8 @@ Rules for the whole block: [V-132](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `enabled` | boolean | `false` | applied | [V-135](/data-avalanche/reference/validation-rules/#v-135) [V-136](/data-avalanche/reference/validation-rules/#v-136) | Serves the web console under `/ui/` on the API's listener. A reload turns it on or off. |
-| `session_key` | string | — | applied | [V-128](/data-avalanche/reference/validation-rules/#v-128) [V-134](/data-avalanche/reference/validation-rules/#v-134) | Encrypts and signs the console's session cookie: at least 32 bytes, the same on every node, set through `${ENV}` and never kept in object storage (V-128). Required with the console on under `basic` or `oauth2` (V-135); a change signs everyone out. |
-| `public_url` | string | — | applied | [V-129](/data-avalanche/reference/validation-rules/#v-129) | The console's origin as people reach it (`https://cdc.example.com`), for the OAuth2 redirect URI (`<public_url>/ui/…`): the console is served at the root of its host, under no path prefix. Absolute `http(s)` URL, no user information (`user@`), path (a trailing `/` aside), query or fragment (V-129). Required with the console on under `oauth2` (V-136). |
+| `session_key` | string | required with enabled and api.auth basic or oauth2 | applied | [V-128](/data-avalanche/reference/validation-rules/#v-128) [V-134](/data-avalanche/reference/validation-rules/#v-134) | Encrypts and signs the console's session cookie: at least 32 bytes, the same on every node, set through `${ENV}` and never kept in object storage (V-128). Required with the console on under `basic` or `oauth2` (V-135); a change signs everyone out. |
+| `public_url` | string | required with enabled and api.auth oauth2 | applied | [V-129](/data-avalanche/reference/validation-rules/#v-129) | The console's origin as people reach it (`https://cdc.example.com`), for the OAuth2 redirect URI (`<public_url>/ui/…`): the console is served at the root of its host, under no path prefix. Absolute `http(s)` URL, no user information (`user@`), path (a trailing `/` aside), query or fragment (V-129). Required with the console on under `oauth2` (V-136). |
 | `session_ttl` | duration | `8h` | applied |  | How long a session lasts after sign-in, however it is used, from 5 minutes to 7 days (V-132). With `oauth2`, never past the token's expiry unless the provider refreshes it. |
 | `username_claim` | string | `preferred_username` | applied |  | The token claim shown and recorded as the person's name (`jwt`, `oauth2`); `sub` when the token lacks it. |
 
@@ -192,7 +192,7 @@ Rules for the whole block: [V-131](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `url` | string | — | applied | [V-130](/data-avalanche/reference/validation-rules/#v-130) | Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Absent, the console uses its built-in history only. Required in the block (V-137). |
+| `url` | string | required | applied | [V-130](/data-avalanche/reference/validation-rules/#v-130) | Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Absent, the console uses its built-in history only. Required in the block (V-137). |
 | `bearer_token` | string | — | applied |  | A bearer token, a secret; exclusive with `basic` (V-131). |
 | `headers.<key>` | map of string | none | applied |  | Headers sent with every query, a map of name to value (a tenant header). The values are secrets (V-126). |
 | `extra_labels.<key>` | map of string | none | applied |  | Label matchers added to every query (`cluster: prod-eu`), for labels a collector adds or renames. Prometheus label names, not starting with `__` (V-131). |
@@ -204,8 +204,8 @@ Basic authentication to Prometheus.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `user` | string | — | applied |  | Basic authentication's user; exclusive with `bearer_token` (V-131). Required in `basic` (V-137). |
-| `password` | string | — | applied |  | Basic authentication's password, a secret. Required in `basic` (V-137). |
+| `user` | string | required | applied |  | Basic authentication's user; exclusive with `bearer_token` (V-131). Required in `basic` (V-137). |
+| `password` | string | required | applied |  | Basic authentication's password, a secret. Required in `basic` (V-137). |
 
 ## `globals.console.prometheus.tls`
 
@@ -246,7 +246,7 @@ One pipeline: a source database, its tables, and the sink they replicate to. The
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `id` | string | — | pipeline restart | [V-055](/data-avalanche/reference/validation-rules/#v-055) [V-056](/data-avalanche/reference/validation-rules/#v-056) | The pipeline's immutable identity: its state, its default prefixes and its lease are keyed by it. Changing it removes the pipeline and adds a new one. Lowercase letters, digits, `_` and `-`, at most 63. |
+| `id` | string | required | pipeline restart | [V-055](/data-avalanche/reference/validation-rules/#v-055) [V-056](/data-avalanche/reference/validation-rules/#v-056) | The pipeline's immutable identity: its state, its default prefixes and its lease are keyed by it. Changing it removes the pipeline and adds a new one. Lowercase letters, digits, `_` and `-`, at most 63. |
 | `lag_target` | duration | `60s` | applied | [V-140](/data-avalanche/reference/validation-rules/#v-140) | The replication lag the pipeline should stay under: the console marks the pipeline against it and the node that runs it exports it as `data_avalanche_lag_target_seconds`, for an alert to compare the lag with. `defaults.lag_target` sets it for every pipeline; 1 second to 24 hours (V-140). |
 
 ## `pipelines.<name>.source`
@@ -258,12 +258,12 @@ Rules for the whole block: [V-001](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `type` | `postgres` \| `mysql` \| `kafka` | `postgres` | pipeline restart | [V-019](/data-avalanche/reference/validation-rules/#v-019) | The source engine: `postgres`, `mysql` (MySQL and MariaDB), or `kafka` (change topics: Debezium's, or another pipeline's Kafka sink). |
-| `host` | string | — | pipeline restart | [V-008](/data-avalanche/reference/validation-rules/#v-008) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The source server's host name or address. Not with `type: kafka`, which reads `kafka.brokers`. |
+| `host` | string | required; not with type kafka | pipeline restart | [V-008](/data-avalanche/reference/validation-rules/#v-008) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The source server's host name or address. Not with `type: kafka`, which reads `kafka.brokers`. |
 | `port` | integer | 5432 for PostgreSQL, 3306 for MySQL | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The source server's port. |
-| `db` | string | — | pipeline restart | [V-009](/data-avalanche/reference/validation-rules/#v-009) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The one database the pipeline replicates. PostgreSQL table patterns are `schema.table` within it; MySQL's are bare table names. |
-| `user` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The replication user, or give `credentials_file`. |
-| `password` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The user's password; write it as `${VAR}`. Read again at every reconnect. |
-| `credentials_file` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
+| `db` | string | required; not with type kafka | pipeline restart | [V-009](/data-avalanche/reference/validation-rules/#v-009) [V-162](/data-avalanche/reference/validation-rules/#v-162) | The one database the pipeline replicates. PostgreSQL table patterns are `schema.table` within it; MySQL's are bare table names. |
+| `user` | string | required without credentials_file; not with type kafka | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The replication user, or give `credentials_file`. |
+| `password` | string | required without credentials_file; not with type kafka | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The user's password; write it as `${VAR}`. Read again at every reconnect. |
+| `credentials_file` | string | required without user and password; not with type kafka | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | A JSON file `{"user": …, "password": …}` in place of `user` and `password`; replace its contents and reload to rotate them. |
 | `ssl_mode` | `disable` \| `allow` \| `prefer` \| `require` \| `verify-ca` \| `verify-full` | `require` | pipeline restart | [V-020](/data-avalanche/reference/validation-rules/#v-020) [V-030](/data-avalanche/reference/validation-rules/#v-030) [V-124](/data-avalanche/reference/validation-rules/#v-124) [V-162](/data-avalanche/reference/validation-rules/#v-162) | TLS to the source: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. `allow` isn't valid for MySQL, and there `verify-ca` checks the host name too, as `verify-full` does (V-124). |
 | `ssl_cert` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | A client certificate for the source: a path, inline PEM, or `${VAR}`. |
 | `ssl_key` | string | — | pipeline restart | [V-162](/data-avalanche/reference/validation-rules/#v-162) | The client certificate's key: a path, inline PEM, or `${VAR}`. |
@@ -288,8 +288,8 @@ Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `publication` | string | required with type: postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-059](/data-avalanche/reference/validation-rules/#v-059) | The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive. |
-| `slot` | string | required with type: postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-058](/data-avalanche/reference/validation-rules/#v-058) | The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines. |
+| `publication` | string | required with source.type postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-059](/data-avalanche/reference/validation-rules/#v-059) | The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive. |
+| `slot` | string | required with source.type postgres | pipeline restart | [V-011](/data-avalanche/reference/validation-rules/#v-011) [V-058](/data-avalanche/reference/validation-rules/#v-058) | The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines. |
 | `auto_cleanup` | boolean | `true` | applied |  | Drop the slot and the publication when the pipeline is removed or its `id` changes. |
 | `heartbeat` | duration | `60s` | applied |  | How often the pipeline confirms its position to the server; a stream silent for three heartbeats, while the heartbeat's reads of the slot fail or find no reader, is reconnected. |
 | `slot_management` | `managed` \| `require_existing` | `managed` | pipeline restart | [V-102](/data-avalanche/reference/validation-rules/#v-102) [V-103](/data-avalanche/reference/validation-rules/#v-103) | `managed` creates the slot when absent; `require_existing` uses a slot a DBA created and needs `auto_cleanup: false` (a slot the DBA makes again is adopted or refused as `slot_on_orphan` says). |
@@ -320,7 +320,7 @@ Rules for the whole block: [V-003](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `brokers` | list of host:port | — | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the source connects to first, each `host:port`. |
+| `brokers` | list of host:port | required | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the source connects to first, each `host:port`. |
 | `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-164](/data-avalanche/reference/validation-rules/#v-164) | Which topics are the pipeline's tables: a template of `{prefix}`, `{schema}` and `{table}`, both `{schema}` and `{table}` in it, the rest a topic name's characters. A topic whose name fills it is the table it names (`shop.public.orders` is `public.orders`), selected by `tables.include` and `exclude` as `schema.table`; a topic with `_data_avalanche_` in its name (a Kafka sink's markers) never is. Debezium's MySQL topics name the database where the template says `{schema}`. |
 | `prefix` | string | required with {prefix} in topic | pipeline restart | [V-165](/data-avalanche/reference/validation-rules/#v-165) | `{prefix}` in `topic`: Debezium's `topic.prefix`, or a Kafka sink's `sink.prefix`. |
 | `security_protocol` | `plaintext` \| `ssl` \| `sasl_plaintext` \| `sasl_ssl` | `sasl_ssl` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the source reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS). |
@@ -341,9 +341,9 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `mechanism` | `plain` \| `scram-sha-256` \| `scram-sha-512` | `scram-sha-512` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-152](/data-avalanche/reference/validation-rules/#v-152) | The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`. |
-| `user` | string | or credentials_file | pipeline restart |  | The SASL user. |
-| `password` | string | or credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
-| `credentials_file` | string | or user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
+| `user` | string | required without credentials_file | pipeline restart |  | The SASL user. |
+| `password` | string | required without credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
+| `credentials_file` | string | required without user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
 
 ## `pipelines.<name>.source.kafka.tls`
 
@@ -354,8 +354,8 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
-| `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
-| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+| `cert` | string | required with key; else none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
+| `key` | string | required with cert; else none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
 
 ## `pipelines.<name>.source.kafka.schema_registry`
 
@@ -366,8 +366,8 @@ Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `url` | string | required with encoding avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment. |
-| `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user, with `password`; or `credentials_file`. |
-| `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password. A secret: use `${VAR}`. |
+| `user` | string | required with password; else none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user, with `password`; or `credentials_file`. |
+| `password` | string | required with user; else none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password. A secret: use `${VAR}`. |
 | `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file holding `user` and `password`. |
 | `subject_strategy` | `topic` \| `record` \| `topic_record` | `topic` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the writers named their subjects (`topic`: `<topic>-key` and `<topic>-value`; `record`; `topic_record`): read for a table whose topic holds no message yet. |
 
@@ -380,8 +380,8 @@ Rules for the whole block: [V-157](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the registry's certificate is checked against, for an `https://` URL. |
-| `cert` | string | none | pipeline restart |  | A client certificate, for an `https://` URL. |
-| `key` | string | none | pipeline restart |  | The client certificate's private key. |
+| `cert` | string | required with key; else none | pipeline restart |  | A client certificate, for an `https://` URL. |
+| `key` | string | required with cert; else none | pipeline restart |  | The client certificate's private key. |
 
 ## `pipelines.<name>.tables`
 
@@ -412,10 +412,10 @@ A table's partition fields, a list of `{ column, transform }`.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `column` | string | — | pipeline restart |  | A partition column of one table (`_ts`, the commit time, is allowed). |
-| `transform` | `identity` \| `bucket` \| `truncate` \| `year` \| `month` \| `day` \| `hour` | — | pipeline restart | [V-107](/data-avalanche/reference/validation-rules/#v-107) | The partition transform; the Delta sink takes `identity` only. |
-| `n` | integer | — | pipeline restart |  | The bucket count of a `bucket` transform. |
-| `width` | integer | — | pipeline restart |  | The width of a `truncate` transform. |
+| `column` | string | required | pipeline restart |  | A partition column of one table (`_ts`, the commit time, is allowed). |
+| `transform` | `identity` \| `bucket` \| `truncate` \| `year` \| `month` \| `day` \| `hour` | required | pipeline restart | [V-107](/data-avalanche/reference/validation-rules/#v-107) | The partition transform; the Delta sink takes `identity` only. |
+| `n` | integer | required with transform bucket | pipeline restart |  | The bucket count of a `bucket` transform. |
+| `width` | integer | required with transform truncate | pipeline restart |  | The width of a `truncate` transform. |
 
 ## `pipelines.<name>.sink`
 
@@ -425,7 +425,7 @@ The table format and where the tables are written.
 |---|---|---|---|---|---|
 | `type` | `iceberg` \| `delta` \| `object_store` \| `kafka` | required | pipeline restart | [V-083](/data-avalanche/reference/validation-rules/#v-083) [V-091](/data-avalanche/reference/validation-rules/#v-091) | The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2. |
 | `write_mode` | `mirror` \| `changelog` | mirror; changelog for object_store and kafka | pipeline restart | [V-089](/data-avalanche/reference/validation-rules/#v-089) | `mirror`: the tables mirror the source, rows upserted and deleted (on `kafka`, an upsert topic: each row keyed by its primary key, a delete a tombstone). `changelog`: every change appended, in source order, with its before-image; a sink that can't append refuses the pipeline at start. In `changelog` a table without a primary key is tracked too, from the stream on: it isn't copied. |
-| `bucket` | string | — | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) [V-146](/data-avalanche/reference/validation-rules/#v-146) | The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics. |
+| `bucket` | string | required; not with type kafka | pipeline restart | [V-012](/data-avalanche/reference/validation-rules/#v-012) [V-146](/data-avalanche/reference/validation-rules/#v-146) | The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics. |
 | `prefix` | string | the pipeline's id | pipeline restart | [V-147](/data-avalanche/reference/validation-rules/#v-147) [V-159](/data-avalanche/reference/validation-rules/#v-159) | The key prefix of the pipeline's tables; each table is `<prefix>/<schema>/<table>/`. For `kafka`, the start of each table's topic, `<prefix>.<schema>.<table>` (Debezium's `topic.prefix`). With `sink.kafka.encoding` `avro` or `protobuf` the prefix also names the schemas (an Avro record's namespace, a Protobuf package), so each of its dot-separated parts is a name: a letter or `_`, then letters, digits and `_`. |
 | `max_transaction_batch_rows` | integer or `null` | `null` | applied | [V-109](/data-avalanche/reference/validation-rules/#v-109) | Commit a source transaction larger than this in slices (its resume point stays at its start). `null` keeps every transaction whole. |
 | `max_transaction_buffer_bytes` | byte size | `1GiB` | applied | [V-110](/data-avalanche/reference/validation-rules/#v-110) | The most one transaction may buffer. Without slicing, reaching it halts the pipeline rather than run the node out of memory. |
@@ -493,7 +493,7 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `brokers` | list of host:port | — | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the sink connects to first, each `host:port`. |
+| `brokers` | list of host:port | required | pipeline restart | [V-144](/data-avalanche/reference/validation-rules/#v-144) | The brokers the sink connects to first, each `host:port`. |
 | `topic` | string | `{prefix}.{schema}.{table}` | pipeline restart | [V-153](/data-avalanche/reference/validation-rules/#v-153) | Each table's topic: a template of `{prefix}`, `{schema}` and `{table}`; the rest a topic name's characters, without `_data_avalanche_`. A table's topic doesn't change: a template that now names another topic halts the table. Without both `{schema}` and `{table}` tables share a topic, and each key also carries its table (`__dbz__physicalTableIdentifier`, as Debezium's router writes it). With both, two tables whose names fill it to one topic (`{schema}_{table}`: `sales.order_items` and `sales_order.items`) halt the second. With `encoding` `avro` or `protobuf` such shared-topic tables need `schema_registry.subject_strategy` `record` or `topic_record`. |
 | `markers_topic` | string | &lt;prefix&gt;._data_avalanche_markers | pipeline restart | [V-154](/data-avalanche/reference/validation-rules/#v-154) [V-155](/data-avalanche/reference/validation-rules/#v-155) | The compacted (`cleanup.policy` `compact`: a policy with `delete` would age markers out, and is refused), one-partition topic of the tables' markers, one record per table. Its name must contain `_data_avalanche_`. No other pipeline on the same Kafka cluster may use it: the config refuses two pipelines whose `brokers` share a broker (in any order), but `brokers` are only bootstrap addresses, so two lists with none in common can still reach one cluster, which the config can't see. |
 | `security_protocol` | `plaintext` \| `ssl` \| `sasl_plaintext` \| `sasl_ssl` | `sasl_ssl` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) | How the sink reaches the brokers: `plaintext`, `ssl` (TLS), `sasl_plaintext` or `sasl_ssl` (SASL over TLS). |
@@ -518,9 +518,9 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `mechanism` | `plain` \| `scram-sha-256` \| `scram-sha-512` | `scram-sha-512` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-152](/data-avalanche/reference/validation-rules/#v-152) | The SASL mechanism: `plain`, `scram-sha-256` or `scram-sha-512`. |
-| `user` | string | or credentials_file | pipeline restart |  | The SASL user. |
-| `password` | string | or credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
-| `credentials_file` | string | or user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
+| `user` | string | required without credentials_file | pipeline restart |  | The SASL user. |
+| `password` | string | required without credentials_file | pipeline restart |  | The SASL password. A secret: use `${VAR}`. |
+| `credentials_file` | string | required without user and password | pipeline restart |  | A JSON file holding `user` and `password`; replacing its contents and reloading rotates them. |
 
 ## `pipelines.<name>.sink.kafka.tls`
 
@@ -531,8 +531,8 @@ Rules for the whole block: [V-149](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates the brokers' certificates are checked against: a path or inline PEM. |
-| `cert` | string | none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
-| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+| `cert` | string | required with key; else none | pipeline restart |  | The client certificate, for brokers that require one: a path or inline PEM. |
+| `key` | string | required with cert; else none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
 
 ## `pipelines.<name>.sink.kafka.schema_registry`
 
@@ -543,8 +543,8 @@ Rules for the whole block: [V-156](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `url` | string | required with encoding avro or protobuf | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried. |
-| `user` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
-| `password` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
+| `user` | string | required with password; else none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`. |
+| `password` | string | required with user; else none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | Basic authentication's password (Confluent Cloud: the API secret). A secret. |
 | `credentials_file` | string | none | pipeline restart | [V-157](/data-avalanche/reference/validation-rules/#v-157) | A JSON file of `{user, password}`, instead of `user` and `password`. |
 | `subject_strategy` | `topic` \| `record` \| `topic_record` | `topic` | pipeline restart | [V-148](/data-avalanche/reference/validation-rules/#v-148) [V-160](/data-avalanche/reference/validation-rules/#v-160) | The subjects a table's schemas are registered under, as Confluent's serializers name them: `topic` (`<topic>-key` and `<topic>-value`), `record` (the record's full name, `<prefix>.<schema>.<table>.Key` and `.Envelope`, or `.Value` with `write_mode: mirror`) or `topic_record` (`<topic>-<record name>`). Tables that share a topic need `record` or `topic_record`. |
 
@@ -557,8 +557,8 @@ Rules for the whole block: [V-157](/data-avalanche/reference/validation-rules/#v
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
 | `ca` | string | the system's roots | pipeline restart |  | The CA certificates that sign the registry's certificate: a path or inline PEM. Only with an `https://` URL. |
-| `cert` | string | none | pipeline restart |  | A client certificate, for a registry that asks for one: a path or inline PEM, with `key`. |
-| `key` | string | none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
+| `cert` | string | required with key; else none | pipeline restart |  | A client certificate, for a registry that asks for one: a path or inline PEM, with `key`. |
+| `key` | string | required with cert; else none | pipeline restart |  | The client certificate's private key: a path or inline PEM. |
 
 ## `pipelines.<name>.state`
 
@@ -566,7 +566,7 @@ Where the pipeline keeps its state, when not beside its tables.
 
 | Key | Type | Default | On reload | Rules | Description |
 |---|---|---|---|---|---|
-| `bucket` | string | required with sink.type kafka; else `sink.bucket` | pipeline restart | [V-145](/data-avalanche/reference/validation-rules/#v-145) | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket. |
+| `bucket` | string | required with sink.type kafka; else sink.bucket | pipeline restart | [V-145](/data-avalanche/reference/validation-rules/#v-145) | The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket. |
 | `prefix` | string | the pipeline's id | pipeline restart |  | The state's prefix when `state.bucket` is set; `defaults.state.prefix` is its parent. |
 
 ## `pipelines.<name>.schema_evolution`
@@ -588,33 +588,33 @@ Rules for the whole block: [V-084](/data-avalanche/reference/validation-rules/#v
 |---|---|---|---|---|---|
 | `strategy` | `mor` \| `cow` | `mor` | pipeline restart | [V-023](/data-avalanche/reference/validation-rules/#v-023) [V-085](/data-avalanche/reference/validation-rules/#v-085) | v2 (the Iceberg sink): merge-on-read (`mor`) or copy-on-write (`cow`) for new tables. |
 | `catalog.type` | `glue` \| `hive` \| `rest` | the one block present | pipeline restart | [V-002](/data-avalanche/reference/validation-rules/#v-002) [V-115](/data-avalanche/reference/validation-rules/#v-115) | v2: the Iceberg catalog, `glue`, `hive` or `rest`. |
-| `catalog.glue.name` | string | — | pipeline restart |  | v2: the Glue catalog id. |
+| `catalog.glue.name` | string | required | pipeline restart |  | v2: the Glue catalog id. |
 | `catalog.glue.database` | string | source.db | pipeline restart |  | v2: the Glue database. |
 | `catalog.glue.strip_schema` | boolean | `false` | pipeline restart | [V-113](/data-avalanche/reference/validation-rules/#v-113) | v2: name Glue tables `<table>` rather than `<schema>__<table>`. |
-| `catalog.hive.url` | string | — | pipeline restart |  | v2: the Hive Metastore's Thrift address. |
+| `catalog.hive.url` | string | required | pipeline restart |  | v2: the Hive Metastore's Thrift address. |
 | `catalog.hive.auth` | `none` \| `ldap` \| `kerberos` | none | pipeline restart | [V-025](/data-avalanche/reference/validation-rules/#v-025) [V-040](/data-avalanche/reference/validation-rules/#v-040) [V-041](/data-avalanche/reference/validation-rules/#v-041) [V-042](/data-avalanche/reference/validation-rules/#v-042) | v2: the Metastore's SASL mode: `none`, `ldap` or `kerberos`. |
-| `catalog.hive.user` | string | — | applied |  | v2: the LDAP user. |
-| `catalog.hive.password` | string | — | applied |  | v2: the LDAP password. |
-| `catalog.hive.credentials_file` | string | — | applied |  | v2: a JSON file of the LDAP user and password. |
-| `catalog.hive.kerberos.principal` | string | — | applied |  | v2: the Kerberos principal. |
-| `catalog.hive.kerberos.keytab` | string | — | applied |  | v2: the Kerberos keytab. |
+| `catalog.hive.user` | string | required with auth ldap, without credentials_file | applied |  | v2: the LDAP user. |
+| `catalog.hive.password` | string | required with auth ldap, without credentials_file | applied |  | v2: the LDAP password. |
+| `catalog.hive.credentials_file` | string | required with auth ldap, without user and password | applied |  | v2: a JSON file of the LDAP user and password. |
+| `catalog.hive.kerberos.principal` | string | required with hive.auth kerberos | applied |  | v2: the Kerberos principal. |
+| `catalog.hive.kerberos.keytab` | string | required with hive.auth kerberos | applied |  | v2: the Kerberos keytab. |
 | `catalog.hive.kerberos.service_name` | string | hive | applied |  | v2: the Metastore's Kerberos service name. |
 | `catalog.hive.tls.enabled` | boolean | false | pipeline restart | [V-043](/data-avalanche/reference/validation-rules/#v-043) | v2: TLS to the Metastore. |
 | `catalog.hive.tls.ca` | string | — | pipeline restart |  | v2: the Metastore certificate's CA. |
 | `catalog.hive.database` | string | source.db | pipeline restart |  | v2: the Hive database. |
-| `catalog.rest.url` | string | — | pipeline restart |  | v2: the REST catalog's base URL. |
+| `catalog.rest.url` | string | required | pipeline restart |  | v2: the REST catalog's base URL. |
 | `catalog.rest.warehouse` | string | — | pipeline restart |  | v2: the catalog's warehouse. |
 | `catalog.rest.prefix` | string | — | pipeline restart |  | v2: a path before the catalog's `/v1/`. |
 | `catalog.rest.auth` | `none` \| `bearer` \| `oauth2` \| `sigv4` | `none` | pipeline restart | [V-025](/data-avalanche/reference/validation-rules/#v-025) [V-029](/data-avalanche/reference/validation-rules/#v-029) [V-044](/data-avalanche/reference/validation-rules/#v-044) [V-045](/data-avalanche/reference/validation-rules/#v-045) [V-046](/data-avalanche/reference/validation-rules/#v-046) [V-047](/data-avalanche/reference/validation-rules/#v-047) [V-048](/data-avalanche/reference/validation-rules/#v-048) [V-116](/data-avalanche/reference/validation-rules/#v-116) | v2: `none`, `bearer` or `oauth2`; `sigv4` is refused (V-116): the pinned client can't sign requests. |
-| `catalog.rest.token` | string | — | applied |  | v2: the bearer token. |
-| `catalog.rest.token_file` | string | — | applied | [V-071](/data-avalanche/reference/validation-rules/#v-071) | v2: a file holding the bearer token. |
-| `catalog.rest.oauth2.client_id` | string | — | applied |  | v2: the OAuth2 client id. |
-| `catalog.rest.oauth2.client_secret` | string | — | applied |  | v2: the OAuth2 client secret. |
-| `catalog.rest.oauth2.credentials_file` | string | — | applied |  | v2: a JSON file of the client id and secret. |
-| `catalog.rest.oauth2.token_url` | string | — | applied |  | v2: the IdP's token endpoint. |
+| `catalog.rest.token` | string | required with auth bearer, without token_file | applied |  | v2: the bearer token. |
+| `catalog.rest.token_file` | string | required with auth bearer, without token | applied | [V-071](/data-avalanche/reference/validation-rules/#v-071) | v2: a file holding the bearer token. |
+| `catalog.rest.oauth2.client_id` | string | required with rest.auth oauth2, without credentials_file | applied |  | v2: the OAuth2 client id. |
+| `catalog.rest.oauth2.client_secret` | string | required with rest.auth oauth2, without credentials_file | applied |  | v2: the OAuth2 client secret. |
+| `catalog.rest.oauth2.credentials_file` | string | required with rest.auth oauth2, without client_id and client_secret | applied |  | v2: a JSON file of the client id and secret. |
+| `catalog.rest.oauth2.token_url` | string | required with rest.auth oauth2 | applied |  | v2: the IdP's token endpoint. |
 | `catalog.rest.oauth2.scope` | string | — | applied |  | v2: the scopes asked for. |
-| `catalog.rest.sigv4.region` | string | — | applied |  | v2: the SigV4 region. |
-| `catalog.rest.sigv4.service` | string | — | applied |  | v2: the SigV4 service. |
+| `catalog.rest.sigv4.region` | string | required with rest.auth sigv4 | applied |  | v2: the SigV4 region. |
+| `catalog.rest.sigv4.service` | string | required with rest.auth sigv4 | applied |  | v2: the SigV4 service. |
 | `catalog.rest.tls.ca` | string | — | pipeline restart |  | v2: the catalog certificate's CA. |
 | `catalog.retry.max_attempts` | integer | `5` | applied |  | v2: catalog retries before the pipeline degrades. |
 | `catalog.retry.base_backoff` | duration | `1s` | applied |  | v2: the first retry's backoff. |

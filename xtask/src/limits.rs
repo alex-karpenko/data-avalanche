@@ -71,7 +71,7 @@ fn seconds(d: Duration) -> String {
 }
 
 /// A key's default as the configuration reference states it (a `Value`).
-fn default_of(path: &str) -> &'static str {
+fn stated_default(path: &str) -> &'static str {
     match FIELD_DOCS
         .iter()
         .find(|d| d.path == path)
@@ -85,7 +85,7 @@ fn default_of(path: &str) -> &'static str {
 /// The page's sections, each a title, a sentence above its table, and its bounds.
 fn sections() -> Vec<(&'static str, &'static str, Vec<Limit>)> {
     let body = u64::try_from(MAX_BODY).expect("fits");
-    let buffer: ByteSize = default_of("pipelines.*.sink.max_transaction_buffer_bytes")
+    let buffer: ByteSize = stated_default("pipelines.*.sink.max_transaction_buffer_bytes")
         .parse()
         .expect("the default parses as a byte size");
     vec![
@@ -310,6 +310,21 @@ mod tests {
             ("`list<…>`", usize_count(MAX_LIST_DEPTH), "8"),
             ("The body", bytes(u64::try_from(MAX_BODY).unwrap()), "1 MiB"),
             ("One source transaction", bytes(ByteSize::GIB), "1 GiB"),
+            (
+                "An action's",
+                format!("{} characters", usize_count(MAX_NOTE)),
+                "500 characters",
+            ),
+            ("Events in one page", usize_count(MAX_EVENTS), "1000"),
+            ("Messages a stream", usize_count(FEED_CAPACITY), "1024"),
+            ("Streams open", usize_count(MAX_STREAMS), "64"),
+            (
+                "Points in one series",
+                count(u64::try_from(MAX_POINTS).unwrap()),
+                "1440",
+            ),
+            ("Ended snapshot jobs", usize_count(KEPT_ENDED_JOBS), "100"),
+            ("Commits a Delta", count(MAX_WALK_BACK), "1000"),
         ];
         for (what, formatted, text) in rows {
             assert_eq!(bound(what), formatted, "{what}");

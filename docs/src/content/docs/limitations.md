@@ -44,8 +44,8 @@ checks its sink again.
 
 ## Per source
 
-PostgreSQL, MySQL and MariaDB copy a table's rows in keyset chunks beside the stream. The Kafka
-source differs:
+PostgreSQL, MySQL and MariaDB copy a table's rows in keyset chunks: beside the stream, or alone
+under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka source differs:
 
 - **Its snapshot is a replay.** It has no table to copy: a snapshot reads the topic again from
   its earliest retained message, so the copy holds what the topic still holds
