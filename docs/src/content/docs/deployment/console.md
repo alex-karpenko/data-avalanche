@@ -56,7 +56,7 @@ What needs attention, at the default thresholds (the foot of the page states the
 | | |
 |---|---|
 | Red | A table halted; a pipeline stopped by an error; a pipeline no node has held for over 30 s; a node the others' probes get no answer from |
-| Orange | A pipeline's lag over its target (60 s) and higher than 5 min ago; a slot holding WAL past 50% of `max_slot_wal_keep_size` (16 GB when the server sets none); a lease lost or taken over in the last hour; a snapshot job failed in the last 24 h; a node the console can't follow; a pipeline that can't commit |
+| Orange | A pipeline's lag over its target (60 s) and higher than 5 min ago; a slot holding WAL past 50% of `max_slot_wal_keep_size` (16 GB when the server sets none); a lease lost or taken over in the last hour; a snapshot job failed in the last 24 h; a node the console can't follow; a pipeline that retries a failing call (its last error) |
 | Yellow | A node on another config generation; a restart-only change waiting on a node; a pipeline paused or stopped by a person over 1 h ago; a removed pipeline whose teardown hasn't finished after 2 min |
 
 ### Thresholds
@@ -169,7 +169,9 @@ A pipeline's page has its source and sink (where the data goes: `Kafka kafka:909
 shop.{schema}.{table}`, `Object store s3://lake/shop (parquet)`), its node and lease, and its lag
 over 6 hours with the events that marked it (actions, halts, failovers, snapshot jobs) drawn on the
 chart, its snapshot jobs, and what happened to it. Hovering an event on the chart highlights it in
-the list below, and the reverse.
+the list below, and the reverse. Under its header it says why it retries, when it does:
+`Reconnecting to the source: …` while its stream reconnects, `Retrying: …` while a call fails and
+is retried (a commit, a state write, or a call of its start).
 
 Its tables are listed with their topic or folder, changes, version (`Delta v` for Delta, else the
 sink's word: `Sequence` for the object store and Kafka, its file sequence and its marker sequence),

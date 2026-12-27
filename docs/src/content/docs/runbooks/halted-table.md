@@ -1,6 +1,6 @@
 ---
 title: A halted table
-description: A table that stopped replicating while its pipeline goes on, and a pipeline in error.
+description: A table that stopped replicating while its pipeline goes on, a pipeline in error, and one that retries.
 sidebar:
   order: 2
 ---
@@ -185,3 +185,21 @@ tables again: have the server purge the binlog file that holds it (`FLUSH BINARY
 `PURGE BINARY LOGS TO '<the next file>'`; on MariaDB's InnoDB-based binlog, wait for the server's
 own expiry), and start the pipeline with `binlog_purge_action: re_snapshot`. It streams from the
 server's position now and copies the tables as `snapshots.mode` says.
+
+## A pipeline that retries
+
+**Symptom:** a `pipeline.degraded` event, a pipeline that stays `starting`, or one `running` whose
+sink receives nothing new.
+
+A call that fails for a reason worth another try is retried without limit, with a backoff of 1 s
+growing to 60 s: a source or sink call of the start (the source's checks, the sink's tables), a
+commit, a state write. While it fails, `GET /v1/pipelines/<id>` gives its last error as
+`degraded`, and the console's pipeline page says `Retrying: …` under its header. Once it goes
+through, `degraded` clears and a `pipeline.recovered` event follows. A stream that lost its source
+shows its error as `worker.reconnecting` in `GET /v1/pipelines/<id>/live` instead (the page says
+`Reconnecting to the source: …`).
+
+Nothing is committed while a call retries, and nothing read is lost: fix what the error names (a
+broker or a store that doesn't answer, a permission, such as a Kafka ACL), and the pipeline goes on
+by itself. Meanwhile the source keeps its log for the pipeline: a PostgreSQL slot holds its WAL
+(bounded by `max_wal_lag_bytes`), and a MySQL binlog or a Kafka topic keeps only its retention.

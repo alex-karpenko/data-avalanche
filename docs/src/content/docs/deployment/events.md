@@ -46,7 +46,7 @@ its pipeline only when it names one the cluster runs.
 | `lease.acquired`, `lease.takeover`, `lease.released`, `lease.lost` | info, warning, info, error | a pipeline starts on a node; is taken over from a node that stopped renewing (a failover); is handed off; is lost |
 | `pipeline.error`, `pipeline.retrying`, `pipeline.running` | error, warning, info | a pipeline goes into `ERROR`; fails and is retried; runs again after either, or after a pause or a stop |
 | `pipeline.paused`, `pipeline.stopped`, `pipeline.dumped` | info | the owner carried out a pause or a stop; a dump finished |
-| `pipeline.degraded`, `pipeline.recovered` | warning, info | sink commits or state writes start failing and being retried; succeed again |
+| `pipeline.degraded`, `pipeline.recovered` | warning, info | a call starts failing and is retried (a commit, a state write, or a source or sink call of the start), the text its last error; the call succeeds again |
 | `pipeline.removed` | info, warning | a pipeline gone from the config is drained and its source's slot and publication torn down; a warning when that waits for its lease to expire |
 | `table.halted`, `table.resumed` | error, info | a table halts, with its reason; runs again after a snapshot job brought it back |
 | `table.gap` | warning | a pipeline starts streaming a table whose changes before now are missing, with the reason: under `snapshots.mode: never` after a lost position, a source change, a dump mode or the table's addition; or a table without a primary key, which is never copied. Recorded before the start goes on, so a crash may record it twice but never loses it. Snapshot the table on demand to fill the gap (a table without a key can't be) |
