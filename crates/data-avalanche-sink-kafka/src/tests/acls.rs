@@ -222,9 +222,9 @@ async fn the_markers_topic_needs_describe_configs() {
 }
 
 /// An append writes the table's messages in the transaction: `Write` on the table's topic.
-/// Denied, the append fails transiently and commits nothing. The error doesn't name the
-/// authorization: librdkafka fails the transaction's queued messages as `PurgeQueue`, and
-/// that is what the delivery reports carry (measured), so the writer retries the append.
+/// Denied, the append fails transiently and commits nothing, and the writer retries it. The
+/// delivery reports carry only `PurgeQueue`; the reason names the transaction's own error, the
+/// authorization (DA-SINK-25).
 #[tokio::test]
 async fn the_table_topic_needs_write() {
     require_it!();
@@ -239,7 +239,32 @@ async fn the_table_topic_needs_write() {
     eprintln!("the table's topic denied Write: {e}");
     assert!(matches!(e, SinkError::Transient { .. }), "{e}");
     assert!(e.to_string().contains("delivering a message"), "{e}");
-    assert!(e.to_string().contains("Purged in queue"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("the transaction failed with TopicAuthorizationFailed"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("Topic authorization failed"), "{e}");
+    // Asking the transaction why didn't commit it: the table's marker stays where it was.
+    assert!(s.table_state(&items()).await.unwrap().marker.is_none());
+}
+
+/// Every transaction writes the table's marker record: `Write` on the markers topic. Denied,
+/// the start's `ensure_table` (a marker-only transaction) fails transiently, naming the
+/// authorization, and commits nothing (DA-SINK-25).
+#[tokio::test]
+async fn the_markers_topic_needs_write() {
+    require_it!();
+    let c = sasl_config(&unique("aclmwrite"));
+    let _denied = Denied::new("Write", &["--topic", &c.markers_topic()]);
+    let e = start(c).await.unwrap_err();
+    eprintln!("the markers topic denied Write: {e}");
+    assert!(matches!(e, SinkError::Transient { .. }), "{e}");
+    assert!(
+        e.to_string()
+            .contains("the transaction failed with TopicAuthorizationFailed"),
+        "{e}"
+    );
 }
 
 /// The sink needs no ACL on the Cluster resource: with every cluster operation denied

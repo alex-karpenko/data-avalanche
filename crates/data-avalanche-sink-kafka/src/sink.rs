@@ -753,7 +753,7 @@ impl KafkaSink {
                 .map_err(|f| (true, f)),
             Err(f) => Err((false, f)),
         };
-        let (begun, what, e) = match outcome {
+        let (begun, what, e, cause) = match outcome {
             Ok(()) => {
                 w.markers.insert(table.clone(), record.clone());
                 *state = State::Live(w);
@@ -765,9 +765,16 @@ impl KafkaSink {
                 self.failed(e.to_string(), false, begun);
                 return Err(e);
             }
-            Err((begun, Failure::Kafka(what, e))) => (begun, what, e),
+            Err((begun, Failure::Kafka(what, e))) => (begun, what, e, None),
+            Err((begun, Failure::Purged(e, cause))) => (begun, "delivering a message", e, cause),
         };
-        let reason = self.errors.reason(&format!("table {table}: {what}"), &e);
+        let reason = match cause {
+            Some(cause) => self.errors.reason(
+                &format!("table {table}: the transaction failed with {cause}; {what}"),
+                &e,
+            ),
+            None => self.errors.reason(&format!("table {table}: {what}"), &e),
+        };
         // A fenced producer fails what it still has queued as `PurgeQueue`: its fatal error,
         // not the call's, says it was fenced (measured, V8).
         let fatal = w.producer.client().fatal_error();
@@ -883,6 +890,9 @@ impl KafkaSink {
         for d in sent {
             match d.await {
                 Ok(Ok(_)) => {}
+                Ok(Err((e, _))) if e.rdkafka_error_code() == Some(RDKafkaErrorCode::PurgeQueue) => {
+                    return Err(Failure::Purged(e, transaction_error(producer).await));
+                }
                 Ok(Err((e, _))) => return Err(Failure::Kafka("delivering a message", e)),
                 Err(_) => {
                     return Err(Failure::Kafka("delivering a message", KafkaError::Canceled));
@@ -965,6 +975,25 @@ fn keyless_on_compacted(table: &TableRef, topic: &str, hint: &str) -> SinkError 
 enum Failure {
     Sink(SinkError),
     Kafka(&'static str, KafkaError),
+    /// A message the open transaction purged (`PurgeQueue`), and the transaction's own error when
+    /// it names one ([`transaction_error`]): the purge alone doesn't say why (DA-SINK-25).
+    Purged(KafkaError, Option<String>),
+}
+
+/// What failed the open transaction once one of its messages was purged: `commit_transaction`
+/// answers with the transaction's own error, `TopicAuthorizationFailed` for a topic whose `Write`
+/// is denied (measured, M21g). It never commits: librdkafka counts a failed delivery before it
+/// reports it (`rd_kafka_dr_msgq0`) and refuses to commit a transaction with one
+/// (`rd_kafka_txn_op_commit_transaction`), or one in an abortable state. `None` when the answer
+/// names nothing but the failed delivery (`Inconsistent`), or isn't a transaction's error.
+async fn transaction_error(producer: &FutureProducer<Errors>) -> Option<String> {
+    let p = producer.clone();
+    match blocking(move || p.commit_transaction(CALL_TIMEOUT)).await {
+        Ok(Err(KafkaError::Transaction(t))) if t.code() != RDKafkaErrorCode::Inconsistent => {
+            Some(format!("{:?}: {}", t.code(), t.string()))
+        }
+        _ => None,
+    }
 }
 
 /// Enqueues one message, waiting for room in the queue: the messages keep their order.
