@@ -104,8 +104,8 @@ schema maps the column to, `string` (the value's text), a `decimal(P,S)` on a de
 lossless conversion (`int32` → `int64`, `float32` → `float64`, a `date` → `timestamp_tz`, …). Any
 other halts the table (`SCHEMA_MISMATCH`): a string can't be read as a `uuid` or a `json`. How
 each Kafka Connect type lands in a column is the
-[type mapping](https://github.com/alex-karpenko/data-avalanche/blob/main/doc/research/Type_Mapping.md)'s
-"Hop 1 for a Kafka source". Two things to know:
+[type mapping](/data-avalanche/reference/type-mapping/#kafka-source)'s "Kafka source" table. Two
+things to know:
 - **Protobuf loses Debezium's semantic types:** a `date` arrives as an integer, timestamps as
   integers, and `timestamptz`, `uuid` and `jsonb` as strings, and they land as those types. At the
   converter's default `optional.for.nullables=false` a NULL becomes its type's default (`0`, `""`,
