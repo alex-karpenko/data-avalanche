@@ -123,7 +123,8 @@ pub struct WorkerStatus {
     /// How far the stream reads behind the source's newest change, read every heartbeat (MySQL
     /// and MariaDB, `data_avalanche_binlog_lag_seconds`).
     pub source_behind: Option<Duration>,
-    /// Sink commits or state writes are failing and being retried (the last error).
+    /// A call that fails and is retried, by its last error: a commit, a state write, or a
+    /// start's source or sink call (DA-OPS-17).
     pub degraded: Option<String>,
     pub halted: BTreeMap<TableRef, HaltReason>,
     pub snapshots: BTreeMap<TableRef, SnapshotProgress>,

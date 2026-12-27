@@ -419,6 +419,7 @@ async fn roll_forward(core: &super::Core, doc: &mut TableSnapshotDoc) -> Result<
     };
     let state = crate::worker::sink_retry(
         &core.tuning,
+        &core.status,
         || Ok(()),
         || core.sink.table_state(&doc.table),
     )

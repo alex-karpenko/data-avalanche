@@ -241,6 +241,7 @@ impl PipelineWorker {
                     };
                     let from = write_retry(
                         &core.tuning,
+                        &core.status,
                         || core.may_write(),
                         || core.source.reset_position(&lost),
                     )
@@ -292,13 +293,56 @@ async fn drained_while(core: &mut Core, delay: std::time::Duration) -> bool {
     }
 }
 
+/// A retried call's last transient error, the worker's `degraded` from its first failure until
+/// the call ends, however it ends (DA-OPS-17): a start that retries a source or sink call says
+/// why it doesn't go on. Only its own text is cleared: the writer's, or another call's shown
+/// since, stays.
+struct Retrying<'a> {
+    status: &'a watch::Sender<WorkerStatus>,
+    shown: Option<String>,
+}
+
+impl<'a> Retrying<'a> {
+    fn new(status: &'a watch::Sender<WorkerStatus>) -> Self {
+        Self {
+            status,
+            shown: None,
+        }
+    }
+
+    fn failed(&mut self, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        self.status
+            .send_modify(|st| st.degraded = Some(text.clone()));
+        self.shown = Some(text);
+    }
+}
+
+impl Drop for Retrying<'_> {
+    fn drop(&mut self) {
+        if let Some(text) = self.shown.take() {
+            self.status.send_if_modified(|st| {
+                let own = st.degraded.as_deref() == Some(text.as_str());
+                if own {
+                    st.degraded = None;
+                }
+                own
+            });
+        }
+    }
+}
+
 /// A source call, retried while it fails transiently.
-async fn retry<T, F, Fut>(tuning: &Tuning, call: F) -> Result<T, WorkerError>
+async fn retry<T, F, Fut>(
+    tuning: &Tuning,
+    status: &watch::Sender<WorkerStatus>,
+    call: F,
+) -> Result<T, WorkerError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SourceError>>,
 {
-    write_retry(tuning, || Ok(()), call).await
+    write_retry(tuning, status, || Ok(()), call).await
 }
 
 /// A source write, retried while it fails transiently: `may_write` (`Core::may_write`) is asked
@@ -306,6 +350,7 @@ where
 /// retries stops the write.
 async fn write_retry<T, G, F, Fut>(
     tuning: &Tuning,
+    status: &watch::Sender<WorkerStatus>,
     may_write: G,
     mut call: F,
 ) -> Result<T, WorkerError>
@@ -314,12 +359,14 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SourceError>>,
 {
+    let mut shown = Retrying::new(status);
     let mut attempt = 0;
     loop {
         may_write()?;
         match call().await {
             Ok(v) => return Ok(v),
             Err(e) if e.is_transient() => {
+                shown.failed(&e);
                 tokio::time::sleep(tuning.source_backoff.delay(attempt)).await;
                 attempt += 1;
             }
@@ -332,6 +379,7 @@ where
 /// `may_write`, asked before every try (as in [`write_retry`]); a read passes `|| Ok(())`.
 pub(crate) async fn sink_retry<T, G, F, Fut>(
     tuning: &Tuning,
+    status: &watch::Sender<WorkerStatus>,
     may_write: G,
     mut call: F,
 ) -> Result<T, WorkerError>
@@ -340,11 +388,13 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SinkError>>,
 {
+    let mut shown = Retrying::new(status);
     let mut attempt = 0;
     loop {
         may_write()?;
         match call().await {
             Err(e) if e.is_transient() => {
+                shown.failed(&e);
                 tokio::time::sleep(tuning.sink_backoff.delay(attempt)).await;
                 attempt += 1;
             }
@@ -411,14 +461,15 @@ fn same_columns(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
 async fn highest_marker<'a>(
     sink: &dyn Sink,
     tuning: &Tuning,
+    status: &watch::Sender<WorkerStatus>,
     tracked: impl Iterator<Item = &'a TableRef>,
     checkpoint: &SourcePosition,
 ) -> Result<SourcePosition, WorkerError> {
-    let held = sink_retry(tuning, || Ok(()), || sink.held_tables()).await?;
+    let held = sink_retry(tuning, status, || Ok(()), || sink.held_tables()).await?;
     let tables: BTreeSet<TableRef> = tracked.cloned().chain(held).collect();
     let mut highest = checkpoint.clone();
     for table in tables {
-        let state = sink_retry(tuning, || Ok(()), || sink.table_state(&table)).await?;
+        let state = sink_retry(tuning, status, || Ok(()), || sink.table_state(&table)).await?;
         if let Some(m) = state.marker
             && !highest.covers(&m.committed_position).unwrap_or(true)
         {
@@ -448,7 +499,13 @@ async fn commit_empty(
     at_seq: Option<SourceSeq>,
     kind: Empty,
 ) -> Result<bool, WorkerError> {
-    let state = sink_retry(tuning, || core.may_write(), || core.sink.table_state(table)).await?;
+    let state = sink_retry(
+        tuning,
+        &core.status,
+        || core.may_write(),
+        || core.sink.table_state(table),
+    )
+    .await?;
     let (true, Some(columns)) = (state.exists, state.schema) else {
         return Ok(true);
     };
@@ -530,6 +587,7 @@ async fn commit_empty(
     };
     let committed = sink_retry(
         tuning,
+        &core.status,
         || core.may_write(),
         || async {
             match changes.clone() {
@@ -585,12 +643,12 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let source = Arc::clone(&core.source);
     let sink = Arc::clone(&core.sink);
     let tuning = core.tuning.clone();
-    let preflight = retry(&tuning, || source.preflight()).await?;
+    let preflight = retry(&tuning, &core.status, || source.preflight()).await?;
     // Before any write: a sink whose output names the source (Kafka's Debezium envelope).
     if let Some(origin) = &preflight.origin {
         sink.bind_source(origin);
     }
-    let resolved = retry(&tuning, || source.resolve_tables()).await?;
+    let resolved = retry(&tuning, &core.status, || source.resolve_tables()).await?;
     let mut warnings = preflight.warnings;
     warnings.extend(resolved.warnings);
     warnings.extend(
@@ -750,6 +808,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                     highest_marker(
                         sink.as_ref(),
                         &tuning,
+                        &core.status,
                         resolved_tables.keys().chain(cached.keys()),
                         &c.position,
                     )
@@ -760,6 +819,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             // `prepare` may create, recreate or advance the slot.
             let prepared = write_retry(
                 &tuning,
+                &core.status,
                 || core.may_write(),
                 || source.prepare_marked(checkpoint.as_ref(), &refs, marked.as_ref()),
             )
@@ -834,7 +894,8 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             tracked.insert(table.clone());
             continue;
         }
-        let state = sink_retry(&tuning, || Ok(()), || sink.table_state(table)).await?;
+        let state =
+            sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         let in_progress = doc
             .as_ref()
@@ -1018,7 +1079,14 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                     continue;
                 }
             };
-            match sink_retry(&tuning, || core.may_write(), || sink.ensure_table(&spec)).await {
+            match sink_retry(
+                &tuning,
+                &core.status,
+                || core.may_write(),
+                || sink.ensure_table(&spec),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                     halts.push((table.clone(), HaltReason::SinkRejected { detail: reason }));
@@ -1093,7 +1161,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let mut copies = BTreeMap::new();
     let mut cleared = cleared;
     if !outside.is_empty() {
-        let described = retry(&tuning, || source.describe_tables(&outside)).await?;
+        let described = retry(&tuning, &core.status, || source.describe_tables(&outside)).await?;
         warnings.extend(described.warnings);
         for (table, reason) in described.halted {
             failed.insert(table, format!("{}: {reason}", reason.code()));
@@ -1119,9 +1187,22 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
                     continue;
                 }
             };
-            let state = sink_retry(&tuning, || Ok(()), || sink.table_state(&table)).await?;
+            let state = sink_retry(
+                &tuning,
+                &core.status,
+                || Ok(()),
+                || sink.table_state(&table),
+            )
+            .await?;
             if !state.exists {
-                match sink_retry(&tuning, || core.may_write(), || sink.ensure_table(&spec)).await {
+                match sink_retry(
+                    &tuning,
+                    &core.status,
+                    || core.may_write(),
+                    || sink.ensure_table(&spec),
+                )
+                .await
+                {
                     Ok(()) => {}
                     Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                         let reason = HaltReason::SinkRejected { detail: reason };
@@ -1294,7 +1375,8 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             // sink's spelling. The table halts now, its rows kept, rather than emptied and then
             // halted at its first chunk (final review M-A, m-1). A sink table that records no
             // key is checked at the commit.
-            let state = sink_retry(&tuning, || Ok(()), || sink.table_state(table)).await?;
+            let state =
+                sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
             if state.exists
                 && !state.identifier.is_empty()
                 && state.identifier.as_slice() != schema.identifier()
@@ -1426,7 +1508,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
             && !cleared.contains(table)
         {
             if refused_reposition(reason)
-                && sink_retry(&tuning, || Ok(()), || sink.table_state(table))
+                && sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table))
                     .await?
                     .exists
             {
@@ -1446,7 +1528,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     // server's marker and skip the new one's changes when tracked later (DA-SRC-32). A table the
     // sink refuses the reposition of halts (`SINK_REJECTED`) instead of ending every start.
     if matches!(plan, Plan::Fresh(SnapshotReason::SourceChanged)) {
-        let held = sink_retry(&tuning, || Ok(()), || sink.held_tables()).await?;
+        let held = sink_retry(&tuning, &core.status, || Ok(()), || sink.held_tables()).await?;
         let tables: BTreeSet<&TableRef> = resolved_tables
             .keys()
             .chain(cached.keys())
@@ -4675,6 +4757,97 @@ mod tests {
         end.unwrap();
         assert!(*seen.lock().unwrap());
         assert_eq!(w.ids("a"), [1]);
+    }
+
+    /// A start whose sink call fails transiently is `starting`, and says why: the worker's
+    /// `degraded` holds the error from its first failure until the call goes through
+    /// (DA-OPS-17).
+    #[tokio::test]
+    async fn a_start_retrying_the_sink_shows_why_until_it_goes_on() {
+        let w = World::new(&["a"]);
+        w.sink
+            .fail(data_avalanche_testkit::SinkOp::EnsureTable, None, 5, || {
+                SinkError::Transient {
+                    reason: "Topic authorization failed (test)".into(),
+                }
+            });
+        let end = run_with(&mode("mode: never"), deps(&w), async |h| {
+            let mut st = h.status.clone();
+            let shown = tokio::time::timeout(
+                Duration::from_secs(5),
+                st.wait_for(|s| s.degraded.is_some()),
+            )
+            .await
+            .expect("the start shows why it retries")
+            .unwrap()
+            .clone();
+            assert_eq!(shown.phase, Phase::Starting);
+            assert_eq!(
+                shown.degraded.as_deref(),
+                Some("transient sink failure: Topic authorization failed (test)")
+            );
+            streamed(&h.status, &w).await;
+            assert_eq!(h.status.borrow().degraded, None);
+        })
+        .await;
+        end.unwrap();
+    }
+
+    /// The same for a source call of the start: its transient error is shown, then cleared.
+    #[tokio::test]
+    async fn a_start_retrying_the_source_shows_why_until_it_goes_on() {
+        let w = World::new(&["a"]);
+        for _ in 0..5 {
+            w.source.fail(
+                Method::Preflight,
+                SourceError::Transient("connection refused (test)".into()),
+            );
+        }
+        let end = run_with(&mode("mode: never"), deps(&w), async |h| {
+            let mut st = h.status.clone();
+            let shown = tokio::time::timeout(
+                Duration::from_secs(5),
+                st.wait_for(|s| s.degraded.is_some()),
+            )
+            .await
+            .expect("the start shows why it retries")
+            .unwrap()
+            .clone();
+            assert_eq!(shown.phase, Phase::Starting);
+            assert_eq!(
+                shown.degraded.as_deref(),
+                Some("transient source error: connection refused (test)")
+            );
+            streamed(&h.status, &w).await;
+            assert_eq!(h.status.borrow().degraded, None);
+        })
+        .await;
+        end.unwrap();
+    }
+
+    /// A retry that ends clears only its own text: another failure shown since (the writer's)
+    /// stays.
+    #[test]
+    fn a_retry_clears_only_its_own_degraded() {
+        let (status, rx) = watch::channel(WorkerStatus::default());
+        {
+            let mut shown = Retrying::new(&status);
+            shown.failed(&"transient sink failure: a");
+            assert_eq!(
+                rx.borrow().degraded.as_deref(),
+                Some("transient sink failure: a")
+            );
+        }
+        assert_eq!(rx.borrow().degraded, None);
+        {
+            let mut shown = Retrying::new(&status);
+            shown.failed(&"transient sink failure: a");
+            status.send_modify(|st| st.degraded = Some("table b: the writer's".into()));
+        }
+        assert_eq!(
+            rx.borrow().degraded.as_deref(),
+            Some("table b: the writer's")
+        );
     }
 
     fn noted() -> TableSchema {

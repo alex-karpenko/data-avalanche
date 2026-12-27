@@ -41,7 +41,8 @@ pub struct StatusDoc {
     pub error: Option<String>,
     /// A pipeline-scope halt's code (`BINLOG_PAYLOAD_INVALID`, …).
     pub code: Option<String>,
-    /// Sink commits or state writes are failing and being retried (the last error).
+    /// A call that fails and is retried, by its last error: a commit, a state write, or a
+    /// start's source or sink call (DA-OPS-17).
     pub degraded: Option<String>,
     pub written_at: Timestamp,
 }

@@ -318,7 +318,7 @@ impl StateWatch {
                 out.push(found(
                     "pipeline.degraded",
                     Warning,
-                    format!("{name}: sink commits or state writes fail, and are retried: {d}"),
+                    format!("{name}: a call fails and is retried: {d}"),
                 ));
                 self.degraded = true;
             }
@@ -326,7 +326,7 @@ impl StateWatch {
                 out.push(found(
                     "pipeline.recovered",
                     Info,
-                    format!("{name}: sink commits and state writes succeed again"),
+                    format!("{name}: the retried call succeeds again"),
                 ));
                 self.degraded = false;
             }
