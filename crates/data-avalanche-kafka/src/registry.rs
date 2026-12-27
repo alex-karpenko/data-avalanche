@@ -115,21 +115,22 @@ pub enum RegistryError {
     /// schemas. Permanent.
     #[error("the schema registry: schema id {id}'s references: {detail}")]
     References { id: u32, detail: String },
-    /// A read the registry refused (a 4xx, a redirect, a schema type that isn't Avro or Protobuf).
+    /// A read the registry refused (a 4xx, a redirect, a schema type that isn't Avro or
+    /// Protobuf), or answered with a 2xx that isn't its JSON.
     #[error("the schema registry refused {what} ({status}): {message}")]
     ReadRefused {
         what: String,
         status: u16,
         message: String,
     },
-    /// A read the registry failed (a 5xx, a 429), or answered something that isn't a schema.
+    /// A read the registry failed (a 5xx, a 429, a 408).
     #[error("the schema registry failed on {what} ({status}): {message}")]
     ReadFailed {
         what: String,
         status: u16,
         message: String,
     },
-    /// The registry failed (a 5xx, a 429), or answered something that isn't an id.
+    /// The registry failed (a 5xx, a 429, a 408), or answered something that isn't an id.
     #[error("the schema registry failed on subject {subject:?} ({status}): {message}")]
     Failed {
         subject: String,
@@ -429,11 +430,7 @@ impl SchemaRegistry {
         let Some(f) = self.get(&path, subject).await? else {
             return Ok(None);
         };
-        let id = f.id.ok_or_else(|| RegistryError::ReadFailed {
-            what: subject.to_owned(),
-            status: 200,
-            message: "an answer without an id".into(),
-        })?;
+        let id = f.id.ok_or_else(|| not_a_registry(subject, 200, "no id"))?;
         registered(id, f, subject).map(Some)
     }
 
@@ -449,11 +446,7 @@ impl SchemaRegistry {
         }
         serde_json::from_str::<Fetched>(&text)
             .map(Some)
-            .map_err(|e| RegistryError::ReadFailed {
-                what: what.to_owned(),
-                status,
-                message: format!("an answer without a schema ({e})"),
-            })
+            .map_err(|e| not_a_registry(what, status, &e.to_string()))
     }
 
     /// Sends `req` with the registry's authentication, and maps what isn't a success to an error:
@@ -492,7 +485,8 @@ impl SchemaRegistry {
         match status {
             200..=299 => Ok((status, text)),
             404 if not_found_ok => Ok((status, text)),
-            429 => Err(ctx.failed(status, message())),
+            // Busy, or a proxy's request timeout: the same request may pass later.
+            408 | 429 => Err(ctx.failed(status, message())),
             300..=399 => {
                 let location = answer_location
                     .as_deref()
@@ -546,6 +540,20 @@ impl Ctx<'_> {
                 message,
             },
         }
+    }
+}
+
+/// A read the registry answered (`status`, a 2xx) with something that isn't its JSON
+/// (`detail`): no registry answers so, so the url is likely another server's. Permanent: a retry
+/// gets the same answer.
+fn not_a_registry(what: &str, status: u16, detail: &str) -> RegistryError {
+    RegistryError::ReadRefused {
+        what: what.to_owned(),
+        status,
+        message: format!(
+            "an answer that isn't the registry's JSON; schema_registry.url may not be a schema \
+             registry ({detail})"
+        ),
     }
 }
 
@@ -750,6 +758,7 @@ mod tests {
                 "store error",
             ),
             (429, "slow down", true, "slow down"),
+            (408, "request timeout", true, "request timeout"),
             (200, r#"{"version":1}"#, true, "without an id"),
             (301, "", false, "redirect (to nowhere)"),
         ] {
@@ -1038,6 +1047,50 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "the schema registry refused schema id 7 (403): no"
+        );
+        assert!(!e.is_transient());
+    }
+
+    /// A read that times out at a proxy (408) is transient, as a 429 is; a 200 whose body isn't
+    /// the registry's JSON is permanent: the url may not be a schema registry.
+    #[tokio::test]
+    async fn a_read_s_408_is_transient_and_an_unparseable_200_permanent() {
+        let (url, _) = answering(408, "request timeout");
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r.schema(7).await.unwrap_err();
+        assert!(
+            matches!(e, RegistryError::ReadFailed { status: 408, .. }),
+            "{e:?}"
+        );
+        assert!(e.is_transient());
+        let not_a_registry = "the schema registry refused schema id 7 (200): an answer that isn't \
+                              the registry's JSON; schema_registry.url may not be a schema registry";
+        for body in ["<html>hello</html>", r#"{"version":1}"#] {
+            let (url, _) = answering(200, body);
+            let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+            let e = r.schema(7).await.unwrap_err();
+            assert!(!e.is_transient(), "{body}: {e}");
+            assert!(e.to_string().starts_with(not_a_registry), "{body}: {e}");
+            // Not kept: a registry that comes back is read.
+            assert!(r.by_id.lock().unwrap().is_empty());
+        }
+        // A subject's version without its id, and a reference's body, the same.
+        let (url, _) = answering(200, r#"{"schema":"\"long\""}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r.latest("x-value").await.unwrap_err();
+        assert!(
+            matches!(e, RegistryError::ReadRefused { status: 200, .. }),
+            "{e:?}"
+        );
+        let (url, _) = answering(200, "<html/>");
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r
+            .references(&top(vec![reference("a.proto", "a", 1)]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, RegistryError::ReadRefused { status: 200, .. }),
+            "{e:?}"
         );
         assert!(!e.is_transient());
     }
