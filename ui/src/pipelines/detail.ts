@@ -5,6 +5,7 @@ import { ago, bytes, clock, duration, plural, stamp } from '../lib/format';
 import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
 import { at, route, tableSink } from '../model/facts';
+import { SITE } from '../model/site';
 import { modeOf } from '../model/sinks';
 import type {
   ClusterStatus,
@@ -25,7 +26,7 @@ import { jobHref } from '../snapshots/rows';
 export const ACTIVITY_READ = 50;
 export const ACTIVITY_SHOWN = 10;
 /** The halt-code reference on the documentation site. */
-const HALT_CODES = 'https://alex-karpenko.github.io/data-avalanche/reference/halt-codes/';
+const HALT_CODES = `${SITE}/reference/halt-codes/`;
 
 /** The reference's entry for a halt code: its heading's anchor is the code in lower case. */
 export function codeLink(code: string): string {

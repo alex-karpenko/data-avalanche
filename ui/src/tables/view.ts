@@ -5,6 +5,7 @@
 import { ago, bytes, clock, duration, plural } from '../lib/format';
 import { compact } from '../lib/series';
 import { at, sinkName, tablesOf, type Facts } from '../model/facts';
+import { SITE } from '../model/site';
 import { NO_TRUNCATE, sinkWords, type SinkWords } from '../model/sinks';
 import type { Column, TableDetail, TableJob, WriteMode } from '../model/types';
 import { shortJob } from '../overview/attention';
@@ -12,7 +13,7 @@ import type { Tone } from '../overview/derive';
 import { jobHref } from '../snapshots/rows';
 
 /** The site's runbook for a halted table: each code's cause and fix. */
-export const RUNBOOK = 'https://alex-karpenko.github.io/data-avalanche/runbooks/halted-table/';
+export const RUNBOOK = `${SITE}/runbooks/halted-table/`;
 
 export interface TableHeader {
   state: { label: string; tone: Tone };

@@ -149,10 +149,21 @@ sink. The message names the file and offset.
    whole, and the pipeline goes on.
 2. If it stops at the same offset again, the server wrote the transaction short. Look at the
    server's binlog around the offset in the message (`mysqlbinlog`). The source can't skip the
-   transaction, so the way past it is a copy from a position after it. Once the server has purged
-   the file that holds it (`binlog_expire_logs_seconds`), a start with
-   `binlog_purge_action: re_snapshot` streams from the server's position now and copies the
-   tables as `snapshots.mode` says (see [A lost position](/data-avalanche/runbooks/position-lost/#the-binlog-was-purged)).
+   transaction, so the only way past it is to copy the tables again from a position after it. The
+   source takes that path when it finds its position purged, with `binlog_purge_action: re_snapshot`
+   set (a reload applies it): it then streams from the server's position now and copies the tables
+   as `snapshots.mode` says (see [A lost position](/data-avalanche/runbooks/position-lost/#the-binlog-was-purged)).
+   What counts as purged depends on the position's kind:
+   - **File and position** (`replication_type: binlog`): the checkpoint's file is gone from the
+     server's binlog list. If the transaction is in the active file, `FLUSH BINARY LOGS` first, then
+     `PURGE BINARY LOGS TO '<the next file>'`, so the checkpoint's file goes.
+   - **GTID, MySQL**: the checkpoint doesn't cover `gtid_purged`. Purging the binlog files that hold
+     the transaction (the same `FLUSH` and `PURGE`) moves `gtid_purged` past it.
+   - **GTID, MariaDB**: the oldest binlog must start after the checkpoint. On MariaDB's InnoDB-based
+     binlog don't purge by hand (see [A lost position](/data-avalanche/runbooks/position-lost/#the-binlog-was-purged)): wait for the server's own expiry, or
+     start the pipeline again from the new position by another route.
+
+   Copying the tables again is the cost of this step: the pipeline doesn't resume where it stopped.
 
 ### The binlog stops that carry no code
 
@@ -165,6 +176,10 @@ tell which rows stand or can't read an event:
 | `an incident event at <file>:<offset>` | the server logged that it lost events it didn't log |
 | `a binlog event of type <n> at <file>:<offset>, which the source doesn't read` | an event type the source has no reader for |
 
-Each is a source-side fact the pipeline can't work around: find what the server did at that offset
-(`mysqlbinlog`), then recover as for a position past which the pipeline can't read: copy the tables
-from the server's position now, as above.
+The source can't tell which rows stand after any of these, so it stops, and nothing past the offset
+reaches the sink. Look at what the server did at that offset (`mysqlbinlog`). A restart reads the
+same event and stops again. To go on, the position must pass the event, which means copying the
+tables again: have the server purge the binlog file that holds it (`FLUSH BINARY LOGS`, then
+`PURGE BINARY LOGS TO '<the next file>'`; on MariaDB's InnoDB-based binlog, wait for the server's
+own expiry), and start the pipeline with `binlog_purge_action: re_snapshot`. It streams from the
+server's position now and copies the tables as `snapshots.mode` says.
