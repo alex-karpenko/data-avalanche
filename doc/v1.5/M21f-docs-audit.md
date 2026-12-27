@@ -645,6 +645,12 @@ Each item names what it was checked against. The report quotes the line.
     longer) and the seven-column sinks table (one row per logical type is how it is looked up)
     (M11); finding a requiring rule by its wording, which `REQUIRING_WORDS` and the two-way check
     already limit (M12).
+- **Whole-branch review, wave 2** (1 Minor, 2 findings recorded): `xtask`'s `jobs()` skips YAML
+  comment lines, so a comment between two jobs (ci.yml's, naming `mysql-97-nogtid`) isn't
+  counted in the job above it (a test pins it; the generated page is unchanged). The tracker's
+  long line is wrapped. Two product behaviours the audit found are recorded as DA-SINK-25 (a
+  denied table-topic `Write` retries for ever) and DA-OPS-17 (a transient start error leaves
+  `starting` with no detail), tracker §115.1.
 
 ## After the last task
 
@@ -654,3 +660,4 @@ Pause for Oleksii's go for the whole-branch review (CLAUDE.md flow step 4).
 
 - To the release (item 7): `README.md`'s version line and `Status` list; the chart's `version`
   and `appVersion`; the docs consistency check of CLAUDE.md's release rule.
+- To a later release: DA-SINK-25, DA-OPS-17 (tracker §115.1).

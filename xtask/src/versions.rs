@@ -147,7 +147,10 @@ impl Workflows {
 fn jobs(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut inside = false;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    let lines = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    for line in lines {
         if !line.starts_with(' ') {
             inside = line.trim_end() == "jobs:";
             continue;
@@ -491,6 +494,14 @@ mod tests {
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("{name} is a compose service"));
         wf().cadence(&s.name, &s.profiles)
+    }
+
+    #[test]
+    fn a_comment_between_jobs_is_not_the_job_above() {
+        let text = "jobs:\n  a:\n    run: x\n    # about mysql-97-nogtid\n  # mysql-97-nogtid\n  b:\n    run: y\n";
+        let j = jobs(text);
+        assert_eq!(j.len(), 2);
+        assert!(!j[0].contains("mysql-97-nogtid"), "{j:?}");
     }
 
     #[test]
