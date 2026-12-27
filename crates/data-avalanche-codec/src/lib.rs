@@ -37,8 +37,8 @@ pub use debezium_protobuf::{
 };
 pub use decode::{
     AvroSchema, Body, ChangeMessage, ConnectField, ConnectSchema, ConnectType, DELETED_FIELD,
-    Datum, DecodeError, DecodeOptions, Envelope, NumericOverflow, PHYSICAL_TABLE_FIELD,
-    ProtobufSchema, UNAVAILABLE,
+    Datum, DecodeError, DecodeOptions, Envelope, MAX_FILE_NODES, MAX_SCHEMA_DEPTH,
+    MAX_SCHEMA_NODES, NumericOverflow, PHYSICAL_TABLE_FIELD, ProtobufSchema, UNAVAILABLE,
 };
 pub use encoding::{Encoding, UnknownEncoding};
 pub use error::CodecError;

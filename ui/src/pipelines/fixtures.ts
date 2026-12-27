@@ -17,10 +17,11 @@ export function detail(over: Partial<PipelineDetail> = {}): PipelineDetail {
     source: p.source,
     sink: p.sink,
     error: null,
+    code: null,
     degraded: null,
     holder: { node: 'n2', owner_epoch: 2, renewed_at: iso(NOW - 2_000), released: false, stale: false, suspect: false },
     position: 'pg:3/A41C2B10',
-    halted_tables: [{ table: 'public.refunds', code: 'SCHEMA_REFUSED', detail: "amount changed int → text, which can't be applied in place", since: iso(NOW - 12 * MIN) }],
+    halted_tables: [{ table: 'public.refunds', code: 'UNSAFE_DDL', detail: "amount changed int → text, which can't be applied in place", since: iso(NOW - 12 * MIN) }],
     ...over,
   };
 }
@@ -76,7 +77,7 @@ export function jobs(): Job[] {
 export function events(): EventItem[] {
   return [
     event({ kind: 'lease.takeover', at: iso(NOW - 7 * MIN), pipeline: 'orders-pg', text: 'orders-pg taken over by n2 from n1 · epoch 1 → 2' }),
-    event({ kind: 'table.halted', at: iso(NOW - 12 * MIN), pipeline: 'orders-pg', object: 'public.refunds', severity: 'error', text: 'public.refunds halted: SCHEMA_REFUSED' }),
+    event({ kind: 'table.halted', at: iso(NOW - 12 * MIN), pipeline: 'orders-pg', object: 'public.refunds', severity: 'error', text: 'public.refunds halted: UNSAFE_DDL' }),
     event({ kind: 'schema.applied', at: iso(NOW - 40 * MIN), pipeline: 'orders-pg', object: 'public.orders', text: 'public.orders: column reason added' }),
     event({
       kind: 'action.snapshot.start',

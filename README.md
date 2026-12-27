@@ -1,7 +1,7 @@
 # data-avalanche
 
-Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables or change files on
-object storage (S3, GCS, Azure Blob), or into Kafka topics, written in Rust. A cluster of nodes
+Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake tables or change
+files on object storage (S3, GCS, Azure Blob), or into Kafka topics, written in Rust. A cluster of nodes
 shares the pipelines: membership by gossip, ownership by a lease in the object store, so a node that
 leaves or dies hands its pipelines to the others. Each node serves a management API with an embedded
 admin console, and each release ships as a container image and a Helm chart, with a documentation
@@ -30,16 +30,20 @@ site.
 ## Sources and targets
 
 - **Sources:** PostgreSQL 15–19 (logical replication, `pgoutput`); MySQL 8.4 and 9.7 LTS and
-  MariaDB 10.11–12.3 LTS (the binlog in row format, by GTID or by file and position).
+  MariaDB 10.11–12.3 LTS (the binlog in row format, by GTID or by file and position); Kafka topics
+  written by Debezium, or upsert topics, in JSON, Avro or Protobuf (Avro and Protobuf through a
+  schema registry).
+  The [supported versions](https://alex-karpenko.github.io/data-avalanche/reference/supported-versions/)
+  page lists every version the tests run and how often.
 - **Sinks:**
   - Delta Lake, one table per source table. It mirrors the table (upserts and deletes by primary
     key), or, in changelog mode, appends every change in the source's order.
   - Change files in the bucket (the object-store sink): the changelog as Parquet, Avro, JSON lines,
     JSON arrays, CBOR or CSV, in a Hive-style layout any reader opens without a table format.
   - Kafka, one topic per table (or a topic tables share): each change as Debezium writes it, in
-    JSON, Avro or Protobuf through a schema registry, each table's changes in one Kafka
-    transaction, so a `read_committed` consumer sees each once; or an upsert topic of the rows,
-    a delete a tombstone.
+    JSON, Avro or Protobuf (Avro and Protobuf through a schema registry), each table's changes
+    in one Kafka transaction, so a `read_committed` consumer sees each once; or an upsert topic
+    of the rows, a delete a tombstone.
   - Apache Iceberg is designed but not built: it waits on the `iceberg-rust` crate.
 - **Storage:** Amazon S3 (and S3-compatible stores), Google Cloud Storage, Azure Blob Storage.
 
@@ -64,15 +68,16 @@ planned as milestones in its own folder under `doc/`:
 - 1.3.0 in [`doc/v1.3/`](doc/v1.3/README.md);
 - 1.4.0 in [`doc/v1.4/`](doc/v1.4/README.md).
 
-The newest folder's `README.md` says what has landed and what is next. The research for the next
-feature (a Kafka source) is
+The newest folder's `README.md` says what has landed and what is next. The design of the new
+sources and sinks is
 [`doc/research/Sources_and_Sinks_Expansion.md`](doc/research/Sources_and_Sinks_Expansion.md).
 
 ## Layout
 
 - `crates/`: the application, one crate per subsystem (core types, config, storage and state, the
-  PostgreSQL and MySQL sources, the pipeline, the serialization codec, the Delta, object-store and
-  Kafka sinks, the cluster, the management API, telemetry, the test kit, the binary).
+  PostgreSQL, MySQL and Kafka sources, the pipeline, the serialization codec, the Delta,
+  object-store and Kafka sinks, what the Kafka sink and source share, the cluster, the management
+  API, telemetry, the test kit, the binary).
 - `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`: the generated reference
   pages, the release gates, and the acceptance runs.
 - `ui/`: the admin console (Svelte), embedded into the binary.
@@ -82,7 +87,7 @@ feature (a Kafka source) is
 - `test-infra/`: the containers the integration and end-to-end tests run against
   (`test-infra/README.md`), and a k3s setup.
 - `doc/`: the specifications (`doc/specs/`), the research and design decisions (`doc/research/`),
-  the release plans (`doc/v1.0/` to `doc/v1.3/`) and the design gap tracker
+  the release plans (`doc/v1.0/` to `doc/v1.5/`) and the design gap tracker
   (`doc/analysis/`).
 - `prototypes/`: the capability probes the design rests on.
 - `.github/workflows/`: CI on pull requests, the weekly and cloud runs, the docs site, the release.

@@ -47,8 +47,8 @@ use data_avalanche_core::position::{
     BinlogFilePos, GtidSet, GtidSource, MariaGtid, MariaGtidState,
 };
 use data_avalanche_core::{
-    CdcEvent, ChangeStream, Checkpoint, HaltReason, Op, Row, SchemaHint, SourceError,
-    SourcePosition, SourceSeq, StreamItem, TableRef, TableSchema, TransactionBoundary,
+    BINLOG_PAYLOAD_INVALID, CdcEvent, ChangeStream, Checkpoint, HaltReason, Op, Row, SchemaHint,
+    SourceError, SourcePosition, SourceSeq, StreamItem, TableRef, TableSchema, TransactionBoundary,
 };
 use futures_util::StreamExt;
 use mysql_async::binlog::events::{
@@ -597,7 +597,7 @@ fn check_meta(
 
 /// A pipeline halt for a compressed transaction that didn't yield its events (D-V1.6).
 fn payload_invalid(detail: String) -> SourceError {
-    SourceError::Permanent(format!("BINLOG_PAYLOAD_INVALID: {detail}"))
+    SourceError::Permanent(format!("{BINLOG_PAYLOAD_INVALID}: {detail}"))
 }
 
 fn permanent(detail: impl std::fmt::Display) -> SourceError {

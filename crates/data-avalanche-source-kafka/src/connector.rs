@@ -30,12 +30,12 @@ use crate::template::TopicTemplate;
 
 /// A start's halt when the stored offsets are no longer in their topics (retention deleted the
 /// messages) and `offset_reset_action` is `error`.
-pub const OFFSET_OUT_OF_RANGE: &str = "KAFKA_OFFSET_OUT_OF_RANGE";
+pub use data_avalanche_core::KAFKA_OFFSET_OUT_OF_RANGE as OFFSET_OUT_OF_RANGE;
 
 /// A start's halt when the topics aren't the ones the offsets were read from (another cluster,
 /// or a topic deleted and created again, its fingerprint changed) and `offset_reset_action` is
 /// `error`.
-pub const SOURCE_CHANGED: &str = "KAFKA_SOURCE_CHANGED";
+pub use data_avalanche_core::KAFKA_SOURCE_CHANGED as SOURCE_CHANGED;
 
 /// The halt of a position that can't be resumed under `offset_reset_action: error`: `code`, then
 /// what can't be resumed.

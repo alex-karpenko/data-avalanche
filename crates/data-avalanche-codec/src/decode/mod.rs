@@ -13,7 +13,7 @@ mod protobuf;
 pub use avro::{AvroSchema, avro_message, framed};
 pub use connect::{ConnectField, ConnectSchema, ConnectType, Datum, UNAVAILABLE};
 pub use json::{json_key_schema, json_message, json_schema};
-pub use protobuf::{ProtobufSchema, protobuf_message};
+pub use protobuf::{MAX_FILE_NODES, ProtobufSchema, protobuf_message};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -503,10 +503,10 @@ pub(crate) fn malformed(what: &str) -> DecodeError {
 
 /// The most Kafka Connect types a writer's schema expands to: a named type is expanded at each
 /// use, so a small text can stand for an exponential tree.
-pub(crate) const MAX_SCHEMA_NODES: usize = 100_000;
+pub const MAX_SCHEMA_NODES: usize = 100_000;
 
 /// The deepest a writer's schema's types nest (a struct, a list or a map in another).
-pub(crate) const MAX_SCHEMA_DEPTH: usize = 64;
+pub const MAX_SCHEMA_DEPTH: usize = 64;
 
 /// A schema (`a_format`: "an Avro", "a Protobuf") expanding past [`MAX_SCHEMA_NODES`].
 pub(crate) fn too_large(a_format: &str) -> DecodeError {

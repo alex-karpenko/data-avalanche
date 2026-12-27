@@ -1,6 +1,6 @@
 ---
 title: data-avalanche
-description: Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables or change files on S3, Google Cloud Storage and Azure Blob Storage, or into Kafka topics.
+description: Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake tables or change files on S3, Google Cloud Storage and Azure Blob Storage, or into Kafka topics.
 sidebar:
   label: Overview
 ---
@@ -45,9 +45,13 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
 
 - **Reads the source's own change stream.** PostgreSQL logical replication (`pgoutput`, a
   replication slot and a publication the pipeline manages); the MySQL and MariaDB binlog in row
-  format, positioned by GTID or by file and position.
+  format, positioned by GTID or by file and position; Kafka topics of Debezium's change events or
+  of upsert rows, in JSON, Avro or Protobuf, positioned by each partition's offset.
 - **Copies existing rows first, without stopping the stream.** A snapshot reads each table in
-  keyset chunks beside the live stream and resumes from its last chunk after a crash.
+  keyset chunks beside the live stream and resumes from its last chunk after a crash. A Kafka
+  source has no table to read: its snapshot replays the table's topic from its earliest retained
+  message, in log order, and also resumes from its last chunk
+  ([snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 - **Follows schema changes.** An added column appears in the Delta table; a dropped or renamed
   column is kept and filled with nulls from then on; a change it can't apply safely stops that
   table only, with a reason.
@@ -71,6 +75,9 @@ its own, and watch the source's disk. Bug reports and feedback are welcome in th
   own.
 - **Tables without a primary key** replicate with a `tables.primary_key` override, or as a
   [changelog](/data-avalanche/configuration/sink/#tables-without-a-primary-key) from the stream on.
+
+[Limitations](/data-avalanche/limitations/) lists the rest: what each sink and source takes, and
+the bounds the code holds to.
 
 ## Where to go next
 

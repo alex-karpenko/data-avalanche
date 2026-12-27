@@ -55,6 +55,17 @@ flowchart TB
 - `source.timeouts.snapshot` (6 h) bounds one table's snapshot in one run; past it the table halts
   `SNAPSHOT_TIMEOUT`. Raise it and start a job for the table.
 
+### From a Kafka source
+
+A [Kafka source](/data-avalanche/configuration/kafka-source/) has no table to read in keyset
+chunks: its snapshot replays the table's topic from its earliest retained message, inside the
+stream and in log order, up to where the stream opened. The replay is checkpointed in chunks too,
+so a crash resumes after the last chunk committed. The copy holds what the topic still holds: a
+topic with time retention has lost its older messages, a compacted one keeps each key's last.
+While a table replays, its live changes wait; the other tables stream on. What halts a replay,
+and how a snapshot job copies a topic, are on the Kafka source's page
+([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
+
 ## Snapshot jobs
 
 `POST /v1/pipelines/<id>/snapshots` with `{"tables": ["public.orders"]}` copies tables on demand,

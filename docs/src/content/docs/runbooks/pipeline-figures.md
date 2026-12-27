@@ -27,15 +27,27 @@ The answer names the `node` that runs the worker, its `actual` state and `owner_
   PostgreSQL: the server's write position (`head`), the slot (`active`, `confirmed_flush`,
   `restart_lsn`, `wal_held_bytes`, `wal_status`), `max_slot_wal_keep_size` (`null`: unlimited),
   and the publication with its table count. MySQL and MariaDB: the server's `head` (its GTID set,
-  or binlog file and offset) and `binlog_expire_seconds` (`null`: never expired), and how far the
-  stream reads behind (`behind_seconds`).
+  or binlog file and offset), `binlog_expire_seconds` (`null`: never expired), the `server`
+  (`mysql` or `mariadb`), its `gtid_mode` (`null` on MariaDB, whose GTIDs are always on), its
+  `binlog_row_image` and its own `server_id` (not the pipeline's `source.mysql.server_id`), and
+  how far the stream reads behind (`behind_seconds`). Kafka: the `cluster_id`, the consumer
+  `group` the stream commits its offsets to (`null` unless `source.kafka.commit_offsets`), and
+  each topic with its table and partitions: the stream's `position`, the `low_watermark` and
+  `high_watermark`, the `last_stable` offset a `read_committed` reader may read to, and `lag`
+  (`last_stable` less `position`). The detail's `engine` says which (`postgres`, `mysql`,
+  `kafka`).
+- `sink`: what the sink knows of its own writing since the worker started, as `detail` (its
+  `sink` says which); `detail` is `null` for Delta, whose figures are the tables'. The object store: its
+  `last_file` written (the URL) and `last_file_at`. Kafka: the producer's `transactional_id`,
+  the transactions `committed` and `aborted`, the `last_failure` (`at`, `error`, and `fenced`
+  when a newer producer fenced this one) and the `registry`'s last answer.
 - `tables`: each table the worker tracks, halts or copies, with its `state` (`streaming`,
   `halted`, `snapshot`, or `copied`: a `dump_*` table whose copy ended, or a `dump_initial` one
   the lake had at the start, which isn't streamed), the changes committed since the worker
-  started, the changes of the last minute (`changes_per_minute`), its `last_commit` and Delta
-  `version`, the last MERGE's `files_rewritten` against the table's `files` (a snapshot's
+  started, the changes of the last minute (`changes_per_minute`), its `last_commit` and sink
+  `version`, the last Delta MERGE's `files_rewritten` against the table's `files` (a snapshot's
   commits don't count), and its `fresh_as_of`. A halted table's `halt` has its `code`, `detail`,
-  the position its Delta content ends at (`at`) and `since`; it is as fresh as its halt began,
+  the position its sink content ends at (`at`) and `since`; it is as fresh as its halt began,
   and a halt recorded before 1.1.0 has no `fresh_as_of`. A `copied` table has none. A snapshot
   job's table outside the config is listed while it copies; afterwards its job tells
   ([Snapshot jobs](/data-avalanche/runbooks/snapshot-jobs/)).
@@ -71,28 +83,37 @@ curl -s https://cdc.example.internal/v1/pipelines/shop/tables/public.orders
 ```
 
 Name the table as the pipeline's config does: `schema.table` for PostgreSQL, the table alone for
-MySQL. The page brings together:
+MySQL. The page names the pipeline's `sink_type` (`delta`, `object_store` or `kafka`) and brings
+together:
 
 - `live`: the table's row of the worker's figures above, or `live_error` with why there is none
   (its `code`, `error` and `node`);
-- `halt`: its code, detail, the position its Delta content ends at (`at`), and `since`, when it
-  halted (none for a halt recorded before 1.1.0);
-- `delta`: the Delta table's `location`, `version`, `files`, `bytes` and `rows` (from the files'
-  statistics), read by the node you ask when you ask, and kept 30 s; `delta_error` when it
-  can't be read. The page waits 10 s for the read: past that, `delta_error` says
-  `not read within 10 s`, and the read goes on, so a reload shortly after has it; a read ends
-  within 30 s in all, so a store that doesn't answer holds it no longer, and the next request reads
-  again;
-- `columns`: each column at the source (as the pipeline last cached it) against Delta's. `state`
-  is `kept`, `soft_dropped` (gone at the source, kept in Delta and written NULL), `not_in_delta`
-  (not added yet, or Delta has no table yet), `lineage`, or `unknown` (Delta couldn't be read:
-  see `delta_error`);
+- `halt`: its code, detail, the position its sink content ends at (`at`), `since`, when it
+  halted (none for a halt recorded before 1.1.0), and `copy`: `true` for a snapshot job's copy of
+  a table outside the config, which fails its job and isn't listed among the halted tables;
+- `delta`: the table as its sink holds it, whatever the sink type (the name is Delta's, kept for
+  the API), read by the node you ask when you ask, and kept 30 s; `delta_error` when it can't be
+  read. Delta: the table's `location`, `version`, `files`, `bytes` and `rows` (from the files'
+  statistics). The object store: the table's folder as `location`, its marker's sequence as
+  `version`, and in `detail` the newest day's `last_file`, `today`'s folder with its
+  `today_files` and `today_bytes`. Kafka: the topic as `location`, its marker's sequence as
+  `version`, and in `detail` the `topic`, each partition's `low` and `high` offsets, their
+  `offset_span` (an upper bound of its messages), its `cleanup_policy`, and the value's `subject`
+  with its `subject_version`. The object store's listing and Kafka's topic are read within 5 s: a
+  figure not read by then is left out of `detail`, and the rest is shown. The page waits 10 s for
+  the read: past that, `delta_error` says `not read within 10 s`, and the read goes on, so a
+  reload shortly after has it; a read ends within 30 s in all, so a store that doesn't answer
+  holds it no longer, and the next request reads again;
+- `columns`: each column at the source (as the pipeline last cached it) against the sink's.
+  `state` is `kept`, `soft_dropped` (gone at the source, kept in the sink and written NULL),
+  `not_in_delta` (not added yet, or the sink has no table yet), `lineage`, or `unknown` (the sink
+  couldn't be read: see `delta_error`);
 - `jobs`: the snapshot jobs that copied it, newest first, with what lake readers saw of it.
 
 | Answer | Why |
 |---|---|
 | `400` | a table name not in the source's form |
-| `404` | no such pipeline, or a table nothing knows of: no worker figures, halt, cached schema, Delta table or snapshot job. A table whose Delta read failed counts as unknown when it has none of the others |
+| `404` | no such pipeline, or a table nothing knows of: no worker figures, halt, cached schema, sink table or snapshot job. A table whose sink read failed counts as unknown when it has none of the others |
 | `503` | the pipeline's state, or its snapshot jobs, can't be read |
 
 ## Every pipeline's tables

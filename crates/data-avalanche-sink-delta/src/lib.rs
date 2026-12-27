@@ -26,8 +26,10 @@ mod write;
 pub use config::{DeltaLocation, DeltaSinkConfig, NtzAs, TableDefaults};
 pub use convert::{DELTA_MAX_DATE, DELTA_MAX_MICROS, DELTA_MIN_DATE, DELTA_MIN_MICROS};
 pub use gate::{MERGE_WEIGHT, MergeGate, MergeLimit, MergePermit, node_memory};
-pub use marker::{EPOCH_KEY, PIN_KEY, PIPELINE_KEY, POSITION_KEY, SNAPSHOT_KEY, app_id};
+pub use marker::{
+    EPOCH_KEY, MAX_WALK_BACK, PIN_KEY, PIPELINE_KEY, POSITION_KEY, SNAPSHOT_KEY, app_id,
+};
 pub use sink::{COMMIT_ATTEMPTS, DeltaSink, DeltaStats};
 pub use table::{IDENTIFIER_KEY, UNCHANGED_COLUMN, WRITE_MODE_KEY};
-pub use types::TYPE_KEY;
+pub use types::{TYPE_KEY, delta_type};
 pub use write::DELETE_FLAG;

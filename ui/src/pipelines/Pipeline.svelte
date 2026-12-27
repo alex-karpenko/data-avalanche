@@ -15,7 +15,7 @@
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
-  import { activity, header, marks, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+  import { activity, codeLink, header, marks, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
 
@@ -135,6 +135,11 @@
   {#if head !== null}<p class="where muted">{head.route} · {head.where}</p>{/if}
   {#if page.figures?.error ?? page.detail?.error}
     <p class="error" role="alert">{page.figures?.error ?? page.detail?.error}</p>
+    {#if page.detail?.code}
+      <p class="code">
+        See <a href={codeLink(page.detail.code)} target="_blank" rel="noopener"><code>{page.detail.code}</code> in the halt codes</a>.
+      </p>
+    {/if}
   {/if}
   {#if can && target !== null}
     <div class="actions">
@@ -317,6 +322,9 @@
   }
   .error {
     color: var(--red);
+  }
+  .code {
+    margin-top: -6px;
   }
   .actions {
     display: flex;

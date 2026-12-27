@@ -72,6 +72,41 @@ client certificate.
 with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused (V-150). librdkafka is
 built into the binary, with the OpenSSL it uses for Kafka's TLS.
 
+## Permissions
+
+On a cluster with an authorizer, the sink's user needs these ACLs, and none on the Cluster
+resource. Each follows from a call the sink makes and Kafka's authorization of it. Without one:
+
+- `Describe` or `Write` on the transactional id: the start fails for good, naming the
+  authorization, and the pipeline goes into `error`.
+- `Read` on the markers topic, or `Describe` on the markers group: a new pipeline starts and
+  appends, since its markers topic is still empty and nothing is read back. Every later start of
+  the producer reads the markers, and fails naming the authorization: a restart, a failover, or
+  the rebuild after a failed append. So check these two before the first restart, not by starting
+  a new pipeline.
+- `DescribeConfigs` on the markers topic: every start fails after 30 s with `no cleanup.policy`,
+  which doesn't name the authorization.
+- `Write` on a table's topic: its appends fail with `delivering a message: … Purged in queue`,
+  which doesn't name the authorization either.
+
+All but the first are retried: a start keeps the pipeline `starting`, and a failing append shows
+it degraded (`pipeline.degraded`). For a denied `Read` or group `Describe`, the node's log also
+carries librdkafka's warning naming the authorization.
+
+| Resource | Operations | For |
+|---|---|---|
+| Topic: each table's topic and the markers topic | `Describe` | the metadata the sink reads to find a topic and its partitions, and their offsets (the table's page) |
+| | `Create` | creating a missing topic, with `create_topics` (the default); not needed with `false` |
+| | `DescribeConfigs` | each topic's `cleanup.policy`: the markers topic must be compacted, and a keyless table can't write to a compacted topic |
+| | `Write` | the transactional writes of the table's messages and its marker record |
+| Topic: the markers topic | `Read` | reading the markers back at the writer's start, and for the table's page |
+| TransactionalId: `data-avalanche-<pipeline id>` | `Describe`, `Write` | the producer's transactions: finding their coordinator, `init_transactions`, each transaction's writes and commit |
+| Group: `data-avalanche-<pipeline id>-markers` | `Describe` | the markers' reader names this group and commits no offsets to it, but the client looks up a named group's coordinator, which Kafka authorizes with `Describe` |
+
+With Avro or Protobuf the registry's user registers the key's and value's schemas under the
+table's subjects (`POST /subjects/<subject>/versions`), so it needs write on them; the table's page
+reads the value subject's latest version, and with `topic_record` the subject list.
+
 ## Topics
 
 Each table's topic is `topic`, a template of `{prefix}`, `{schema}` and `{table}`, by default

@@ -302,6 +302,9 @@ metadata:
 | `json`, `jsonb`, `enum`, and most types with no native mapping | `string`, the source's text |
 | PostgreSQL `±infinity` and dates outside 0001-01-01 … 9999-12-31 | clamped to that range |
 
+The [type mapping](/data-avalanche/reference/type-mapping/) lists every source type's logical type
+and each logical type's Delta type.
+
 `tables.column_type_overrides` sets a column's type, in the sink-neutral grammar (`int64`,
 `decimal(38,10)`, `string`, `timestamp_tz`, …). An override must be the column's own type, `string`,
 or a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …); any other

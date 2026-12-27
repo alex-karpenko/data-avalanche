@@ -25,6 +25,9 @@ max_wal_senders = 10
 max_slot_wal_keep_size = 100GB  # so a forgotten slot can't fill the disk
 ```
 
+**The database** is `UTF8` (`SHOW server_encoding`): the start refuses any other encoding. A
+database's encoding is set when it is created and can't be changed.
+
 **A role the pipeline manages its slot and publication with** (the default,
 `slot_management: managed`):
 

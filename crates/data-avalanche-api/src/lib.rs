@@ -60,7 +60,7 @@ use data_avalanche_telemetry::{CONTENT_TYPE, Metrics, ProcessFigures};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-pub use actions::{DENIALS_BURST, MAX_ERROR, MAX_NOTE, MAX_TARGET, Recorded, note_of};
+pub use actions::{DENIALS_BURST, MAX_BODY, MAX_ERROR, MAX_NOTE, MAX_TARGET, Recorded, note_of};
 pub use app::{App, AppFile};
 pub use auth::{
     Auth, CSRF_HEADER, FETCH_TIMEOUT, KEYS_MAX_AGE, MAX_KEY_DOCUMENT, Principal, REFETCH_AFTER,

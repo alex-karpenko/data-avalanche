@@ -589,3 +589,83 @@ fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashbo
         }
     }
 }
+
+#[test]
+fn the_catalogue_has_every_family_with_its_labels() {
+    let families = data_avalanche_telemetry::catalogue();
+    assert_eq!(families.len(), 41);
+    for f in &families {
+        assert!(
+            matches!(f.kind.as_str(), "counter" | "gauge" | "histogram"),
+            "{}",
+            f.name
+        );
+        assert!(!f.help.is_empty(), "{}", f.name);
+    }
+    let find = |name: &str| {
+        families
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"))
+    };
+    for (name, extra) in CATALOGUE {
+        let base = name.strip_suffix("_count").unwrap_or(name);
+        let f = families
+            .iter()
+            .find(|f| f.name == *name || f.name == base)
+            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
+        let want: Vec<&str> = match extra {
+            Some(extra) => PIPELINE.iter().chain(*extra).copied().collect(),
+            None => Vec::new(),
+        };
+        let have: BTreeSet<&str> = f
+            .labels
+            .iter()
+            .map(String::as_str)
+            .filter(|l| *l != "table")
+            .collect();
+        assert_eq!(have, want.into_iter().collect::<BTreeSet<_>>(), "{name}");
+    }
+    let read = find("data_avalanche_rows_read_total");
+    assert_eq!(read.kind, "counter");
+    assert_eq!(read.labels, ["pipeline", "source_host", "source_db", "op"]);
+    assert!(!read.per_table);
+    assert!(find("data_avalanche_rows_written_total").per_table);
+    let tabled: BTreeSet<&str> = families
+        .iter()
+        .filter(|f| f.per_table)
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        tabled,
+        PER_TABLE.iter().map(|(n, _)| *n).collect::<BTreeSet<_>>()
+    );
+}
+
+/// The encoder leaves out a labelled family with no series, so the text can't say what was
+/// registered: `Metrics::registered` does. Every registered family must be in `catalogue()`
+/// (a counter's name there has `_total` where its registration has none), with its kind.
+#[test]
+fn every_registered_family_is_catalogued() {
+    let families = data_avalanche_telemetry::catalogue();
+    let registered = Metrics::new().registered().to_vec();
+    assert!(!registered.is_empty());
+    for name in &registered {
+        assert!(
+            families
+                .iter()
+                .any(|f| f.name.strip_suffix("_total").unwrap_or(&f.name) == name),
+            "{name} is registered but not in catalogue(): its registry leaves it unset"
+        );
+    }
+    for f in &families {
+        assert!(!f.kind.is_empty(), "{} has no kind", f.name);
+    }
+}
+
+#[test]
+fn help_texts_name_no_gap_id() {
+    for f in data_avalanche_telemetry::catalogue() {
+        assert!(!f.help.contains("DA-"), "{}: {}", f.name, f.help);
+    }
+}

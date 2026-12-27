@@ -1,7 +1,7 @@
 //! The sink's checks that need no broker, then the append protocol against the test broker
 //! (`DATA_AVALANCHE_IT`, test-infra's `kafka`): one transaction per append, the guard, the
 //! fence, a crash before the commit, a lost commit answer, compacted topics, tombstones, the
-//! size limit, evolve, the reader, and the four security protocols.
+//! size limit, evolve, the reader, the four security protocols, and the ACLs the sink needs.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,6 +28,7 @@ use serde_json::Value;
 use crate::sink::BeforeCommit;
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
+mod acls;
 mod avro;
 mod mirror;
 mod protobuf;

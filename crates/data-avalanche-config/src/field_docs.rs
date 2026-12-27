@@ -10,12 +10,13 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "text")]
 pub enum DocDefault {
-    /// No default: required, or absent means off.
+    /// No default: absent means off (a key a rule requires is a `Note` starting `required`).
     None,
     /// The value the resolved config applies, spelled as it would be written.
     Value(&'static str),
-    /// A default said in words: one that depends on other keys, or that the resolved config
-    /// holds as the block's absence (`tls: null` for `tls.enabled: false`).
+    /// A default said in words: `required …` for a key a rule requires (always, or in the case
+    /// named), one that depends on other keys, or one that the resolved config holds as the
+    /// block's absence (`tls: null` for `tls.enabled: false`).
     Note(&'static str),
 }
 
@@ -29,7 +30,7 @@ pub struct FieldDoc {
     pub doc: &'static str,
 }
 
-use DocDefault::{None as Required, Note, Value};
+use DocDefault::{None as Absent, Note, Value};
 
 const fn f(path: &'static str, default: DocDefault, doc: &'static str) -> FieldDoc {
     FieldDoc { path, default, doc }
@@ -39,7 +40,7 @@ const fn f(path: &'static str, default: DocDefault, doc: &'static str) -> FieldD
 pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "config_version",
-        Required,
+        Note("required"),
         "The file's format version. Required; the only version is `1`.",
     ),
     // ---- globals (config §6) ----
@@ -50,7 +51,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.state.bucket",
-        Required,
+        Note("required"),
         "The bucket of the cluster's own state: the anchor, config generations, membership and the pipelines' leases.",
     ),
     f(
@@ -75,32 +76,32 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.api.user",
-        Required,
+        Note("required with auth basic, without credentials_file"),
         "The user for `auth: basic`, or give `credentials_file`.",
     ),
     f(
         "globals.api.password",
-        Required,
+        Note("required with auth basic, without credentials_file"),
         "The password for `auth: basic`; write it as `${VAR}`.",
     ),
     f(
         "globals.api.credentials_file",
-        Required,
+        Note("required with auth basic, without user and password"),
         "A JSON file `{\"user\": …, \"password\": …}` in place of `user` and `password`; replace its contents and reload to rotate them.",
     ),
     f(
         "globals.api.jwt.issuer",
-        Required,
+        Note("required with api.auth jwt"),
         "The `iss` a token must carry (`auth: jwt`).",
     ),
     f(
         "globals.api.jwt.audience",
-        Required,
+        Absent,
         "The `aud` a token must carry, when set.",
     ),
     f(
         "globals.api.jwt.jwks_url",
-        Required,
+        Note("required with api.auth jwt"),
         "Where the API fetches the issuer's signing keys.",
     ),
     f(
@@ -110,22 +111,22 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.api.oauth2.issuer",
-        Required,
+        Note("required with api.auth oauth2"),
         "The `iss` a token must carry (`auth: oauth2`).",
     ),
     f(
         "globals.api.oauth2.audience",
-        Required,
+        Absent,
         "The `aud` a token must carry, when set.",
     ),
     f(
         "globals.api.oauth2.jwks_url",
-        Required,
+        Note("required with api.auth oauth2, without discovery_url"),
         "Where the API fetches the signing keys; optional when `discovery_url` is set.",
     ),
     f(
         "globals.api.oauth2.discovery_url",
-        Required,
+        Note("required with api.auth oauth2, without jwks_url"),
         "The issuer's OpenID discovery document, which names its keys.",
     ),
     f(
@@ -135,12 +136,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.api.oauth2.client_id",
-        Required,
+        Note("required with client_secret, scopes, or the console under api.auth oauth2"),
         "The web console's client at the identity provider, for its sign-in (authorization code with PKCE). Token verification doesn't use it. Needed for the console under `oauth2` (V-136).",
     ),
     f(
         "globals.api.oauth2.client_secret",
-        Required,
+        Absent,
         "The console client's secret, only for a client the provider registered as confidential. A secret; needs `client_id` (V-133).",
     ),
     f(
@@ -165,12 +166,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.api.tls.cert",
-        Required,
+        Note("required with enabled"),
         "The server certificate: a path, inline PEM, or `${VAR}`. Required with `enabled`.",
     ),
     f(
         "globals.api.tls.key",
-        Required,
+        Note("required with enabled"),
         "The certificate's private key: a path, inline PEM, or `${VAR}`. Required with `enabled`.",
     ),
     f(
@@ -235,7 +236,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.cluster.discovery_dns_name",
-        Required,
+        Note("required with discovery dns"),
         "The name whose addresses are the peers (a Kubernetes headless Service). Required with `discovery: dns`.",
     ),
     f(
@@ -300,7 +301,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.tracing.otlp_endpoint",
-        Required,
+        Absent,
         "The OTLP/HTTP collector's base URL (`http://otel-collector:4318`); spans go to `<endpoint>/v1/traces`. Absent turns tracing off.",
     ),
     f(
@@ -325,12 +326,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.console.session_key",
-        Required,
+        Note("required with enabled and api.auth basic or oauth2"),
         "Encrypts and signs the console's session cookie: at least 32 bytes, the same on every node, set through `${ENV}` and never kept in object storage (V-128). Required with the console on under `basic` or `oauth2` (V-135); a change signs everyone out.",
     ),
     f(
         "globals.console.public_url",
-        Required,
+        Note("required with enabled and api.auth oauth2"),
         "The console's origin as people reach it (`https://cdc.example.com`), for the OAuth2 redirect URI (`<public_url>/ui/…`): the console is served at the root of its host, under no path prefix. Absolute `http(s)` URL, no user information (`user@`), path (a trailing `/` aside), query or fragment (V-129). Required with the console on under `oauth2` (V-136).",
     ),
     f(
@@ -355,22 +356,22 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.console.prometheus.url",
-        Required,
-        "Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Absent, the console uses its built-in history only. Required in the block (V-137).",
+        Note("required in the block"),
+        "Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Required once the `prometheus` block is given (V-137); without the block, the console uses its built-in history only.",
     ),
     f(
         "globals.console.prometheus.basic.user",
-        Required,
+        Note("required in the block"),
         "Basic authentication's user; exclusive with `bearer_token` (V-131). Required in `basic` (V-137).",
     ),
     f(
         "globals.console.prometheus.basic.password",
-        Required,
+        Note("required in the block"),
         "Basic authentication's password, a secret. Required in `basic` (V-137).",
     ),
     f(
         "globals.console.prometheus.bearer_token",
-        Required,
+        Absent,
         "A bearer token, a secret; exclusive with `basic` (V-131).",
     ),
     f(
@@ -441,7 +442,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     // ---- a pipeline (config §9) ----
     f(
         "pipelines.*.id",
-        Required,
+        Note("required"),
         "The pipeline's immutable identity: its state, its default prefixes and its lease are keyed by it. Changing it removes the pipeline and adds a new one. Lowercase letters, digits, `_` and `-`, at most 63.",
     ),
     f(
@@ -451,7 +452,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.host",
-        Required,
+        Note("required; not with type kafka"),
         "The source server's host name or address. Not with `type: kafka`, which reads `kafka.brokers`.",
     ),
     f(
@@ -461,22 +462,22 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.db",
-        Required,
+        Note("required; not with type kafka"),
         "The one database the pipeline replicates. PostgreSQL table patterns are `schema.table` within it; MySQL's are bare table names.",
     ),
     f(
         "pipelines.*.source.user",
-        Required,
+        Note("required without credentials_file; not with type kafka"),
         "The replication user, or give `credentials_file`.",
     ),
     f(
         "pipelines.*.source.password",
-        Required,
+        Note("required without credentials_file; not with type kafka"),
         "The user's password; write it as `${VAR}`. Read again at every reconnect.",
     ),
     f(
         "pipelines.*.source.credentials_file",
-        Required,
+        Note("required without user and password; not with type kafka"),
         "A JSON file `{\"user\": …, \"password\": …}` in place of `user` and `password`; replace its contents and reload to rotate them.",
     ),
     f(
@@ -486,17 +487,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.ssl_cert",
-        Required,
+        Absent,
         "A client certificate for the source: a path, inline PEM, or `${VAR}`.",
     ),
     f(
         "pipelines.*.source.ssl_key",
-        Required,
+        Absent,
         "The client certificate's key: a path, inline PEM, or `${VAR}`.",
     ),
     f(
         "pipelines.*.source.ssl_ca",
-        Required,
+        Absent,
         "The CA that signed the source's certificate, for `verify-ca` and `verify-full`.",
     ),
     f(
@@ -521,12 +522,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.postgres.publication",
-        Required,
+        Note("required with source.type postgres"),
         "The publication the pipeline creates and keeps in step with its tables. Unique per database across pipelines; case-sensitive.",
     ),
     f(
         "pipelines.*.source.postgres.slot",
-        Required,
+        Note("required with source.type postgres"),
         "The logical replication slot. Lowercase letters, digits and `_`; unique per server (host and port) across pipelines.",
     ),
     f(
@@ -591,7 +592,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.brokers",
-        Required,
+        Note("required in the block"),
         "The brokers the source connects to first, each `host:port`.",
     ),
     f(
@@ -616,17 +617,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.sasl.user",
-        Note("or credentials_file"),
+        Note("required without credentials_file"),
         "The SASL user.",
     ),
     f(
         "pipelines.*.source.kafka.sasl.password",
-        Note("or credentials_file"),
+        Note("required without credentials_file"),
         "The SASL password. A secret: use `${VAR}`.",
     ),
     f(
         "pipelines.*.source.kafka.sasl.credentials_file",
-        Note("or user and password"),
+        Note("required without user and password"),
         "A JSON file holding `user` and `password`; replacing its contents and reloading rotates them.",
     ),
     f(
@@ -636,12 +637,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.tls.cert",
-        Note("none"),
+        Note("required with key; else none"),
         "The client certificate, for brokers that require one: a path or inline PEM.",
     ),
     f(
         "pipelines.*.source.kafka.tls.key",
-        Note("none"),
+        Note("required with cert; else none"),
         "The client certificate's private key: a path or inline PEM.",
     ),
     f(
@@ -676,17 +677,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.url",
-        Note("required with avro or protobuf"),
+        Note("required with source.kafka.encoding avro or protobuf"),
         "The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment.",
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.user",
-        Note("none"),
+        Note("required with password; else none"),
         "Basic authentication's user, with `password`; or `credentials_file`.",
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.password",
-        Note("none"),
+        Note("required with user; else none"),
         "Basic authentication's password. A secret: use `${VAR}`.",
     ),
     f(
@@ -701,12 +702,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.tls.cert",
-        Note("none"),
+        Note("required with key; else none"),
         "A client certificate, for an `https://` URL.",
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.tls.key",
-        Note("none"),
+        Note("required with cert; else none"),
         "The client certificate's private key.",
     ),
     f(
@@ -716,12 +717,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.properties.*",
-        Required,
+        Absent,
         "A librdkafka consumer setting (`client.id`, `fetch.max.bytes`, …). The ones the source sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
     ),
     f(
         "pipelines.*.tables.include",
-        Required,
+        Note("required"),
         "The tables to replicate, as globs: `schema.table` on PostgreSQL (`public.*`), bare names on MySQL (`orders`, `payment_*`). `*` stays within one name. Required, non-empty.",
     ),
     f(
@@ -746,12 +747,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.tables.snapshots.overrides.*",
-        Required,
+        Absent,
         "A snapshot mode for one table, named exactly (no globs).",
     ),
     f(
         "pipelines.*.tables.column_type_overrides.*",
-        Required,
+        Absent,
         "A column's target type, keyed `table.column`, in the sink-neutral grammar: `int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`…",
     ),
     f(
@@ -761,32 +762,32 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.tables.primary_key.*",
-        Required,
+        Absent,
         "The key columns of one table, in place of its primary key (for example a unique index behind `REPLICA IDENTITY USING INDEX`). Changing it means a re-snapshot. A changelog pipeline doesn't need one: a table without a key is logged, not copied.",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].column",
-        Required,
+        Note("required in the block"),
         "A partition column of one table (`_ts`, the commit time, is allowed).",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].transform",
-        Required,
+        Note("required in the block"),
         "The partition transform; the Delta sink takes `identity` only.",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].n",
-        Required,
+        Note("required with transform bucket"),
         "The bucket count of a `bucket` transform.",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].width",
-        Required,
+        Note("required with transform truncate"),
         "The width of a `truncate` transform.",
     ),
     f(
         "pipelines.*.sink.type",
-        Required,
+        Note("required"),
         "The sink: `delta` (Delta Lake tables), `object_store` (change files) or `kafka` (Debezium events in Kafka topics). Required, with no default. `iceberg` is accepted but refused at start: the Iceberg sink ships in v2.",
     ),
     f(
@@ -796,7 +797,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.bucket",
-        Required,
+        Note("required; not with type kafka"),
         "The bucket (Azure: container) of the pipeline's tables. Not for `kafka`, which writes topics.",
     ),
     f(
@@ -851,7 +852,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.glue.name",
-        Required,
+        Note("required in catalog.glue"),
         "v2: the Glue catalog id.",
     ),
     f(
@@ -866,7 +867,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.url",
-        Required,
+        Note("required in catalog.hive"),
         "v2: the Hive Metastore's Thrift address.",
     ),
     f(
@@ -876,27 +877,27 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.user",
-        Required,
+        Note("required with catalog.hive.auth ldap, without credentials_file"),
         "v2: the LDAP user.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.password",
-        Required,
+        Note("required with catalog.hive.auth ldap, without credentials_file"),
         "v2: the LDAP password.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.credentials_file",
-        Required,
+        Note("required with catalog.hive.auth ldap, without user and password"),
         "v2: a JSON file of the LDAP user and password.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.kerberos.principal",
-        Required,
+        Note("required with catalog.hive.auth kerberos"),
         "v2: the Kerberos principal.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.kerberos.keytab",
-        Required,
+        Note("required with catalog.hive.auth kerberos"),
         "v2: the Kerberos keytab.",
     ),
     f(
@@ -911,7 +912,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.tls.ca",
-        Required,
+        Absent,
         "v2: the Metastore certificate's CA.",
     ),
     f(
@@ -921,17 +922,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.url",
-        Required,
+        Note("required in catalog.rest"),
         "v2: the REST catalog's base URL.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.warehouse",
-        Required,
+        Absent,
         "v2: the catalog's warehouse.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.prefix",
-        Required,
+        Absent,
         "v2: a path before the catalog's `/v1/`.",
     ),
     f(
@@ -941,52 +942,52 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.token",
-        Required,
+        Note("required with catalog.rest.auth bearer, without token_file"),
         "v2: the bearer token.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.token_file",
-        Required,
+        Note("required with catalog.rest.auth bearer, without token"),
         "v2: a file holding the bearer token.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_id",
-        Required,
+        Note("required with catalog.rest.auth oauth2, without credentials_file"),
         "v2: the OAuth2 client id.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_secret",
-        Required,
+        Note("required with catalog.rest.auth oauth2, without credentials_file"),
         "v2: the OAuth2 client secret.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.credentials_file",
-        Required,
+        Note("required with catalog.rest.auth oauth2, without client_id and client_secret"),
         "v2: a JSON file of the client id and secret.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.token_url",
-        Required,
+        Note("required with catalog.rest.auth oauth2"),
         "v2: the IdP's token endpoint.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.scope",
-        Required,
+        Absent,
         "v2: the scopes asked for.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.sigv4.region",
-        Required,
+        Note("required with catalog.rest.auth sigv4"),
         "v2: the SigV4 region.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.sigv4.service",
-        Required,
+        Note("required with catalog.rest.auth sigv4"),
         "v2: the SigV4 service.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.tls.ca",
-        Required,
+        Absent,
         "v2: the catalog certificate's CA.",
     ),
     f(
@@ -1026,7 +1027,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.delta.table_properties.*",
-        Required,
+        Absent,
         "A table property for new tables; a `delta.*` key must be on the allow-list.",
     ),
     f(
@@ -1051,7 +1052,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.brokers",
-        Required,
+        Note("required in the block"),
         "The brokers the sink connects to first, each `host:port`.",
     ),
     f(
@@ -1076,17 +1077,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.sasl.user",
-        Note("or credentials_file"),
+        Note("required without credentials_file"),
         "The SASL user.",
     ),
     f(
         "pipelines.*.sink.kafka.sasl.password",
-        Note("or credentials_file"),
+        Note("required without credentials_file"),
         "The SASL password. A secret: use `${VAR}`.",
     ),
     f(
         "pipelines.*.sink.kafka.sasl.credentials_file",
-        Note("or user and password"),
+        Note("required without user and password"),
         "A JSON file holding `user` and `password`; replacing its contents and reloading rotates them.",
     ),
     f(
@@ -1096,12 +1097,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.tls.cert",
-        Note("none"),
+        Note("required with key; else none"),
         "The client certificate, for brokers that require one: a path or inline PEM.",
     ),
     f(
         "pipelines.*.sink.kafka.tls.key",
-        Note("none"),
+        Note("required with cert; else none"),
         "The client certificate's private key: a path or inline PEM.",
     ),
     f(
@@ -1121,17 +1122,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.url",
-        Required,
+        Note("required with sink.kafka.encoding avro or protobuf"),
         "The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried.",
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.user",
-        Note("none"),
+        Note("required with password; else none"),
         "Basic authentication's user (Confluent Cloud: the API key). With `password`, or use `credentials_file`.",
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.password",
-        Note("none"),
+        Note("required with user; else none"),
         "Basic authentication's password (Confluent Cloud: the API secret). A secret.",
     ),
     f(
@@ -1146,12 +1147,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.tls.cert",
-        Note("none"),
+        Note("required with key; else none"),
         "A client certificate, for a registry that asks for one: a path or inline PEM, with `key`.",
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.tls.key",
-        Note("none"),
+        Note("required with cert; else none"),
         "The client certificate's private key: a path or inline PEM.",
     ),
     f(
@@ -1191,17 +1192,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.topic_config.*",
-        Required,
+        Absent,
         "A setting of the table topics the sink creates (`retention.ms`, `cleanup.policy`, …), not the markers topic's. With `write_mode: mirror` a created topic is compacted (`cleanup.policy=compact`) unless this sets `cleanup.policy`; an existing topic that isn't compacted is used, with a warning.",
     ),
     f(
         "pipelines.*.sink.kafka.properties.*",
-        Required,
+        Absent,
         "A librdkafka client setting (`client.id`, `socket.keepalive.enable`, …). The ones the sink sets and their librdkafka aliases, every key with `sasl` or `ssl` in its name, and `plugin.library.paths` are refused.",
     ),
     f(
         "pipelines.*.state.bucket",
-        Note("sink.bucket"),
+        Note("required with sink.type kafka; else sink.bucket"),
         "The bucket of the pipeline's state (positions, snapshot cursors, status). By default it sits under the sink's prefix, in `.pipeline-state/`. Required with a `kafka` sink, which has no bucket.",
     ),
     f(

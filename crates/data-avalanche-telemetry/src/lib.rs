@@ -13,9 +13,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+mod catalogue;
 mod process;
 mod traces;
 
+pub use catalogue::{MetricFamily, catalogue};
 pub use process::{
     PROCESS_SAMPLE, ProcessFigures, Reading, read_process, read_process_at, sample_process,
 };
@@ -26,7 +28,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
-use prometheus_client::registry::Registry;
+use prometheus_client::registry::{Metric, Registry};
 
 /// A series' labels: the pipeline's three, then the family's own.
 type Labels = Vec<(&'static str, String)>;
@@ -327,11 +329,27 @@ fn rows() -> Histogram {
     Histogram::new(exponential_buckets(1.0, 4.0, 11))
 }
 
+/// Registers `metric` under `prefix` and `name`, and records the name it is exported under.
+fn add(
+    names: &mut Vec<String>,
+    registry: &mut Registry,
+    prefix: &str,
+    name: &str,
+    help: &str,
+    metric: impl Metric,
+) {
+    names.push(format!("{prefix}{name}"));
+    registry.register(name, help, metric);
+}
+
 /// The process's registry; cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Metrics {
     registry: Arc<Registry>,
     families: Arc<Families>,
+    /// The exported name of every family registered, as its HELP line has it (a counter
+    /// without `_total`).
+    registered: Arc<Vec<String>>,
 }
 
 impl Default for Metrics {
@@ -391,204 +409,332 @@ impl Metrics {
         // The process figures carry the names every Prometheus client gives them; the rest are
         // the node's own, under the prefix.
         let mut root = Registry::default();
-        root.register(
+        let mut names = Vec::new();
+        add(
+            &mut names,
+            &mut root,
+            "",
             "process_resident_memory_bytes",
             "Resident memory of the process",
             f.process_resident_memory.clone(),
         );
-        root.register(
+        add(
+            &mut names,
+            &mut root,
+            "",
             "process_cpu_seconds",
             "User and system CPU time the process used",
             f.process_cpu_seconds.clone(),
         );
         let r = root.sub_registry_with_prefix("data_avalanche");
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "process_memory_limit_bytes",
             "The container's memory limit, when it has one",
             f.process_memory_limit.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "process_cpu_limit_cores",
             "The container's CPU limit in cores, when it has one",
             f.process_cpu_limit.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "pipeline_status",
             "The pipeline's state: 1 on its current status",
             f.pipeline_status.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "lease_state",
             "The pipeline lease's state: 1 on its current state",
             f.lease_state.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "lease_renew_failures",
             "Failed lease renewals, by class",
             f.lease_renew_failures.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "lease_renew_latency_seconds",
             "How long a lease renewal took",
             f.lease_renew_latency.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "owned_pipelines",
             "Pipelines this node holds the lease of",
             f.owned_pipelines.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "cluster_members",
             "Members of the cluster this node sees",
             f.cluster_members.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "events_written",
             "Events this node wrote to the cluster's timeline",
             f.events_written.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "events_dropped",
             "Events this node couldn't write: its queue was full, or the store kept failing",
             f.events_dropped.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "gossip_probe_rtt_seconds",
             "A gossip probe's round trip, from its ping to its ack",
             f.gossip_probe_rtt.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "gossip_suspicions",
             "Suspicions this node raised of a member, or received of itself (refuted, or rejoined once declared down)",
             f.gossip_suspicions.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "config_generation",
             "The config generation this node applies",
             f.config_generation.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "ring_generation",
             "Changes of the ring's nodes since this node started",
             f.ring_generation.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "wal_lag_bytes",
             "WAL the pipeline's replication slot retains",
             f.wal_lag_bytes.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "source_reconnects",
             "Stream sessions reopened after a source failure",
             f.source_reconnects.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "snapshot_rows_done",
             "Rows the running snapshots have emitted",
             f.snapshot_rows_done.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "halted_tables",
             "Tables the pipeline has halted",
             f.halted_tables.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "reconcile_log_entries",
-            "Stream transactions the snapshot reconciler keeps (DA-SNAP-11)",
+            "Stream transactions the snapshot reconciler keeps",
             f.reconcile_log_entries.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "reconcile_log_keys",
-            "Keys the snapshot reconciler's transactions wrote (DA-SNAP-11)",
+            "Keys the snapshot reconciler's transactions wrote",
             f.reconcile_log_keys.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_merge_files_rewritten",
             "Files a MERGE replaced or a truncate removed",
             f.sink_merge_files_rewritten.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_merge_rows_copied",
             "Rows a MERGE rewrote unchanged because they share a file with a changed row",
             f.sink_merge_rows_copied.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_merge_wait_seconds",
             "Time MERGEs waited for the node's merge_concurrency limit",
             f.sink_merge_wait_seconds.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "replication_lag_seconds",
             "Age of the oldest change read and not yet in the sink; 0 when none waits",
             f.replication_lag.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "lag_target_seconds",
             "The pipeline's lag_target: the lag it should stay under",
             f.lag_target.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "wal_lag_threshold_bytes",
             "The WAL the pipeline's slot may hold before it needs attention (globals.console.attention)",
             f.wal_lag_threshold.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "rows_read",
             "Rows read from the source: the stream's changes by operation, and snapshot rows",
             f.rows_read.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "rows_written",
             "Rows the sink's commits wrote (upserts and deletes)",
             f.rows_written.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "flush_duration_seconds",
             "How long a flush took, from when the writer took it up until it was durable",
             f.flush_duration.clone(),
         );
-        r.register("flush_rows", "Rows a flush carried", f.flush_rows.clone());
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
+            "flush_rows",
+            "Rows a flush carried",
+            f.flush_rows.clone(),
+        );
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "transaction_buffer_bytes",
             "Bytes the accumulator buffers and hasn't handed to the writer yet",
             f.transaction_buffer_bytes.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "binlog_lag_seconds",
             "How far the binlog stream reads behind the server's newest event; 0 once at it",
             f.binlog_lag.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "binlog_expire_seconds",
             "How long the source server keeps its binlogs (binlog_expire_logs_seconds)",
             f.binlog_expire.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "snapshot_state",
             "Running table snapshots, by state",
             f.snapshot_state.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "snapshot_jobs",
             "The pipeline's snapshot jobs that ended, by outcome",
             f.snapshot_jobs.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "snapshot_chunk_duration_seconds",
             "How long a snapshot chunk's read took",
             f.snapshot_chunk_duration.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_commit_duration_seconds",
             "How long a table's commit to the sink took",
             f.sink_commit_duration.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_commit_failures",
             "Commits to the sink that failed: each retried attempt, and each refusal",
             f.sink_commit_failures.clone(),
         );
-        r.register(
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
             "sink_soft_dropped_columns",
             "Sink columns the source no longer has: kept, written NULL",
             f.sink_soft_dropped_columns.clone(),
@@ -596,6 +742,7 @@ impl Metrics {
         let metrics = Self {
             registry: Arc::new(root),
             families: Arc::new(families),
+            registered: Arc::new(names),
         };
         // The suspicions start at zero: the first one is then an increase.
         for d in Suspicion::ALL {
@@ -606,6 +753,12 @@ impl Metrics {
                 .inc_by(0);
         }
         metrics
+    }
+
+    /// The exported name of every family `new` registers, set or not: the encoder leaves out a
+    /// labelled family that has no series, so the text alone can't say what was registered.
+    pub fn registered(&self) -> &[String] {
+        &self.registered
     }
 
     /// The OpenMetrics text `/metrics` serves ([`CONTENT_TYPE`]).
