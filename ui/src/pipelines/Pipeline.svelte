@@ -15,7 +15,7 @@
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
-  import { activity, codeLink, header, marks, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+  import { activity, codeLink, header, marks, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
 
@@ -64,6 +64,7 @@
     ),
   );
   const readAt = $derived(at(page.figures?.source?.read_at));
+  const why = $derived(retrying(page.figures, page.detail));
 
   onMount(() => {
     const timer = setInterval(() => void model.load(['cluster']), CLUSTER_REREAD_MS);
@@ -140,6 +141,9 @@
         See <a href={codeLink(page.detail.code)} target="_blank" rel="noopener"><code>{page.detail.code}</code> in the halt codes</a>.
       </p>
     {/if}
+  {/if}
+  {#if why !== null}
+    <p class="notice retrying" role="status">{why}</p>
   {/if}
   {#if can && target !== null}
     <div class="actions">
@@ -426,7 +430,8 @@
     border-radius: 6px;
     background: var(--grey-bg);
   }
-  .notice.failing {
+  .notice.failing,
+  .notice.retrying {
     background: var(--orange-bg);
   }
   .stale {

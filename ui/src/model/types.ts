@@ -360,7 +360,13 @@ export interface Figures {
     behind_seconds?: number | null;
   } | null;
   tables: Omit<TableItem, 'pipeline'>[];
-  worker: { lag_seconds: number | null; degraded: string | null } | null;
+  worker: {
+    lag_seconds: number | null;
+    /** A call that fails and is retried, by its last error: a commit, a state write, or a start's source or sink call (DA-OPS-17). */
+    degraded: string | null;
+    /** The stream's last error while it reconnects to the source. */
+    reconnecting?: string | null;
+  } | null;
   /** The sink's own figures; `null` without a worker, absent from a node before 1.5.0. */
   sink?: { detail: SinkDetail | null } | null;
 }

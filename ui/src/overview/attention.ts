@@ -160,7 +160,7 @@ export function attention(f: Facts, now: number): Attention[] {
   }
 
   // Orange: lag over target and rising; a slot's WAL past its share; lease losses; a failed
-  // snapshot job; sink commits failing; a node the console can't reach.
+  // snapshot job; a call failing and retried; a node the console can't reach.
   for (const p of f.pipelines) {
     const lag = lagOf(f, p.id);
     const target = lagTarget(f, p.id);
@@ -199,7 +199,7 @@ export function attention(f: Facts, now: number): Attention[] {
     if (fig.worker?.degraded) {
       add({
         severity: 'orange',
-        what: `${fig.id} can't commit`,
+        what: `${fig.id} is retrying`,
         why: fig.worker.degraded,
         since: null,
         href: pipelineHref(fig.id),

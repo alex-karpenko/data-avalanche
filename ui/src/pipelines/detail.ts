@@ -25,6 +25,18 @@ import { jobHref } from '../snapshots/rows';
 /** The events read for the page, and the newest shown in its activity. */
 export const ACTIVITY_READ = 50;
 export const ACTIVITY_SHOWN = 10;
+/**
+ * Why the pipeline retries, when it does (DA-OPS-17): its stream reconnecting to the source, or a
+ * call, a commit or a state write that fails and is retried, by its last error. From the owner's
+ * figures while a worker runs, else from the status every node reads.
+ */
+export function retrying(fig: Figures | null, d: PipelineDetail | null): string | null {
+  const reconnecting = fig?.worker?.reconnecting;
+  if (reconnecting) return `Reconnecting to the source: ${reconnecting}`;
+  const degraded = fig?.worker ? fig.worker.degraded : (d?.degraded ?? null);
+  return degraded ? `Retrying: ${degraded}` : null;
+}
+
 /** The halt-code reference on the documentation site. */
 const HALT_CODES = `${SITE}/reference/halt-codes/`;
 
