@@ -1,6 +1,6 @@
 //! The seam between a message and a change: a [`Decoder`] reads a topic's messages (M21c's is
-//! [`KafkaDecoder`](crate::KafkaDecoder): Debezium's envelope or an upsert topic's rows, in JSON
-//! or Avro) and gives each table its schema.
+//! [`KafkaDecoder`](crate::KafkaDecoder): Debezium's envelope or an upsert topic's rows, in JSON,
+//! Avro or Protobuf) and gives each table its schema.
 
 use std::sync::Arc;
 

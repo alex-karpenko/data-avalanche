@@ -152,8 +152,7 @@ fn kafka_source(p: &Pipeline) -> Result<Arc<dyn SourceConnector>, String> {
     let encoding = match k.encoding {
         KafkaEncoding::Json => s::Encoding::Json,
         KafkaEncoding::Avro => s::Encoding::Avro(registry()?),
-        // Its decoder lands with M21c's Task 7.
-        KafkaEncoding::Protobuf => return Err("the Kafka source reads no Protobuf yet".into()),
+        KafkaEncoding::Protobuf => s::Encoding::Protobuf(registry()?),
     };
     let decoder = s::KafkaDecoder::new(s::DecoderConfig {
         encoding,
@@ -513,13 +512,19 @@ pipelines:
         .config
     }
 
-    /// A `type: kafka` source builds its connector (M21c lifts M21b's refusal), in JSON and in
-    /// Avro, mirror and changelog; building connects to nothing. Protobuf waits for its decoder.
+    /// A `type: kafka` source builds its connector (M21c lifts M21b's refusal), in JSON, Avro
+    /// and Protobuf, mirror and changelog; building connects to nothing.
     #[cfg(feature = "kafka")]
     #[test]
     fn a_kafka_source_builds_its_connector() {
-        let registry = ", encoding: avro, schema_registry: { url: \"http://registry:8081\" }";
-        for (kafka, write_mode) in [("", "mirror"), (registry, "changelog")] {
+        let avro = ", encoding: avro, schema_registry: { url: \"http://registry:8081\" }";
+        let protobuf = ", encoding: protobuf, schema_registry: { url: \"http://registry:8081\" }";
+        for (kafka, write_mode) in [
+            ("", "mirror"),
+            (avro, "changelog"),
+            (protobuf, "mirror"),
+            (protobuf, "changelog"),
+        ] {
             let c = kafka_source_config(kafka, write_mode);
             let factory = Factory::new(&c.globals).unwrap();
             let parts = factory
@@ -527,15 +532,6 @@ pipelines:
                 .unwrap_or_else(|e| panic!("{kafka}: {e}"));
             assert!(!parts.source.capabilities().fetch_rows, "{kafka}");
         }
-        let protobuf = ", encoding: protobuf, schema_registry: { url: \"http://registry:8081\" }";
-        let c = kafka_source_config(protobuf, "mirror");
-        let Err(e) = Factory::new(&c.globals)
-            .unwrap()
-            .build(&c.pipelines["shop"])
-        else {
-            panic!("a Protobuf Kafka source's parts")
-        };
-        assert_eq!(e, "the Kafka source reads no Protobuf yet");
     }
 
     /// A build without the `kafka` feature refuses a Kafka source with one sentence, as it does

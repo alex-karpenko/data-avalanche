@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use data_avalanche_codec::decode::{
-    AvroSchema, Body, ChangeMessage, DecodeError, DecodeOptions, Envelope, avro_message, framed,
-    json_message, key_fields, row_columns,
+    AvroSchema, Body, ChangeMessage, ConnectSchema, DecodeError, DecodeOptions, Envelope,
+    ProtobufSchema, avro_message, framed, json_message, key_fields, protobuf_message, row_columns,
 };
 use data_avalanche_core::{
     ColumnSchema, HaltReason, LogicalType, SourceError, TableRef, TableSchema,
@@ -25,6 +25,9 @@ pub enum Encoding {
     Json,
     /// Confluent's `AvroConverter`: each message names its writer's schema in the registry.
     Avro(RegistryConfig),
+    /// Confluent's `ProtobufConverter`: each message names its writer's schema in the registry,
+    /// and which of the schema's messages it is.
+    Protobuf(RegistryConfig),
 }
 
 /// What a [`KafkaDecoder`] is built from.
@@ -46,6 +49,22 @@ pub struct DecoderConfig {
 #[derive(Debug)]
 enum Parsed {
     Avro(AvroSchema),
+    Protobuf(ProtobufSchema),
+}
+
+impl Parsed {
+    /// The schema as Kafka Connect sees it: a Protobuf file's first message (the one
+    /// `ProtobufConverter` writes, naming it with the indexes `[0]`).
+    fn connect(&self) -> Result<ConnectSchema, DecodeFailure> {
+        match self {
+            Self::Avro(a) => Ok(a.connect().clone()),
+            Self::Protobuf(p) => p.connect(0).ok_or_else(|| {
+                halt(DecodeError::Malformed(
+                    "a Protobuf schema without a message".into(),
+                ))
+            }),
+        }
+    }
 }
 
 /// A table's row columns, by registry value schema id.
@@ -72,7 +91,7 @@ impl KafkaDecoder {
     pub fn new(config: DecoderConfig) -> Result<Self, SourceError> {
         let registry = match &config.encoding {
             Encoding::Json => None,
-            Encoding::Avro(r) => {
+            Encoding::Avro(r) | Encoding::Protobuf(r) => {
                 Some(SchemaRegistry::new(r).map_err(|e| SourceError::Permanent(e.to_string()))?)
             }
         };
@@ -99,22 +118,35 @@ impl KafkaDecoder {
             return Ok(Arc::clone(p));
         }
         let s = registry.schema(id).await.map_err(registry_failure)?;
-        self.parse_new(&s)
+        self.parse_new(registry, &s).await
     }
 
     /// `s` parsed (once: kept by its id).
-    fn parse(&self, s: &RegisteredSchema) -> Result<Arc<Parsed>, DecodeFailure> {
+    async fn parse(
+        &self,
+        registry: &SchemaRegistry,
+        s: &RegisteredSchema,
+    ) -> Result<Arc<Parsed>, DecodeFailure> {
         if let Some(p) = self.cache().get(&s.id) {
             return Ok(Arc::clone(p));
         }
-        self.parse_new(s)
+        self.parse_new(registry, s).await
     }
 
-    /// `s`, not kept yet, parsed and kept by its id.
-    fn parse_new(&self, s: &RegisteredSchema) -> Result<Arc<Parsed>, DecodeFailure> {
+    /// `s`, not kept yet, parsed and kept by its id. A Protobuf schema is compiled with the
+    /// files it imports, read from the registry.
+    async fn parse_new(
+        &self,
+        registry: &SchemaRegistry,
+        s: &RegisteredSchema,
+    ) -> Result<Arc<Parsed>, DecodeFailure> {
         let p = match (&self.config.encoding, s.kind) {
             (Encoding::Avro(_), SchemaType::Avro) => {
                 Parsed::Avro(AvroSchema::parse(&s.text).map_err(halt)?)
+            }
+            (Encoding::Protobuf(_), SchemaType::Protobuf) => {
+                let references = registry.references(s).await.map_err(registry_failure)?;
+                Parsed::Protobuf(ProtobufSchema::parse(&s.text, &references).map_err(halt)?)
             }
             (_, kind) => {
                 return Err(halt(DecodeError::Malformed(format!(
@@ -186,7 +218,14 @@ impl KafkaDecoder {
             }
             None => (None, None),
         };
-        let read = avro_message(avro(key.as_ref()), avro(value.as_ref()), &opts).map_err(halt)?;
+        let (key, value) = (key.as_ref(), value.as_ref());
+        let read = match &self.config.encoding {
+            Encoding::Protobuf(_) => {
+                protobuf_message(side(key, protobuf)?, side(value, protobuf)?, &opts)
+            }
+            _ => avro_message(side(key, avro)?, side(value, avro)?, &opts),
+        }
+        .map_err(halt)?;
         Ok((read, value_id))
     }
 
@@ -234,9 +273,9 @@ impl KafkaDecoder {
         let Some(s) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
         };
-        Ok(Some(match &*self.parse(&s)? {
-            Parsed::Avro(a) => key_fields(a.connect()),
-        }))
+        Ok(Some(key_fields(
+            &self.parse(registry, &s).await?.connect()?,
+        )))
     }
 
     /// The registry's latest value schema of `topic` as the table's columns; `None` without
@@ -251,10 +290,8 @@ impl KafkaDecoder {
         let Some(value) = registry.latest(&subject).await.map_err(registry_failure)? else {
             return Ok(None);
         };
-        let columns = match &*self.parse(&value)? {
-            Parsed::Avro(a) => row_columns(a.connect(), &self.options(table)),
-        }
-        .map_err(halt)?;
+        let schema = self.parse(registry, &value).await?.connect()?;
+        let columns = row_columns(&schema, &self.options(table)).map_err(halt)?;
         Ok(Some(columns))
     }
 
@@ -303,11 +340,34 @@ fn subjects(strategy: SubjectStrategy, envelope: Envelope, topic: &str) -> (Stri
     )
 }
 
-/// A side of a message as Avro: its writer's schema and its bytes.
-fn avro<'a>(side: Option<&'a (Arc<Parsed>, &'a [u8])>) -> Option<(&'a AvroSchema, &'a [u8])> {
-    side.map(|(p, b)| match &**p {
-        Parsed::Avro(a) => (a, *b),
+fn avro(p: &Parsed) -> Option<&AvroSchema> {
+    match p {
+        Parsed::Avro(a) => Some(a),
+        Parsed::Protobuf(_) => None,
+    }
+}
+
+fn protobuf(p: &Parsed) -> Option<&ProtobufSchema> {
+    match p {
+        Parsed::Protobuf(s) => Some(s),
+        Parsed::Avro(_) => None,
+    }
+}
+
+/// A side of a message in the encoding `of` reads: its writer's schema and its bytes. Every
+/// schema kept is the encoding's (`parse_new` refuses another), so `of` finds it.
+fn side<'a, T>(
+    side: Option<&'a (Arc<Parsed>, &'a [u8])>,
+    of: fn(&Parsed) -> Option<&T>,
+) -> Result<Option<(&'a T, &'a [u8])>, DecodeFailure> {
+    side.map(|(p, b)| {
+        of(p).map(|s| (s, *b)).ok_or_else(|| {
+            halt(DecodeError::Malformed(
+                "a schema of another encoding than source.kafka.encoding".into(),
+            ))
+        })
     })
+    .transpose()
 }
 
 /// A message that can't be read halts its table.

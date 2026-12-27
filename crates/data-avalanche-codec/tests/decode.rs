@@ -1,5 +1,5 @@
-//! Messages read back (1.5.0 M21c, JSON): Debezium's captured messages beside ours, the upsert
-//! topics, and the semantic layer's rules.
+//! Messages read back (1.5.0 M21c, JSON, Avro and Protobuf): Debezium's captured messages beside
+//! ours, the upsert topics, and the semantic layer's rules.
 
 #[allow(dead_code)] // the helpers this test doesn't use
 mod support;
@@ -8,10 +8,16 @@ use std::path::{Path, PathBuf};
 
 use data_avalanche_codec::decode::{
     AvroSchema, Body, ChangeMessage, DecodeError, DecodeOptions, Envelope, NumericOverflow,
-    UNAVAILABLE, avro_message, json_message, json_schema, row_columns,
+    ProtobufSchema, UNAVAILABLE, avro_message, json_message, json_schema, protobuf_message,
+    row_columns,
 };
-use data_avalanche_codec::{Connector, DebeziumJson, DebeziumSource, debezium_json};
-use data_avalanche_core::{ColumnValue, ColumnValueType, Decimal, LogicalType as L, Op, Row};
+use data_avalanche_codec::{
+    Connector, DebeziumJson, DebeziumProtobuf, DebeziumSource, debezium_json, debezium_protobuf,
+    debezium_protobuf_schemas,
+};
+use data_avalanche_core::{
+    ColumnSchema, ColumnValue, ColumnValueType, Decimal, LogicalType as L, Op, Row,
+};
 use serde_json::{Value, json};
 use support::change_log;
 
@@ -754,4 +760,243 @@ fn avro_upserts_read_back() {
         let dir = golden("debezium-unwrap", server);
         same_messages(server, &read(&dir, &opts), &read_avro(&dir, &opts));
     }
+}
+
+/// A set's `protobuf.jsonl` read through its `protobuf-schemas.json`, the texts as the registry
+/// holds them.
+fn read_protobuf(dir: &Path, opts: &DecodeOptions) -> Vec<ChangeMessage> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+    let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let schemas: Value = serde_json::from_str(&text("protobuf-schemas.json")).unwrap();
+    let parse = |side: &str| {
+        schemas[side]["schema"]
+            .as_str()
+            .map(|t| ProtobufSchema::parse(t, &[]).unwrap_or_else(|e| panic!("{e}: {t}")))
+    };
+    let (key, value) = (parse("key"), parse("value"));
+    text("protobuf.jsonl")
+        .lines()
+        .map(|l| {
+            let m: Value = serde_json::from_str(l).unwrap();
+            let b = |v: &Value| v.as_str().map(|t| B64.decode(t).unwrap());
+            let (k, v) = (b(&m["key"]), b(&m["value"]));
+            protobuf_message(
+                k.as_deref().map(|k| (key.as_ref().unwrap(), k)),
+                v.as_deref().map(|v| (value.as_ref().unwrap(), v)),
+                opts,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}: {l}", dir.display()))
+        })
+        .collect()
+}
+
+/// Our `debezium_protobuf` of K12's change log, read back with our own `.proto` texts.
+fn protobuf_ours(server: &str) -> Vec<ChangeMessage> {
+    let dir = golden("debezium-protobuf", server);
+    let (log, src) = change_log(&dir);
+    let source = DebeziumSource {
+        connector: match src.connector.as_str() {
+            "postgresql" => Connector::Postgresql,
+            _ => Connector::Mysql,
+        },
+        name: src.name.clone(),
+        version: "3.8.0.Final".into(),
+        server_id: src.server_id,
+        binlog_base: src.binlog_base.clone(),
+    };
+    let texts = debezium_protobuf_schemas(&log, &source, false).unwrap();
+    let key = texts
+        .key
+        .as_deref()
+        .map(|t| ProtobufSchema::parse(t, &[]).unwrap());
+    let value = ProtobufSchema::parse(&texts.value, &[]).unwrap();
+    let options = DebeziumProtobuf {
+        tombstones: true,
+        now_micros: 0,
+        key_schema_id: 7,
+        value_schema_id: 8,
+        table_in_key: false,
+    };
+    debezium_protobuf(&log, &source, &options)
+        .unwrap()
+        .into_iter()
+        .map(|m| {
+            protobuf_message(
+                m.key.as_deref().map(|k| (key.as_ref().unwrap(), k)),
+                m.value.as_deref().map(|v| (&value, v)),
+                &DecodeOptions::default(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// The column `name` of the first message with columns.
+fn column_of<'a>(messages: &'a [ChangeMessage], name: &str) -> &'a ColumnSchema {
+    messages
+        .iter()
+        .find_map(|m| m.columns.as_ref())
+        .and_then(|c| c.iter().find(|c| c.name == name))
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+/// K12: Debezium's Protobuf messages and ours read back alike (the count, the ops, the keys, the
+/// columns' names, the values but for the known divergences), and with what Protobuf loses (D-M21c.11): the semantic names are gone, so a
+/// date is an `int32`, a timestamp an `int64`, and a zoned timestamp, a UUID and JSON text. What
+/// `confluent.field_meta` keeps is kept: `int16`, a decimal's precision and scale.
+#[test]
+fn debezium_protobuf_reads_back() {
+    let opts = DecodeOptions::default();
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let theirs = read_protobuf(&golden("debezium-protobuf", server), &opts);
+        let ours = protobuf_ours(server);
+        assert_eq!(theirs.len(), ours.len(), "{server}: the message count");
+        assert!(!theirs.is_empty(), "{server}");
+        for (i, (t, o)) in theirs.iter().zip(&ours).enumerate() {
+            let at = format!("{server} #{i}");
+            assert_eq!(t.key.as_deref(), Some(&["id".to_owned()][..]), "{at}");
+            assert_eq!(t.key, o.key, "{at}: the key");
+            assert_eq!(
+                t.commit_ts_micros.is_some(),
+                o.commit_ts_micros.is_some(),
+                "{at}: the commit time"
+            );
+            let names = |m: &ChangeMessage| {
+                m.columns
+                    .as_ref()
+                    .map(|c| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+            };
+            assert_eq!(names(t), names(o), "{at}: the columns");
+            let (Body::Change { .. }, Body::Change { .. }) = (&t.body, &o.body) else {
+                assert_eq!(t.body, o.body, "{at}");
+                continue;
+            };
+            let ((top, tb, ta), (oop, ob, oa)) = (change(t), change(o));
+            assert_eq!(top, oop, "{at}: the op");
+            // The values agree but for the envelope's known divergences (D-M20b.3, K12).
+            for (side, d) in [
+                ("before", differences(tb, ob)),
+                ("after", differences(ta, oa)),
+            ] {
+                for (column, theirs, ours) in d {
+                    let json = |v: &ColumnValue| match v {
+                        ColumnValue::Text(t) => serde_json::from_str::<Value>(t).ok(),
+                        _ => None,
+                    };
+                    let known = match (server, side, column.as_str()) {
+                        // `jsonb`'s text: Debezium's spacing, our compact JSON.
+                        ("pg", _, "c_jsonb") | ("pg-keyed", _, "j") => {
+                            json(&theirs).is_some() && json(&theirs) == json(&ours)
+                        }
+                        // proto3 has no null for Debezium's plain `int32 n`: absent reads as 0.
+                        ("pg-keyed", "before", "n") => {
+                            theirs == ColumnValue::Int32(0) && ours == ColumnValue::Null
+                        }
+                        ("mysql", _, "c_bool" | "c_ubigint" | "c_set") => true,
+                        _ => false,
+                    };
+                    assert!(known, "{at}: {side} {column}: {theirs:?} vs {ours:?}");
+                }
+            }
+        }
+        let lost = |name: &str, t: ColumnValueType| {
+            for (side, m) in [("theirs", &theirs), ("ours", &ours)] {
+                assert_eq!(column_of(m, name).value_type, t, "{server} {side}: {name}");
+            }
+        };
+        match server {
+            "pg" => {
+                lost("c_date", ColumnValueType::Int32);
+                lost("c_timestamp", ColumnValueType::Int64);
+                for c in ["c_timestamptz", "c_uuid", "c_jsonb"] {
+                    lost(c, ColumnValueType::Text);
+                }
+                lost("c_smallint", ColumnValueType::Int16);
+                assert_eq!(
+                    column_of(&theirs, "c_numeric").value_type,
+                    ColumnValueType::Numeric {
+                        precision: 12,
+                        scale: 3
+                    }
+                );
+                assert!(!column_of(&theirs, "id").nullable);
+                assert!(column_of(&theirs, "c_text").nullable);
+            }
+            "pg-keyed" => {
+                // Debezium's `NOT NULL` `n` is a plain `int32`; ours is `optional` (K12).
+                assert!(!column_of(&theirs, "n").nullable);
+                assert!(column_of(&ours, "n").nullable);
+            }
+            _ => lost("c_tinyint", ColumnValueType::Int16),
+        }
+    }
+}
+
+/// K13's upsert topics in Protobuf: each message the JSON capture's, op for op and key for key.
+#[test]
+fn protobuf_upserts_read_back() {
+    let opts = DecodeOptions {
+        envelope: Envelope::Upsert,
+        ..DecodeOptions::default()
+    };
+    for server in ["pg", "pg-keyed", "mysql"] {
+        let dir = golden("debezium-unwrap", server);
+        let (json, protobuf) = (read(&dir, &opts), read_protobuf(&dir, &opts));
+        assert_eq!(json.len(), protobuf.len(), "{server}: the message count");
+        let (mut rows, mut deletes) = (0, 0);
+        for (i, (j, p)) in json.iter().zip(&protobuf).enumerate() {
+            let at = format!("{server} #{i}");
+            assert_eq!(p.key.as_deref(), Some(&["id".to_owned()][..]), "{at}");
+            let ((jop, jb, ja), (op, before, after)) = (change(j), change(p));
+            assert_eq!(op, jop, "{at}: the op");
+            if op == Op::Delete {
+                // A tombstone: the key's fields as the before-image, the JSON one's id.
+                assert!(after.is_none());
+                assert_eq!(differences(jb, before), vec![], "{at}");
+                deletes += 1;
+            } else {
+                assert_eq!(op, Op::Update, "{at}");
+                assert!(before.is_none());
+                let names = |r: &Option<Row>| {
+                    r.as_ref()
+                        .unwrap()
+                        .columns()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(names(after), names(ja), "{at}");
+                rows += 1;
+            }
+        }
+        assert!(
+            rows > 0 && deletes > 0,
+            "{server}: {rows} rows, {deletes} deletes"
+        );
+    }
+}
+
+/// The registry's text of `ProtobufConverter`'s schemas names `confluent.field_meta` without
+/// importing `confluent/meta.proto` (K12's capture): it compiles, and the params are read.
+#[test]
+fn a_field_meta_without_its_import_compiles() {
+    let schemas: Value = serde_json::from_str(
+        &std::fs::read_to_string(golden("debezium-protobuf", "pg").join("protobuf-schemas.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let text = schemas["value"]["schema"].as_str().unwrap();
+    assert!(text.contains("confluent.field_meta") && !text.contains("confluent/meta.proto"));
+    let s = ProtobufSchema::parse(text, &[]).unwrap();
+    let columns = row_columns(&s.connect(0).unwrap(), &DecodeOptions::default()).unwrap();
+    let c = |n: &str| columns.iter().find(|c| c.name == n).unwrap();
+    assert_eq!(c("c_smallint").value_type, ColumnValueType::Int16);
+    assert_eq!(
+        c("c_numeric").value_type,
+        ColumnValueType::Numeric {
+            precision: 12,
+            scale: 3
+        }
+    );
+    assert!(s.connect(1).is_none());
 }

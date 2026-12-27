@@ -7,7 +7,8 @@
 //! each message one transaction. A table's snapshot is its topic replayed from its start inside
 //! the stream (`SnapshotRead::Replay`, D-M21a.2), up to where the stream opens, its live changes
 //! after it (D-M21b.12). A message becomes a change through a [`Decoder`]: [`KafkaDecoder`] reads
-//! Debezium's envelope or an upsert topic's rows, in JSON or Avro (its schemas from the registry).
+//! Debezium's envelope or an upsert topic's rows, in JSON, Avro or Protobuf (the last two with
+//! their schemas from the registry).
 
 mod connector;
 mod consumer;

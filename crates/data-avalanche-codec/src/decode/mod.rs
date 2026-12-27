@@ -8,10 +8,12 @@
 mod avro;
 mod connect;
 mod json;
+mod protobuf;
 
 pub use avro::{AvroSchema, avro_message, framed};
 pub use connect::{ConnectField, ConnectSchema, ConnectType, Datum, UNAVAILABLE};
 pub use json::{json_message, json_schema};
+pub use protobuf::{ProtobufSchema, protobuf_message};
 
 use std::collections::BTreeMap;
 

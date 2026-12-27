@@ -1,6 +1,6 @@
-//! Debezium's golden messages (probe K7) through `KafkaDecoder`, their schemas registered in
-//! test-infra's registry (`DATA_AVALANCHE_IT`, 58081) under a run's own subjects, and the
-//! messages re-framed with the ids the registry gave.
+//! Debezium's golden messages (probes K7 and K12) through `KafkaDecoder`, their schemas
+//! registered in test-infra's registry (`DATA_AVALANCHE_IT`, 58081) under a run's own subjects,
+//! and the messages re-framed with the ids the registry gave.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,9 +52,9 @@ fn raw<'a>(topic: &'a str, (k, v): &'a Line, offset: u64) -> RawMessage<'a> {
     }
 }
 
-/// K7 pg's schemas (`schemas` in `dir`) registered under a topic named by `kind` and the time,
-/// its messages (`messages`) re-framed: the schema at start from the registry alone and from a
-/// message, each message decoded, and an id the registry doesn't hold.
+/// pg's schemas (`schemas` in `dir`: K7's or K12's) registered under a topic named by `kind` and
+/// the time, its messages (`messages`) re-framed: the schema at start from the registry alone and
+/// from a message, each message decoded, and an id the registry doesn't hold.
 async fn through_the_registry(
     kind: SchemaType,
     encoding: fn(RegistryConfig) -> Encoding,
@@ -161,6 +161,22 @@ async fn avro_through_the_registry() {
         "debezium",
         "avro-schemas.json",
         "avro.jsonl",
+    )
+    .await;
+}
+
+/// K12 pg's Protobuf schemas and messages, as Avro's: the value schema names
+/// `confluent.field_meta` without importing it, and imports Confluent's `decimal.proto`, which
+/// the registry holds as a built-in.
+#[tokio::test]
+async fn protobuf_through_the_registry() {
+    require_it!();
+    through_the_registry(
+        SchemaType::Protobuf,
+        Encoding::Protobuf,
+        "debezium-protobuf",
+        "protobuf-schemas.json",
+        "protobuf.jsonl",
     )
     .await;
 }
