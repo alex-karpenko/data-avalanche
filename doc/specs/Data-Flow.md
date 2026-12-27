@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -1219,6 +1219,12 @@ and_Evolution.md` §8.2).
 ---
 
 ## Error Paths & Recovery
+
+A failure worth another try is retried, and the pipeline's status says so while it is: a
+Phase 0 source or sink call, a commit or a state write that fails transiently carries its last
+error as the status's `degraded` (`status.json`, the API, the `pipeline.degraded` event) until
+the call goes through, which clears it. A retry clears only the error it showed. A stream that
+reconnects (below) shows its error in the worker's phase instead.
 
 ### Source Disconnect
 
