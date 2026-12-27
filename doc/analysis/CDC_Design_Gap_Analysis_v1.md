@@ -2398,7 +2398,7 @@ before the code.
     record it.
 - **Measured** (the plan's Verification): the object-store and Kafka sinks' facts against the
   broker and the registry; MySQL's detail against `mysql-97`, and the MySQL source's ITs on
-  `mariadb-123` 63/63; the console's `npm test` 425 tests, `cargo test --workspace` 2,453 passed, the docs build 35 pages;
+  `mariadb-123` 63/63; the console's `npm test` 427 tests, `cargo test --workspace` 2,463 passed, the docs build 35 pages;
   after the whole-branch review's fix wave 1, 427 and 2,459.
 - **Carried past 1.5.0:** a table's sink facts for Iceberg (v2); Kafka's facts per broker (rack,
   leader, ISR); a hung-transaction alarm (KS-P8) over a duration; the Sink panel's figures kept

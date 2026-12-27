@@ -693,7 +693,8 @@ the shared project's.
   - **M2:** `kafka_transactional_id` is core's, called by the sink's config and the API; the
     API's state location is the storage crate's `colocated_state` / `explicit_state`.
   - **M3:** the Folder column escapes names as `escape_table_segment` does (`ui` `tableSegment`).
-  - **M4:** the object store counts only the files of a sequence up to the marker's.
+  - **M4:** the object store counts only the files of a sequence up to the marker's, and of the
+    files that share a sequence the highest epoch's (as a reader keeps them).
   - **M6, T1f:** the `Cargo.toml` order (sink-kafka's unused `jiff` dropped; sink-object gains
     `tokio` and `tracing`), one topic lookup (`topic_in`) for `exists` and the facts, wording.
   - **T1b, T1c, T2b, T2c:** tests of the topic-record subject, a gone topic, a registry
@@ -701,6 +702,16 @@ the shared project's.
   - **T3a–T3g, T4a–T4c:** singular counts, the Sink panel's note after the first read, long
     values wrapped, mockup 05's colspan, Iceberg's own lines, "no partitions", an unknown mode's
     cleanup policy, and the docs' wording.
+  - **Wave 2 (the re-review's minors):**
+    - **W2-1:** the object store's facts keep, per sequence, only the highest epoch's file (as a
+      reader does), then count (`one_per_sequence`); Admin_Console §4.7 and M4 say so. The
+      facts' stray-file tests now put their files under the store's real root (wave 1's put them
+      outside it, so that test proved nothing).
+    - **W2-2:** the decisions are small functions with unit tests: `is_fence` (I3),
+      `aborted_count` (T1a), `topic_meta` (M1).
+    - **W2-3:** the Source panel's "No worker runs it now" shows only once the figures are read.
+    - **W2-4:** `KAFKA_MARKERS_SUFFIX` is core's; the config's and the sink's old names
+      re-export it.
 
 ## After the last task
 
@@ -714,5 +725,7 @@ comes next.
   - a table's sink facts for Iceberg (v2);
   - Kafka's facts per broker (rack, leader, ISR): the topic's partitions only;
   - a hung-transaction alarm (KS-P8) over a duration, not a single read;
-  - the Sink panel's figures kept across a failover.
+  - the Sink panel's figures kept across a failover;
+  - the table route's read budget: `marker_of` can take up to `CALL_TIMEOUT` (30 s), past the
+    API's 10 s wait (before M21e too).
 - **To M21f:** the console page's texts and the generated API reference, against the build.

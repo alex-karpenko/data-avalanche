@@ -311,8 +311,9 @@ labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
   marker or an aborted message takes an offset too), `cleanup.policy` (orange for an upsert
   topic not compacted), the registry's value subject and its latest version (the `record`
   strategy names no subject per topic: none shown); an object store's newest file (the newest
-  day's last) and today's folder with its files and bytes, counting only the files the marker
-  counts (a sequence up to its own: an uncommitted attempt's file isn't one). Beyond the marker
+  day's last) and today's folder with its files and bytes, counting only the files a reader keeps
+  (a sequence up to the marker's, and of the files that share a sequence the highest epoch's: an
+  uncommitted attempt's file and a stale node's late write aren't counted). Beyond the marker
   they are best-effort, read within 5 s: a figure the cluster, the registry or the bucket doesn't
   give in time (or a topic listed with an error) is left out with a warning in the log, and the
   table's location and version, the marker's, are shown whatever happens. "Version" is in the
