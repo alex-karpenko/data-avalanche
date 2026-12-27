@@ -57,8 +57,9 @@ SCRAM-SHA-512 (the defaults), and mirrors them into Delta tables. A Kafka source
 `brokers`, `security_protocol`, `sasl` and `tls` are the sink's: `plaintext`, `ssl`,
 `sasl_plaintext` or `sasl_ssl` (the default), SASL `plain`, `scram-sha-256` or `scram-sha-512`,
 and PEM material for TLS. The source's user needs `Describe` and `Read` on its topics, and
-`DescribeConfigs` helps: without it, a fingerprint that doesn't match on a compacted topic can't be
-told from compaction ([below](#positions-retention-and-recovery)), and the start only warns. The
+`DescribeConfigs` helps: the source reads each topic's `cleanup.policy` with it, and without it a
+fingerprint that doesn't match on a compacted topic can't be told from compaction
+([below](#positions-retention-and-recovery)); the start only warns. The
 consumer group (`group_id`, by default `data-avalanche.<id>`) is only where the source commits
 its durable offsets so that lag tools see its progress (`commit_offsets`, on by default): the
 reads never need it. A broker that denies the group logs a warning at each commit and reads on.
@@ -101,7 +102,8 @@ markers topic, is never a table.
 `tables.column_type_overrides` applies as for any source: the override is the type the writer's
 schema maps the column to, `string` (the value's text), a `decimal(P,S)` on a decimal column, or a
 lossless conversion (`int32` → `int64`, `float32` → `float64`, a `date` → `timestamp_tz`, …). Any
-other halts the table (`SCHEMA_MISMATCH`): a string can't be read as a `uuid` or a `json`. How each Kafka Connect type lands in a column is the
+other halts the table (`SCHEMA_MISMATCH`): a string can't be read as a `uuid` or a `json`. How
+each Kafka Connect type lands in a column is the
 [type mapping](https://github.com/alex-karpenko/data-avalanche/blob/main/doc/research/Type_Mapping.md)'s
 "Hop 1 for a Kafka source". Two things to know:
 - **Protobuf loses Debezium's semantic types:** a `date` arrives as an integer, timestamps as
@@ -162,7 +164,9 @@ retained message, inside the stream, in log order.
   `"truncate": true` for exactly what the topic holds. A compacted topic holds each key's last
   message, a full copy, and recent tombstones.
 - **A truncate (`op` `t`) in the replayed messages halts the table** (`TABLE_NOT_REPLICABLE`): the
-  replay can't apply it in order. Copy the table with a truncating job.
+  replay can't apply it in order, and a snapshot job is itself a replay of the same topic, so it
+  halts at the same message. The table stays halted until the topic's retention has passed the
+  truncate; then a snapshot job copies it. Until then, exclude the table to let it go.
 - **A column added while the table replays** halts it (`SCHEMA_MISMATCH`): the replay reads the
   schema the table resolved. Ask a snapshot job again, which resolves it anew.
 
@@ -204,7 +208,7 @@ fingerprint isn't checked.
 
 | Code | Cause | Fix |
 |---|---|---|
-| `TABLE_NOT_REPLICABLE` | a message that doesn't decode (JSON without its schema, bytes not in the topic's format, a registry that refuses its schema id); a truncate met in a replay; a mirror's key seen in two partitions | fix the producer's converter or `encoding`, then [copy the table](/data-avalanche/runbooks/halted-table/#3-copy-the-table-again); see [Keys](#keys) for the last |
+| `TABLE_NOT_REPLICABLE` | a message that doesn't decode (JSON without its schema, bytes not in the topic's format, a registry that refuses its schema id); a truncate met in a replay; a mirror's key seen in two partitions | fix the producer's converter or `encoding`, then [copy the table](/data-avalanche/runbooks/halted-table/#3-copy-the-table-again); a truncate met in a replay: a snapshot job once the topic's retention has passed it; see [Keys](#keys) for the last |
 | `SCHEMA_MISMATCH` | a value its column can't take; a column added while the table replayed | a snapshot job |
 | `NO_IDENTIFIER`, `NULL_IDENTIFIER` | no key schema and no `tables.primary_key`; a null key column | name the key in `tables.primary_key` (reload) |
 | `NUMERIC_OVERFLOW` | a decimal beyond 38 digits under `numeric_overflow_action: error` | `numeric_overflow_action: string` |
@@ -219,4 +223,4 @@ position until the registry is back. The other codes are the
 A Kafka source pipeline goes in a config reloaded once every node runs 1.5: 1.4 doesn't know
 `source.type: kafka` ([Upgrades](/data-avalanche/runbooks/upgrade/)). To go back to 1.4, remove
 such pipelines from the config first. Their state stays where it was, and the topics are
-Debezium's or the sink's.
+the producers'.
