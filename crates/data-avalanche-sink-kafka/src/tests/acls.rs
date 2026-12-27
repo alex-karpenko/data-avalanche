@@ -257,14 +257,20 @@ async fn the_markers_topic_needs_write() {
     require_it!();
     let c = sasl_config(&unique("aclmwrite"));
     let _denied = Denied::new("Write", &["--topic", &c.markers_topic()]);
-    let e = start(c).await.unwrap_err();
+    let e = start(c.clone()).await.unwrap_err();
     eprintln!("the markers topic denied Write: {e}");
     assert!(matches!(e, SinkError::Transient { .. }), "{e}");
+    assert!(e.to_string().contains("delivering a message"), "{e}");
     assert!(
         e.to_string()
             .contains("the transaction failed with TopicAuthorizationFailed"),
         "{e}"
     );
+    assert!(e.to_string().contains("Topic authorization failed"), "{e}");
+    // Nothing committed: another sink that reads the markers topic back (`Read` stays allowed)
+    // finds no record of the table.
+    let st = bound(c).table_state(&items()).await.unwrap();
+    assert!(!st.exists && st.marker.is_none(), "{st:?}");
 }
 
 /// The sink needs no ACL on the Cluster resource: with every cluster operation denied

@@ -760,7 +760,8 @@ impl KafkaSink {
                 self.detail.lock().expect("not poisoned").committed += 1;
                 return Ok(false);
             }
-            // Not a Kafka failure (a test's crash): the producer goes, its transaction open.
+            // Not a Kafka failure (a test's crash, a purged transaction that committed): the
+            // producer goes, with whatever transaction it has open.
             Err((begun, Failure::Sink(e))) => {
                 self.failed(e.to_string(), false, begun);
                 return Err(e);
@@ -891,7 +892,8 @@ impl KafkaSink {
             match d.await {
                 Ok(Ok(_)) => {}
                 Ok(Err((e, _))) if e.rdkafka_error_code() == Some(RDKafkaErrorCode::PurgeQueue) => {
-                    return Err(Failure::Purged(e, transaction_error(producer).await));
+                    let cause = transaction_error(producer, &e).await?;
+                    return Err(Failure::Purged(e, cause));
                 }
                 Ok(Err((e, _))) => return Err(Failure::Kafka("delivering a message", e)),
                 Err(_) => {
@@ -980,19 +982,38 @@ enum Failure {
     Purged(KafkaError, Option<String>),
 }
 
-/// What failed the open transaction once one of its messages was purged: `commit_transaction`
-/// answers with the transaction's own error, `TopicAuthorizationFailed` for a topic whose `Write`
-/// is denied (measured, M21g). It never commits: librdkafka counts a failed delivery before it
-/// reports it (`rd_kafka_dr_msgq0`) and refuses to commit a transaction with one
-/// (`rd_kafka_txn_op_commit_transaction`), or one in an abortable state. `None` when the answer
-/// names nothing but the failed delivery (`Inconsistent`), or isn't a transaction's error.
-async fn transaction_error(producer: &FutureProducer<Errors>) -> Option<String> {
+/// What failed the open transaction once one of its messages (`purged`) was purged:
+/// `commit_transaction` answers with the transaction's own error, `TopicAuthorizationFailed` for
+/// a topic whose `Write` is denied (measured, M21g). It never commits: librdkafka counts a failed
+/// delivery before it reports it (`rd_kafka_dr_msgq0`) and refuses to commit a transaction with
+/// one (`rd_kafka_txn_op_commit_transaction`), or one in an abortable state. `Ok(None)` when the
+/// answer names nothing but the failed delivery (`Inconsistent`), or isn't a transaction's error.
+///
+/// A purge while the transaction is still in progress, other messages in flight, makes
+/// `commit_transaction` flush them first: the answer (`Inconsistent`, so `Ok(None)`) may then take
+/// up to `CALL_TIMEOUT` (30 s).
+///
+/// # Errors
+/// [`Failure::Sink`], `Permanent`, if the transaction committed after all, which librdkafka rules
+/// out: its marker would cover a message never written. Logged as an error; it must never pass
+/// as a quiet retry.
+async fn transaction_error(
+    producer: &FutureProducer<Errors>,
+    purged: &KafkaError,
+) -> Result<Option<String>, Failure> {
     let p = producer.clone();
     match blocking(move || p.commit_transaction(CALL_TIMEOUT)).await {
-        Ok(Err(KafkaError::Transaction(t))) if t.code() != RDKafkaErrorCode::Inconsistent => {
-            Some(format!("{:?}: {}", t.code(), t.string()))
+        Ok(Ok(())) => {
+            let reason = format!(
+                "a purged transaction committed: a message it purged ({purged}) is missing behind its marker"
+            );
+            tracing::error!("{reason}");
+            Err(Failure::Sink(permanent(reason)))
         }
-        _ => None,
+        Ok(Err(KafkaError::Transaction(t))) if t.code() != RDKafkaErrorCode::Inconsistent => {
+            Ok(Some(format!("{:?}: {}", t.code(), t.string())))
+        }
+        _ => Ok(None),
     }
 }
 
