@@ -17,6 +17,10 @@ The server settings and privileges below are checked when the pipeline starts. A
 that pipeline (or that table) with a message naming it; the other pipelines run.
 [Source privileges](/data-avalanche/runbooks/source-privileges/) has the grants.
 
+The versions the tests run, and how often, are on the
+[supported versions](/data-avalanche/reference/supported-versions/) page. The start refuses MySQL
+older than 8.4 and MariaDB older than 10.11, and PostgreSQL older than 14.
+
 ## PostgreSQL
 
 Tested on PostgreSQL 15 to 19. PostgreSQL 14 reached its end on 2026-11-12: the source still starts on

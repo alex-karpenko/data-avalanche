@@ -31,6 +31,8 @@ site.
 
 - **Sources:** PostgreSQL 15–19 (logical replication, `pgoutput`); MySQL 8.4 and 9.7 LTS and
   MariaDB 10.11–12.3 LTS (the binlog in row format, by GTID or by file and position).
+  The [supported versions](https://alex-karpenko.github.io/data-avalanche/reference/supported-versions/)
+  page lists every version the tests run and how often.
 - **Sinks:**
   - Delta Lake, one table per source table. It mirrors the table (upserts and deletes by primary
     key), or, in changelog mode, appends every change in the source's order.
