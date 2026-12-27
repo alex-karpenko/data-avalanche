@@ -2335,19 +2335,23 @@ S-M21d.1-2 (Data-Flow Phase 2c) were approved and applied before the code.
   e2e-postgres job's) with JSON into a Delta mirror across a crash, Avro with a column added read
   behind on two partitions (DA-SRC-44 end to end; with the rule off it failed twice of two), and
   Protobuf at the converter's defaults (a NULL decimal null, a NULL text `""`: M21c's carried
-  capture, confirmed); and, in every job, an upsert topic of our own sink into the object store,
+  capture, confirmed); and, in every E2E job (`ci.yml`'s and `weekly.yml`'s, on PostgreSQL and the
+  MySQL/MariaDB matrix), an upsert topic of our own sink into the object store,
   the registry stopped and started with nothing lost, and a denied consumer group.
 - **The ACLs** (D-M21d.7): KS-P9's 🧪 is verified. Against a broker with the `StandardAuthorizer`
   (a throwaway one running the branch's `kafka-tls.sh`) the denied group logged "Group
   authorization failed" and the rows still arrived. The shared broker has no authorizer, so the
-  scenario there fails with its precondition's text; it isn't re-run in the jobs.
+  scenario fails there, with its precondition's text, only on a developer's broker started before
+  M21d. Every CI E2E job starts the broker from the branch's `kafka-tls.sh` (`compose.yaml`'s
+  `kafka`), so in the jobs the scenario runs, and must pass.
 - **The docs** (D-M21d.4): `configuration/kafka-source.md`, the sidebar's seventh, and each page's
   Kafka source facts. The upgrade runbook says a Kafka pipeline can't roll back to 1.4.
 - **Found on the way** (V5): a pipeline started beside its upstream resolved no topic; Debezium
   creates its topic at its snapshot's first message; a failed run's slot stopped the next run's
   upstream. DA-SRC-45 (below) is the first's gap.
 - **Carried past 1.5.0:** DA-SRC-45; Debezium's MySQL and MariaDB connectors in the E2E; the Kafka
-  source in the weekly, cloud and k3s jobs; M21c's list (the `source` block's order, a truncate
+  source in the cloud and k3s jobs (the weekly already runs the three scenarios that need no
+  Debezium); M21c's list (the `source` block's order, a truncate
   applied in a replay, the upstream's `source` block passed through, Protobuf's lost types read
   back, Debezium's transaction topic). **To M21e:** the console's Kafka source detail.
 

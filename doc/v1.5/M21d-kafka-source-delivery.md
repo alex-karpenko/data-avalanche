@@ -194,7 +194,8 @@ probes K7 and K12 ran it), `apache/kafka:4.4.0` (with `StandardAuthorizer`),
   `doc/v1.0/README.md`'s test gates. `CLAUDE.md`'s list of gates is the release's docs check's to
   update.
 - **D-M21d.9 — Not in M21d:** Debezium's MySQL and MariaDB connectors in the E2E; the Kafka source
-  in the weekly, cloud and k3s jobs; the topics found mid-stream (DA-SRC-45); M21c's "past 1.5.0"
+  in the cloud and k3s jobs (`weekly.yml` runs the whole E2E suite, so the three scenarios that need
+  no Debezium already run weekly); the topics found mid-stream (DA-SRC-45); M21c's "past 1.5.0"
   list.
 
 ## Spec patches (for approval; applied in the spec commit after the plan's)
@@ -520,8 +521,9 @@ examples}.md`, `index.md`, `runbooks/{halted-table.md,position-lost.mdx,upgrade.
 - **Task 1's review:** `interleaved_writers_across_partitions_signal_once` is order-independent: an
   absent `w` counts as null, since the partitions' order isn't fixed (`bc7f6a5`).
 - **Task 3:** the ACL scenario wasn't re-run against a broker with an authorizer in the task: V7 ran
-  it on the spike. The shared broker has none, and there the scenario fails with its precondition's
-  text.
+  it on the spike. A developer's shared broker started before M21d has no authorizer, and there the
+  scenario fails with its precondition's text; every CI E2E job starts the broker from the
+  branch's `kafka-tls.sh`, so in the jobs it runs and must pass.
 - **Task 4's review:** a truncate met in a replay: the docs now say a snapshot job meets it too,
   and the table waits for the topic's retention to pass it (`ff09680`), plus three wording fixes.
 
@@ -534,7 +536,8 @@ comes next.
 ## Carried
 
 - **Past 1.5.0:** DA-SRC-45 (topics found mid-stream); Debezium's MySQL and MariaDB connectors in
-  the E2E; the Kafka source in the weekly, cloud and k3s jobs; M21c's list (the `source` block's
+  the E2E; the Kafka source in the cloud and k3s jobs (`weekly.yml` already runs the three
+  scenarios that need no Debezium); M21c's list (the `source` block's
   order, a truncate applied in a replay, the upstream's `source` block passed through, Protobuf's
   lost types read back, Debezium's transaction topic).
 - **To M21e:** the console's Kafka source detail.
