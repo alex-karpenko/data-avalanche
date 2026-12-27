@@ -37,11 +37,13 @@ pub(crate) fn page() -> String {
         4,
         "the halt-code catalogue (`data_avalanche_core::HALT_CODES`)",
     );
-    out.push_str(
-        "A halt shows in three places: `GET /v1/pipelines/{id}` (a table's in `halted_tables`, a \
-         pipeline's in `error` with its `code`), the admin console, and the `table.halted` event. \
-         Each code below says when it comes and links the section of the runbooks that says what \
-         to do.\n\n",
+    let _ = write!(
+        out,
+        "A halt shows in three places: `GET /v1/pipelines/{{id}}` (a table's in `halted_tables`, \
+         a pipeline's in `error` with its `code`), the admin console, and the \
+         [events]({BASE}/deployment/events/) (`table.halted` for a table, `pipeline.error` for a \
+         pipeline). Each code below says when it comes and links the section of the runbooks \
+         that says what to do.\n\n",
     );
     section(
         &mut out,

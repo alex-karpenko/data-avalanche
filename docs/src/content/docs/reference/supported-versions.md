@@ -26,7 +26,15 @@ Each version below runs in the repository's tests, from the images of `test-infr
 | MariaDB 11.4 | weekly |
 | MariaDB 10.11 | weekly |
 
-On every change the MySQL source's tests also run on MySQL 9.7 without GTIDs and on MariaDB 12.3 in file and position mode and with its InnoDB-based binlog (GTIDs only); the full end-to-end run on the InnoDB-based binlog is weekly.
+Beside each server's default mode (GTIDs), the MySQL source is tested in these modes, its own tests and the end-to-end suite each on its cadence:
+
+| Server and mode | Source tests | End-to-end |
+|---|---|---|
+| MySQL 9.7 without GTIDs | every change | every change |
+| MySQL 8.4 without GTIDs | weekly | weekly |
+| MariaDB 12.3 in file and position mode | every change | weekly |
+| MariaDB 12.3 with its InnoDB-based binlog (GTIDs only) | every change | weekly |
+| MariaDB 11.8 in file and position mode | weekly | not in a run |
 
 ## Kafka
 

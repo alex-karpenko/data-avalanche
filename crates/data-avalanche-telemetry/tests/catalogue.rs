@@ -646,7 +646,7 @@ fn the_catalogue_has_every_family_with_its_labels() {
 /// registered: `Metrics::registered` does. Every registered family must be in `catalogue()`
 /// (a counter's name there has `_total` where its registration has none), with its kind.
 #[test]
-fn every_registered_family_has_a_sample() {
+fn every_registered_family_is_catalogued() {
     let families = data_avalanche_telemetry::catalogue();
     let registered = Metrics::new().registered().to_vec();
     assert!(!registered.is_empty());

@@ -18,8 +18,8 @@ that pipeline (or that table) with a message naming it; the other pipelines run.
 [Source privileges](/data-avalanche/runbooks/source-privileges/) has the grants.
 
 The versions the tests run, and how often, are on the
-[supported versions](/data-avalanche/reference/supported-versions/) page. The start refuses MySQL
-older than 8.4 and MariaDB older than 10.11, and PostgreSQL older than 14.
+[supported versions](/data-avalanche/reference/supported-versions/) page. The start refuses
+PostgreSQL older than 14, MySQL older than 8.4 and MariaDB older than 10.11.
 
 ## PostgreSQL
 

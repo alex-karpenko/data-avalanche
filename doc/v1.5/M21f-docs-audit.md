@@ -596,14 +596,55 @@ Each item names what it was checked against. The report quotes the line.
     sink's `tests::acls` (`DATA_AVALANCHE_IT`) deny the SASL user one operation on one of its own
     resources (with every other operation allowed on it: once an ACL names a resource,
     `allow.everyone.if.no.acl.found` stops applying to it), and assert the failure. Denied,
-    TransactionalId `Describe` and `Write`, the markers topic's `Read` and the markers group's
-    `Describe` each fail the start, naming the authorization; a table topic's `Write` fails the
-    append; the markers topic's `DescribeConfigs` fails the start after 30 s with
-    `no cleanup.policy`. Topic `Describe` and `Create` rest on the code. Measured on a throwaway
+    TransactionalId `Describe` and `Write` fail the start for good, naming the authorization. The
+    markers topic's `Read` and the markers group's `Describe` fail a start only once the markers
+    topic holds a record (`read_to` returns at once on an empty one): a new pipeline starts and
+    appends, and every later start fails transiently, naming the authorization (corrected in the
+    whole-branch review, wave 1). A table topic's `Write` fails the append transiently; the
+    markers topic's `DescribeConfigs` fails the start after 30 s with `no cleanup.policy`. Topic
+    `Describe` and `Create` rest on the code. Measured on a throwaway
     broker configured as `kafka-tls.sh` (no TLS listeners), since the developer's shared broker
     predated M21d; CI starts its broker from `kafka-tls.sh`.
   - The chart's (`Chart.yaml`) and the image's (`Dockerfile`) descriptions name the Kafka source,
     as the CLI's `about` does (the review's ruling: the audit covers the chart).
+- **Whole-branch review, wave 1** (3 Important, 13 Minor, all fixed; two closed by a ruling):
+  - README's first line names the Kafka source; its source and sink bullets say only Avro and
+    Protobuf go through a schema registry (I1, M6).
+  - The Kafka sink's Permissions say when each missing ACL bites, measured: a denied markers
+    `Read` or group `Describe` lets a new pipeline start and append (an empty markers topic is read
+    without a poll) and fails every later start, transiently, so the pipeline retries; a denied
+    transactional id fails for good; a denied table-topic `Write` fails as `PurgeQueue`, unnamed.
+    The same in section 115 and in T6's deviation; section 115 names `cloud.yml` too (I2).
+  - `tests::acls`: the markers `Read` and group tests start and append first, the errors' kinds
+    are asserted, the table-topic test pins `Purged in queue` (the measured error carries no
+    authorization) and a seventh test denies every Cluster operation, under which a pipeline
+    starts, appends and starts again (I2, M9, M10). Run on a throwaway broker configured as
+    `kafka-tls.sh`, as in T6: 7 passed.
+  - `supported-versions`: the hand-typed sentence on the MySQL source's other modes is a table
+    derived from the workflows: each `DATA_AVALANCHE_MYSQL` target with a mode suffix (`-nogtid`,
+    `-binlog`, `-innodb`), its server from compose, and its cadence per suite from the jobs that
+    run that suite and name the target. A target of an unknown mode, or one no service runs,
+    fails the generator (I3).
+  - README's and `sources.md`'s versions and floors are checked against the generated page's data
+    by a test, and `sources.md`'s floors sentence is `floors()`'s (M7).
+  - `BINLOG_PAYLOAD_INVALID` links its own runbook heading; "A pipeline in error" names the Kafka
+    source's two codes; the halt-code page names `pipeline.error` beside `table.halted`; the
+    type-mapping page's two statements on a wide Kafka decimal say "under the default
+    `numeric_overflow_action`" (M1–M4).
+  - The configuration reference's `required` Defaults: a key required whenever its block is
+    given says `required in the block` (`prometheus.url`, so no longer "required with
+    prometheus"; `basic.*`, the Kafka `brokers`, a partitioning entry's `column` and `transform`)
+    or `required in catalog.glue` (`.hive`, `.rest`); a condition names a key of the row's section
+    as its Key column does, any other by its path (`catalog.hive.auth ldap`,
+    `source.kafka.encoding avro or protobuf`). The page says so, and a test checks every case's
+    key (M5).
+  - `every_registered_family_has_a_sample` is `every_registered_family_is_catalogued` (M8).
+  - Limitations, "Per source": PostgreSQL's `UTF8` refusal, `UNLOGGED` tables, a row filter or
+    column list, MySQL's character sets and two-phase XA (M13).
+  - Closed by a ruling, no change: the 101-character line (fmt passes, strings elsewhere are
+    longer) and the seven-column sinks table (one row per logical type is how it is looked up)
+    (M11); finding a requiring rule by its wording, which `REQUIRING_WORDS` and the two-way check
+    already limit (M12).
 
 ## After the last task
 

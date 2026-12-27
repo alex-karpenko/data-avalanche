@@ -14,7 +14,7 @@ A [`tables.column_type_overrides`](/data-avalanche/reference/configuration/#pipe
 
 - the column's own type;
 - `string`, the value's text (a MySQL, MariaDB or Kafka byte column has none);
-- a `decimal(P,S)` on a decimal column: on PostgreSQL, MySQL and MariaDB whatever its declared precision, on Kafka one of at most 38 digits (a wider one arrives as a `string`);
+- a `decimal(P,S)` on a decimal column: on PostgreSQL, MySQL and MariaDB whatever its declared precision, on Kafka one of at most 38 digits (a wider one arrives as a `string` under the default `numeric_overflow_action`);
 - a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …).
 
 Any other halts the table with [`SCHEMA_MISMATCH`](/data-avalanche/reference/halt-codes/#schema_mismatch). A key that names no column of its table changes nothing and warns ([V-127](/data-avalanche/reference/validation-rules/#v-127)).
@@ -190,7 +190,7 @@ The built-in types, then the kinds of type a database defines and the extension 
 
 ## Kafka source
 
-A column's type is its field's in the writer's schema: the Kafka Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's logical types). An array of an array, a map and a struct are kept as JSON. A decimal wider than 38 digits arrives as a `string`, its text, without a warning: the writer's schema says what the column is.
+A column's type is its field's in the writer's schema: the Kafka Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's logical types). An array of an array, a map and a struct are kept as JSON. A decimal wider than 38 digits arrives as a `string`, its text, without a warning, under the default `numeric_overflow_action` (`error` halts the table with [`NUMERIC_OVERFLOW`](/data-avalanche/reference/halt-codes/#numeric_overflow)): the writer's schema says what the column is.
 
 **Protobuf loses the semantic names** ([`source.kafka.encoding`](/data-avalanche/reference/configuration/#pipelinesnamesourcekafka) `protobuf`): Confluent's converter keeps only `int8`, `int16` and a decimal's precision and scale, so a date arrives as an `int32`, a timestamp as an `int64`, and a `ZonedTimestamp`, a `Uuid` and a `Json` as a `string`. The columns take those types ([Kafka source](/data-avalanche/configuration/kafka-source/)).
 

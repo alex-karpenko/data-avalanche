@@ -33,7 +33,6 @@ pub struct HaltCode {
 }
 
 const TABLE: &str = "runbooks/halted-table/#2-fix-the-cause";
-const PIPELINE: &str = "runbooks/halted-table/#a-pipeline-in-error";
 
 const fn table(code: &'static str, when: &'static str) -> HaltCode {
     HaltCode {
@@ -130,7 +129,7 @@ pub const HALT_CODES: &[HaltCode] = &[
     pipeline(
         BINLOG_PAYLOAD_INVALID,
         "a compressed binlog transaction that yields less than its size (the server wrote it short)",
-        PIPELINE,
+        "runbooks/halted-table/#binlog_payload_invalid",
     ),
     pipeline(
         KAFKA_SOURCE_CHANGED,

@@ -356,17 +356,17 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.console.prometheus.url",
-        Note("required with prometheus"),
+        Note("required in the block"),
         "Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Required once the `prometheus` block is given (V-137); without the block, the console uses its built-in history only.",
     ),
     f(
         "globals.console.prometheus.basic.user",
-        Note("required"),
+        Note("required in the block"),
         "Basic authentication's user; exclusive with `bearer_token` (V-131). Required in `basic` (V-137).",
     ),
     f(
         "globals.console.prometheus.basic.password",
-        Note("required"),
+        Note("required in the block"),
         "Basic authentication's password, a secret. Required in `basic` (V-137).",
     ),
     f(
@@ -592,7 +592,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.brokers",
-        Note("required"),
+        Note("required in the block"),
         "The brokers the source connects to first, each `host:port`.",
     ),
     f(
@@ -677,7 +677,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.source.kafka.schema_registry.url",
-        Note("required with encoding avro or protobuf"),
+        Note("required with source.kafka.encoding avro or protobuf"),
         "The schema registry the writers' schemas are read from: an absolute `http://` or `https://` URL, a path allowed, no user information, query or fragment.",
     ),
     f(
@@ -767,12 +767,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.tables.partitioning.*[].column",
-        Note("required"),
+        Note("required in the block"),
         "A partition column of one table (`_ts`, the commit time, is allowed).",
     ),
     f(
         "pipelines.*.tables.partitioning.*[].transform",
-        Note("required"),
+        Note("required in the block"),
         "The partition transform; the Delta sink takes `identity` only.",
     ),
     f(
@@ -852,7 +852,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.glue.name",
-        Note("required"),
+        Note("required in catalog.glue"),
         "v2: the Glue catalog id.",
     ),
     f(
@@ -867,7 +867,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.url",
-        Note("required"),
+        Note("required in catalog.hive"),
         "v2: the Hive Metastore's Thrift address.",
     ),
     f(
@@ -877,27 +877,27 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.user",
-        Note("required with auth ldap, without credentials_file"),
+        Note("required with catalog.hive.auth ldap, without credentials_file"),
         "v2: the LDAP user.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.password",
-        Note("required with auth ldap, without credentials_file"),
+        Note("required with catalog.hive.auth ldap, without credentials_file"),
         "v2: the LDAP password.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.credentials_file",
-        Note("required with auth ldap, without user and password"),
+        Note("required with catalog.hive.auth ldap, without user and password"),
         "v2: a JSON file of the LDAP user and password.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.kerberos.principal",
-        Note("required with hive.auth kerberos"),
+        Note("required with catalog.hive.auth kerberos"),
         "v2: the Kerberos principal.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.hive.kerberos.keytab",
-        Note("required with hive.auth kerberos"),
+        Note("required with catalog.hive.auth kerberos"),
         "v2: the Kerberos keytab.",
     ),
     f(
@@ -922,7 +922,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.url",
-        Note("required"),
+        Note("required in catalog.rest"),
         "v2: the REST catalog's base URL.",
     ),
     f(
@@ -942,32 +942,32 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.token",
-        Note("required with auth bearer, without token_file"),
+        Note("required with catalog.rest.auth bearer, without token_file"),
         "v2: the bearer token.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.token_file",
-        Note("required with auth bearer, without token"),
+        Note("required with catalog.rest.auth bearer, without token"),
         "v2: a file holding the bearer token.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_id",
-        Note("required with rest.auth oauth2, without credentials_file"),
+        Note("required with catalog.rest.auth oauth2, without credentials_file"),
         "v2: the OAuth2 client id.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.client_secret",
-        Note("required with rest.auth oauth2, without credentials_file"),
+        Note("required with catalog.rest.auth oauth2, without credentials_file"),
         "v2: the OAuth2 client secret.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.credentials_file",
-        Note("required with rest.auth oauth2, without client_id and client_secret"),
+        Note("required with catalog.rest.auth oauth2, without client_id and client_secret"),
         "v2: a JSON file of the client id and secret.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.oauth2.token_url",
-        Note("required with rest.auth oauth2"),
+        Note("required with catalog.rest.auth oauth2"),
         "v2: the IdP's token endpoint.",
     ),
     f(
@@ -977,12 +977,12 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.sigv4.region",
-        Note("required with rest.auth sigv4"),
+        Note("required with catalog.rest.auth sigv4"),
         "v2: the SigV4 region.",
     ),
     f(
         "pipelines.*.sink.iceberg.catalog.rest.sigv4.service",
-        Note("required with rest.auth sigv4"),
+        Note("required with catalog.rest.auth sigv4"),
         "v2: the SigV4 service.",
     ),
     f(
@@ -1052,7 +1052,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.brokers",
-        Note("required"),
+        Note("required in the block"),
         "The brokers the sink connects to first, each `host:port`.",
     ),
     f(
@@ -1122,7 +1122,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "pipelines.*.sink.kafka.schema_registry.url",
-        Note("required with encoding avro or protobuf"),
+        Note("required with sink.kafka.encoding avro or protobuf"),
         "The schema registry's REST API, a Confluent Schema Registry or one that speaks its API: `http(s)://host[:port][/path]`. Each table's key and value schemas are registered at the table's first append and whenever they change; a schema the registry refuses (its compatibility check) halts the table (`SINK_REJECTED`, with the registry's reason), and a registry that doesn't answer is retried.",
     ),
     f(

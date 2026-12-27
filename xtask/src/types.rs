@@ -984,7 +984,7 @@ pub(crate) fn page() -> String {
          - `string`, the value's text (a MySQL, MariaDB or Kafka byte column has none);\n\
          - a `decimal(P,S)` on a decimal column: on PostgreSQL, MySQL and MariaDB whatever its \
          declared precision, on Kafka one of at most 38 digits (a wider one arrives as a \
-         `string`);\n\
+         `string` under the default `numeric_overflow_action`);\n\
          - a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …).\n\n\
          Any other halts the table with {mismatch}. A key that names no column of its table \
          changes nothing and warns ([V-127]({BASE}/reference/validation-rules/#v-127)).\n\n\
@@ -1023,8 +1023,9 @@ pub(crate) fn page() -> String {
         "## Kafka source\n\nA column's type is its field's in the writer's schema: the Kafka \
          Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's \
          logical types). An array of an array, a map and a struct are kept as JSON. A decimal \
-         wider than 38 digits arrives as a `string`, its text, without a warning: the writer's \
-         schema says what the column is.\n\n\
+         wider than 38 digits arrives as a `string`, its text, without a warning, under the \
+         default `numeric_overflow_action` (`error` halts the table with {overflow}): the \
+         writer's schema says what the column is.\n\n\
          **Protobuf loses the semantic names** ([`source.kafka.encoding`]({kafka_key}) \
          `protobuf`): Confluent's converter keeps only `int8`, `int16` and a decimal's precision \
          and scale, so a date arrives as an `int32`, a timestamp as an `int64`, and a \

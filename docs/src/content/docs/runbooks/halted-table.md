@@ -125,6 +125,8 @@ the common ones:
 
 - the source server changed (`WAL_SOURCE_CHANGED` on PostgreSQL, `BINLOG_SOURCE_CHANGED` under a
   file-and-position MySQL or MariaDB pipeline), or the position was purged (see [A lost position](/data-avalanche/runbooks/position-lost/));
+- a Kafka source's cluster or topic changed (`KAFKA_SOURCE_CHANGED`), or retention deleted messages
+  it hadn't read (`KAFKA_OFFSET_OUT_OF_RANGE`), under `offset_reset_action: error`, the default (see [A Kafka topic changed, or its messages expired](/data-avalanche/runbooks/position-lost/#a-kafka-topic-changed-or-its-messages-expired));
 - the slot is missing, invalidated or orphaned, and the settings say not to recover by themselves;
 - the WAL behind the slot passed `max_wal_lag_bytes`;
 - a transaction passed `max_transaction_buffer_bytes`;

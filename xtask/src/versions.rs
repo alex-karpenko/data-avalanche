@@ -4,7 +4,7 @@
 //! constants in the source crates, so the page can't claim a version or a cadence the repository
 //! doesn't run (D-M21f.1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use data_avalanche_source_mysql::Flavour;
@@ -143,6 +143,165 @@ impl Workflows {
     }
 }
 
+/// The jobs of a workflow's text (its `jobs:` entries, two spaces in), each with its lines.
+fn jobs(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if !line.starts_with(' ') {
+            inside = line.trim_end() == "jobs:";
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let entry = !line.starts_with("   ") && line.trim_end().ends_with(':');
+        match out.last_mut() {
+            Some(job) if !entry => {
+                job.push('\n');
+                job.push_str(line);
+            }
+            _ => out.push(line.to_owned()),
+        }
+    }
+    out
+}
+
+/// What a job runs of the MySQL source, told by its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    /// The source's own tests (`-p data-avalanche-source-mysql`).
+    Source,
+    /// The end-to-end suite (`--test e2e`).
+    EndToEnd,
+}
+
+impl Suite {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Source => "-p data-avalanche-source-mysql",
+            Self::EndToEnd => "--test e2e",
+        }
+    }
+}
+
+/// The MySQL source's modes beyond a server's default (GTIDs), by the suffix of a test target's
+/// name (`DATA_AVALANCHE_MYSQL`). A target is a compose service, or a service's name with
+/// `-binlog` (the same server, read by file and position).
+const MODES: &[(&str, &str)] = &[
+    ("-nogtid", "without GTIDs"),
+    ("-binlog", "in file and position mode"),
+    ("-innodb", "with its InnoDB-based binlog (GTIDs only)"),
+];
+
+/// The `mysql-<n>…` and `mariadb-<n>…` tokens of `text`: the MySQL source's targets and the
+/// services the workflows name.
+fn mysql_targets(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|t| {
+            t.strip_prefix("mysql-")
+                .or_else(|| t.strip_prefix("mariadb-"))
+                .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One mode of a server: the target, the server's product and version, and the mode's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mode {
+    target: String,
+    product: &'static str,
+    version: String,
+    mode: &'static str,
+}
+
+/// The MySQL source's modes the compose file and the workflows name: every target with a
+/// [`MODES`] suffix, on the service it runs against.
+///
+/// # Panics
+/// When a target names no compose service, by itself or less its suffix: the page couldn't say
+/// what it runs.
+fn modes(all: &[Svc], wf: &Workflows) -> Vec<Mode> {
+    let named = [&wf.ci, &wf.weekly]
+        .into_iter()
+        .flat_map(|t| mysql_targets(t))
+        .chain(all.iter().map(|s| s.name.clone()))
+        .filter(|t| t.starts_with("mysql-") || t.starts_with("mariadb-"));
+    let mut out: Vec<Mode> = Vec::new();
+    for target in named.collect::<BTreeSet<_>>() {
+        let service = |name: &str| all.iter().find(|s| s.name == name);
+        let Some((suffix, mode)) = MODES.iter().find(|(s, _)| target.ends_with(s)) else {
+            assert!(
+                service(&target).is_some(),
+                "{target}: a MySQL target that is no compose service and has no known mode"
+            );
+            continue;
+        };
+        let s = service(&target)
+            .or_else(|| service(&target[..target.len() - suffix.len()]))
+            .unwrap_or_else(|| panic!("{target}: no compose service runs it"));
+        out.push(Mode {
+            target,
+            product: product(&s.image),
+            version: tag(&s.image).to_owned(),
+            mode,
+        });
+    }
+    let order = |p: &str| ["MySQL", "MariaDB"].iter().position(|x| *x == p);
+    out.sort_by(|a, b| {
+        (order(a.product), std::cmp::Reverse(key(&a.version)), a.mode).cmp(&(
+            order(b.product),
+            std::cmp::Reverse(key(&b.version)),
+            b.mode,
+        ))
+    });
+    out
+}
+
+impl Workflows {
+    /// How often `suite` runs on `target`: a `ci.yml` job that runs the suite and names the
+    /// target, or else a `weekly.yml` one.
+    fn suite_cadence(&self, target: &str, suite: Suite) -> Option<Cadence> {
+        let runs = |text: &str| {
+            jobs(text)
+                .iter()
+                .any(|j| j.contains(suite.command()) && names(j, target))
+        };
+        if runs(&self.ci) {
+            Some(Cadence::EveryChange)
+        } else if runs(&self.weekly) {
+            Some(Cadence::Weekly)
+        } else {
+            None
+        }
+    }
+}
+
+fn modes_table(out: &mut String, all: &[Svc], wf: &Workflows) {
+    out.push_str(
+        "Beside each server's default mode (GTIDs), the MySQL source is tested in these modes, \
+         its own tests and the end-to-end suite each on its cadence:\n\n\
+         | Server and mode | Source tests | End-to-end |\n|---|---|---|\n",
+    );
+    for m in modes(all, wf) {
+        let tested = |suite| {
+            wf.suite_cadence(&m.target, suite)
+                .map_or("not in a run", Cadence::text)
+        };
+        let _ = writeln!(
+            out,
+            "| {} {} {} | {} | {} |",
+            m.product,
+            m.version,
+            m.mode,
+            tested(Suite::Source),
+            tested(Suite::EndToEnd)
+        );
+    }
+    out.push('\n');
+}
+
 /// The tag of an image reference.
 fn tag(image: &str) -> &str {
     image.rsplit_once(':').map_or(image, |(_, t)| t)
@@ -221,7 +380,8 @@ fn table(out: &mut String, rows: &[Row]) {
     out.push('\n');
 }
 
-/// The floors, in the sentence the page and `sources.md` use.
+/// The floors, in the sentence the page uses; `configuration/sources.md` repeats it (a test
+/// checks).
 fn floors() -> String {
     let (mysql_major, mysql_minor) = Flavour::Mysql.minimum();
     let (maria_major, maria_minor) = Flavour::Mariadb.minimum();
@@ -257,11 +417,7 @@ fn page_from(all: &[Svc], wf: &Workflows) -> String {
         &mut out,
         &rows(all, wf, &["PostgreSQL", "MySQL", "MariaDB"]),
     );
-    out.push_str(
-        "On every change the MySQL source's tests also run on MySQL 9.7 without GTIDs and on \
-         MariaDB 12.3 in file and position mode and with its InnoDB-based binlog (GTIDs only); \
-         the full end-to-end run on the InnoDB-based binlog is weekly.\n\n",
-    );
+    modes_table(&mut out, all, wf);
 
     out.push_str("## Kafka\n\n");
     table(
@@ -353,7 +509,9 @@ mod tests {
             build_args: BTreeMap::new(),
         };
         assert_eq!(wf().cadence(&ghost.name, &ghost.profiles), None);
-        let page = page_from(&[ghost], &wf());
+        let mut all = services_of();
+        all.push(ghost);
+        let page = page_from(&all, &wf());
         assert!(page.contains("PostgreSQL 99 | not in a run"), "{page}");
     }
 
@@ -386,6 +544,97 @@ mod tests {
             );
         }
         assert!(page.contains("on the Confluent Platform 8.4.1 base image"));
+    }
+
+    #[test]
+    fn modes_follow_the_workflows() {
+        let page = page();
+        for row in [
+            "| MySQL 9.7 without GTIDs | every change | every change |",
+            "| MySQL 8.4 without GTIDs | weekly | weekly |",
+            "| MariaDB 12.3 in file and position mode | every change | weekly |",
+            "| MariaDB 12.3 with its InnoDB-based binlog (GTIDs only) | every change | weekly |",
+            "| MariaDB 11.8 in file and position mode | weekly | not in a run |",
+        ] {
+            assert!(page.contains(row), "{row}\n{page}");
+        }
+        // A mode's service that no workflow names.
+        let ghost = Svc {
+            name: "mysql-99-nogtid".into(),
+            image: "mysql:9.9".into(),
+            profiles: vec!["matrix".into()],
+            build_args: BTreeMap::new(),
+        };
+        let mut all = services_of();
+        all.push(ghost);
+        let page = page_from(&all, &wf());
+        assert!(
+            page.contains("| MySQL 9.9 without GTIDs | not in a run | not in a run |"),
+            "{page}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no compose service runs it")]
+    fn a_mode_without_its_server_fails() {
+        let wf = Workflows {
+            ci: "jobs:\n  t:\n    run: DATA_AVALANCHE_MYSQL=mysql-98-binlog cargo test -p data-avalanche-source-mysql".into(),
+            weekly: String::new(),
+            cloud: String::new(),
+        };
+        let _ = modes(&services_of(), &wf);
+    }
+
+    #[test]
+    #[should_panic(expected = "no known mode")]
+    fn a_target_of_an_unknown_mode_fails() {
+        let wf = Workflows {
+            ci: "jobs:\n  t:\n    run: DATA_AVALANCHE_MYSQL=mysql-97-semisync cargo test".into(),
+            weekly: String::new(),
+            cloud: String::new(),
+        };
+        let _ = modes(&services_of(), &wf);
+    }
+
+    /// The hand-written pages that state versions say what the generated page does: README's
+    /// sources and `configuration/sources.md`'s PostgreSQL range and floors.
+    #[test]
+    fn the_hand_written_versions_match() {
+        let all = services_of();
+        let tested = |p: &str| -> Vec<String> {
+            let mut v: Vec<String> = rows(&all, &wf(), &[p])
+                .into_iter()
+                .filter(|r| r.cadence.is_some())
+                .map(|r| r.version)
+                .collect();
+            v.sort_by_key(|v| key(v));
+            v
+        };
+        let range = |p: &str, dash: &str| {
+            let v = tested(p);
+            format!("{p} {}{dash}{}", v[0], v[v.len() - 1])
+        };
+        let mysql = tested("MySQL").join(" and ");
+        // The text with its line breaks as spaces: a sentence may wrap anywhere.
+        let read = |path: &str| {
+            let text = std::fs::read_to_string(repo_root().join(path)).unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let readme = read("README.md");
+        for want in [
+            range("PostgreSQL", "–"),
+            format!("MySQL {mysql} LTS"),
+            range("MariaDB", "–"),
+        ] {
+            assert!(readme.contains(&want), "README.md doesn't say {want:?}");
+        }
+        let sources = read("docs/src/content/docs/configuration/sources.md");
+        for want in [
+            format!("Tested on {}.", range("PostgreSQL", " to ")),
+            format!("The start refuses {}.", floors()),
+        ] {
+            assert!(sources.contains(&want), "sources.md doesn't say {want:?}");
+        }
     }
 
     #[test]

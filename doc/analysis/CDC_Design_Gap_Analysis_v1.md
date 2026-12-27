@@ -2431,8 +2431,9 @@ no behaviour a spec describes.
   - `reference/type-mapping`, from the planners (PostgreSQL, MySQL/MariaDB, Kafka Connect) run
     over a list of source types kept in xtask, and the sinks' mappers (Arrow, Delta, the Parquet
     file `codec::encode` writes, the Kafka sink's Avro and Connect names, Protobuf).
-  - `reference/supported-versions`, from `test-infra/compose.yaml`, `ci.yml` and `weekly.yml`
-    (every change or weekly), and the start's floors (PostgreSQL 14, MySQL 8.4, MariaDB 10.11).
+  - `reference/supported-versions`, from `test-infra/compose.yaml`, `ci.yml`, `weekly.yml` and
+    `cloud.yml` (every change or weekly; the MySQL source's other modes per suite, from the jobs
+    that name each target), and the start's floors (PostgreSQL 14, MySQL 8.4, MariaDB 10.11).
   - `reference/limits`, each limit's value read from its constant.
   - The configuration reference marks every key a rule requires `required …`, with its case.
 - **Written by hand:** a Limitations page; the corrections: `README.md` (the Kafka source, the
@@ -2440,14 +2441,18 @@ no behaviour a spec describes.
   source detail, `sink.detail`, the table page for every sink), a Kafka source's delivery, its
   replayed snapshot, PostgreSQL's UTF8 refusal, the Kafka sink's ACLs, and the chart's and the
   image's descriptions.
-- **The Kafka sink's ACLs** follow from the calls it makes, and six are measured: the sink's
-  `tests::acls` deny each, one at a time, against a broker with `StandardAuthorizer` (test-infra's
-  `kafka-tls.sh`). `Describe` and `Write` on the transactional id, `Read` on the markers topic and
-  `Describe` on the markers reader's group (`<transactional id>-markers`, which commits nothing:
-  librdkafka still looks up its coordinator) each fail the start; `Write` on the table's topic
-  fails the append; `DescribeConfigs` on the markers topic fails the start after 30 s, unnamed.
-  Topic `Describe` and `Create` rest on the code. The plan's D-M21f.6 assumed the compose broker
-  had no authorizer; it has had one since M21d.
+- **The Kafka sink's ACLs** follow from the calls it makes. Six are measured, and so is the need
+  for none on the Cluster: the sink's `tests::acls` deny each, one at a time, against a broker with `StandardAuthorizer` (test-infra's `kafka-tls.sh`). `Describe` and
+  `Write` on the transactional id fail the start for good (the pipeline in `error`), naming the
+  authorization. `Read` on the markers topic and `Describe` on the markers reader's group
+  (`<transactional id>-markers`, which commits nothing: librdkafka still looks up its
+  coordinator) bite only once the markers topic holds a record (`markers.rs` `read_to` returns at
+  once on an empty one): a new pipeline starts and appends, and every later start fails
+  transiently, naming the authorization, and is retried. `DescribeConfigs` on the markers topic
+  fails every start after 30 s, unnamed, and is retried; `Write` on the table's topic fails the
+  append transiently as `PurgeQueue`, unnamed, and is retried. With every Cluster operation denied
+  a pipeline starts, appends and starts again. Topic `Describe` and `Create` rest on the code.
+  The plan's D-M21f.6 assumed the compose broker had no authorizer; it has had one since M21d.
 - **Carried past M21f:** to the release (item 7), `README.md`'s version line and `Status` list,
   the chart's `version` and `appVersion`, and the docs consistency check of CLAUDE.md's release
   rule.

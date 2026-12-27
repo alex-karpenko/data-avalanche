@@ -74,11 +74,24 @@ built into the binary, with the OpenSSL it uses for Kafka's TLS.
 
 ## Permissions
 
-On a cluster with an authorizer, the sink's user needs these ACLs. Each follows from a call the
-sink makes and Kafka's authorization of it. Without `Describe` or `Write` on the transactional id,
-`Read` on the markers topic or `Describe` on the markers group, the start fails, naming the
-authorization; without `Write` on a table's topic, its appends fail; without `DescribeConfigs` on
-the markers topic, the start fails after 30 s with `no cleanup.policy`.
+On a cluster with an authorizer, the sink's user needs these ACLs, and none on the Cluster
+resource. Each follows from a call the sink makes and Kafka's authorization of it. Without one:
+
+- `Describe` or `Write` on the transactional id: the start fails for good, naming the
+  authorization, and the pipeline goes into `error`.
+- `Read` on the markers topic, or `Describe` on the markers group: a new pipeline starts and
+  appends, since its markers topic is still empty and nothing is read back. Every later start of
+  the producer reads the markers, and fails naming the authorization: a restart, a failover, or
+  the rebuild after a failed append. So check these two before the first restart, not by starting
+  a new pipeline.
+- `DescribeConfigs` on the markers topic: every start fails after 30 s with `no cleanup.policy`,
+  which doesn't name the authorization.
+- `Write` on a table's topic: its appends fail with `delivering a message: … Purged in queue`,
+  which doesn't name the authorization either.
+
+All but the first are retried: a start keeps the pipeline `starting`, and a failing append shows
+it degraded (`pipeline.degraded`). For a denied `Read` or group `Describe`, the node's log also
+carries librdkafka's warning naming the authorization.
 
 | Resource | Operations | For |
 |---|---|---|

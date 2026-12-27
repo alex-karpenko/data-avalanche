@@ -1,7 +1,7 @@
 # data-avalanche
 
-Change data capture from PostgreSQL and MySQL/MariaDB into Delta Lake tables or change files on
-object storage (S3, GCS, Azure Blob), or into Kafka topics, written in Rust. A cluster of nodes
+Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake tables or change
+files on object storage (S3, GCS, Azure Blob), or into Kafka topics, written in Rust. A cluster of nodes
 shares the pipelines: membership by gossip, ownership by a lease in the object store, so a node that
 leaves or dies hands its pipelines to the others. Each node serves a management API with an embedded
 admin console, and each release ships as a container image and a Helm chart, with a documentation
@@ -31,7 +31,8 @@ site.
 
 - **Sources:** PostgreSQL 15–19 (logical replication, `pgoutput`); MySQL 8.4 and 9.7 LTS and
   MariaDB 10.11–12.3 LTS (the binlog in row format, by GTID or by file and position); Kafka topics
-  written by Debezium, or upsert topics (JSON, Avro, Protobuf through a schema registry).
+  written by Debezium, or upsert topics, in JSON, Avro or Protobuf (Avro and Protobuf through a
+  schema registry).
   The [supported versions](https://alex-karpenko.github.io/data-avalanche/reference/supported-versions/)
   page lists every version the tests run and how often.
 - **Sinks:**
@@ -40,9 +41,9 @@ site.
   - Change files in the bucket (the object-store sink): the changelog as Parquet, Avro, JSON lines,
     JSON arrays, CBOR or CSV, in a Hive-style layout any reader opens without a table format.
   - Kafka, one topic per table (or a topic tables share): each change as Debezium writes it, in
-    JSON, Avro or Protobuf through a schema registry, each table's changes in one Kafka
-    transaction, so a `read_committed` consumer sees each once; or an upsert topic of the rows,
-    a delete a tombstone.
+    JSON, Avro or Protobuf (Avro and Protobuf through a schema registry), each table's changes
+    in one Kafka transaction, so a `read_committed` consumer sees each once; or an upsert topic
+    of the rows, a delete a tombstone.
   - Apache Iceberg is designed but not built: it waits on the `iceberg-rust` crate.
 - **Storage:** Amazon S3 (and S3-compatible stores), Google Cloud Storage, Azure Blob Storage.
 

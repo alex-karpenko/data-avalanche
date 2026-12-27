@@ -49,19 +49,20 @@ fn acls(args: &[&str]) {
     assert!(out.status.success(), "kafka-acls.sh {args:?}: {text}");
 }
 
-/// One operation on one resource (`--group <name>`, `--topic <name>`, `--transactional-id
-/// <name>`) denied to the SASL user, every other allowed: once an ACL names a resource,
-/// `allow.everyone.if.no.acl.found` no longer applies to it, so a DENY alone would deny the
-/// rest too (a denied `Read` would hide the topic from the metadata). Both ACLs are removed when
-/// dropped: on every path out of the test, a failed assertion's included.
+/// One operation on one resource (`["--group", <name>]`, `["--topic", <name>]`,
+/// `["--transactional-id", <name>]`, `["--cluster"]`) denied to the SASL user, every other
+/// allowed: once an ACL names a resource, `allow.everyone.if.no.acl.found` no longer applies to
+/// it, so a DENY alone would deny the rest too (a denied `Read` would hide the topic from the
+/// metadata). Both ACLs are removed when dropped: on every path out of the test, a failed
+/// assertion's included.
 struct Denied {
     operation: &'static str,
-    resource: [String; 2],
+    resource: Vec<String>,
 }
 
 impl Denied {
-    fn new(operation: &'static str, kind: &str, name: &str) -> Self {
-        let resource = [kind.to_owned(), name.to_owned()];
+    fn new(operation: &'static str, resource: &[&str]) -> Self {
+        let resource: Vec<String> = resource.iter().map(|&r| r.to_owned()).collect();
         // Added before the guard exists: an add that fails leaves nothing to remove.
         acls(&acl_args("--add", "--allow-principal", "All", &resource));
         let d = Self {
@@ -111,20 +112,14 @@ fn acl_args<'a>(
     action: &'a str,
     principal: &'a str,
     operation: &'a str,
-    resource: &'a [String; 2],
+    resource: &'a [String],
 ) -> Vec<&'a str> {
     let mut a = vec![action];
     if action == "--remove" {
         a.push("--force");
     }
-    a.extend([
-        principal,
-        PRINCIPAL,
-        "--operation",
-        operation,
-        resource[0].as_str(),
-        resource[1].as_str(),
-    ]);
+    a.extend([principal, PRINCIPAL, "--operation", operation]);
+    a.extend(resource.iter().map(String::as_str));
     a
 }
 
@@ -140,32 +135,34 @@ fn sasl_config(prefix: &str) -> KafkaSinkConfig {
     c
 }
 
-/// A pipeline whose markers topic holds a record: a later start reads it back (an empty one is
-/// read without a poll).
-async fn with_a_marker(name: &str) -> KafkaSinkConfig {
-    let c = sasl_config(&unique(name));
-    let s = bound(c.clone());
-    s.ensure_table(&spec(true)).await.unwrap();
-    append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
-    c
-}
-
 /// The start's outcome, the markers read included.
 async fn start(c: KafkaSinkConfig) -> Result<(), SinkError> {
     bound(c).ensure_table(&spec(true)).await
 }
 
+/// A new pipeline's start, then an append: its markers topic is empty, so the start reads
+/// nothing back (`read_to` returns without a poll).
+async fn start_and_append(c: KafkaSinkConfig) {
+    let s = bound(c);
+    s.ensure_table(&spec(true)).await.unwrap();
+    let out = append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    assert!(matches!(out, CommitOutcome::Committed { .. }), "{out:?}");
+}
+
 /// The markers' reader names a group (`<transactional id>-markers`) and commits nothing to it,
 /// but librdkafka looks up a named group's coordinator, which Kafka authorizes with the group's
-/// `Describe`: denied, the start's read of its markers fails.
+/// `Describe`. Denied, a new pipeline starts and appends (its markers topic is empty); the next
+/// start, which reads the marker back, fails transiently: the pipeline retries it.
 #[tokio::test]
 async fn the_markers_group_needs_describe() {
     require_it!();
-    let c = with_a_marker("aclgroup").await;
+    let c = sasl_config(&unique("aclgroup"));
     let group = c.consumer().get("group.id").unwrap().to_owned();
-    let _denied = Denied::new("Describe", "--group", &group);
+    let _denied = Denied::new("Describe", &["--group", &group]);
+    start_and_append(c.clone()).await;
     let e = start(c).await.unwrap_err();
     eprintln!("the markers group {group} denied Describe: {e}");
+    assert!(matches!(e, SinkError::Transient { .. }), "{e}");
     assert!(e.to_string().contains("Group authorization failed"), "{e}");
 }
 
@@ -174,22 +171,26 @@ async fn the_markers_group_needs_describe() {
 async fn the_transactional_id_needs_write() {
     require_it!();
     let c = sasl_config(&unique("acltxn"));
-    let _denied = Denied::new("Write", "--transactional-id", &c.transactional_id());
+    let _denied = Denied::new("Write", &["--transactional-id", &c.transactional_id()]);
     let e = start(c).await.unwrap_err();
     eprintln!("the transactional id denied Write: {e}");
+    assert!(matches!(e, SinkError::Permanent { .. }), "{e}");
     assert!(e.to_string().contains("init_transactions"), "{e}");
     assert!(e.to_string().contains("uthorization"), "{e}");
 }
 
-/// The writer's start reads its markers back: `Read` on the markers topic.
+/// The writer's start reads its markers back: `Read` on the markers topic. Denied, a new
+/// pipeline starts and appends (its markers topic is empty); the next start fails transiently.
 #[tokio::test]
 async fn the_markers_topic_needs_read() {
     require_it!();
-    let c = with_a_marker("aclread").await;
-    let _denied = Denied::new("Read", "--topic", &c.markers_topic());
+    let c = sasl_config(&unique("aclread"));
+    let _denied = Denied::new("Read", &["--topic", &c.markers_topic()]);
+    start_and_append(c.clone()).await;
     let e = start(c).await.unwrap_err();
     eprintln!("the markers topic denied Read: {e}");
-    assert!(e.to_string().contains("uthorization"), "{e}");
+    assert!(matches!(e, SinkError::Transient { .. }), "{e}");
+    assert!(e.to_string().contains("Topic authorization failed"), "{e}");
 }
 
 /// The producer finds its transactions' coordinator with `Describe` on the transactional id.
@@ -197,40 +198,58 @@ async fn the_markers_topic_needs_read() {
 async fn the_transactional_id_needs_describe() {
     require_it!();
     let c = sasl_config(&unique("acltxnd"));
-    let _denied = Denied::new("Describe", "--transactional-id", &c.transactional_id());
+    let _denied = Denied::new("Describe", &["--transactional-id", &c.transactional_id()]);
     let e = start(c).await.unwrap_err();
     eprintln!("the transactional id denied Describe: {e}");
+    assert!(matches!(e, SinkError::Permanent { .. }), "{e}");
     assert!(e.to_string().contains("init_transactions"), "{e}");
     assert!(e.to_string().contains("uthorization"), "{e}");
 }
 
 /// The start checks the markers topic's `cleanup.policy`: `DescribeConfigs`. Denied, the broker
 /// answers without the config, which the start can't tell from a topic not yet visible: it asks
-/// again until its call timeout, then fails without naming the authorization.
+/// again until its call timeout, then fails transiently without naming the authorization. A new
+/// pipeline's start checks it too.
 #[tokio::test]
 async fn the_markers_topic_needs_describe_configs() {
     require_it!();
-    let c = with_a_marker("aclcfg").await;
-    let _denied = Denied::new("DescribeConfigs", "--topic", &c.markers_topic());
+    let c = sasl_config(&unique("aclcfg"));
+    let _denied = Denied::new("DescribeConfigs", &["--topic", &c.markers_topic()]);
     let e = start(c).await.unwrap_err();
     eprintln!("the markers topic denied DescribeConfigs: {e}");
+    assert!(matches!(e, SinkError::Transient { .. }), "{e}");
     assert!(e.to_string().contains("no cleanup.policy"), "{e}");
 }
 
 /// An append writes the table's messages in the transaction: `Write` on the table's topic.
-/// Denied, the append fails and commits nothing.
+/// Denied, the append fails transiently and commits nothing. The error doesn't name the
+/// authorization: librdkafka fails the transaction's queued messages as `PurgeQueue`, and
+/// that is what the delivery reports carry (measured), so the writer retries the append.
 #[tokio::test]
 async fn the_table_topic_needs_write() {
     require_it!();
     let c = sasl_config(&unique("aclwrite"));
     let topic = format!("{}.public.items", c.prefix);
-    let _denied = Denied::new("Write", "--topic", &topic);
+    let _denied = Denied::new("Write", &["--topic", &topic]);
     let s = bound(c);
     s.ensure_table(&spec(true)).await.unwrap();
     let e = append(&s, log(&[(10, &[(INS, 1, "a")])]), 1)
         .await
         .unwrap_err();
     eprintln!("the table's topic denied Write: {e}");
-    // The broker refuses the message; the transaction is aborted, its queue purged.
+    assert!(matches!(e, SinkError::Transient { .. }), "{e}");
     assert!(e.to_string().contains("delivering a message"), "{e}");
+    assert!(e.to_string().contains("Purged in queue"), "{e}");
+}
+
+/// The sink needs no ACL on the Cluster resource: with every cluster operation denied
+/// (`IdempotentWrite`, `Create`, `DescribeConfigs` among them), a new pipeline starts, appends,
+/// and starts again (reading its marker back).
+#[tokio::test]
+async fn the_cluster_needs_no_acl() {
+    require_it!();
+    let c = sasl_config(&unique("aclcluster"));
+    let _denied = Denied::new("All", &["--cluster"]);
+    start_and_append(c.clone()).await;
+    start(c).await.unwrap();
 }

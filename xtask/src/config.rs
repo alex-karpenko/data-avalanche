@@ -300,7 +300,12 @@ pub(crate) fn page() -> String {
          **Rules** link to the [validation rules]({BASE}/reference/validation-rules/) that check \
          the key. `<name>` is a pipeline's name, `<key>` a key the operator chooses. The \
          [configuration guide]({BASE}/configuration/overview/) explains the file's structure, \
-         `${{VAR}}` substitution and how `defaults` merge.\n\n",
+         `${{VAR}}` substitution and how `defaults` merge.\n\n\
+         A **Default** of `required` means the key must be given; `required in the block` \
+         only when its section's block is given (`required in catalog.glue`: when that \
+         sub-block is). `required with …` names the case: a key of the same section as the \
+         **Key** column spells it, any other by its path without `globals.` or \
+         `pipelines.<name>.`.\n\n",
     );
     for (block, keys) in &blocks {
         let title = match *block {
@@ -664,8 +669,45 @@ mod tests {
             let url = format!("pipelines.*.{side}.kafka.schema_registry.url");
             assert_eq!(
                 default_of(docs[url.as_str()].default),
-                "required with encoding avro or protobuf",
+                format!("required with {side}.kafka.encoding avro or protobuf"),
                 "{url}"
+            );
+        }
+    }
+
+    /// A Default's case names the key it depends on as the page shows it: a key of the row's own
+    /// section as its Key column does, any other by its path without `globals.` or
+    /// `pipelines.<name>.` (`required with {prefix} in topic` names `topic`).
+    #[test]
+    fn required_cases_name_their_keys_one_way() {
+        let keys: BTreeSet<String> = config_keys().into_iter().map(|k| k.path).collect();
+        for d in FIELD_DOCS {
+            let default = default_of(d.default);
+            let Some(case) = default.strip_prefix("required with ") else {
+                continue;
+            };
+            let case = case.split_once(" in ").map_or(case, |(placeholder, key)| {
+                if placeholder.starts_with('{') {
+                    key
+                } else {
+                    case
+                }
+            });
+            let word = case.split([' ', ',', ';']).next().unwrap_or_default();
+            let section = if d.path.starts_with(ICEBERG) {
+                ICEBERG
+            } else {
+                block_of(d.path)
+            };
+            let sibling = keys.contains(&format!("{section}.{word}"));
+            let path = word.contains('.')
+                && ["globals", "pipelines.*"]
+                    .iter()
+                    .any(|root| keys.contains(&format!("{root}.{word}")));
+            assert!(
+                sibling || path,
+                "{}: `{default}` names `{word}`, neither a key of its section nor a path",
+                d.path
             );
         }
     }

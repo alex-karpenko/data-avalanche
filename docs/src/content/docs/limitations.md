@@ -58,6 +58,23 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
   the pipeline starts: restart it once the topic exists
   ([topics and tables](/data-avalanche/configuration/kafka-source/#topics-and-tables)).
 
+PostgreSQL, MySQL and MariaDB refuse what they can't read whole:
+
+- **A PostgreSQL database must be `UTF8`.** The start refuses any other encoding
+  ([PostgreSQL](/data-avalanche/configuration/sources/#postgresql)).
+- **`UNLOGGED` tables aren't replicated**: PostgreSQL doesn't publish them. A pattern skips one
+  with a warning; one named in `tables.include` halts `TABLE_NOT_REPLICABLE`.
+- **A row filter or a column list halts the table.** Under `slot_management: require_existing`, or
+  a publication `FOR ALL TABLES`, a tracked table published with either (PostgreSQL 15 and later)
+  halts `TABLE_NOT_REPLICABLE`: the changes the filter drops never reach the stream
+  ([what the publication publishes](/data-avalanche/configuration/sources/#postgresql)).
+- **MySQL and MariaDB read the UTF-8 family, `latin1` and `binary`.** A character column in any
+  other character set halts its table `SCHEMA_MISMATCH`
+  ([type mapping](/data-avalanche/reference/type-mapping/#mysql-and-mariadb)).
+- **No two-phase XA.** An `XA PREPARE` that holds rows of tracked tables stops the pipeline: the
+  rows can still roll back after they are logged
+  ([the binlog stops that carry no code](/data-avalanche/runbooks/halted-table/#the-binlog-stops-that-carry-no-code)).
+
 ## Tables without a key
 
 - **Mirror mode doesn't track them.** On PostgreSQL, MySQL and MariaDB a pattern skips such a
