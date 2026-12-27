@@ -26,7 +26,7 @@ Each version below runs in the repository's tests, from the images of `test-infr
 | MariaDB 11.4 | weekly |
 | MariaDB 10.11 | weekly |
 
-MySQL runs with and without GTIDs; MariaDB also with its InnoDB-based binlog (12.3).
+On every change the MySQL source's tests also run on MySQL 9.7 without GTIDs and on MariaDB 12.3 in file and position mode and with its InnoDB-based binlog (GTIDs only); the full end-to-end run on the InnoDB-based binlog is weekly.
 
 ## Kafka
 
@@ -43,7 +43,7 @@ MySQL runs with and without GTIDs; MariaDB also with its InnoDB-based binlog (12
 | RustFS (an S3 store) 1.0.7 | every change |
 | Azurite (an Azure Blob emulator) 3.38.0 | every change |
 | Amazon S3 (a real bucket) | weekly |
-| Google Cloud Storage (a real bucket) | every change and weekly |
+| Google Cloud Storage (a real bucket) | every change (not from forks, which have no credentials), and weekly |
 | Azure Blob Storage (a real bucket) | weekly |
 
 ## Kubernetes

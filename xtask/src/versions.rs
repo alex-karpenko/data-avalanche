@@ -258,7 +258,9 @@ fn page_from(all: &[Svc], wf: &Workflows) -> String {
         &rows(all, wf, &["PostgreSQL", "MySQL", "MariaDB"]),
     );
     out.push_str(
-        "MySQL runs with and without GTIDs; MariaDB also with its InnoDB-based binlog (12.3).\n\n",
+        "On every change the MySQL source's tests also run on MySQL 9.7 without GTIDs and on \
+         MariaDB 12.3 in file and position mode and with its InnoDB-based binlog (GTIDs only); \
+         the full end-to-end run on the InnoDB-based binlog is weekly.\n\n",
     );
 
     out.push_str("## Kafka\n\n");
@@ -281,8 +283,8 @@ fn page_from(all: &[Svc], wf: &Workflows) -> String {
     let real = |store: &str, label: &str| {
         let weekly = stores.iter().any(|s| s == store);
         let tested = match (store == "gcs" && gcs_every_change, weekly) {
-            (true, true) => "every change and weekly",
-            (true, false) => "every change",
+            (true, true) => "every change (not from forks, which have no credentials), and weekly",
+            (true, false) => "every change (not from forks, which have no credentials)",
             (false, true) => "weekly",
             (false, false) => "not in a run",
         };
@@ -390,7 +392,7 @@ mod tests {
     fn the_cloud_stores_follow_the_workflows() {
         let page = page();
         assert!(
-            page.contains("| Google Cloud Storage (a real bucket) | every change and weekly |")
+            page.contains("| Google Cloud Storage (a real bucket) | every change (not from forks, which have no credentials), and weekly |")
         );
         assert!(page.contains("| Amazon S3 (a real bucket) | weekly |"));
         assert!(page.contains("| Azure Blob Storage (a real bucket) | weekly |"));
