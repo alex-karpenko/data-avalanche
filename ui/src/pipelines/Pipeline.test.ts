@@ -245,6 +245,10 @@ describe("a pipeline's page", () => {
     t.page.figures = liveFigures();
     await settle();
     expect(t.querySelector('.retrying')).toBeNull();
+    // In error, the text its last status kept is no retry.
+    t.page.figures = { ...liveFigures(), actual: 'error', worker: { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' } };
+    await settle();
+    expect(t.querySelector('.retrying')).toBeNull();
   });
 
   it('says when the generation has no such pipeline', async () => {

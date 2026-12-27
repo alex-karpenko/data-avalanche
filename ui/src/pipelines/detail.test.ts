@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
-import type { SinkAt } from '../model/types';
+import type { Figures, SinkAt } from '../model/types';
 import { activity, codeLink, header, marks, position, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
 
@@ -21,6 +21,21 @@ describe("a pipeline's page", () => {
     // No worker's figures (the owner not asked yet): the status says it.
     expect(retrying(null, detail({ degraded: 'transient source error: x' }))).toBe('Retrying: transient source error: x');
     expect(retrying(null, null)).toBeNull();
+  });
+
+  it('says it retries only while it is starting or running, its figures\' state before its status\'s', () => {
+    const failing = { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' };
+    const fig = (actual: Figures['actual']): Figures => ({ ...liveFigures(), actual, worker: failing });
+    expect(retrying(fig('starting'), detail())).toBe('Retrying: transient sink failure: Topic authorization failed');
+    for (const actual of ['error', 'paused', 'stopped'] as const) {
+      expect(retrying(fig(actual), detail()), actual).toBeNull();
+      expect(retrying(null, detail({ actual_state: actual, degraded: 'transient source error: x' })), actual).toBeNull();
+    }
+    // The figures' state wins: a status still `running` doesn't show a stopped worker's text.
+    expect(retrying(fig('error'), detail({ actual_state: 'running' }))).toBeNull();
+    expect(retrying(null, detail({ actual_state: 'starting', degraded: 'transient source error: x' }))).toBe(
+      'Retrying: transient source error: x',
+    );
   });
 
   it("links a halt code to its entry in the reference, anchored by the code in lower case", () => {
