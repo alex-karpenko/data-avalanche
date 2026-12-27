@@ -348,10 +348,17 @@ sink:
   `encoding` (`json` | `avro` | `protobuf`) with `schema_registry` (the sink's block). Avro has a
   binary decoder of our own over the schema text, since `arrow-avro` doesn't surface `connect.*`
   attributes; Protobuf is `protox` and `prost-reflect`, with Confluent's `meta.proto` and
-  `decimal.proto` bundled and the missing `field_meta` import added (K12's goldens). Hostile
-  schemas are bounded. Types: `Type_Mapping.md`, Hop 1 for a Kafka source.
+  `decimal.proto` bundled and the missing `field_meta` import added (K12's goldens). An Avro
+  schema is read with its registry references too. Hostile schemas are bounded. Types:
+  `Type_Mapping.md`, Hop 1 for a Kafka source.
+- **A scalar key** (an upsert topic after `ExtractField$Key`) names no fields: the identifier is
+  `tables.primary_key` (else `NO_IDENTIFIER` in mirror, keyless in changelog), and with one
+  column a tombstone is a delete of it. A change whose identifier column is null halts the table
+  `SCHEMA_MISMATCH`, in every encoding (a Protobuf NULL decimal under the converter's default
+  `optional.for.nullables=false` reads as null).
 - **A table's schema at start** (D-M21c.5): the writer's schema of the topic's newest message
-  (each partition read from 64 messages before its end; the newest by timestamp wins), else the
+  (each partition read from 64 messages before its end, 256 partitions at a time, each batch
+  within `timeouts.command`; the newest by timestamp wins), else the
   registry's latest version of the value's subject, else the table is skipped with a warning.
   - *Deviation (execution):* the columns are the newest message's; the identifier's key is that
     message's key schema, else the newest keyed message's (a Debezium truncate has no key), else
@@ -360,6 +367,11 @@ sink:
   `SchemaSignal { Columns }` comes inside the message's transaction before its change; `augment`
   diffs by name (add, drop, type, nullability; a rename is a drop and an add), and §7.2 of the
   schema-change spec classifies them. A schema `TableSchema::new` refuses halts the table.
+  - *Limit (DA-SRC-44, open):* a multi-partition topic read with lag interleaves writers from
+    before and after an upstream `ALTER`, and each switch is a signal. An added column flaps add,
+    soft-drop, add (a flush and an evolve each time); a widening flapped back (`int64` →
+    `int32`) halts `UNSAFE_DDL`. Projecting an older writer, or signalling only toward a newer
+    one, needs a ruling on Data-Flow Phase 2c.
 - **A replay reads the table's schema as it resolved** (D-M21c.7): each message's row is projected
   onto it by name (a missing column null, an extra one dropped, a narrower integer or `float32`
   widened, anything else `SCHEMA_MISMATCH`). The replay's last message decides whether a missing
@@ -370,7 +382,8 @@ sink:
   1.5.0, Oleksii may overrule).
 - **Failures** (D-M21c.9): a malformed message halts `TABLE_NOT_REPLICABLE`; a value its column
   can't take, `SCHEMA_MISMATCH`; a decimal past 38 digits under `error`, `NUMERIC_OVERFLOW`. A
-  registry that refuses (4xx, an unknown id) halts the table; one that can't answer ends the
+  registry that refuses (4xx but 408 and 429, an unknown id, a read's 2xx that isn't its JSON)
+  halts the table, and the refused id is kept, not asked again; one that can't answer ends the
   stream `Transient`, reopened from the durable position. A received message is kept until it is
   decoded (cancel safe). The halt's text is the registry error's own.
 - **KS-P1 keeps the halt; no `source` block passes through** (D-M21c.12, D-M21c.13): a Kafka

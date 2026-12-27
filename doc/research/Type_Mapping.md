@@ -934,7 +934,11 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   Delete, `r` Snapshot (an upsert as a live change), `t` Truncate; a tombstone is skipped; the
   columns are `after`'s schema, else `before`'s. `upsert`: a row is an Update, a tombstone is a
   Delete whose before-image is the key's fields, and a row whose `__deleted` is `"true"` is a
-  Delete (`__deleted` is never a column).
+  Delete (`__deleted` is never a column). A scalar key (`ExtractField$Key`) names no field: the
+  table's identifier comes from `tables.primary_key` (without it, a mirror's table halts
+  `NO_IDENTIFIER`), and when that is one column a tombstone is a Delete of it, the key its value
+  read through the column's type. With an identifier of more columns, a scalar-keyed tombstone
+  halts the table.
 - **Overrides** (`tables.column_type_overrides`, D-M21c.10) apply as the database sources' do:
   `string` is the value's text (numbers, decimals and UUIDs as text, dates and times as ISO text,
   a timestamp with zone with a `Z`, JSON as its text, a list as a JSON array; a byte column has no
@@ -951,16 +955,29 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   - a `map<..., confluent.type.Decimal>` value has no `field_meta`, so its declared scale is 0 and
     a value at another scale is refused;
   - with the converter's default `optional.for.nullables=false`, plain proto3 fields read as
-    required (K12 ran with `true`).
+    required (K12 ran with `true`), and a NULL becomes its type's default: a plain field's NULL
+    reads as `0` or `""`. A NULL decimal (`confluent.type.Decimal`, `VariableScaleDecimal`) is an
+    unset message, which reads as null; its column stays `NOT NULL` as declared. A decimal set
+    without its value's bytes is refused (Confluent writes a zero as one `0x00`).
+- **A null identifier.** A change with a null in an identifier column (its after-image, a
+  delete's before-image) halts its table `SCHEMA_MISMATCH` ("an identifier column is null"), in
+  any encoding: its key would merge with another's.
 - **Hostile schemas.** Avro and Protobuf schemas are bounded: a recursive schema, or one past
   100,000 nodes or 64 levels, is refused. A Protobuf schema's messages are refused lazily, per
   message, when a message of one is read (a recursive message nothing reads halts nothing), and
-  the messages of one schema together are capped at 1,000,000 nodes. An unset required Protobuf
-  decimal is refused too.
+  the messages of one schema together are capped at 1,000,000 nodes.
 - **A replayed delete's before-image.** A replayed message's row is projected onto the table's
   schema (D-M21c.7), so a replayed upsert-topic tombstone's before-image is full width with nulls,
-  where the live one is key-only (a live `__deleted: "true"` delete is full width already). A changelog sink's before-image differs between a replay and the
-  live stream.
+  where the live one is key-only (a live `__deleted: "true"` delete is full width already). A
+  changelog sink's before-image differs between a replay and the live stream.
+- **Interleaved writers (DA-SRC-44, open).** A multi-partition topic read with lag holds writers
+  from before and after an upstream `ALTER` side by side, since its partitions pass the change at
+  different offsets. Each live message whose writer differs from the stream's current schema is
+  a signal (Data-Flow Phase 2c), so the schema flaps between them: an added column goes add,
+  soft-drop, add, each a flush and an evolve; a widening flapped back (`int64` → `int32`) halts
+  the table `UNSAFE_DDL`. A fix (an older writer projected, not signalled) needs a spec ruling.
+- **Avro references.** An Avro writer's schema that references others (a named type of another
+  subject) is read with them: their named types are defined first, in any order.
 - **Avro names and subjects.** An Avro record name can't hold `-`. Under `subject_strategy:
   record` or `topic_record`, a topic like `db-1.public.t` names a record Debezium sanitises, so
   the subject won't match: use `topic`, or Debezium's sanitised names. This bites only where the

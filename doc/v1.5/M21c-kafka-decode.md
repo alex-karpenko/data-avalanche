@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-27
 domain: Data Flow
 tags: [v1.5, implementation-plan, m21c, kafka-source, debezium, schema-registry, avro, protobuf, decode]
 resolves: [DA-SRC-42, DA-SRC-43]
@@ -82,9 +82,17 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
 ## Global Constraints
 
 - **The codec's decode API** (`data_avalanche_codec::decode`, every name re-exported there):
+  > Deviation (execution): the decode types (`AvroSchema`, `Body`, `ChangeMessage`,
+  > `ConnectField`, `ConnectSchema`, `ConnectType`, `Datum`, `DecodeError`, `DecodeOptions`,
+  > `Envelope`, `NumericOverflow`, `ProtobufSchema`, and the constants) are also re-exported at the
+  > codec's root, as CLAUDE.md asks of every public type; the functions stay in `decode`.
   - `pub struct ConnectSchema { pub kind: ConnectType, pub optional: bool, pub name:
     Option<String>, pub parameters: BTreeMap<String, String> }`, with `new(kind)`, `fields()`
     and `field(name) -> Option<(usize, &ConnectField)>`.
+    > Deviation (execution): it also has `pub default: Option<Datum>`, the schema's default: a
+    > field a JSON message leaves out takes it, else null if optional, else the message is
+    > `Malformed` (a schema whose default doesn't fit is refused). Avro and Protobuf leave it
+    > `None`: their binary encodings write every field.
   - `pub enum ConnectType { Int8, Int16, Int32, Int64, Float32, Float64, Boolean, String, Bytes,
     Array(Box<ConnectSchema>), Map(Box<ConnectSchema>, Box<ConnectSchema>),
     Struct(Vec<ConnectField>) }`; `pub struct ConnectField { pub name: String, pub schema:
@@ -97,6 +105,13 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   - `pub struct DecodeOptions { pub envelope: Envelope, pub numeric_overflow: NumericOverflow,
     pub column_types: BTreeMap<String, LogicalType> }`, `Clone + Default`. `column_types` is one
     table's overrides, by column name.
+    > Deviation (execution, the whole-branch review): it also has `pub scalar_key:
+    > Option<String>`, the table's identifier column when the identifier is one column
+    > (`KafkaDecoder` sets it from `tables.primary_key`, else from the resolved identifier). An
+    > upsert topic's tombstone whose key is a scalar (`ExtractField$Key`) is a delete of that
+    > column, the key its value read through the column's type; without it, `Malformed`: "a
+    > tombstone whose key is a scalar, which names no column: tables.primary_key names its
+    > column".
   - `pub enum DecodeError { Malformed(String), Value { column: String, detail: String },
     Overflow { column: String } }` (`thiserror`).
   - `pub struct ChangeMessage { pub body: Body, pub columns: Option<Vec<ColumnSchema>>, pub key:
@@ -115,16 +130,52 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
       opts)`;
     - `protobuf_message(key: Option<(&ProtobufSchema, &[u8])>, value: Option<(&ProtobufSchema,
       &[u8])>, opts)`.
+      > Deviation (execution): the decimal rules as built (Task 7's review rounds, then the
+      > whole-branch review). A `confluent.type.Decimal` or a `VariableScaleDecimal` (its shape
+      > matched: `int32 scale`, `bytes value`, nothing else) is a value, required unless declared
+      > `optional`. An unset one reads as null, its column still `NOT NULL` as declared: under
+      > the converter's default `optional.for.nullables=false` a NULL becomes its type's default,
+      > for a message an unset one (K12's README). This supersedes Task 7's round-2 refusal of an
+      > unset decimal. One set without its value's bytes is refused (`DecodeError::Value`, "a
+      > decimal without its value's bytes"): Confluent writes a zero as one `0x00`. A
+      > `Decimal` at a scale other than its field's `scale` param is `Malformed`; a `map<…,
+      > Decimal>` value has no `field_meta`, so its declared scale is 0. A null in an identifier
+      > column is `KafkaDecoder`'s halt, not the codec's.
   - The schema readers:
     - `AvroSchema::parse(text: &str) -> Result<AvroSchema, DecodeError>` and `.connect() ->
       &ConnectSchema`;
+      > Deviation (execution, the whole-branch review): `AvroSchema::parse_with(text,
+      > references: &[(String, String)])` defines the referenced schemas' named types before
+      > the root's, in any order of the list (a reference that fails is undone and tried again
+      > after the others, until a pass defines none); `parse(text)` is `parse_with(text, &[])`.
+      > `KafkaDecoder` reads an Avro schema's references through `SchemaRegistry::references`, as
+      > a Protobuf schema's.
     - `ProtobufSchema::parse(text: &str, references: &[(String, String)]) -> Result<…>` and
       `.connect(index: usize) -> Option<ConnectSchema>`;
+      > Deviation (execution): a message Kafka Connect can't read is refused lazily, at its use,
+      > not by `parse`: `connect(i)` gives `None` for it (or past the file's messages), and a
+      > message of it is `Malformed`, so an unused recursive message refuses only itself.
+      > `refusal(index) -> Option<&DecodeError>` says why (`KafkaDecoder`'s start halt carries
+      > it); `message_name(bytes) -> Result<&str, DecodeError>` is the full name of the message
+      > a framed message's indexes name (the columns are cached per (id, message)); and
+      > `framed_connect(bytes) -> Result<&ConnectSchema, DecodeError>` (the whole-branch review)
+      > is that message's schema, its body unread (the start's key schema).
     - `json_schema(v: &serde_json::Value) -> Result<ConnectSchema, DecodeError>`;
+      > Deviation (execution, the whole-branch review): `json_key_schema(key: &[u8]) ->
+      > Result<Option<ConnectSchema>, DecodeError>` is a JSON key's schema, its payload unread:
+      > the start reads the newest keyed message's key schema alone, so an upsert topic's
+      > tombstone is never read as a change there.
     - `framed(bytes: &[u8]) -> Result<(u32, &[u8]), DecodeError>` (Confluent's magic byte `0`
       and the 4-byte big-endian schema id);
     - `row_columns(value: &ConnectSchema, opts) -> Result<Vec<ColumnSchema>, DecodeError>`;
     - `key_fields(key: &ConnectSchema) -> Vec<String>`.
+  > Deviation (execution): the schema bounds (Task 7's review rounds). An Avro or Protobuf
+  > schema is refused (`Malformed`) when recursive, past 100_000 Kafka Connect types
+  > (`MAX_SCHEMA_NODES`, every type an expansion makes counted, a named type at each use) or past
+  > 64 levels (`MAX_SCHEMA_DEPTH`); a Protobuf schema's messages built together are capped at
+  > 1_000_000 types (`MAX_FILE_NODES`), the message that would pass it refused. An Avro block may
+  > not claim more items than bytes left. One zigzag varint decoder serves Avro and Protobuf's
+  > message indexes (the whole-branch review).
 - **The source's seam** (`data_avalanche_source_kafka`, re-exported at the crate root):
   - `pub enum Decoded { Change { op: Op, before: Option<Row>, after: Option<Row>,
     commit_ts_micros: Option<i64> }, Truncate { commit_ts_micros: Option<i64> }, Skip }`.
@@ -146,7 +197,16 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     `column_types` by `schema.table.column`; `keyless` is a changelog pipeline.
   - `KafkaDecoder::new(config: DecoderConfig) -> Result<KafkaDecoder, SourceError>`; `impl
     Decoder for KafkaDecoder`.
+    > Deviation (execution, the whole-branch review): a change whose image holds a null in an
+    > identifier column (the after-image; a delete's before-image) halts its table
+    > `SCHEMA_MISMATCH`, the column named, "an identifier column is null", in every encoding. A
+    > registry schema id refused for good (the registry doesn't hold it or refuses it, or it
+    > doesn't parse) is kept beside the parsed ones, so a halted table's later messages don't
+    > ask the registry again; a transient failure isn't kept.
   - `pub(crate) const NEWEST_WINDOW: u64 = 64` (`consumer.rs`).
+    > Deviation (execution, the whole-branch review): `pub(crate) const NEWEST_BATCH: usize =
+    > 256`: the start reads the windows of 256 partitions at a time, each batch within its own
+    > `timeouts.command`, so a pipeline of many partitions isn't held to one deadline.
 - **The registry** (`data_avalanche_kafka`, re-exported there and by `sink-kafka` as before):
   - `RegisteredSchema { id: u32, kind: SchemaType, text: String, references:
     Vec<SchemaReference> }`; `SchemaReference { name, subject, version: u32 }`.
@@ -158,6 +218,14 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   - `strategy() -> SubjectStrategy`.
   - A schema id the registry doesn't hold is `RegistryError::NoSchema { id }` (permanent):
     `the schema registry holds no schema with id {id}`.
+    > Deviation (execution): reads have their own variants, `ReadRefused { what, status, message
+    > }` (a 4xx, a redirect, a schema type that isn't Avro or Protobuf; permanent) and
+    > `ReadFailed { what, status, message }` (a 5xx, a 429; transient), and `References { id,
+    > detail }` refuses a reference set (more than `MAX_REFERENCES`, one import name for two
+    > schemas). `pub const MAX_REFERENCES: usize = 256` caps one `references` call.
+    > The whole-branch review: a 408 is transient, as a 429 is (registering too); a read's 2xx
+    > whose body isn't the registry's JSON is `ReadRefused` ("schema_registry.url may not be a
+    > schema registry"), while a registration's stays transient.
 - **Config** (`data_avalanche_config`):
   - `KafkaEnvelope { Debezium => "debezium", Upsert => "upsert" }` (`config_enum!`, rule V-148).
   - `SourceKafka` gains `envelope: KafkaEnvelope` (default `Debezium`), `encoding:
@@ -312,6 +380,11 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     `AddColumn`, `DropColumn`, `ChangeType` (`narrowed: false`), `SetNotNull` and `DropNotNull`.
     A message's schema carries no column identity, so a rename is a drop and an add. §7.2 then
     classifies them as for any source.
+  > Limit (the whole-branch review, DA-SRC-44, open): a multi-partition topic read with lag
+  > interleaves writers from before and after an upstream `ALTER`, and each switch is a signal:
+  > an added column flaps add, soft-drop, add; a widening flapped back halts `UNSAFE_DDL`. The
+  > code follows the applied spec (Data-Flow Phase 2c); projecting an older writer, or signalling
+  > only toward a newer one, needs a spec ruling first.
 - **D-M21c.7 — a replay reads the table's schema as it resolved.**
   - Each replayed message's row is projected onto `Replay.schema` by name:
     - a column the message lacks is null;
