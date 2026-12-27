@@ -29,7 +29,7 @@ use crate::jobs::{Jobs, Taken};
 use crate::schema_change::{Planned, missing_columns, soft_dropped};
 use crate::session::{Core, End, Session};
 use crate::settings::Settings;
-use crate::status::Streak;
+use crate::status::{Retrying, Streak};
 use crate::{
     Command, CommitGuard, Exit, HookAction, HookPoint, Hooks, NoHooks, NoObserver, NoTimeline,
     Observer, Phase, RowsRead, Timeline, Tuning, Unguarded, WorkerError, WorkerStatus,
@@ -289,45 +289,6 @@ async fn drained_while(core: &mut Core, delay: std::time::Duration) -> bool {
                 Some(Command::Reconfigure(p)) => core.reconfigure(&p),
                 Some(Command::Drain) | None => return true,
             },
-        }
-    }
-}
-
-/// A retried call's last transient error, the worker's `degraded` from its first failure until
-/// the call ends, however it ends (DA-OPS-17): a start that retries a source or sink call says
-/// why it doesn't go on. Only its own text is cleared: the writer's, or another call's shown
-/// since, stays.
-struct Retrying<'a> {
-    status: &'a watch::Sender<WorkerStatus>,
-    shown: Option<String>,
-}
-
-impl<'a> Retrying<'a> {
-    fn new(status: &'a watch::Sender<WorkerStatus>) -> Self {
-        Self {
-            status,
-            shown: None,
-        }
-    }
-
-    fn failed(&mut self, error: &dyn std::fmt::Display) {
-        let text = error.to_string();
-        self.status
-            .send_modify(|st| st.degraded = Some(text.clone()));
-        self.shown = Some(text);
-    }
-}
-
-impl Drop for Retrying<'_> {
-    fn drop(&mut self) {
-        if let Some(text) = self.shown.take() {
-            self.status.send_if_modified(|st| {
-                let own = st.degraded.as_deref() == Some(text.as_str());
-                if own {
-                    st.degraded = None;
-                }
-                own
-            });
         }
     }
 }
@@ -4848,6 +4809,135 @@ mod tests {
             rx.borrow().degraded.as_deref(),
             Some("table b: the writer's")
         );
+    }
+
+    /// DA-OPS-17: the writer's failing commit is `degraded`; a session that ends while it is
+    /// (the lease lapses mid-retry, the writer is cut off) takes the text with it, so the
+    /// worker's last status doesn't show it beside its end.
+    #[tokio::test]
+    async fn a_writers_degraded_ends_with_its_session() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.sink
+            .fail(SinkOp::Commit, None, usize::MAX, || SinkError::Transient {
+                reason: "throttled".into(),
+            });
+        let guard = Arc::new(crate::test_support::Switch::default());
+        let mut d = deps(&w);
+        d.guard = guard.clone();
+        let end = run_with(&mode("mode: never"), d, async |h| {
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            let mut st = h.status.clone();
+            let shown = tokio::time::timeout(
+                Duration::from_secs(5),
+                st.wait_for(|s| s.degraded.is_some()),
+            )
+            .await
+            .expect("the writer shows its failing commit")
+            .unwrap()
+            .degraded
+            .clone();
+            assert_eq!(shown.as_deref(), Some("table public.a: throttled"));
+            guard.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tokio::time::timeout(Duration::from_secs(5), st.wait_for(|_| false)).await;
+            assert_eq!(h.status.borrow().degraded, None, "the session took it");
+        })
+        .await;
+        assert!(matches!(end, Err(WorkerError::LeaseLost)), "{end:?}");
+    }
+
+    /// Review Focus 2: a retry loop that ends without success (a permanent error, a lapsed
+    /// lease, its future dropped) leaves nothing degraded, having shown its error meanwhile.
+    #[tokio::test]
+    async fn a_retry_that_ends_without_success_leaves_nothing_degraded() {
+        let (status, rx) = watch::channel(WorkerStatus::default());
+        let throttled = || SinkError::Transient {
+            reason: "throttled".into(),
+        };
+        let shown = || rx.borrow().degraded.clone();
+
+        // Transient, then permanent.
+        let calls = AtomicUsize::new(0);
+        let seen = std::sync::Mutex::new(None);
+        let r: Result<(), _> = sink_retry(
+            &fast(),
+            &status,
+            || Ok(()),
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    *seen.lock().unwrap() = shown();
+                }
+                async move {
+                    Err(match n {
+                        0 => throttled(),
+                        _ => SinkError::Permanent {
+                            reason: "refused".into(),
+                        },
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(
+            matches!(r, Err(WorkerError::Sink(SinkError::Permanent { .. }))),
+            "{r:?}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("transient sink failure: throttled")
+        );
+        assert_eq!(shown(), None, "a permanent error clears it");
+
+        // Transient, then the lease lapses: `may_write` refuses the next try.
+        let lapsed = AtomicBool::new(false);
+        let r: Result<(), _> = sink_retry(
+            &fast(),
+            &status,
+            || {
+                if lapsed.load(std::sync::atomic::Ordering::SeqCst) {
+                    *seen.lock().unwrap() = shown();
+                    Err(WorkerError::LeaseLost)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                lapsed.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Err(throttled()) }
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(WorkerError::LeaseLost)), "{r:?}");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("transient sink failure: throttled")
+        );
+        assert_eq!(shown(), None, "a lapsed lease clears it");
+
+        // Transient for ever, the retry cut off: its future is dropped.
+        *seen.lock().unwrap() = None;
+        let r = tokio::time::timeout(
+            Duration::from_millis(50),
+            write_retry(
+                &fast(),
+                &status,
+                || Ok(()),
+                || {
+                    if let Some(text) = shown() {
+                        *seen.lock().unwrap() = Some(text);
+                    }
+                    async { Err::<(), _>(SourceError::Transient("connection refused".into())) }
+                },
+            ),
+        )
+        .await;
+        assert!(r.is_err(), "still retrying when cut off");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("transient source error: connection refused")
+        );
+        assert_eq!(shown(), None, "a dropped retry clears it");
     }
 
     fn noted() -> TableSchema {

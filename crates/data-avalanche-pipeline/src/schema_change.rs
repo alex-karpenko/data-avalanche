@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use tracing::Instrument;
 use tracing::field::Empty;
 
+use crate::status::Retrying;
 use crate::{CommitGuard, Observer, Tuning, WorkerError, WorkerStatus};
 
 /// The sink table's columns `source` doesn't have, the lineage and internal columns aside:
@@ -247,16 +248,15 @@ impl Evolver<'_> {
             table: table.clone(),
             changes: safe,
         };
+        // Shown while it is retried, cleared however it ends: applied, halted, fenced, a lost
+        // lease (DA-OPS-17).
+        let mut shown = Retrying::new(self.status);
         let mut attempt = 0;
         loop {
             if !self.guard.may_commit() {
                 return Err(WorkerError::LeaseLost);
             }
-            let outcome = self.sink.evolve(table, &delta, self.owner_epoch).await;
-            if attempt > 0 && outcome.is_ok() {
-                self.status.send_modify(|st| st.degraded = None);
-            }
-            match outcome {
+            match self.sink.evolve(table, &delta, self.owner_epoch).await {
                 Ok(EvolveOutcome::Applied) => return Ok(Ok(None)),
                 Ok(EvolveOutcome::Degraded { warning }) => {
                     return Ok(Ok(Some(format!("table {table}: {warning}"))));
@@ -271,8 +271,7 @@ impl Evolver<'_> {
                     });
                 }
                 Err(SinkError::Transient { reason }) => {
-                    self.status
-                        .send_modify(|st| st.degraded = Some(format!("table {table}: {reason}")));
+                    shown.failed(&format!("table {table}: {reason}"));
                     tokio::time::sleep(self.tuning.sink_backoff.delay(attempt)).await;
                     attempt += 1;
                 }
