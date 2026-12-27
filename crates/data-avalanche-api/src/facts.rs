@@ -246,8 +246,14 @@ mod tests {
         assert_eq!(v["registry"]["subject_strategy"], "topic");
         assert!(v.get("location").is_none());
         let text = v.to_string();
-        for secret in ["sasl-secret", "reg-secret", "\"su\"", "\"ru\""] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+        for (index, needle) in ["sasl-secret", "reg-secret", "\"su\"", "\"ru\""]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                !text.contains(needle),
+                "a credential (needle {index}) reached the facts"
+            );
         }
     }
 
