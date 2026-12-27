@@ -34,8 +34,8 @@ and the binary's build refuses to go on without it.
 
 The binary carries the [Kafka sink](/data-avalanche/configuration/kafka/): its build compiles
 librdkafka from source (with cmake, and the OpenSSL librdkafka uses for Kafka's TLS). A binary built
-without it (`cargo build --no-default-features`) refuses a `sink.type: kafka` pipeline at start,
-and runs the others.
+without it (`cargo build --no-default-features`) refuses a `sink.type: kafka` pipeline and a
+`source.type: kafka` pipeline at start, and runs the others.
 
 ## The command line
 

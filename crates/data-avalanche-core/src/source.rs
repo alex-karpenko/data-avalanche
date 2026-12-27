@@ -385,8 +385,9 @@ pub struct InFlightTxn {
 /// [`SourceConnector::augment`] (channel C) says what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaHint {
-    /// The columns the stream now carries for the table, in order, as the source decodes them
-    /// (PostgreSQL Relation message). `nullable` is unknown in-band and set to `true`;
+    /// The columns the stream now carries for the table, in order, as the source decodes them.
+    /// PostgreSQL's Relation message doesn't say whether a column is nullable, so its columns
+    /// are `nullable: true`; a Kafka source's carry the writer's schema's nullability.
     /// `source_ordinal` is `None`.
     Columns(Vec<ColumnSchema>),
     /// A DDL statement on the table (MySQL `QUERY_EVENT`).
