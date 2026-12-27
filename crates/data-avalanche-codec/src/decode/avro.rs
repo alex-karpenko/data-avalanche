@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
 use super::{
-    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, malformed,
-    message, too_deep, too_large,
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Varint,
+    malformed, message, too_deep, too_large, zigzag,
 };
 
 /// A writer schema from the registry, parsed.
@@ -51,9 +51,48 @@ impl AvroSchema {
     /// [`DecodeError::Malformed`] for a schema that isn't Avro, or one Kafka Connect can't read (a
     /// union of other branches than `null` and one type).
     pub fn parse(text: &str) -> Result<Self, DecodeError> {
-        let v: Value = serde_json::from_str(text)
-            .map_err(|e| DecodeError::Malformed(format!("an Avro schema that isn't JSON: {e}")))?;
+        Self::parse_with(text, &[])
+    }
+
+    /// `text`, the registry's schema, with the schemas it references (`references`: each one's
+    /// name and text, as the registry client's `references` reads them, transitively): their
+    /// named types are defined before `text`'s, so `text` can use them. A reference may use
+    /// another's types, in any order of the list.
+    ///
+    /// # Errors
+    /// As [`Self::parse`]; and a reference that isn't an Avro schema, or uses a type no reference
+    /// defines.
+    pub fn parse_with(text: &str, references: &[(String, String)]) -> Result<Self, DecodeError> {
+        let json = |what: &str, t: &str| -> Result<Value, DecodeError> {
+            serde_json::from_str(t)
+                .map_err(|e| DecodeError::Malformed(format!("{what} that isn't JSON: {e}")))
+        };
         let mut p = Parser::default();
+        let mut left = references
+            .iter()
+            .map(|(name, t)| {
+                json(&format!("the Avro reference {name:?}"), t).map(|v| (name.as_str(), v))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each pass defines the references whose types are all defined; one that fails is undone
+        // and tried in the next pass, until a pass defines none.
+        while !left.is_empty() {
+            let mut failed = None;
+            let before = left.len();
+            left.retain(|(name, v)| match p.attempt(v) {
+                Ok(()) => false,
+                Err(e) => {
+                    failed.get_or_insert_with(|| {
+                        DecodeError::Malformed(format!("the Avro reference {name:?}: {e}"))
+                    });
+                    true
+                }
+            });
+            if left.len() == before {
+                return Err(failed.expect("a reference failed"));
+            }
+        }
+        let v = json("an Avro schema", text)?;
         let root = p.node(&v, "")?;
         let connect = p.connect(root, &mut Walk::default(), 1)?;
         Ok(Self {
@@ -190,19 +229,10 @@ impl Reader<'_> {
 
     /// A zigzag varint.
     fn long(&mut self) -> Result<i64, DecodeError> {
-        let mut v: u64 = 0;
-        for shift in (0..64).step_by(7) {
-            let b = self.byte()?;
-            v |= u64::from(b & 0x7F) << shift;
-            if shift == 63 && b > 1 {
-                return Err(malformed("an Avro varint past 64 bits"));
-            }
-            if b & 0x80 == 0 {
-                #[expect(clippy::cast_possible_wrap, reason = "zigzag decoding")]
-                return Ok(((v >> 1) as i64) ^ -((v & 1) as i64));
-            }
-        }
-        Err(malformed("an Avro varint past 64 bits"))
+        zigzag(&mut self.bytes).map_err(|e| match e {
+            Varint::CutShort => malformed("an Avro datum cut short"),
+            Varint::TooLong => malformed("an Avro varint past 64 bits"),
+        })
     }
 
     fn string(&mut self) -> Result<String, DecodeError> {
@@ -257,9 +287,37 @@ struct Walk {
 struct Parser {
     nodes: Vec<Node>,
     named: HashMap<String, usize>,
+    /// Each name defined, with what it named before: what [`Self::attempt`] undoes.
+    defined: Vec<(String, Option<usize>)>,
 }
 
 impl Parser {
+    /// `v`'s named types defined, or, when it can't be read (it uses a type not defined yet),
+    /// nothing: what it defined before failing is undone.
+    fn attempt(&mut self, v: &Value) -> Result<(), DecodeError> {
+        let (nodes, defined) = (self.nodes.len(), self.defined.len());
+        match self.node(v, "") {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let undone: Vec<_> = self.defined.drain(defined..).rev().collect();
+                for (name, was) in undone {
+                    match was {
+                        Some(at) => self.named.insert(name, at),
+                        None => self.named.remove(&name),
+                    };
+                }
+                self.nodes.truncate(nodes);
+                Err(e)
+            }
+        }
+    }
+
+    /// `full` names node `at`.
+    fn define(&mut self, full: String, at: usize) {
+        let was = self.named.insert(full.clone(), at);
+        self.defined.push((full, was));
+    }
+
     fn push(&mut self, kind: Kind, props: serde_json::Map<String, Value>) -> usize {
         self.nodes.push(Node { kind, props });
         self.nodes.len() - 1
@@ -297,7 +355,7 @@ impl Parser {
                         let (full, ns) = full_name(o, namespace)?;
                         // Reserve the name first, so a field can refer to it (`connect` then refuses the cycle).
                         let at = self.push(Kind::Record(full.clone(), vec![]), props);
-                        self.named.insert(full.clone(), at);
+                        self.define(full.clone(), at);
                         let mut fields = vec![];
                         for f in o
                             .get("fields")
@@ -327,7 +385,7 @@ impl Parser {
                             .collect::<Option<Vec<_>>>()
                             .ok_or_else(|| malformed("an Avro enum symbol that isn't a string"))?;
                         let at = self.push(Kind::Enum(symbols), props);
-                        self.named.insert(full, at);
+                        self.define(full, at);
                         Ok(at)
                     }
                     "fixed" => {
@@ -338,7 +396,7 @@ impl Parser {
                             .and_then(|s| usize::try_from(s).ok())
                             .ok_or_else(|| malformed("an Avro fixed without its size"))?;
                         let at = self.push(Kind::Fixed(size), props);
-                        self.named.insert(full, at);
+                        self.define(full, at);
                         Ok(at)
                     }
                     "array" => {
@@ -611,6 +669,60 @@ mod tests {
         let f = s.connect().fields();
         assert_eq!(f[2].schema, f[1].schema);
         assert_ne!(f[2].schema, f[0].schema);
+    }
+
+    /// A root that uses a named type of a reference reads it; a reference that uses another's
+    /// type reads in either order of the list; without its references the root's type isn't
+    /// defined, and a reference whose type no reference defines is refused, naming it.
+    #[test]
+    fn references_define_their_named_types_before_the_root() {
+        let root = r#"{"type": "record", "name": "Envelope", "namespace": "shop", "fields": [
+            {"name": "money", "type": "common.Money"},
+            {"name": "kind", "type": ["null", "common.Kind"]}]}"#;
+        let money = r#"{"type": "record", "name": "Money", "namespace": "common", "fields": [
+            {"name": "amount", "type": "long"}, {"name": "unit", "type": "common.Unit"}]}"#;
+        let unit = r#"{"type": "enum", "name": "Unit", "namespace": "common", "symbols": ["EUR"]}"#;
+        let kind = r#"{"type": "enum", "name": "Kind", "namespace": "common", "symbols": ["A"]}"#;
+        let r = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+        for refs in [
+            vec![r("money", money), r("unit", unit), r("kind", kind)],
+            vec![r("unit", unit), r("kind", kind), r("money", money)],
+        ] {
+            let s = AvroSchema::parse_with(root, &refs).unwrap();
+            let fields = s.connect().fields();
+            assert_eq!(fields[0].schema.name.as_deref(), Some("common.Money"));
+            assert_eq!(
+                fields[0].schema.fields()[1].schema.kind,
+                ConnectType::String
+            );
+            assert!(fields[1].schema.optional);
+            // The datum reads through the reference's types: amount 5, unit 0, kind 1 → index 0.
+            let datum = s
+                .datum(
+                    s.root,
+                    &mut Reader {
+                        bytes: &[10, 0, 2, 0],
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                datum,
+                Datum::Struct(vec![
+                    Datum::Struct(vec![Datum::Int(5), Datum::String("EUR".into())]),
+                    Datum::String("A".into()),
+                ])
+            );
+        }
+        assert_eq!(
+            AvroSchema::parse(root).unwrap_err(),
+            DecodeError::Malformed("an Avro type \"common.Money\" not defined".into())
+        );
+        assert_eq!(
+            AvroSchema::parse_with(root, &[r("money", money), r("kind", kind)]).unwrap_err(),
+            DecodeError::Malformed(
+                "the Avro reference \"money\": an Avro type \"common.Unit\" not defined".into()
+            )
+        );
     }
 
     #[test]

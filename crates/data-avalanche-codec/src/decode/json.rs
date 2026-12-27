@@ -26,8 +26,19 @@ pub fn json_message(
     message(key, value, opts)
 }
 
-fn side(bytes: Option<&[u8]>, what: &str) -> Result<Side, DecodeError> {
-    let Some(bytes) = bytes else { return Ok(None) };
+/// The schema of a JSON message's key (`key`), its payload unread: what names the table's
+/// identifier. `None` for a null key, or one whose schema and payload are both null.
+///
+/// # Errors
+/// [`DecodeError::Malformed`] for bytes that aren't a `JsonConverter` message with its schema.
+pub fn json_key_schema(key: &[u8]) -> Result<Option<ConnectSchema>, DecodeError> {
+    split(key, "key")?
+        .map(|(schema, _)| connect_schema(&schema))
+        .transpose()
+}
+
+/// A side's `schema` and `payload`; `None` for a null, or a null schema with a null payload.
+fn split(bytes: &[u8], what: &str) -> Result<Option<(Value, Value)>, DecodeError> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| DecodeError::Malformed(format!("the {what} isn't JSON: {e}")))?;
     if v.is_null() {
@@ -51,6 +62,14 @@ fn side(bytes: Option<&[u8]>, what: &str) -> Result<Side, DecodeError> {
             Err(no_schema())
         };
     }
+    Ok(Some((schema, payload)))
+}
+
+fn side(bytes: Option<&[u8]>, what: &str) -> Result<Side, DecodeError> {
+    let Some(bytes) = bytes else { return Ok(None) };
+    let Some((schema, payload)) = split(bytes, what)? else {
+        return Ok(None);
+    };
     let schema = connect_schema(&schema)?;
     if payload.is_null() {
         return Ok(None);
@@ -143,25 +162,25 @@ pub(crate) fn connect_schema(v: &Value) -> Result<ConnectSchema, DecodeError> {
 
 /// `v` as `s` describes it.
 fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
-    let shown = v.to_string();
-    let wrong = || DecodeError::Malformed(format!("{at}: {shown} doesn't fit its schema"));
+    // The text is built only when a value doesn't fit: not at every node of every message.
+    let wrong = |v: &Value| DecodeError::Malformed(format!("{at}: {v} doesn't fit its schema"));
     if v.is_null() {
         return Ok(Datum::Null);
     }
     Ok(match &s.kind {
         ConnectType::Int8 | ConnectType::Int16 | ConnectType::Int32 | ConnectType::Int64 => {
-            Datum::Int(v.as_i64().ok_or_else(wrong)?)
+            Datum::Int(v.as_i64().ok_or_else(|| wrong(&v))?)
         }
         ConnectType::Float32 | ConnectType::Float64 => {
             let f = match &v {
-                Value::Number(n) => n.as_f64().ok_or_else(wrong)?,
+                Value::Number(n) => n.as_f64().ok_or_else(|| wrong(&v))?,
                 Value::String(t) => match t.as_str() {
                     "NaN" => f64::NAN,
                     "Infinity" => f64::INFINITY,
                     "-Infinity" => f64::NEG_INFINITY,
-                    _ => return Err(wrong()),
+                    _ => return Err(wrong(&v)),
                 },
-                _ => return Err(wrong()),
+                _ => return Err(wrong(&v)),
             };
             if s.kind == ConnectType::Float32 {
                 // The number's own f32: its shortest form parsed as an f32.
@@ -175,13 +194,13 @@ fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
                 Datum::Float64(f)
             }
         }
-        ConnectType::Boolean => Datum::Bool(v.as_bool().ok_or_else(wrong)?),
+        ConnectType::Boolean => Datum::Bool(v.as_bool().ok_or_else(|| wrong(&v))?),
         ConnectType::String => match v {
             Value::String(t) => Datum::String(t),
-            _ => return Err(wrong()),
+            other => return Err(wrong(&other)),
         },
         ConnectType::Bytes => Datum::Bytes(
-            B64.decode(v.as_str().ok_or_else(wrong)?)
+            B64.decode(v.as_str().ok_or_else(|| wrong(&v))?)
                 .map_err(|e| DecodeError::Malformed(format!("{at}: not base64: {e}")))?,
         ),
         ConnectType::Array(items) => match v {
@@ -190,7 +209,7 @@ fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
                     .map(|x| datum(items, x, at))
                     .collect::<Result<_, _>>()?,
             ),
-            _ => return Err(wrong()),
+            other => return Err(wrong(&other)),
         },
         ConnectType::Map(k, val) => match v {
             // JsonConverter writes a map with string keys as an object, any other as pairs.
@@ -208,11 +227,11 @@ fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
                             let key = kv.pop().expect("two");
                             Ok((datum(k, key, at)?, datum(val, x, at)?))
                         }
-                        _ => Err(wrong()),
+                        other => Err(wrong(&other)),
                     })
                     .collect::<Result<_, DecodeError>>()?,
             ),
-            _ => return Err(wrong()),
+            other => return Err(wrong(&other)),
         },
         ConnectType::Struct(fields) => match v {
             Value::Object(mut o) => Datum::Struct(
@@ -239,7 +258,7 @@ fn datum(s: &ConnectSchema, v: Value, at: &str) -> Result<Datum, DecodeError> {
                     })
                     .collect::<Result<_, _>>()?,
             ),
-            _ => return Err(wrong()),
+            other => return Err(wrong(&other)),
         },
     })
 }

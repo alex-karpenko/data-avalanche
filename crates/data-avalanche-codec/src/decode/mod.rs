@@ -12,7 +12,7 @@ mod protobuf;
 
 pub use avro::{AvroSchema, avro_message, framed};
 pub use connect::{ConnectField, ConnectSchema, ConnectType, Datum, UNAVAILABLE};
-pub use json::{json_message, json_schema};
+pub use json::{json_key_schema, json_message, json_schema};
 pub use protobuf::{ProtobufSchema, protobuf_message};
 
 use std::collections::BTreeMap;
@@ -56,6 +56,9 @@ pub struct DecodeOptions {
     pub numeric_overflow: NumericOverflow,
     /// The table's `tables.column_type_overrides`, by column name.
     pub column_types: BTreeMap<String, LogicalType>,
+    /// The table's identifier column when it is one column: an upsert topic's tombstone whose
+    /// key is a scalar (it names no field) is a delete of this column, the key its value.
+    pub scalar_key: Option<String>,
 }
 
 /// Why a message can't be read.
@@ -271,8 +274,10 @@ fn upsert(
         }
         Some(_) => Err(malformed("an upsert topic's value isn't a row")),
         None => {
-            let Some((schema, Datum::Struct(values))) = key else {
-                return Err(malformed("a tombstone without a key"));
+            let (schema, values) = match key {
+                Some((schema, Datum::Struct(values))) => (schema, values),
+                Some((schema, d)) => return scalar_tombstone(&schema, d, opts),
+                None => return Err(malformed("a tombstone without a key")),
             };
             let pairs: Vec<_> = schema
                 .fields()
@@ -297,6 +302,32 @@ fn upsert(
             })
         }
     }
+}
+
+/// An upsert topic's tombstone whose key `d` is a scalar (of schema `schema`): a delete of
+/// `opts.scalar_key`, the key its value as that column's type reads it.
+fn scalar_tombstone(
+    schema: &ConnectSchema,
+    d: Datum,
+    opts: &DecodeOptions,
+) -> Result<ChangeMessage, DecodeError> {
+    let Some(name) = &opts.scalar_key else {
+        return Err(malformed(
+            "a tombstone whose key is a scalar, which names no column: tables.primary_key names \
+             its column",
+        ));
+    };
+    let (_, conv) = column(name, schema, opts)?;
+    Ok(ChangeMessage {
+        body: Body::Change {
+            op: Op::Delete,
+            before: Some(Row(vec![(name.clone(), convert(name, &conv, d)?)])),
+            after: None,
+        },
+        columns: None,
+        key: None,
+        commit_ts_micros: None,
+    })
 }
 
 fn columns(
@@ -336,6 +367,34 @@ fn source_time(s: &ConnectSchema, d: &Datum) -> Option<i64> {
         _ => None,
     };
     at("ts_us").or_else(|| at("ts_ms").and_then(|ms| ms.checked_mul(1000)))
+}
+
+/// Why a zigzag varint can't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Varint {
+    /// The bytes end inside it.
+    CutShort,
+    /// Its tenth byte holds more than the 64th bit.
+    TooLong,
+}
+
+/// A zigzag varint of at most 64 bits taken from the front of `b`: Avro's `int` and `long`, and
+/// Confluent's Protobuf message indexes.
+pub(crate) fn zigzag(b: &mut &[u8]) -> Result<i64, Varint> {
+    let mut v: u64 = 0;
+    for shift in (0..64).step_by(7) {
+        let (&x, rest) = b.split_first().ok_or(Varint::CutShort)?;
+        *b = rest;
+        if shift == 63 && x > 1 {
+            return Err(Varint::TooLong);
+        }
+        v |= u64::from(x & 0x7F) << shift;
+        if x & 0x80 == 0 {
+            #[expect(clippy::cast_possible_wrap, reason = "zigzag decoding")]
+            return Ok(((v >> 1) as i64) ^ -((v & 1) as i64));
+        }
+    }
+    Err(Varint::TooLong)
 }
 
 pub(crate) fn malformed(what: &str) -> DecodeError {

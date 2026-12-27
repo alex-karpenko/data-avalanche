@@ -22,8 +22,8 @@ use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 use super::avro::framed;
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
 use super::{
-    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, malformed,
-    message, too_deep, too_large,
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Varint,
+    malformed, message, too_deep, too_large, zigzag,
 };
 
 /// Confluent's `confluent/meta.proto` (schema-registry's `protobuf-types`).
@@ -179,6 +179,17 @@ impl ProtobufSchema {
             .ok_or_else(|| malformed("a message index naming no message of the schema"))
     }
 
+    /// The schema of the message a framed message's indexes name, as Kafka Connect sees it, the
+    /// message's body unread.
+    ///
+    /// # Errors
+    /// [`DecodeError::Malformed`] for indexes the schema doesn't have, or a message Kafka Connect
+    /// can't read.
+    pub fn framed_connect(&self, bytes: &[u8]) -> Result<&ConnectSchema, DecodeError> {
+        let (m, _) = self.message(bytes)?;
+        self.schema_of(&m)
+    }
+
     /// Message `m`'s Connect schema, built at its first use.
     fn schema_of(&self, m: &MessageDescriptor) -> Result<&ConnectSchema, DecodeError> {
         self.cell(m)?.as_ref().map_err(Clone::clone)
@@ -217,7 +228,7 @@ impl ProtobufSchema {
     /// out.
     fn message<'a>(&self, bytes: &'a [u8]) -> Result<(MessageDescriptor, &'a [u8]), DecodeError> {
         let (_, mut rest) = framed(bytes)?;
-        let count = zigzag(&mut rest)?;
+        let count = index(&mut rest)?;
         let count =
             usize::try_from(count).map_err(|_| malformed("a negative message index count"))?;
         // Each index is at least a byte.
@@ -226,7 +237,7 @@ impl ProtobufSchema {
         }
         let mut indexes = Vec::with_capacity(count.max(1));
         for _ in 0..count {
-            let i = zigzag(&mut rest)?;
+            let i = index(&mut rest)?;
             indexes.push(usize::try_from(i).map_err(|_| malformed("a negative message index"))?);
         }
         if indexes.is_empty() {
@@ -305,24 +316,12 @@ fn with_meta_import(text: &str) -> String {
     out
 }
 
-/// A zigzag varint (Confluent's message indexes), at most 64 bits.
-fn zigzag(b: &mut &[u8]) -> Result<i64, DecodeError> {
-    let mut v: u64 = 0;
-    for shift in (0..64).step_by(7) {
-        let (&x, rest) = b
-            .split_first()
-            .ok_or_else(|| malformed("message indexes cut short"))?;
-        *b = rest;
-        if shift == 63 && x > 1 {
-            return Err(malformed("a message index past 64 bits"));
-        }
-        v |= u64::from(x & 0x7F) << shift;
-        if x & 0x80 == 0 {
-            #[expect(clippy::cast_possible_wrap, reason = "zigzag decoding")]
-            return Ok(((v >> 1) as i64) ^ -((v & 1) as i64));
-        }
-    }
-    Err(malformed("a message index past 64 bits"))
+/// A zigzag varint of Confluent's message indexes.
+fn index(b: &mut &[u8]) -> Result<i64, DecodeError> {
+    zigzag(b).map_err(|e| match e {
+        Varint::CutShort => malformed("message indexes cut short"),
+        Varint::TooLong => malformed("a message index past 64 bits"),
+    })
 }
 
 /// `confluent.field_meta`'s params of `f`: the Connect parameters `ProtobufConverter` keeps.
@@ -493,8 +492,7 @@ fn scalar_message(m: &MessageDescriptor) -> bool {
 /// Whether field `f` is optional as Connect sees it: `optional` in proto3 (a synthetic oneof),
 /// a oneof's member, proto2's `optional`, or a message (which always has presence: an unset
 /// one reads as null). A list or a map has no presence. A decimal message is a value, required
-/// unless `optional` (a `NOT NULL` decimal column, an identifier's): an unset one is refused,
-/// as Confluent writes every decimal it holds.
+/// unless `optional` (a `NOT NULL` decimal column, an identifier's), as its column declares.
 fn optional(f: &FieldDescriptor) -> bool {
     if f.is_list() || f.is_map() {
         return false;
@@ -579,20 +577,20 @@ fn element_schema(
 }
 
 /// Message `m`'s values in its fields' order: an optional field that isn't set is null, a
-/// required one its default, but for a required decimal, which is refused: Confluent writes
-/// every decimal it holds (a zero as one `0x00` byte), so reading none as zero would make it
-/// another value.
+/// required one its default. A required decimal that isn't set is null too: Confluent writes
+/// every decimal it holds (a zero as one `0x00` byte), and without `optional.for.nullables` a
+/// null becomes its type's default, for a message an unset one (K12). Reading it as zero would
+/// make it another value; a null in an identifier column halts its table (the source's guard).
 fn message_datum(m: &DynamicMessage) -> Result<Datum, DecodeError> {
     m.descriptor()
         .fields()
         .map(|f| {
             if !m.has_field(&f) {
-                if optional(&f) {
+                let decimal = !f.is_list()
+                    && !f.is_map()
+                    && matches!(f.kind(), Kind::Message(d) if scalar_message(&d));
+                if decimal || optional(&f) {
                     return Ok(Datum::Null);
-                }
-                let decimal = matches!(f.kind(), Kind::Message(d) if scalar_message(&d));
-                if decimal && !f.is_list() && !f.is_map() {
-                    return Err(no_decimal(&f, "an unset required decimal"));
                 }
             }
             match &*m.get_field(&f) {
@@ -988,7 +986,7 @@ mod tests {
         assert!(s.connect(2).is_none());
         // A varint past 64 bits.
         assert!(
-            zigzag(&mut &[0xFF; 9].iter().chain(&[2]).copied().collect::<Vec<_>>()[..]).is_err()
+            index(&mut &[0xFF; 9].iter().chain(&[2]).copied().collect::<Vec<_>>()[..]).is_err()
         );
     }
 
@@ -1017,17 +1015,19 @@ mod tests {
         );
     }
 
-    /// A `confluent.type.Decimal` at a scale other than its field's is refused, not misread.
+    /// A `confluent.type.Decimal` at a scale other than its field's is refused, not misread; an
+    /// unset required one is a null, its column still `NOT NULL` as declared.
     #[test]
-    fn a_decimal_at_another_scale_is_refused() {
+    fn a_decimal_at_another_scale_is_refused_and_an_unset_one_is_null() {
         let text = r#"syntax = "proto3";
             import "confluent/type/decimal.proto";
             message M { confluent.type.Decimal d = 1 [(confluent.field_meta) = { params: [{ key: "scale", value: "2" }] }]; }"#;
         let s = ProtobufSchema::parse(text, &[]).unwrap();
         let m = s.connect(0).unwrap();
         let d = &m.fields()[0].schema;
-        // A decimal is a value: required unless `optional`. An unset one, or one without its
-        // value's bytes, is refused: Confluent writes a zero as one `0x00` byte.
+        // A decimal is a value: required unless `optional`. An unset one is a null (the
+        // converter's default `optional.for.nullables=false` writes a NULL so); one without its
+        // value's bytes is refused: Confluent writes a zero as one `0x00` byte.
         assert!(!d.optional);
         let refused = |detail: &str| {
             Err(DecodeError::Value {
@@ -1037,7 +1037,7 @@ mod tests {
         };
         assert_eq!(
             value(&s, &framed_with(&[0], &[])),
-            refused("an unset required decimal")
+            Ok(Datum::Struct(vec![Datum::Null]))
         );
         assert_eq!(
             value(&s, &framed_with(&[0], &[0x0A, 2, 0x18, 2])),
@@ -1054,7 +1054,7 @@ mod tests {
         let v = ProtobufSchema::parse(text, &[]).unwrap();
         // N is the file's third message: the indexes `[2]`.
         let n = framed_with(&[2, 4], &[]);
-        assert_eq!(value(&v, &n), refused("an unset required decimal"));
+        assert_eq!(value(&v, &n), Ok(Datum::Struct(vec![Datum::Null])));
         // d = {scale: 1}, no value.
         let n = framed_with(&[2, 4], &[0x0A, 2, 0x08, 1]);
         assert_eq!(
@@ -1080,6 +1080,27 @@ mod tests {
         assert!(
             matches!(value(&s, &at(3)), Err(DecodeError::Malformed(m)) if m.contains("scale 3"))
         );
+    }
+
+    /// Under the converter's default `optional.for.nullables=false`, a NULL decimal arrives as
+    /// an unset required field: it reads as a null, and its column keeps its declared `NOT NULL`.
+    #[test]
+    fn a_null_decimal_under_the_converter_s_default_reads_as_null() {
+        let text = r#"syntax = "proto3";
+            import "confluent/type/decimal.proto";
+            message M { int64 id = 1; confluent.type.Decimal d = 2 [(confluent.field_meta) = { params: [{ key: "scale", value: "2" }] }]; }"#;
+        let s = ProtobufSchema::parse(text, &[]).unwrap();
+        // id = 7, d unset.
+        let m = decoded(&s, &framed_with(&[0], &[0x08, 0x07])).unwrap();
+        let super::super::Body::Change {
+            after: Some(row), ..
+        } = &m.body
+        else {
+            panic!("{m:?}")
+        };
+        assert_eq!(row.get("d"), Some(&data_avalanche_core::ColumnValue::Null));
+        let d = &m.columns.as_ref().unwrap()[1];
+        assert_eq!((d.name.as_str(), d.nullable), ("d", false));
     }
 
     #[test]

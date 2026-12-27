@@ -167,6 +167,8 @@ fn kafka_source(p: &Pipeline) -> Result<Arc<dyn SourceConnector>, String> {
             },
             // Each table's, from `column_types` below.
             column_types: Default::default(),
+            // Each table's, from its identifier.
+            scalar_key: None,
         },
         primary_key: p.tables.primary_key.clone(),
         column_types: p.tables.column_type_overrides.clone(),

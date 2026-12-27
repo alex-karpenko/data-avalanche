@@ -565,6 +565,42 @@ fn a_scalar_key_schema_names_no_fields() {
     assert_eq!(m.key, None);
 }
 
+/// An upsert topic's tombstone with a scalar key (`ExtractField$Key`) names no field: with
+/// `scalar_key` (the table's one identifier column) it is a delete of that column, its value
+/// read through the column's own type; without it, refused with what names the column.
+#[test]
+fn a_scalar_keyed_tombstone_is_a_delete_of_the_scalar_key_column() {
+    let key = json!({"schema": {"type": "int32", "optional": false, "name": "io.debezium.time.Date"}, "payload": 19_000});
+    let key = key.to_string();
+    let m = json_message(
+        Some(key.as_bytes()),
+        None,
+        &DecodeOptions {
+            scalar_key: Some("day".into()),
+            ..upsert_opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(m.key, None);
+    assert_eq!(m.columns, None);
+    assert_eq!(
+        m.body,
+        Body::Change {
+            op: Op::Delete,
+            before: Some(Row(vec![("day".into(), ColumnValue::Date(19_000))])),
+            after: None,
+        }
+    );
+    match json_message(Some(key.as_bytes()), None, &upsert_opts()) {
+        Err(DecodeError::Malformed(t)) => assert_eq!(
+            t,
+            "a tombstone whose key is a scalar, which names no column: tables.primary_key names \
+             its column"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_missing_field_takes_its_default_else_its_nullness() {
     let schema = |fields: Value| json!({"type": "struct", "optional": false, "name": "t.Value", "fields": fields});
