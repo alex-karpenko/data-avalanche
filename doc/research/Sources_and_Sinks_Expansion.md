@@ -353,9 +353,10 @@ sink:
   `Type_Mapping.md`, Hop 1 for a Kafka source.
 - **A scalar key** (an upsert topic after `ExtractField$Key`) names no fields: the identifier is
   `tables.primary_key` (else `NO_IDENTIFIER` in mirror, keyless in changelog), and with one
-  column a tombstone is a delete of it. A change whose identifier column is null halts the table
-  `SCHEMA_MISMATCH`, in every encoding (a Protobuf NULL decimal under the converter's default
-  `optional.for.nullables=false` reads as null).
+  column a tombstone is a delete of it; a keyless table's tombstone halts `TABLE_NOT_REPLICABLE`
+  until `tables.primary_key` names its one column. A change whose identifier column is null
+  halts the table `NULL_IDENTIFIER`, in every encoding (a Protobuf NULL decimal under the
+  converter's default `optional.for.nullables=false` reads as null).
 - **A table's schema at start** (D-M21c.5): the writer's schema of the topic's newest message
   (each partition read from 64 messages before its end, 256 partitions at a time, each batch
   within `timeouts.command`; the newest by timestamp wins), else the

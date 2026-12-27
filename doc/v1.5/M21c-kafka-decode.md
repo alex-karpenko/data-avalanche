@@ -110,8 +110,10 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     > (`KafkaDecoder` sets it from `tables.primary_key`, else from the resolved identifier). An
     > upsert topic's tombstone whose key is a scalar (`ExtractField$Key`) is a delete of that
     > column, the key its value read through the column's type; without it, `Malformed`: "a
-    > tombstone whose key is a scalar, which names no column: tables.primary_key names its
-    > column".
+    > tombstone whose key is a scalar, which names no column: tables.primary_key must name its
+    > one column". So a keyless changelog table of a scalar-keyed upsert topic reads its rows,
+    > but its first tombstone halts `TABLE_NOT_REPLICABLE` until `tables.primary_key` names one
+    > column (as does an identifier of several columns).
   - `pub enum DecodeError { Malformed(String), Value { column: String, detail: String },
     Overflow { column: String } }` (`thiserror`).
   - `pub struct ChangeMessage { pub body: Body, pub columns: Option<Vec<ColumnSchema>>, pub key:
@@ -147,7 +149,9 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
       > Deviation (execution, the whole-branch review): `AvroSchema::parse_with(text,
       > references: &[(String, String)])` defines the referenced schemas' named types before
       > the root's, in any order of the list (a reference that fails is undone and tried again
-      > after the others, until a pass defines none); `parse(text)` is `parse_with(text, &[])`.
+      > after the others, until a pass defines none; then a reference's own error is reported
+      > before one that only waits for a type no reference defined); `parse(text)` is
+      > `parse_with(text, &[])`.
       > `KafkaDecoder` reads an Avro schema's references through `SchemaRegistry::references`, as
       > a Protobuf schema's.
     - `ProtobufSchema::parse(text: &str, references: &[(String, String)]) -> Result<…>` and
@@ -199,7 +203,7 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
     Decoder for KafkaDecoder`.
     > Deviation (execution, the whole-branch review): a change whose image holds a null in an
     > identifier column (the after-image; a delete's before-image) halts its table
-    > `SCHEMA_MISMATCH`, the column named, "an identifier column is null", in every encoding. A
+    > `NULL_IDENTIFIER { column }`, the buffers' own code, in every encoding. A
     > registry schema id refused for good (the registry doesn't hold it or refuses it, or it
     > doesn't parse) is kept beside the parsed ones, so a halted table's later messages don't
     > ask the registry again; a transient failure isn't kept.
@@ -973,5 +977,8 @@ Measured there, 2026-12-26 (Kafka 4.x and Confluent's registry from test-infra, 
     - KS-P1's recovery;
     - a truncate in a replay;
     - the overrides;
-  - and M21b's items for it (its Carried).
+  - and M21b's items for it (its Carried);
+  - a capture under Confluent's `ProtobufConverter` defaults (`optional.for.nullables=false`),
+    confirming that a NULL decimal arrives unset, not as a present but empty `Decimal` (which is
+    still refused).
 - **To M21e:** the console's Kafka detail (M21b's).

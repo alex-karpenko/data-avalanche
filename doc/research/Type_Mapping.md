@@ -937,8 +937,9 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   Delete (`__deleted` is never a column). A scalar key (`ExtractField$Key`) names no field: the
   table's identifier comes from `tables.primary_key` (without it, a mirror's table halts
   `NO_IDENTIFIER`), and when that is one column a tombstone is a Delete of it, the key its value
-  read through the column's type. With an identifier of more columns, a scalar-keyed tombstone
-  halts the table.
+  read through the column's type. Without a one-column identifier (a keyless changelog table, or
+  several columns), its rows read but a scalar-keyed tombstone halts the table
+  `TABLE_NOT_REPLICABLE`: `tables.primary_key` must name its one column.
 - **Overrides** (`tables.column_type_overrides`, D-M21c.10) apply as the database sources' do:
   `string` is the value's text (numbers, decimals and UUIDs as text, dates and times as ISO text,
   a timestamp with zone with a `Z`, JSON as its text, a list as a JSON array; a byte column has no
@@ -960,8 +961,8 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
     unset message, which reads as null; its column stays `NOT NULL` as declared. A decimal set
     without its value's bytes is refused (Confluent writes a zero as one `0x00`).
 - **A null identifier.** A change with a null in an identifier column (its after-image, a
-  delete's before-image) halts its table `SCHEMA_MISMATCH` ("an identifier column is null"), in
-  any encoding: its key would merge with another's.
+  delete's before-image) halts its table `NULL_IDENTIFIER`, the buffers' own code, in any
+  encoding: its key would merge with another's.
 - **Hostile schemas.** Avro and Protobuf schemas are bounded: a recursive schema, or one past
   100,000 nodes or 64 levels, is refused. A Protobuf schema's messages are refused lazily, per
   message, when a message of one is read (a recursive message nothing reads halts nothing), and
