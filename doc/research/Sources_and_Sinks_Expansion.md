@@ -366,15 +366,21 @@ sink:
     the registry's latest key subject. `Decoder::schema` takes `Newest { value, keyed }`.
 - **A schema change mid-stream** (D-M21c.6): the writer's columns differ from the stream's, so a
   `SchemaSignal { Columns }` comes inside the message's transaction before its change; `augment`
-  diffs by name (add, drop, type, nullability; a rename is a drop and an add), and §7.2 of the
-  schema-change spec classifies them. A schema `TableSchema::new` refuses halts the table.
-  - *DA-SRC-44, fixed in M21d (S-M21d.1, the hold rule):* a multi-partition topic read with lag
-    holds writers from before and after an upstream `ALTER` side by side. A live message whose
-    writer's columns the table's schema holds (each by name, of the same type or one it widens,
-    nullable only where the table's is, each missing column nullable) is read into the schema, as a
-    replay is; any other writer is signalled. An added column is one signal, not a flap. Its cost:
-    a column dropped upstream is never signalled, it stays in the table, null in the rows written
-    since.
+  diffs by name (add, drop, type, nullability), and §7.2 of the schema-change spec classifies
+  them. Since S-M21d.3 the signal keeps the columns the writer lacks, so a rename reads as an add
+  alone, and a drop never comes from the stream. A schema `TableSchema::new` refuses halts the table.
+  - *DA-SRC-44, fixed in M21d (S-M21d.1 and S-M21d.3, the hold rule):* a multi-partition topic
+    read with lag holds writers from before and after an upstream `ALTER` side by side. A live
+    message whose writer's columns the table's schema holds (each by name, of the same type or one
+    it widens, nullable only where the table's is; each column it lacks none of the table's
+    identifier columns, whatever its nullability) is read into the schema, as a replay is
+    (`holds(known, identifier, writer)` in `stream.rs`). Any other writer is signalled, the hint
+    the union (`signalled`): the table's columns in their order (one the writer has stays the
+    table's when its type holds the writer's, nullable if either is, else the writer's; one it
+    lacks kept, nullable, unless an identifier column, which halts the table), then the writer's
+    new columns. An added column is one signal, not a flap. Its cost: a column dropped upstream is
+    never signalled, not even by a later signal; it stays in the table, null in the rows written
+    since, and the table's columns only grow (a rename adds the new name, the old one stays, null).
   - *Limit (DA-SRC-45, open): a topic created after the start* is read only from the next start.
     The tables resolve at start; a pattern no topic fills yet warns ("matches no topic") and the
     table comes with the next start, and `POST /v1/pipelines/<id>/restart` resolves again

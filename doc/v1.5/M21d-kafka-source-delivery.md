@@ -24,8 +24,10 @@ gets what a release needs around it:
 - **DA-SRC-44, in the stream** (`source-kafka/src/stream.rs`). A live message's writer columns are
   compared with the table's three ways now: the same; **held** by them (each writer column one of
   the table's, of its type or one it widens, nullable only where the table's is, and each column
-  the writer lacks nullable), its rows then read into the table's columns as a replay's are; or
-  changed, a schema signal as before. An upstream drop is therefore never signalled (S-M21d.1).
+  the writer lacks none of the table's identifier columns), its rows then read into the table's
+  columns as a replay's are; or changed, a schema signal of the writer's columns and the table's
+  non-identifier ones it lacks, kept nullable. An upstream drop is therefore never signalled, and
+  the table's columns only grow (S-M21d.1, S-M21d.3).
 - **The conversion plan, in the codec** (M21c's carried minor). A registry writer's value schema
   keeps its conversion plans (each row column's `ColumnSchema` and `Conv`) inside its parsed
   `AvroSchema` or `ProtobufSchema` message, one per table's `DecodeOptions`. A message no longer
@@ -45,7 +47,8 @@ probes K7 and K12 ran it), `apache/kafka:4.4.0` (with `StandardAuthorizer`),
 `docs/`.
 
 **Spec:**
-- `doc/specs/Data-Flow.md` Phase 2c, "Schemas": **patched**, S-M21d.1–2 (below), on approval.
+- `doc/specs/Data-Flow.md` Phase 2c, "Schemas": **patched**, S-M21d.1–2 (below), on approval;
+  S-M21d.3 (below) after the whole-branch review.
 - Design records:
   - `doc/v1.5/M21c-kafka-decode.md` (D-M21c.5–7; its Carried "To M21d");
   - `doc/v1.5/M21b-kafka-consumer.md` (R11 and its Carried "To M21d");
@@ -57,15 +60,26 @@ probes K7 and K12 ran it), `apache/kafka:4.4.0` (with `StandardAuthorizer`),
 
 ## Global Constraints
 
-- **The hold rule** (`stream.rs`, S-M21d.1), exact:
-  - `fn holds(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool`: every writer column `w`
-    has a known column `k` with `k.name == w.name`, `k.nullable || !w.nullable`, and either
-    (`k.value_type == w.value_type && k.logical == w.logical`) or `widens(&w.value_type,
-    &k.value_type)`; and every known column no writer column names is nullable.
+- **The hold rule** (`stream.rs`, S-M21d.1, S-M21d.3), exact:
+  - `fn holds(known: &[ColumnSchema], identifier: &[String], writer: &[ColumnSchema]) -> bool`:
+    every writer column `w` has a known column `k` with `k.name == w.name`, `k.nullable ||
+    !w.nullable`, and either (`k.value_type == w.value_type && k.logical == w.logical`) or
+    `widens(&w.value_type, &k.value_type)`; and every known column no writer column names is
+    none of `identifier` (whatever its nullability: S-O makes every other target column
+    nullable). Was (S-M21d.1): every such column nullable, the whole-branch review's I1.
+  - `fn signalled(current: &TableSchema, writer: &[ColumnSchema]) -> Vec<ColumnSchema>`, the
+    signal's columns (S-M21d.3, the review's I2): `current`'s columns in their order, one the
+    writer has staying `current`'s when its type holds the writer's (nullable if either is),
+    else the writer's (`augment` classifies the type change); one the writer lacks kept with
+    `nullable: true`, unless an identifier column (left out, so `TableSchema::new` refuses the
+    schema and the table halts); then the writer's columns `current` lacks, in the writer's order.
+    Was: the writer's columns, so a held drop was dropped at the next signal.
   - `fn widens(from, to) -> bool`: `Int16 → Int32 | Int64`, `Int32 → Int64`, `Float32 → Float64`
     (the pairs `project` already widens).
-  - `enum Fit { Same, Held, Changed(SchemaHint) }`; `compared` keeps `(Arc<[ColumnSchema]>, Fit)`
-    per topic, a pointer-equal writer taking its kept `Fit`.
+  - `enum Fit { Same, Held, Changed { hint: SchemaHint, then: Box<Fit> } }`; `compared` keeps
+    `(Arc<[ColumnSchema]>, Fit)` per topic, a pointer-equal writer taking its kept `Fit`. After a
+    signal the writer's `Fit` is `Same` when the new schema's columns are its own, else `Held`:
+    the signalled message (`then`) and the writer's later ones are read into the new schema.
   - A held change's `before` and `after` go through `project` (D-M21c.7's), into the table's
     schema; a held truncate passes as it is.
 - **The plans** (`codec/src/decode/mod.rs`, crate-private):
@@ -168,8 +182,10 @@ probes K7 and K12 ran it), `apache/kafka:4.4.0` (with `StandardAuthorizer`),
   registry already). The three Debezium ones skip without `DATA_AVALANCHE_E2E_CONNECT=1` or on
   MySQL.
 - **D-M21d.3 — DA-SRC-44 fixed in M21d (decided by Oleksii, 2026-12-27, as recommended).** The
-  hold rule (Global Constraints), spec patch S-M21d.1. Its cost, accepted: an upstream drop isn't
-  signalled.
+  hold rule (Global Constraints), spec patch S-M21d.1, completed by S-M21d.3 (decided by Oleksii,
+  2026-12-27, after the whole-branch review). Its cost, accepted: an upstream drop isn't
+  signalled, not at its message nor at a later signal: the drop never lands, and the table's
+  columns only grow (a rename adds the new name; the old one stays, null).
 - **D-M21d.4 — The docs page (decided by Oleksii, 2026-12-27, as recommended).**
   `configuration/kafka-source.md`, the sidebar's seventh (`examples.md` moves to eighth); the
   other pages link to it.
@@ -222,6 +238,19 @@ warning." to the paragraph's end becomes:
 > an add.
 
 The spec's `updated:` becomes 2026-12-27.
+
+**S-M21d.3 — Data-Flow, Phase 2c (the whole-branch review's I1 and I2).** Approved by Oleksii,
+2026-12-27, applied in `2d245c8`. From "and each column it lacks is nullable." to the paragraph's
+end becomes:
+
+> and each column it lacks is none of the table's identifier columns (any other target column
+> takes a null, S-O). That is an older writer's message read late, from a partition that passed
+> an upstream change at a later offset than another. A message of any other writer is preceded, in
+> its transaction, by a schema signal of its columns and of the schema's non-identifier columns it
+> lacks, those kept and nullable, and the stream reads on with them. So a column dropped upstream
+> is never signalled: it stays in the table, null in the rows written since, and the table's
+> columns only grow. Columns match by name: a rename adds the new name, and the old one stays,
+> null.
 
 ## File map
 
@@ -526,6 +555,17 @@ examples}.md`, `index.md`, `runbooks/{halted-table.md,position-lost.mdx,upgrade.
   branch's `kafka-tls.sh`, so in the jobs it runs and must pass.
 - **Task 4's review:** a truncate met in a replay: the docs now say a snapshot job meets it too,
   and the table waits for the topic's retention to pass it (`ff09680`), plus three wording fixes.
+- **The whole-branch review, fix wave 2 (S-M21d.3):** the review found DA-SRC-44's fix incomplete.
+  I1: an older writer lacking a NOT NULL column (every added column under Protobuf at the
+  converter's defaults, or `ADD COLUMN … NOT NULL DEFAULT`) wasn't held, so the add, soft-drop,
+  add flap remained. I2: a signal's hint was the new writer's columns alone, so a column whose
+  drop was held was dropped at the next `ALTER`. Oleksii chose a spec patch (S-M21d.3, above) over
+  stating the limits. `holds` takes the identifier, `signalled` builds the union hint, and a
+  signalled writer whose columns aren't the new schema's is read into it (`Fit::Changed { then }`).
+  Tested: the unit test's new cases, `a_signal_keeps_the_table_s_columns_and_adds_the_writer_s`,
+  and the broker tests `an_older_writer_without_a_required_column_is_held` and
+  `a_held_drop_stays_through_the_next_change`. The docs, the research and the tracker state the
+  new rule. No existing test's expectation changed.
 
 ## After the last task
 

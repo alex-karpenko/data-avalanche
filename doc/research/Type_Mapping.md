@@ -973,13 +973,19 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   schema (D-M21c.7), so a replayed upsert-topic tombstone's before-image is full width with nulls,
   where the live one is key-only (a live `__deleted: "true"` delete is full width already). A
   changelog sink's before-image differs between a replay and the live stream.
-- **Interleaved writers (DA-SRC-44, fixed in M21d: the hold rule).** A multi-partition topic read
-  with lag holds writers from before and after an upstream `ALTER` side by side, since its
-  partitions pass the change at different offsets. A live message whose writer's columns the
-  table's schema holds is read into the schema, as a replayed message is (D-M21c.7); any other
-  writer is a schema signal (Data-Flow Phase 2c). A column added upstream is one signal, then the
-  older writers' messages read into the wider schema. A column dropped upstream is never signalled:
-  it stays in the table, null in the rows written since.
+- **Interleaved writers (DA-SRC-44, fixed in M21d: the hold rule, S-M21d.1 and S-M21d.3).** A
+  multi-partition topic read with lag holds writers from before and after an upstream `ALTER` side
+  by side, since its partitions pass the change at different offsets. A live message whose
+  writer's columns the table's schema holds is read into the schema, as a replayed message is
+  (D-M21c.7): each of its columns one of the schema's by name, of the same type or one the
+  schema's widens, nullable only where the schema's is; and each column it lacks none of the
+  table's identifier columns, whatever its nullability (so a Protobuf writer at the converter's
+  defaults, every scalar required, is held too). Any other writer is a schema signal (Data-Flow
+  Phase 2c) of its columns and of the table's non-identifier columns it lacks, those kept and
+  nullable. A column added upstream is one signal, then the older writers' messages read into the
+  wider schema. A column dropped upstream is never signalled, not even by a later signal: it stays
+  in the table, null in the rows written since, and the table's columns only grow. A rename adds
+  the new name, and the old one stays, null. An identifier column a writer lacks halts the table.
 - **Avro references.** An Avro writer's schema that references others (a named type of another
   subject) is read with them: their named types are defined first, in any order.
 - **Avro names and subjects.** An Avro record name can't hold `-`. Under `subject_strategy:
