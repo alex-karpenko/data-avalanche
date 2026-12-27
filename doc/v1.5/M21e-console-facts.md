@@ -108,11 +108,15 @@ project's `kafka`, `schema-registry`, `mysql-97` and `rustfs`.
 - **What the sinks count** (D-M21e.5):
   - **Kafka's `committed`:** `transact` adds 1 on success. That includes a marker-only
     transaction: `ensure_table`, `evolve` and a reposition.
-  - **Kafka's `aborted`:** `failed(reason, fenced)` adds 1 and sets `last_failure`. It runs for
-    every failure after `begin_transaction`: a `Failure::Sink`, or a Kafka error (`fenced` when
-    the class is `Class::Fenced`).
-  - **Kafka's `registry`:** each registration's outcome, key and value
-    (`reached(Option<&RegistryError>)`).
+  - **Kafka's `aborted`:** `failed(reason, fenced, begun)` adds 1 and sets `last_failure`. It
+    runs for every failure after `begin_transaction`: a `Failure::Sink`, or a Kafka error
+    (`fenced` when the class is `Class::Fenced` and the transaction ran less than
+    `transaction_timeout`; a timeout's abort is not a fence). A failed `begin_transaction` sets
+    `last_failure` only.
+    *(Corrected in the whole-branch review, I3 and T1a.)*
+  - **Kafka's `registry`:** the registry client's last answer (`SchemaRegistry::last_answer`):
+    the last request it sent, answered or failed; an id it kept sends none. *(Corrected in the
+    whole-branch review, I2: the first draft stamped every registration, a kept id's too.)*
   - **A reader's `detail()`** (`writes == false`) is `None`.
 - **The object store's facts** (`files_of`):
   - It lists `<prefix>/<schema>/<table>/` with a delimiter (the `dt=` folders), then lists the
@@ -667,7 +671,36 @@ the shared project's.
 
 ## Deviations found during execution
 
-(none yet)
+- **Task 2's RED** was taken from the spike (V3, V4): the branch had no separate RED run.
+- **The environment's failures** (each passes where its material is): mysql-97's four `tls::*`
+  tests in Task 2, and in Task 1 sink-kafka's `each_security_protocol_commits` and sink-object's
+  `scenarios_on_azurite`. A worktree has no `test-infra/.tls/` material and no Azurite.
+- **MariaDB** (Task 2's gate): the MySQL source's ITs on `mariadb-123` 63/63 (on `mysql-97` 59,
+  and the four `tls::*` above).
+- **Iceberg's `{ location }`** in the config facts stays (ruling in the whole-branch review): the
+  match needs an arm, it is harmless, and an Iceberg pipeline is refused at start.
+- **The whole-branch review's fix wave 1:**
+  - **I1:** a table's sink facts beyond its marker are best-effort, within their own 5 s
+    deadline: Kafka's offsets first (each watermark call waits what is left), then
+    `cleanup.policy` and the subject at once (`tokio::join!`); the object store's listing under
+    the same bound. A figure not read in time is left out with a `warn!`; the location and the
+    version are the marker's, always.
+  - **I2:** "reached" is the registry client's last answer, not a kept id's registration.
+  - **I3, T1a:** the Global Constraints line above is corrected: a timeout's abort isn't a fence,
+    and a failed `begin_transaction` isn't an abort.
+  - **M1:** only `UnknownTopicOrPartition` means a topic is gone; another metadata error leaves
+    the topic's figures out.
+  - **M2:** `kafka_transactional_id` is core's, called by the sink's config and the API; the
+    API's state location is the storage crate's `colocated_state` / `explicit_state`.
+  - **M3:** the Folder column escapes names as `escape_table_segment` does (`ui` `tableSegment`).
+  - **M4:** the object store counts only the files of a sequence up to the marker's.
+  - **M6, T1f:** the `Cargo.toml` order (sink-kafka's unused `jiff` dropped; sink-object gains
+    `tokio` and `tracing`), one topic lookup (`topic_in`) for `exists` and the facts, wording.
+  - **T1b, T1c, T2b, T2c:** tests of the topic-record subject, a gone topic, a registry
+    failure recorded, a host-less URL, Delta's partitioned tables, the object store's layout.
+  - **T3a–T3g, T4a–T4c:** singular counts, the Sink panel's note after the first read, long
+    values wrapped, mockup 05's colspan, Iceberg's own lines, "no partitions", an unknown mode's
+    cleanup policy, and the docs' wording.
 
 ## After the last task
 

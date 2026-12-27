@@ -300,20 +300,28 @@ labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
   group when offsets are committed, envelope, encoding, registry.
 - **The sink's live figures.** A `Sink::detail()` with no I/O, read at each heartbeat into the
   worker's status beside the source's: Kafka's transactions committed and aborted since the
-  worker started (a marker-only transaction counts too), its last failure (fenced or not), the
-  registry's last answer; the object store's last file and when. Delta has none: its tables'
+  worker started (a marker-only transaction counts too; a `begin_transaction` that failed began
+  none, so it is a failure, not an abort), its last failure (fenced or not: a transaction the
+  broker aborted for its timeout is no fence), the registry's last answer (the last request the
+  client sent, answered or failed: an id it holds sends none); the object store's last file and
+  when. Delta has none: its tables'
   figures (version, last commit) say it.
 - **A table's sink facts** come with its `TableFacts` (`detail`), read on request: a topic's
   partitions with their low and high offsets, its messages as "up to N (offsets)" (a commit
   marker or an aborted message takes an offset too), `cleanup.policy` (orange for an upsert
   topic not compacted), the registry's value subject and its latest version (the `record`
   strategy names no subject per topic: none shown); an object store's newest file (the newest
-  day's last) and today's folder with its files and bytes. "Version" is in the sink's words:
-  Delta's version, the object store's file sequence, Kafka's marker sequence.
+  day's last) and today's folder with its files and bytes, counting only the files the marker
+  counts (a sequence up to its own: an uncommitted attempt's file isn't one). Beyond the marker
+  they are best-effort, read within 5 s: a figure the cluster, the registry or the bucket doesn't
+  give in time (or a topic listed with an error) is left out with a warning in the log, and the
+  table's location and version, the marker's, are shown whatever happens. "Version" is in the
+  sink's words: Delta's version, the object store's file sequence, Kafka's marker sequence.
 - **The pages.** The route says where the data goes (`Kafka kafka:9092 shop.{schema}.{table}`,
   `files lake/shop (parquet)`) and, for a Kafka source, its prefix at its first broker. The
   pipelines list splits it into Source and Sink columns. A pipeline's page has a Sink panel under
-  the Source panel, and its tables a Topic or Folder column. The Source panel adds PostgreSQL's
+  the Source panel, and its tables a Topic or Folder column (a folder's names escaped as the sinks
+  escape them, `~XX`). The Source panel adds PostgreSQL's
   WAL status (red when `lost`, orange when `unreserved`) and restart LSN; MySQL's server and
   server id, GTID mode (MySQL only) and row image (red unless `FULL`); a Kafka source's cluster,
   brokers, group, registry and each topic's partitions and lag, orange while an open transaction

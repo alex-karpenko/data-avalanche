@@ -2376,18 +2376,20 @@ aren't counted.
 
 ## 114. 1.5.0 M21e: the console's sink and source facts (2026-12-27)
 
-M21e (`doc/v1.5/M21e-console-facts.md`) is on its branch, not yet merged. Spec patches S-M21e.1-3
+M21e (`doc/v1.5/M21e-console-facts.md`) is on its branch, not yet merged. Spec patches S-M21e.1–3
 (System-Overview: the API's pipelines, live figures and table detail) were approved and applied
 before the code.
-- **DA-API-25 fixed** (Tasks 1-3, D-M21e.1-11; Oleksii, 2026-12-27: the sink's live status is the
+- **DA-API-25 fixed** (Tasks 1–3, D-M21e.1–11; Oleksii, 2026-12-27: the sink's live status is the
   sink's memory with no I/O on a heartbeat, mockups 05, 06 and 07 updated, a topic's message count
   an offset span labelled as one):
   - the sinks' live figures (`Sink::detail()`, read at each heartbeat into the worker's status):
-    Kafka's transactions committed and aborted, last failure and the registry's last answer; the
-    object store's last file; Delta none;
+    Kafka's transactions committed and aborted, last failure (a timeout's abort is no fence) and
+    the registry's last answer (a request answered or failed, not a kept id); the object store's
+    last file; Delta none;
   - a table's facts in its sink's terms (`TableFacts.detail`, read on request): a topic's
     partitions, offsets, offset-span messages, `cleanup.policy` and registry subject and version;
-    an object store's newest file and today's folder;
+    an object store's newest committed file and today's folder; best-effort beyond the marker,
+    within 5 s (the whole-branch review's I1);
   - the config facts (`source.detail`, `sink.detail`) built from the resolved config by any node,
     with no I/O and no credential, and MySQL's server, GTID mode and row image;
   - the console: a Sink panel, routes that say where the data goes, the lists' Source and Sink
@@ -2395,8 +2397,9 @@ before the code.
     the Kafka source's partitions and lag. Admin_Console.md §4.7 and the docs site's console page
     record it.
 - **Measured** (the plan's Verification): the object-store and Kafka sinks' facts against the
-  broker and the registry; MySQL's detail against `mysql-97` (MariaDB is Task 2's gate); the
-  console's `npm test` 425 tests, `cargo test --workspace` 2,453 passed, the docs build 35 pages.
+  broker and the registry; MySQL's detail against `mysql-97`, and the MySQL source's ITs on
+  `mariadb-123` 63/63; the console's `npm test` 425 tests, `cargo test --workspace` 2,453 passed, the docs build 35 pages;
+  after the whole-branch review's fix wave 1, 427 and 2,459.
 - **Carried past 1.5.0:** a table's sink facts for Iceberg (v2); Kafka's facts per broker (rack,
   leader, ISR); a hung-transaction alarm (KS-P8) over a duration; the Sink panel's figures kept
   across a failover. **To M21f:** the console page's texts and the generated API reference.

@@ -166,29 +166,39 @@ shows the same view and Back returns to it. A click anywhere on a row opens it; 
 between rows and Enter opens one.
 
 A pipeline's page has its source and sink (where the data goes: `Kafka kafka:9092
-shop.{schema}.{table}`, `Object store s3://lake/shop (parquet)`), its node and lease, its lag over
-6 hours with the events that marked it (actions, halts, failovers, snapshot jobs) drawn on the
-chart, its tables with their topic or folder, changes, version (`Delta v` for Delta, else
-`Sequence`: the object store's file sequence, Kafka's marker sequence), files rewritten by the
-last MERGE (Delta's only: another sink rewrites no files, so the column is left out) and last
-schema change, what its source keeps for it (PostgreSQL's slot, the WAL it holds against
-`max_slot_wal_keep_size`, the slot's WAL status, red when `lost` and orange when `unreserved`, the
-restart and confirmed LSNs and the publication; MySQL's server and server id, position, GTID mode,
-row image, red unless `FULL`, how long the server keeps binlogs, and how far behind the stream
-reads; a Kafka source's cluster, brokers, consumer group, registry and each topic's partitions and
-lag, orange while an open transaction holds a partition back), its sink (what its config says,
-with no user, password or key: Delta's root, partitioned tables and checkpoint interval; the
-object store's location, encoding, layout and marker; Kafka's brokers and SASL mechanism, topics,
-markers topic, `transactional.id`, registry; and where the pipeline's state lives; then the
-sink's own figures since its worker started: Kafka's transactions committed and aborted, its
-last failure or fence, the registry's last answer; the object store's last file), its snapshot
-jobs, and what happened to it. Hovering an event on the chart highlights it in the list below,
-and the reverse.
+shop.{schema}.{table}`, `Object store s3://lake/shop (parquet)`), its node and lease, and its lag
+over 6 hours with the events that marked it (actions, halts, failovers, snapshot jobs) drawn on the
+chart, its snapshot jobs, and what happened to it. Hovering an event on the chart highlights it in
+the list below, and the reverse.
+
+Its tables are listed with their topic or folder, changes, version (`Delta v` for Delta, else the
+sink's word: `Sequence` for the object store and Kafka, its file sequence and its marker sequence),
+files rewritten by the last MERGE (Delta's only: another sink rewrites no files, so the column is
+left out) and last schema change.
+
+The Source panel says what the source keeps for the pipeline. PostgreSQL: the slot, the WAL it
+holds against `max_slot_wal_keep_size`, the slot's WAL status (red when `lost`, orange when
+`unreserved`), the restart and confirmed LSNs, and the publication. MySQL: the server and its
+server id, the position, the GTID mode, the row image (red unless `FULL`), how long the server
+keeps binlogs, and how far behind the stream reads. A Kafka source: its cluster, brokers, consumer
+group and registry, and each topic's partitions and lag, orange while an open transaction holds a
+partition back.
+
+The Sink panel says what the sink's config says, with no user, password or key: Delta's root,
+partitioned tables and checkpoint interval; the object store's location, encoding, layout and
+marker; Kafka's brokers and SASL mechanism, topics, markers topic, `transactional.id` and registry;
+and, for every sink, where the pipeline's state lives. Then come the sink's own figures since its
+worker started. Kafka: its transactions committed and aborted, its last failure, or its fence in
+red (a transaction the broker aborted for its timeout is a failure, not a fence), and when the
+registry last answered a request (a schema id the worker already holds asks it nothing). The
+object store: the last file it wrote.
 
 A table of a Kafka or object-store sink has a panel of its own: a topic's partitions with their
 offsets, its messages (`up to 54 k (offsets)`: a transaction's commit marker, and an aborted
 message, take an offset too), its cleanup policy (orange for an upsert topic not compacted) and
-the registry's subject and version; an object store's newest file and today's files and bytes.
+the registry's subject and version; an object store's newest committed file and today's files and
+bytes. These are read within a few seconds: a figure the cluster, the registry or the bucket
+doesn't give in time is left out, and the table's location and version are shown regardless.
 
 Every part of the page says how old its data is. A part that couldn't be read keeps what it had and
 says so with its age and the server's reason (`Couldn't be read; showing what was last read: the
