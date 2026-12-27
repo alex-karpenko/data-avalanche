@@ -122,18 +122,25 @@ last message with a value, the newest by timestamp across them), else, in Avro a
 registry's latest version of the topic's value subject. A topic with neither is skipped with a
 warning, until a message arrives and the pipeline starts again.
 
-**Mid-stream**, a message whose writer has columns the table doesn't hold (one added, a type
-changed, a NULL allowed where the table has none) changes the table's schema before its change,
-and the sink evolves as it does for any source
-([Schema changes](/data-avalanche/architecture/schema-changes/)). Columns match by name: a rename
-is a column dropped and one added.
+**Mid-stream**, a message whose writer the table holds is read into the table's schema without a
+change: each of its columns is one of the table's, by name, of the same type or a narrower
+integer or float, and nullable only where the table's is; and the columns it lacks are none of the
+table's key columns (they take a null, whether the source declares them `NOT NULL` or not). That
+is an older writer's message read late, which a topic of several partitions gives when it is read
+behind an upstream `ALTER` that its partitions passed at different offsets.
 
-A message of an older writer, whose columns the table holds (fewer, or a narrower integer or
-float), is read into the table's schema without a change: the columns it lacks are null. That is
-what a topic of several partitions gives when it is read behind an upstream `ALTER`, which its
-partitions passed at different offsets. So **a column dropped upstream stays in the table**,
-null in the rows written since, as Delta's mirror keeps a dropped column; drop it from the sink by
-hand if it should go.
+A message of any other writer changes the table's schema before its change, and the sink evolves
+as it does for any source ([Schema changes](/data-avalanche/architecture/schema-changes/)). That
+is a writer with:
+- a column the table lacks;
+- a column of a type the table's can't hold (not the same, nor a narrower integer or float);
+- a column nullable where the table's isn't;
+- or without one of the table's key columns: the table halts, as a key column can't be dropped.
+
+The new schema is the writer's columns and the table's columns the writer lacks, those kept and
+nullable, so **the table's columns only grow**. A column dropped upstream stays in the table, null
+in the rows written since, as Delta's mirror keeps a dropped column; drop it from the sink by hand
+if it should go. Columns match by name: a rename adds the new name, and the old one stays, null.
 
 ## Keys
 
