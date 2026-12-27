@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-27
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -465,12 +465,19 @@ model (`research/Type_Mapping.md`, Hop 1 for a Kafka source).
 
 **Schemas.** A table's schema at start is its topic's newest message's (each partition's last
 message with a value, the newest by timestamp across them). Without one it is the registry's
-latest version of the topic's value subject. A topic with neither is skipped with a warning. The
-identifier is `tables.primary_key`, else the key schema's fields; without one, the table halts
-`NO_IDENTIFIER` in a mirror pipeline and is read keyless in a changelog one. Mid-stream, a
-message whose writer columns differ from the table's (by name, type or nullability) is preceded,
-in its transaction, by a schema signal of those columns. Columns match by name: a rename is a
-drop and an add.
+latest version of the topic's value subject. A topic with neither is skipped with a warning.
+The tables are resolved at start, so a topic created later is read from the pipeline's next start
+(a restart). The identifier is `tables.primary_key`, else the key schema's fields; without one,
+the table halts `NO_IDENTIFIER` in a mirror pipeline and is read keyless in a changelog one.
+
+Mid-stream, a message whose writer columns the table's schema holds is read into the schema, as a
+replayed message is (below): each of its columns is one of the schema's, by name, of the same type
+or one the schema's widens (a narrower integer, `float32` into `float64`), and nullable only where
+the schema's is; and each column it lacks is nullable. That is an older writer's message read
+late, from a partition that passed an upstream change at a later offset than another. A message of
+any other writer is preceded, in its transaction, by a schema signal of its columns, and the
+stream reads on with them. So a column dropped upstream is never signalled: it stays in the table,
+null in the rows written since. Columns match by name: a rename is a drop and an add.
 
 **Replay.** A replayed message is read into the table's schema as it resolved, by name:
 - a column the message lacks is null, and one the schema lacks is left out;
