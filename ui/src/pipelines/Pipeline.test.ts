@@ -221,6 +221,20 @@ describe("a pipeline's page", () => {
     expect(target.querySelector('aside')?.textContent).toContain('No worker runs it now');
   });
 
+  it("links the error's halt code to the reference, and shows nothing without one", async () => {
+    const t = await render();
+    expect(t.querySelector('.code')).toBeNull();
+    t.page.detail = detail({ error: 'WAL_SOURCE_CHANGED: the checkpoint moved', code: 'WAL_SOURCE_CHANGED' });
+    await settle();
+    const a = t.querySelector<HTMLAnchorElement>('.code a')!;
+    expect(t.querySelector('.code')?.textContent?.trim()).toBe('See WAL_SOURCE_CHANGED in the halt codes.');
+    expect(a.href).toBe('https://alex-karpenko.github.io/data-avalanche/reference/halt-codes/#wal_source_changed');
+    expect(a.target).toBe('_blank');
+    t.page.detail = detail({ error: 'the sink is gone', code: null });
+    await settle();
+    expect(t.querySelector('.code')).toBeNull();
+  });
+
   it('says when the generation has no such pipeline', async () => {
     const t = await render({ missing: true });
     expect(t.querySelector('[role="alert"]')?.textContent).toBe('There is no pipeline orders-pg in the generation this node runs.');

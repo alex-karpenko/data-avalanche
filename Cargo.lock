@@ -7656,6 +7656,7 @@ version = "1.4.0"
 dependencies = [
  "data-avalanche-api",
  "data-avalanche-config",
+ "data-avalanche-core",
  "rcgen",
  "reqwest 0.13.5",
  "serde",

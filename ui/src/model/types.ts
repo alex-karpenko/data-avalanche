@@ -476,6 +476,8 @@ export interface PipelineDetail {
   source: SourceAt;
   sink: SinkAt;
   error: string | null;
+  /** The error's halt code (`BINLOG_SOURCE_CHANGED`), when it has one. */
+  code: string | null;
   degraded: string | null;
   holder: {
     node: string;

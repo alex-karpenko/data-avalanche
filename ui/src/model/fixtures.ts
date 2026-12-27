@@ -138,7 +138,7 @@ const live = ({ pipeline: _p, ...t }: TableItem) => t;
 
 const refunds = table('orders-pg', 'public.refunds', {
   state: 'halted',
-  halt: { code: 'SCHEMA_REFUSED', detail: "amount changed int → text, which can't be applied in place", since: iso(NOW - 12 * MIN) },
+  halt: { code: 'UNSAFE_DDL', detail: "amount changed int → text, which can't be applied in place", since: iso(NOW - 12 * MIN) },
   last_commit: iso(NOW - 15 * MIN),
   version: 2210,
 });

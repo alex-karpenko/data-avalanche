@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
 import type { SinkAt } from '../model/types';
-import { activity, header, marks, position, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+import { activity, codeLink, header, marks, position, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
 
 const lease = () => facts().cluster!.pipelines[0];
 
 describe("a pipeline's page", () => {
+  it("links a halt code to its entry in the reference, anchored by the code in lower case", () => {
+    expect(codeLink('WAL_SOURCE_CHANGED')).toBe('https://alex-karpenko.github.io/data-avalanche/reference/halt-codes/#wal_source_changed');
+  });
+
   it("heads with its state, its route written out, its node, away from its owner, and its lease", () => {
     expect(header(detail(), undefined, liveFigures(), lease(), NOW)).toEqual({
       state: { label: '1 table halted', tone: 'red' },
@@ -67,7 +71,7 @@ describe("a pipeline's page", () => {
     const d = detail({
       id: 'billing-mysql',
       source: { type: 'mysql', host: 'mysql-8', port: 3306, db: 'billing' },
-      halted_tables: [{ table: 'billing.refunds', code: 'SCHEMA_REFUSED', detail: 'refused', since: base.halted_tables[0].since }],
+      halted_tables: [{ table: 'billing.refunds', code: 'UNSAFE_DDL', detail: 'refused', since: base.halted_tables[0].since }],
     });
     // Storage's halts carry `db.table`.
     expect(tableLines('billing-mysql', null, d, [], NOW).map((t) => [t.table, t.href])).toEqual([

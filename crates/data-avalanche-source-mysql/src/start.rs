@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use data_avalanche_config::BinlogPurgeAction;
 use data_avalanche_core::position::BinlogFilePos;
 use data_avalanche_core::{
-    Checkpoint, MySqlDetail, Prepared, RetainedLog, ServerIdentity, SnapshotReason, SourceDetail,
-    SourceError, SourcePosition, StartPlan,
+    BINLOG_SOURCE_CHANGED, Checkpoint, MySqlDetail, Prepared, RetainedLog, ServerIdentity,
+    SnapshotReason, SourceDetail, SourceError, SourcePosition, StartPlan,
 };
 use mysql_async::prelude::Queryable;
 
@@ -235,7 +235,7 @@ pub(crate) async fn foreign_position(
 /// (`binlog_purge_action: error`).
 fn halt(why: String) -> SourceError {
     SourceError::Permanent(format!(
-        "BINLOG_SOURCE_CHANGED: {why}; file/position cannot be carried across servers — set \
+        "{BINLOG_SOURCE_CHANGED}: {why}; file/position cannot be carried across servers — set \
          binlog_purge_action: re_snapshot to re-snapshot from this server, or switch to \
          replication_type: gtid"
     ))
@@ -248,7 +248,7 @@ pub(crate) fn changed_by(action: BinlogPurgeAction, why: String) -> SourceError 
     match action {
         BinlogPurgeAction::Error => halt(why),
         BinlogPurgeAction::ReSnapshot => SourceError::SourceChanged(format!(
-            "BINLOG_SOURCE_CHANGED: {why}; binlog_purge_action is re_snapshot, so the pipeline \
+            "{BINLOG_SOURCE_CHANGED}: {why}; binlog_purge_action is re_snapshot, so the pipeline \
              starts again to recover from this server's position"
         )),
     }
@@ -346,7 +346,7 @@ impl MySqlConnector {
             },
             added: vec![],
             warnings: vec![format!(
-                "BINLOG_SOURCE_CHANGED: {why}; binlog_purge_action is re_snapshot, so the \
+                "{BINLOG_SOURCE_CHANGED}: {why}; binlog_purge_action is re_snapshot, so the \
                  pipeline re-snapshots from the server's position now"
             )],
             server: Some(server),

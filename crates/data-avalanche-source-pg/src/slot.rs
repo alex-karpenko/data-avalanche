@@ -9,7 +9,7 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     Checkpoint, HaltReason, PgDetail, Prepared, PublicationDetail, ResolvedTables, RetainedLog,
     ServerIdentity, SlotDetail, SnapshotReason, SourceDetail, SourceError, SourcePosition,
-    StartPlan, TableRef,
+    StartPlan, TableRef, WAL_SOURCE_CHANGED,
 };
 use tokio_postgres::Client;
 
@@ -350,7 +350,7 @@ pub fn source_change(
     match action {
         SourceChangeAction::ReSnapshot => Ok(true),
         SourceChangeAction::Error => Err(SourceError::Permanent(format!(
-            "WAL_SOURCE_CHANGED: the checkpoint {} was read on {was}, and the pipeline now \
+            "{WAL_SOURCE_CHANGED}: the checkpoint {} was read on {was}, and the pipeline now \
              reads {now}: a promoted replica's LSNs may repeat ones the lake has marked. Set \
              source_change_action: re_snapshot to start from this server's position, \
              snapshotting as snapshots.mode says, or point the pipeline back at the old server",
@@ -389,7 +389,7 @@ pub fn reconnect_check(
         && timeline > was_on
     {
         return Err(SourceError::SourceChanged(format!(
-            "WAL_SOURCE_CHANGED: the checkpoint {} was read on {was}, and the stream's reconnect \
+            "{WAL_SOURCE_CHANGED}: the checkpoint {} was read on {was}, and the stream's reconnect \
              reaches {now}, a promoted server of the same system: the pipeline starts again, and \
              its start decides whether the stream continues there (a failover slot synchronized \
              up to the checkpoint) or halts as source_change_action says",
@@ -404,7 +404,7 @@ pub fn reconnect_check(
         .as_ref()
         .map_or_else(String::new, ToString::to_string);
     Err(SourceError::SourceChanged(format!(
-        "WAL_SOURCE_CHANGED: the checkpoint {} was read on {was}, and the stream's reconnect \
+        "{WAL_SOURCE_CHANGED}: the checkpoint {} was read on {was}, and the stream's reconnect \
          reaches {now}: source_change_action is re_snapshot, so the pipeline starts again to \
          recover from this server's position",
         lost.position.untagged()
@@ -458,7 +458,7 @@ pub fn on_source_change(
             SlotAction::Adopt(SnapshotReason::SourceChanged)
         }
         (SlotManagement::RequireExisting, _) => SlotAction::Refuse(format!(
-            "WAL_SOURCE_CHANGED: the pipeline starts from the new server's position, and \
+            "{WAL_SOURCE_CHANGED}: the pipeline starts from the new server's position, and \
              slot_management is require_existing, so replication slot {name} must exist there \
              and stream: have it created, then restart the pipeline"
         )),

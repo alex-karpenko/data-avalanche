@@ -130,7 +130,41 @@ the common ones:
 - a transaction passed `max_transaction_buffer_bytes`;
 - the server is refused at the start: a PostgreSQL standby, or a Galera node without
   `log_slave_updates`;
+- a MySQL or MariaDB binlog transaction the source can't read whole (`BINLOG_PAYLOAD_INVALID`, below);
 - the sink's table is missing, or a commit failed in a way a retry won't fix.
 
 Fix the cause, then `POST /v1/pipelines/<id>/restart` (or a `stop` and a `resume`). A pipeline in
 `retrying` needs nothing: it hit an error worth another try, and tries again by itself.
+
+Each pipeline code is listed with the others in the [halt codes](/data-avalanche/reference/halt-codes/).
+
+### `BINLOG_PAYLOAD_INVALID`
+
+A compressed binlog transaction (MySQL's `binlog_transaction_compression`, MariaDB's
+`log_bin_compress`) yielded fewer bytes than its size says. The source can't move past a
+transaction it didn't read whole, so the pipeline stops, and nothing of the transaction reaches the
+sink. The message names the file and offset.
+
+1. `POST /v1/pipelines/<id>/restart`. A transaction a fault on the wire cut short is read again,
+   whole, and the pipeline goes on.
+2. If it stops at the same offset again, the server wrote the transaction short. Look at the
+   server's binlog around the offset in the message (`mysqlbinlog`). The source can't skip the
+   transaction, so the way past it is a copy from a position after it. Once the server has purged
+   the file that holds it (`binlog_expire_logs_seconds`), a start with
+   `binlog_purge_action: re_snapshot` streams from the server's position now and copies the
+   tables as `snapshots.mode` says (see [A lost position](/data-avalanche/runbooks/position-lost/#the-binlog-was-purged)).
+
+### The binlog stops that carry no code
+
+The source also stops the pipeline, with a message that starts as below and no code, where it can't
+tell which rows stand or can't read an event:
+
+| The message starts | Cause |
+|---|---|
+| `an XA PREPARE at <file>:<offset> holds rows of tracked tables` | a two-phase XA transaction with rows of tracked tables: they can still roll back, and the source doesn't replicate two-phase XA |
+| `an incident event at <file>:<offset>` | the server logged that it lost events it didn't log |
+| `a binlog event of type <n> at <file>:<offset>, which the source doesn't read` | an event type the source has no reader for |
+
+Each is a source-side fact the pipeline can't work around: find what the server did at that offset
+(`mysqlbinlog`), then recover as for a position past which the pipeline can't read: copy the tables
+from the server's position now, as above.

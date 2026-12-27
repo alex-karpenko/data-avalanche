@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 data-avalanche-config.workspace = true
+data-avalanche-core.workspace = true
 data-avalanche-api.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
