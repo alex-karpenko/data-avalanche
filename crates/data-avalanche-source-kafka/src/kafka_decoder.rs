@@ -54,16 +54,15 @@ enum Parsed {
 
 impl Parsed {
     /// The schema as Kafka Connect sees it: a Protobuf file's first message (the one
-    /// `ProtobufConverter` writes, naming it with the indexes `[0]`).
+    /// `ProtobufConverter` writes, naming it with the indexes `[0]`). One Kafka Connect can't
+    /// read halts the table with the reason it was refused.
     fn connect(&self) -> Result<ConnectSchema, DecodeFailure> {
         match self {
             Self::Avro(a) => Ok(a.connect().clone()),
             Self::Protobuf(p) => p.connect(0).ok_or_else(|| {
-                halt(DecodeError::Malformed(
-                    "a Protobuf schema whose first message Kafka Connect can't read (none, a \
-                     recursive one, or one past the size or nesting bounds)"
-                        .into(),
-                ))
+                halt(p.refusal(0).cloned().unwrap_or_else(|| {
+                    DecodeError::Malformed("a Protobuf schema without a message".into())
+                }))
             }),
         }
     }
@@ -588,6 +587,23 @@ mod tests {
                 .is_ok()
         );
         match d.decode(&schema, &raw(None, &[0, 0, 0, 0, 5, 2, 2])).await {
+            Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason })) => assert_eq!(
+                reason,
+                "a message can't be read: the Protobuf message N: a recursive Protobuf message: \
+                 Kafka Connect has no recursive types"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// At start, a registered Protobuf schema whose first message Kafka Connect can't read
+    /// halts the table with the reason.
+    #[test]
+    fn a_first_message_connect_can_t_read_halts_with_its_reason() {
+        let p = Parsed::Protobuf(
+            ProtobufSchema::parse("syntax = \"proto3\"; message N { N next = 1; }", &[]).unwrap(),
+        );
+        match p.connect() {
             Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason })) => assert_eq!(
                 reason,
                 "a message can't be read: the Protobuf message N: a recursive Protobuf message: \

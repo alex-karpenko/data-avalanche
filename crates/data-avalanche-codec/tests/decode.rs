@@ -914,7 +914,12 @@ fn debezium_protobuf_reads_back() {
                                         _ => "",
                                     })
                                     .collect();
-                                ours == t.split(',').collect::<Vec<_>>()
+                                // An empty set is no members, not one empty one.
+                                let theirs: Vec<&str> = match t.as_str() {
+                                    "" => vec![],
+                                    t => t.split(',').collect(),
+                                };
+                                ours == theirs
                             }
                             (ColumnValue::Null, ColumnValue::Array { values, .. }) => {
                                 values.is_empty()
