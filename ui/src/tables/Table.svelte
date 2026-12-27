@@ -11,12 +11,12 @@
   import type { Router } from '../lib/router.svelte';
   import type { Session } from '../lib/session';
   import { reportsMergeCost } from '../model/facts';
-  import { sinkWords } from '../model/sinks';
+  import { modeOf, sinkWords } from '../model/sinks';
   import type { Model } from '../model/model.svelte';
   import { activity, marks } from '../pipelines/detail';
   import { HISTORY_SINCE_S, TABLE_PART_NAMES, TABLE_PARTS, type TablePage } from './page.svelte';
   import { jobHref } from '../snapshots/rows';
-  import { columnRows, copies, copyLines, haltPanel, RUNBOOK, sinkOf, tableHeader } from './view';
+  import { columnRows, copies, copyLines, haltPanel, RUNBOOK, sinkFacts, sinkOf, tableHeader } from './view';
 
   interface Props {
     page: TablePage;
@@ -47,6 +47,7 @@
   // The MERGE's files over a day: Delta's only (M19g).
   const merges = $derived(reportsMergeCost(d?.sink_type ?? at?.type));
   const halt = $derived(d === null ? null : haltPanel(d, now, words));
+  const facts = $derived(d === null ? [] : sinkFacts(d, modeOf(at ?? { type: d.sink_type ?? 'delta' })));
   const columns = $derived(d === null ? [] : columnRows(d.columns, words));
   const jobs = $derived(d === null ? [] : copies(d.jobs, now));
   /** Its detail not read yet: the columns and jobs aren't known, only being read. */
@@ -129,6 +130,15 @@
       <p class="detail">{halt.detail}</p>
       <p>To fix: {halt.fix} <a href={RUNBOOK} target="_blank" rel="noopener">Runbook: a halted table →</a></p>
       <p class="muted">{halt.dropped}</p>
+    </section>
+  {/if}
+
+  {#if facts.length > 0}
+    <section class={['panel', { stale }]}>
+      <h3>In {sink}</h3>
+      <dl>
+        {#each facts as f (f.label)}<dt>{f.label}</dt><dd class={f.tone}>{f.value}</dd>{/each}
+      </dl>
     </section>
   {/if}
 
@@ -246,6 +256,25 @@
 {/if}
 
 <style>
+  dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 10px;
+    margin: 0;
+  }
+  dt {
+    color: var(--text-2);
+  }
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  dd.orange {
+    color: var(--orange);
+  }
+  dd.red {
+    color: var(--red);
+  }
   h2 {
     display: flex;
     gap: 10px;

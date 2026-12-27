@@ -3,7 +3,7 @@ import { clock } from '../lib/format';
 import { NOW } from '../model/fixtures';
 import { tableDetail, tableFacts } from './fixtures';
 import { modeOf, NO_TRUNCATE, sinkWords } from '../model/sinks';
-import { columnRows, copies, copyLines, haltPanel, seedDetail, sinkOf, tableHeader, wordsOf } from './view';
+import { columnRows, copies, copyLines, haltPanel, seedDetail, sinkFacts, sinkOf, tableHeader, wordsOf } from './view';
 
 const MIN = 60_000;
 /** The table's words in its sink's own write mode (the sink's default here). */
@@ -40,10 +40,56 @@ describe("a table's page", () => {
     const files = tableDetail({ sink_type: 'object_store', halt: null, live: streaming() });
     expect(sinkOf(files)).toBe('Object store');
     expect(tableHeader(files, W(files)).where).toBe(
-      'in orders-pg (on n2) · Object store s3://lake/orders/public/refunds · version 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
+      'in orders-pg (on n2) · Object store s3://lake/orders/public/refunds · file sequence 2210 · 1.9 M rows · 412 files, 3.1 GB · key id',
     );
     expect(tableHeader({ ...files, delta: null }, W(files)).where).toBe('in orders-pg (on n2) · no files yet · key id');
     expect(sinkOf(tableDetail({ sink_type: undefined }))).toBe('Delta');
+  });
+
+  it("lists a topic's partitions, its messages as an offset span, its cleanup policy and subject; an object store's files", () => {
+    const base = tableDetail({ sink_type: 'kafka', halt: null, live: streaming() });
+    const topic = {
+      ...base,
+      delta: {
+        ...base.delta!,
+        detail: {
+          sink: 'kafka' as const,
+          topic: 'shop.public.refunds',
+          partitions: [
+            { partition: 0, low: 0, high: 7 },
+            { partition: 1, low: 2, high: 40 },
+          ],
+          offset_span: 45,
+          cleanup_policy: 'delete',
+          subject: 'shop.public.refunds-value',
+          subject_version: 3,
+        },
+      },
+    };
+    expect(sinkFacts(topic, 'changelog').map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Topic', 'shop.public.refunds', 'normal'],
+      ['Partitions', 'p0 0–7 · p1 2–40', 'normal'],
+      ['Messages', 'up to 45 (offsets)', 'normal'],
+      ['Cleanup policy', 'delete', 'normal'],
+      ['Subject', 'shop.public.refunds-value · version 3', 'normal'],
+    ]);
+    expect(sinkFacts(topic, 'mirror')[3]).toEqual({ label: 'Cleanup policy', value: 'delete: an upsert topic is compacted', tone: 'orange' });
+    const gone = { ...topic, delta: { ...topic.delta, detail: { ...topic.delta.detail, partitions: [], offset_span: 0, cleanup_policy: null } } };
+    expect(sinkFacts(gone, 'changelog').slice(1, 4).map((l) => [l.value, l.tone])).toEqual([
+      ['none: the topic is gone', 'red'],
+      ['up to 0 (offsets)', 'normal'],
+      ['—', 'normal'],
+    ]);
+    const files = {
+      ...base,
+      sink_type: 'object_store' as const,
+      delta: { ...base.delta!, detail: { sink: 'object_store' as const, last_file: 'dt=2026-11-25/part-00000000000000000041-e0000000007.parquet', today: 'dt=2026-11-25', today_files: 3, today_bytes: 3 * 1024 ** 2 } },
+    };
+    expect(sinkFacts(files, 'changelog').map((l) => [l.label, l.value])).toEqual([
+      ['Newest file', 'dt=2026-11-25/part-00000000000000000041-e0000000007.parquet'],
+      ['Today', 'dt=2026-11-25 · 3 files, 3 MB'],
+    ]);
+    expect(sinkFacts(base, 'changelog')).toEqual([]);
   });
 
   it('says since when a halted table is halted, why, how to fix it, and what its copy brings back', () => {

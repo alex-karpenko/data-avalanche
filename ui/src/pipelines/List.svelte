@@ -135,7 +135,8 @@
   const headings: { column: Column | null; label: string; width?: string }[] = [
     { column: 'pipeline', label: 'Pipeline' },
     { column: 'state', label: 'State' },
-    { column: null, label: 'Source → sink' },
+    { column: null, label: 'Source' },
+    { column: null, label: 'Sink' },
     { column: 'node', label: 'Node' },
     { column: 'lag', label: `Lag, 6 h · now / target`, width: 'ws14' },
     { column: 'changes', label: 'Changes/min', width: 'w8' },
@@ -245,7 +246,8 @@
         {/if}
         <td><a class="open" href={href(r.id)}>{r.id}</a></td>
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
-        <td class="muted">{r.route}</td>
+        <td class="muted">{r.from}</td>
+        <td class="muted">{r.to}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
         <td class="lag tick">
           <Sparkline points={r.points} target={r.target} />
@@ -258,7 +260,7 @@
         <td class="note muted">{r.state.note ?? ''}</td>
       </tr>
     {:else}
-      <tr><td colspan="11" class="muted">No pipeline shown: change the filters.</td></tr>
+      <tr><td colspan={headings.length + (can ? 1 : 0)} class="muted">No pipeline shown: change the filters.</td></tr>
     {/each}
   </tbody>
 </table>

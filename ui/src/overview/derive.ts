@@ -111,7 +111,7 @@ export interface Row {
   lastCommit: number | null;
 }
 
-const ENGINES = { postgres: 'PostgreSQL', mysql: 'MySQL' } as const;
+const ENGINES = { postgres: 'PostgreSQL', mysql: 'MySQL', kafka: 'Kafka' } as const;
 
 /** Each pipeline's row, the worst first: halted or in error, lagging, unknown, the rest. */
 export function rows(f: Facts, now: number): Row[] {

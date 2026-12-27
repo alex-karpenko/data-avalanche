@@ -4,7 +4,7 @@
 import { ago, duration } from '../lib/format';
 import { attention, shortJob } from '../overview/attention';
 import { rows, type Row } from '../overview/derive';
-import { at, route, tablesOf, type Facts } from '../model/facts';
+import { at, sinkRoute, sourceRoute, tablesOf, type Facts } from '../model/facts';
 import type { Actual, Desired, Job, SourceAt } from '../model/types';
 
 export type Show = 'all' | 'attention' | 'running' | 'halted' | 'paused' | 'stopped' | 'snapshot';
@@ -71,7 +71,10 @@ export interface ListRow extends Row {
   /** Its place worst first. */
   order: number;
   name: string;
-  route: string;
+  /** Where it reads: `PG orders@pg-prod`. */
+  from: string;
+  /** Where it writes: `Δ lake/orders`, `Kafka kafka:9092 shop.{schema}.{table}`. */
+  to: string;
   source: SourceAt['type'];
   desired: Desired;
   actual: Actual | null;
@@ -124,7 +127,8 @@ export function listRows(f: Facts, lines: Record<string, [number, number][]>, no
       points: lines[r.id] ?? r.points,
       order,
       name: p.name,
-      route: route(p),
+      from: sourceRoute(p.source),
+      to: sinkRoute(p.sink),
       source: p.source.type,
       desired: p.desired_state,
       actual: fig?.actual ?? p.actual_state,

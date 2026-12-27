@@ -304,6 +304,18 @@
   </div>
 </div></div>
 
+<div class="mockup" style="margin-top:22px"><div class="mockup-header">/ui/tables/orders-kafka/public.orders: a Kafka sink's table (M21e)</div><div class="mockup-body da" style="padding:18px">
+  <div><b style="font-size:16px">public.orders</b> <span class="chip c-ok">running</span></div>
+  <div class="muted">in <span class="lnk">orders-kafka</span> (on <span class="lnk">node-a</span>) · Kafka <code>shop.public.orders</code> · marker sequence 4 410 · key <code>id</code></div>
+  <h4>In Kafka</h4>
+  <table><tr><td>Topic</td><td><code>shop.public.orders</code></td></tr>
+    <tr><td>Partitions</td><td>p0 0–18 204 · p1 0–17 960 · p2 0–18 115</td></tr>
+    <tr><td>Messages</td><td>up to 54 k (offsets)</td></tr>
+    <tr><td>Cleanup policy</td><td>delete</td></tr>
+    <tr><td>Subject</td><td><code>shop.public.orders-value</code> · version 3</td></tr></table>
+  <div class="muted" style="font-size:11.5px;margin-top:6px">"Up to": each transaction's commit marker, and an aborted transaction's messages, take an offset too. An upsert topic (mirror) whose policy isn't <code>compact</code> reads orange. An object store's table shows its newest file and today's folder: <code>dt=2026-11-25 · 3 files, 3 MB</code>.</div>
+</div></div>
+
     </div>
   </div>
 

@@ -4,8 +4,19 @@
 import { ago, bytes, clock, duration, stamp } from '../lib/format';
 import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
-import { at, route } from '../model/facts';
-import type { ClusterStatus, EventItem, Figures, Job, PipelineDetail, PipelineItem } from '../model/types';
+import { at, route, tableSink } from '../model/facts';
+import { modeOf } from '../model/sinks';
+import type {
+  ClusterStatus,
+  EventItem,
+  Figures,
+  Job,
+  KafkaTopicDetail,
+  PipelineDetail,
+  PipelineItem,
+  SinkAt,
+  SourceFacts,
+} from '../model/types';
 import { DEFAULT_THRESHOLDS, shortJob, walPast, type Thresholds } from '../overview/attention';
 import type { Tone } from '../overview/derive';
 import { jobHref } from '../snapshots/rows';
@@ -79,6 +90,8 @@ export interface TableLine {
   version: number | null;
   /** The last MERGE's files rewritten, of the table's. */
   files: string | null;
+  /** Where it goes in the sink: its topic, its folder; `null` without the sink's facts. */
+  sink: string | null;
   schema: string;
 }
 
@@ -145,6 +158,7 @@ export function tableLines(
         lastCommit: at(t.last_commit),
         version: t.version,
         files: t.files_rewritten === null ? null : `${t.files_rewritten}${t.files === null ? '' : ` of ${t.files}`}`,
+        sink: d === null ? null : tableSink(d, t.table),
         schema,
       };
     })
@@ -157,8 +171,21 @@ export interface SourceLine {
   tone: Tone;
 }
 
-/** What the source keeps for the pipeline: its slot and publication, or its binlog position. */
-export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS): SourceLine[] {
+const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
+
+/** A Kafka topic's partitions read: `3 partitions · lag 12`, and the ones a transaction holds back. */
+function topicLine(t: KafkaTopicDetail): SourceLine {
+  const lag = t.partitions.reduce((n, p) => n + (p.lag ?? 0), 0);
+  const held = t.partitions.filter((p) => p.last_stable !== null && p.high_watermark !== null && p.last_stable < p.high_watermark);
+  const unread = t.partitions.every((p) => p.position === null);
+  const parts = [plural(t.partitions.length, 'partition'), unread ? 'not read yet' : `lag ${compact(lag)}`];
+  if (held.length > 0) parts.push(`an open transaction holds back ${held.map((p) => `p${p.partition}`).join(', ')}`);
+  return { label: t.topic, value: parts.join(' · '), tone: held.length > 0 ? 'orange' : 'normal' };
+}
+
+/** What the source keeps for the pipeline: PostgreSQL's slot and publication, MySQL's binlog, a
+ * Kafka source's cluster and each topic's partitions. `facts` is what the source's config says. */
+export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS, facts?: SourceFacts): SourceLine[] {
   const s = fig?.source;
   const d = s?.detail;
   if (s === null || s === undefined || d === null || d === undefined) return [];
@@ -167,6 +194,7 @@ export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHO
     const slot = d.slot ?? null;
     const held = slot?.wal_held_bytes ?? null;
     const max = d.max_slot_wal_keep_size ?? null;
+    const status = slot?.wal_status ?? null;
     return [
       slot === null
         ? line('Slot', 'none by its name', 'red')
@@ -176,17 +204,103 @@ export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHO
         held === null ? '—' : max === null ? `${bytes(held)} · no max_slot_wal_keep_size` : `${bytes(held)} of max_slot_wal_keep_size ${bytes(max)}`,
         held !== null && walPast(held, max, t) ? 'orange' : 'normal',
       ),
+      ...(slot === null
+        ? []
+        : [
+            line(
+              'WAL status',
+              status === null ? '—' : status === 'lost' ? 'lost: the slot is invalidated, the pipeline must start afresh' : status,
+              (status !== null && LOST[status]) || 'normal',
+            ),
+            line('Restart LSN', position(slot.restart_lsn) ?? '—'),
+          ]),
       line('Confirmed LSN', position(slot?.confirmed_flush) ?? '—'),
       d.publication == null
         ? line('Publication', 'none by its name', 'red')
         : line('Publication', `${d.publication.name} · ${plural(d.publication.tables, 'table')}`),
     ];
   }
+  if (d.engine === 'kafka') {
+    const registry = facts?.registry;
+    return [
+      line('Cluster', d.cluster_id ?? '—'),
+      ...(facts?.brokers === undefined ? [] : [line('Brokers', [facts.brokers.join(', '), facts.security_protocol].filter((x) => x !== undefined).join(' · '))]),
+      line('Group', d.group ?? 'none: offsets are kept in the pipeline\'s state only'),
+      ...(registry == null ? [] : [line('Registry', `${registry.url} · ${registry.subject_strategy}`)]),
+      ...(d.topics ?? []).map(topicLine),
+    ];
+  }
+  const image = d.binlog_row_image ?? null;
+  const server = d.server === undefined ? null : `${d.server === 'mariadb' ? 'MariaDB' : 'MySQL'}${d.server_id == null ? '' : ` · server id ${d.server_id}`}`;
   return [
+    ...(server === null ? [] : [line('Server', server)]),
     line('Position', position(d.head) ?? '—'),
+    ...(d.server === 'mysql' ? [line('GTID mode', d.gtid_mode ?? '—')] : []),
+    ...(image === null ? [] : [line('Row image', image === 'FULL' ? image : `${image}: FULL is required`, image === 'FULL' ? 'normal' : 'red')]),
     line('Binlogs kept', d.binlog_expire_seconds == null ? 'never expire' : duration(d.binlog_expire_seconds)),
     line('Behind', s.behind_seconds == null ? '—' : formatValue('seconds', s.behind_seconds)),
   ];
+}
+
+/** The sink panel: what the sink's config says (`sink.detail`), then its own live figures. Empty
+ * without the facts (a node before 1.5.0). */
+export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): SourceLine[] {
+  const f = sink.detail;
+  if (f === undefined) return [];
+  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
+  const mode = modeOf(sink);
+  const live = fig?.sink?.detail ?? null;
+  const out: SourceLine[] = [];
+  if (sink.type === 'kafka') {
+    const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
+    out.push(
+      line('Brokers', `${(f.brokers ?? []).join(', ')}${security === '' ? '' : ` · ${security}`}`),
+      line('Topics', `${f.topic ?? '—'} · ${mode === 'mirror' ? 'upsert' : 'changelog'} · ${f.encoding ?? '—'}, ${f.compression ?? '—'}`),
+      line('Markers', f.markers_topic ?? '—'),
+      line('Transactional id', f.transactional_id ?? '—'),
+    );
+    if (f.create_topics === true)
+      out.push(line('Creates topics', `${f.partitions ?? 'the broker\'s'} partitions × ${f.replication_factor ?? 'the broker\'s'} replicas`));
+    if (f.registry != null) {
+      const r = live?.sink === 'kafka' ? live.registry : null;
+      out.push(
+        line(
+          'Registry',
+          `${f.registry.url} · ${f.registry.subject_strategy}${r === null ? '' : r.error === null ? ` · reached ${ago(at(r.at) ?? now, now)}` : ` · failed ${ago(at(r.at) ?? now, now)}: ${r.error}`}`,
+          r !== null && r.error !== null ? 'orange' : 'normal',
+        ),
+      );
+    }
+    if (live?.sink === 'kafka') {
+      out.push(line('Transactions', `${live.committed} committed · ${live.aborted} aborted`, live.aborted > 0 ? 'orange' : 'normal'));
+      const l = live.last_failure;
+      if (l !== null)
+        out.push(
+          line(
+            l.fenced ? 'Fenced' : 'Last failure',
+            `${ago(at(l.at) ?? now, now)}${l.error === null ? '' : `: ${l.error}`}`,
+            l.fenced ? 'red' : 'orange',
+          ),
+        );
+    }
+  } else {
+    out.push(line('Location', f.location ?? '—'), line('Write mode', mode));
+    if (sink.type === 'object_store') {
+      out.push(line('Files', `${f.encoding ?? '—'}, ${f.compression ?? '—'}`), line('Layout', f.layout ?? '—'), line('Marker', f.marker ?? '—'));
+      if (live?.sink === 'object_store')
+        out.push(
+          line('Last file', live.last_file === null ? 'none since the worker started' : `${live.last_file}${live.last_file_at === null ? '' : ` · ${ago(at(live.last_file_at) ?? now, now)}`}`),
+        );
+    } else {
+      const parts = f.partitioned ?? [];
+      out.push(
+        line('Partitioned', parts.length === 0 ? 'no table' : parts.join(', ')),
+        line('Checkpoint', f.checkpoint_interval == null ? '—' : `every ${plural(f.checkpoint_interval, 'commit')}`),
+      );
+    }
+  }
+  out.push(line('State', f.state));
+  return out;
 }
 
 export interface Snapshot {

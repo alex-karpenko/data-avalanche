@@ -74,7 +74,7 @@ export function tableHeader(d: TableDetail, words: SinkWords): TableHeader {
   const lake = d.delta;
   const sink = sinkOf(d);
   if (lake !== null) {
-    parts.push(lake.location === null ? sink : `${sink} ${lake.location}`, `version ${lake.version}`);
+    parts.push(lake.location === null ? sink : `${sink} ${lake.location}`, `${words.version} ${lake.version}`);
     if (lake.rows !== null) parts.push(`${compact(lake.rows)} rows`);
     if (lake.files !== null) parts.push(`${lake.files} files${lake.bytes === null ? '' : `, ${bytes(lake.bytes)}`}`);
   } else {
@@ -83,6 +83,44 @@ export function tableHeader(d: TableDetail, words: SinkWords): TableHeader {
   const keys = d.columns.filter((c) => c.key).map((c) => c.name);
   if (keys.length > 0) parts.push(`key ${keys.join(', ')}`);
   return { state, where: parts.join(' · ') };
+}
+
+export interface FactLine {
+  label: string;
+  value: string;
+  tone: Tone;
+}
+
+/**
+ * The table in its sink's own terms (`delta.detail`): a topic's partitions, their offsets and its
+ * messages (an offset span: commit markers and aborted messages take offsets too, so "up to"), its
+ * cleanup policy (orange for an upsert topic not compacted, in `mode`) and registry subject; an object store's newest file and today's files. Empty for
+ * Delta, whose header says it all, and from a node before 1.5.0.
+ */
+export function sinkFacts(d: TableDetail, mode: WriteMode): FactLine[] {
+  const f = d.delta?.detail ?? null;
+  if (f === null) return [];
+  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
+  if (f.sink === 'kafka') {
+    return [
+      line('Topic', f.topic),
+      line(
+        'Partitions',
+        f.partitions.length === 0 ? 'none: the topic is gone' : f.partitions.map((p) => `p${p.partition} ${p.low}–${p.high}`).join(' · '),
+        f.partitions.length === 0 ? 'red' : 'normal',
+      ),
+      line('Messages', `up to ${compact(f.offset_span)} (offsets)`),
+      // An upsert topic keeps each key's last message only once it is compacted.
+      mode === 'mirror' && f.cleanup_policy !== null && !f.cleanup_policy.includes('compact')
+        ? line('Cleanup policy', `${f.cleanup_policy}: an upsert topic is compacted`, 'orange')
+        : line('Cleanup policy', f.cleanup_policy ?? '—'),
+      ...(f.subject === null ? [] : [line('Subject', f.subject_version === null ? f.subject : `${f.subject} · version ${f.subject_version}`)]),
+    ];
+  }
+  return [
+    line('Newest file', f.last_file ?? 'none yet'),
+    line('Today', `${f.today} · ${f.today_files} files${f.today_files === 0 ? '' : `, ${bytes(f.today_bytes)}`}`),
+  ];
 }
 
 export interface HaltPanel {

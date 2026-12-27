@@ -271,8 +271,37 @@ describe("a pipeline's page", () => {
     expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Delta v', 'Files / MERGE', 'Schema']);
     unmount(mounted!);
     t = await render({ sink: 'object_store' });
-    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Version', 'Schema']);
+    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Sequence', 'Schema']);
     expect([...t.querySelectorAll('.cols table tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([6, 6]);
+  });
+
+  it("shows a Sink panel from the sink's facts, and each table's folder", async () => {
+    const t = await render({ sink: 'object_store', mode: 'changelog' });
+    expect([...t.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Snapshot']);
+    unmount(mounted!);
+    const api = client();
+    const page = new PipelinePage(api, 'orders-pg', liveFigures(), () => NOW);
+    page.detail = detail({
+      sink: {
+        type: 'object_store',
+        write_mode: 'changelog',
+        bucket: 'lake',
+        prefix: 'orders-pg',
+        detail: { state: 's3://lake/orders-pg/.pipeline-state/', location: 's3://lake/orders-pg/', encoding: 'parquet', compression: 'zstd', layout: 'L', marker: 'M' },
+      },
+    });
+    const model = new Model(api);
+    model.facts = facts();
+    const target = document.createElement('div');
+    document.body.replaceChildren(target);
+    mounted = mount(Pipeline, { target, props: { page, model, session: session('viewer'), api, now: NOW, stale: false, last: NOW, offline: false } });
+    await tick();
+    flushSync();
+    expect([...target.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Sink · Object store', 'Snapshot']);
+    const panel = [...target.querySelectorAll('aside section')][1];
+    expect([...panel.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Location', 'Write mode', 'Files', 'Layout', 'Marker', 'State']);
+    expect([...target.querySelectorAll('.cols table thead th')].map((h) => h.textContent)).toContain('Folder');
+    expect([...target.querySelectorAll('.cols table tbody tr')][0].textContent).toContain('public/refunds');
   });
 
   it("offers a Kafka mirror's snapshot no truncate, saying why; a changelog's says what its truncate appends", async () => {

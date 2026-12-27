@@ -125,6 +125,42 @@ describe("a table's page", () => {
     ]);
   });
 
+  it("shows a Kafka table's topic facts in a panel of their own; a Delta table has none", () => {
+    let { t } = render();
+    expect([...t.querySelectorAll('h3')].map((h) => h.textContent)).not.toContain('In Delta');
+    unmount(mounted!);
+    mounted = undefined;
+    ({ t } = render({ sink: 'kafka', mode: 'mirror' }));
+    expect([...t.querySelectorAll('h3')].map((h) => h.textContent)).not.toContain('In Kafka');
+    unmount(mounted!);
+    history.replaceState(null, '', '/ui/tables/orders-pg/public.refunds');
+    const api = client();
+    const model = new Model(api);
+    model.facts = facts();
+    model.facts.pipelines[0].sink = { type: 'kafka', write_mode: 'mirror', bucket: null, prefix: 'shop' };
+    const page = new TablePage(api, 'orders-pg', 'public.refunds');
+    const d = tableDetail();
+    d.sink_type = 'kafka';
+    d.delta = {
+      ...d.delta!,
+      detail: { sink: 'kafka', topic: 'shop.public.refunds', partitions: [{ partition: 0, low: 0, high: 7 }], offset_span: 7, cleanup_policy: 'delete', subject: null, subject_version: null },
+    };
+    page.detail = d;
+    const target = document.createElement('div');
+    document.body.replaceChildren(target);
+    mounted = mount(Table, { target, props: { page, model, session: session('viewer'), api, router: new Router(), now: NOW, stale: false, last: NOW, offline: false } });
+    flushSync();
+    const panel = [...target.querySelectorAll('section')].find((x) => x.querySelector('h3')?.textContent === 'In Kafka');
+    expect(panel).toBeDefined();
+    expect([...panel!.querySelectorAll('dd')].map((x) => [x.textContent, x.classList[0]])).toEqual([
+      ['shop.public.refunds', 'normal'],
+      ['p0 0–7', 'normal'],
+      ['up to 7 (offsets)', 'normal'],
+      ['delete: an upsert topic is compacted', 'orange'],
+    ]);
+    expect(text(target.querySelector('.where'))).toContain('marker sequence');
+  });
+
   it('copies the table again through its dialog, and opens the job', async () => {
     const { t, api, router } = render();
     [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy again…')!.click();

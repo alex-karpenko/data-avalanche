@@ -6,10 +6,43 @@ export type Desired = 'running' | 'paused' | 'stopped';
 
 /** Where a pipeline reads: its config's `source`. */
 export interface SourceAt {
-  type: 'postgres' | 'mysql';
-  host: string;
+  type: 'postgres' | 'mysql' | 'kafka';
+  /** `null` for Kafka, which reads brokers (from 1.5.0). */
+  host: string | null;
   port: number;
-  db: string;
+  /** `null` for Kafka. */
+  db: string | null;
+  /** What its config says of it; absent from a node before 1.5.0. */
+  detail?: SourceFacts;
+}
+
+/** A source's config facts (`source.detail`): its engine's block, no credentials. */
+export interface SourceFacts {
+  /** PostgreSQL. */
+  publication?: string | null;
+  slot?: string | null;
+  /** MySQL. */
+  replication_type?: 'binlog' | 'gtid' | null;
+  server_id?: number | null;
+  ssl_mode?: string;
+  /** Kafka. */
+  brokers?: string[];
+  security_protocol?: string;
+  sasl_mechanism?: string | null;
+  topic?: string;
+  prefix?: string | null;
+  /** The consumer group, when offsets are committed to one. */
+  group?: string | null;
+  envelope?: string;
+  encoding?: string;
+  offset_reset_action?: string;
+  registry?: RegistryFacts | null;
+}
+
+/** A schema registry: its address without credentials, and its subject strategy. */
+export interface RegistryFacts {
+  url: string;
+  subject_strategy: 'topic' | 'record' | 'topic_record';
 }
 
 /** Where a pipeline writes: its config's `sink`. */
@@ -20,7 +53,77 @@ export interface SinkAt {
   /** `null` for Kafka, which writes topics (from 1.4.0). */
   bucket: string | null;
   prefix: string;
+  /** What its config says of it; absent from a node before 1.5.0. */
+  detail?: SinkFacts;
 }
+
+/** A sink's config facts (`sink.detail`), by its type, no credentials. */
+export interface SinkFacts {
+  /** Where the pipeline's state lives: `s3://state/orders/`. */
+  state: string;
+  /** Delta and the object store: the tables' root, `s3://lake/shop/`. */
+  location?: string | null;
+  /** Delta. */
+  checkpoint_interval?: number | null;
+  /** The tables with a partitioning entry. */
+  partitioned?: string[];
+  /** The object store; Kafka. */
+  encoding?: string | null;
+  compression?: string | null;
+  layout?: string;
+  marker?: string;
+  /** Kafka. */
+  brokers?: string[];
+  security_protocol?: string;
+  sasl_mechanism?: string | null;
+  /** The topic template: `{prefix}.{schema}.{table}`. */
+  topic?: string;
+  markers_topic?: string;
+  transactional_id?: string;
+  schemas?: boolean;
+  tombstones?: boolean;
+  max_message_bytes?: number;
+  create_topics?: boolean;
+  partitions?: number | null;
+  replication_factor?: number | null;
+  registry?: RegistryFacts | null;
+}
+
+/** When the sink last failed or reached something, and why. */
+export interface SinkIncident {
+  at: string;
+  error: string | null;
+  /** A newer owner's producer fenced this one. */
+  fenced?: boolean;
+}
+
+/** The sink's own live figures (`/live`'s `sink.detail`); Delta has none: its tables' say it. */
+export type SinkDetail =
+  | { sink: 'object_store'; last_file: string | null; last_file_at: string | null }
+  | {
+      sink: 'kafka';
+      transactional_id: string;
+      /** The transactions committed since the worker started: each append's, each marker's alone. */
+      committed: number;
+      aborted: number;
+      last_failure: SinkIncident | null;
+      /** The registry's last answer: `error` null when it was reached. */
+      registry: SinkIncident | null;
+    };
+
+/** A table's facts in its sink's own terms (the table route's `delta.detail`). */
+export type TableSinkFacts =
+  | { sink: 'object_store'; last_file: string | null; today: string; today_files: number; today_bytes: number }
+  | {
+      sink: 'kafka';
+      topic: string;
+      partitions: { partition: number; low: number; high: number }[];
+      /** Σ (high − low): commit markers and aborted messages take offsets too, so an upper bound. */
+      offset_span: number;
+      cleanup_policy: string | null;
+      subject: string | null;
+      subject_version: number | null;
+    };
 
 /** What a sink's tables hold: each row's last state, or every change (`sink.write_mode`). */
 export type WriteMode = 'mirror' | 'changelog';
@@ -197,9 +300,9 @@ export interface Job {
   error: string | null;
 }
 
-/** PostgreSQL's source detail; MySQL's has no slot. */
+/** The source's live detail, by engine: PostgreSQL's slot, MySQL's binlog, Kafka's partitions. */
 export interface SourceDetail {
-  engine: 'postgres' | 'mysql';
+  engine: 'postgres' | 'mysql' | 'kafka';
   /** The server's write position, tagged: `pg:3/A41C2B10`. */
   head?: string;
   slot?: {
@@ -207,11 +310,38 @@ export interface SourceDetail {
     wal_held_bytes: number | null;
     active?: boolean;
     confirmed_flush?: string | null;
+    restart_lsn?: string | null;
+    /** `reserved`, `extended`, `unreserved` or `lost`. */
+    wal_status?: string | null;
   } | null;
   max_slot_wal_keep_size?: number | null;
   publication?: { name: string; tables: number } | null;
   /** MySQL: how long the server keeps a binlog; `null` when it never expires them. */
   binlog_expire_seconds?: number | null;
+  /** MySQL: `mysql` or `mariadb` (from 1.5.0). */
+  server?: 'mysql' | 'mariadb';
+  gtid_mode?: string | null;
+  binlog_row_image?: string | null;
+  server_id?: number | null;
+  /** Kafka. */
+  cluster_id?: string | null;
+  group?: string | null;
+  topics?: KafkaTopicDetail[];
+}
+
+/** A topic a Kafka source reads, and each partition's offsets (the next message's). */
+export interface KafkaTopicDetail {
+  topic: string;
+  table: string;
+  partitions: {
+    partition: number;
+    position: number | null;
+    low_watermark: number | null;
+    high_watermark: number | null;
+    /** The end a `read_committed` reader may read to: behind the high watermark while a transaction is open. */
+    last_stable: number | null;
+    lag: number | null;
+  }[];
 }
 
 /** A pipeline's live figures: `GET /v1/pipelines/{id}/live`, and the stream's `figures`. */
@@ -231,6 +361,8 @@ export interface Figures {
   } | null;
   tables: Omit<TableItem, 'pipeline'>[];
   worker: { lag_seconds: number | null; degraded: string | null } | null;
+  /** The sink's own figures; `null` without a worker, absent from a node before 1.5.0. */
+  sink?: { detail: SinkDetail | null } | null;
 }
 
 /** An event, as `GET /v1/events` lists it and the stream's `event` sends it. */
@@ -473,6 +605,8 @@ export interface TableDetail {
     bytes: number | null;
     /** `null` unless every data file records its count. */
     rows: number | null;
+    /** What only this sink says of the table (from 1.5.0); `null` for Delta. */
+    detail?: TableSinkFacts | null;
     read_at: string;
   } | null;
   delta_error: string | null;
