@@ -47,7 +47,8 @@
   // The MERGE's files over a day: Delta's only (M19g).
   const merges = $derived(reportsMergeCost(d?.sink_type ?? at?.type));
   const halt = $derived(d === null ? null : haltPanel(d, now, words));
-  const facts = $derived(d === null ? [] : sinkFacts(d, modeOf(at ?? { type: d.sink_type ?? 'delta' })));
+  // An upsert topic's cleanup policy warns once the mode is known, as the truncate waits for it.
+  const facts = $derived(d === null ? [] : sinkFacts(d, modeKnown ? modeOf(at ?? { type: d.sink_type ?? 'delta' }) : null));
   const columns = $derived(d === null ? [] : columnRows(d.columns, words));
   const jobs = $derived(d === null ? [] : copies(d.jobs, now));
   /** Its detail not read yet: the columns and jobs aren't known, only being read. */

@@ -1,7 +1,7 @@
 // A pipeline's page (mockup 06), worked out from what the page read and the stream sent: the
 // header, the tables, the source, the snapshot, the chart's events and the activity.
 
-import { ago, bytes, clock, duration, stamp } from '../lib/format';
+import { ago, bytes, clock, duration, plural, stamp } from '../lib/format';
 import type { PartRead } from '../lib/notices';
 import { compact, formatValue, type Mark } from '../lib/series';
 import { at, route, tableSink } from '../model/facts';
@@ -33,8 +33,6 @@ export function position(tagged: string | null | undefined): string | null {
   const i = tagged.indexOf(':');
   return i === -1 ? tagged : tagged.slice(i + 1);
 }
-
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
 export interface Header {
   state: { label: string; tone: Tone };
@@ -173,8 +171,10 @@ export interface SourceLine {
 
 const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
 
-/** A Kafka topic's partitions read: `3 partitions · lag 12`, and the ones a transaction holds back. */
+/** A Kafka topic's partitions read: `3 partitions · lag 12`, and the ones a transaction holds back;
+ * `no partitions` for a topic the cluster lists without any. */
 function topicLine(t: KafkaTopicDetail): SourceLine {
+  if (t.partitions.length === 0) return { label: t.topic, value: 'no partitions', tone: 'normal' };
   const lag = t.partitions.reduce((n, p) => n + (p.lag ?? 0), 0);
   const held = t.partitions.filter((p) => p.last_stable !== null && p.high_watermark !== null && p.last_stable < p.high_watermark);
   const unread = t.partitions.every((p) => p.position === null);
@@ -259,8 +259,11 @@ export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): Sourc
       line('Markers', f.markers_topic ?? '—'),
       line('Transactional id', f.transactional_id ?? '—'),
     );
-    if (f.create_topics === true)
-      out.push(line('Creates topics', `${f.partitions ?? 'the broker\'s'} partitions × ${f.replication_factor ?? 'the broker\'s'} replicas`));
+    if (f.create_topics === true) {
+      const partitions = f.partitions == null ? "the broker's partitions" : plural(f.partitions, 'partition');
+      const replicas = f.replication_factor == null ? "the broker's replicas" : plural(f.replication_factor, 'replica');
+      out.push(line('Creates topics', `${partitions} × ${replicas}`));
+    }
     if (f.registry != null) {
       const r = live?.sink === 'kafka' ? live.registry : null;
       out.push(
@@ -291,7 +294,7 @@ export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): Sourc
         out.push(
           line('Last file', live.last_file === null ? 'none since the worker started' : `${live.last_file}${live.last_file_at === null ? '' : ` · ${ago(at(live.last_file_at) ?? now, now)}`}`),
         );
-    } else {
+    } else if (sink.type === 'delta') {
       const parts = f.partitioned ?? [];
       out.push(
         line('Partitioned', parts.length === 0 ? 'no table' : parts.join(', ')),

@@ -304,6 +304,26 @@ describe("a pipeline's page", () => {
     expect([...target.querySelectorAll('.cols table tbody tr')][0].textContent).toContain('public/refunds');
   });
 
+  it("says no worker runs the sink only once its figures say so, not before they're read", async () => {
+    const api = client();
+    const page = new PipelinePage(api, 'orders-pg', null, () => NOW);
+    page.detail = detail({
+      sink: { type: 'object_store', write_mode: 'changelog', bucket: 'lake', prefix: 'orders-pg', detail: { state: 's3://s/', location: 's3://lake/orders-pg/' } },
+    });
+    const model = new Model(api);
+    model.facts = facts();
+    const target = document.createElement('div');
+    document.body.replaceChildren(target);
+    mounted = mount(Pipeline, { target, props: { page, model, session: session('viewer'), api, now: NOW, stale: false, last: NOW, offline: false } });
+    await tick();
+    flushSync();
+    const sinkPanel = () => [...target.querySelectorAll('aside section')].find((s) => s.querySelector('h3')?.textContent?.startsWith('Sink'));
+    expect(sinkPanel()?.textContent).not.toContain('No worker runs it now');
+    page.figures = { ...liveFigures(), source: null, worker: null };
+    flushSync();
+    expect(sinkPanel()?.textContent).toContain("No worker runs it now: the sink's own figures come from the node that runs it.");
+  });
+
   it("offers a Kafka mirror's snapshot no truncate, saying why; a changelog's says what its truncate appends", async () => {
     const api = client();
     let t = await render({ api, sink: 'kafka', mode: 'mirror' });

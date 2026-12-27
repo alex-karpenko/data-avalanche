@@ -256,6 +256,20 @@ describe("a pipeline's page", () => {
       ['State', 's3://lake/orders/.pipeline-state/'],
     ]);
     expect(sinkLines({ ...delta, detail: undefined }, null, NOW)).toEqual([]);
+    // One of each is singular; a size the config leaves out is the broker's.
+    const one = { ...kafka, detail: { ...kafka.detail!, partitions: 1, replication_factor: null } };
+    expect(sinkLines(one, null, NOW).find((l) => l.label === 'Creates topics')?.value).toBe("1 partition × the broker's replicas");
+    const brokers = { ...kafka, detail: { ...kafka.detail!, partitions: null, replication_factor: 1 } };
+    expect(sinkLines(brokers, null, NOW).find((l) => l.label === 'Creates topics')?.value).toBe("the broker's partitions × 1 replica");
+    // Iceberg (v2) has neither Delta's partitioning nor its checkpoints.
+    const iceberg: SinkAt = { type: 'iceberg', bucket: 'lake', prefix: 'orders', detail: { state: 's3://lake/orders/.pipeline-state/', location: 's3://lake/orders/' } };
+    expect(sinkLines(iceberg, null, NOW).map((l) => l.label)).toEqual(['Location', 'Write mode', 'State']);
+  });
+
+  it("says a Kafka source's topic without partitions has none, not that they aren't read", () => {
+    const f = liveFigures();
+    f.source = { detail: { engine: 'kafka', cluster_id: null, group: null, topics: [{ topic: 'dbz.public.empty', table: 'public.empty', partitions: [] }] } };
+    expect(sourceLines(f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal' });
   });
 
   it('shows the running job with its progress, and the three ended last', () => {

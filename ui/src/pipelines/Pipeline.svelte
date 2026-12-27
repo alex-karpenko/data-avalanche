@@ -222,7 +222,7 @@
           <dl>
             {#each sink as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
           </dl>
-          {#if page.figures?.source == null && sinkAt.type !== 'delta'}
+          {#if page.figures !== null && page.figures.source == null && sinkAt.type !== 'delta'}
             <p class="muted">No worker runs it now: the sink's own figures come from the node that runs it.</p>
           {/if}
         </section>
@@ -366,6 +366,7 @@
   }
   dd {
     margin: 0;
+    overflow-wrap: anywhere;
   }
   dd.orange {
     color: var(--orange);

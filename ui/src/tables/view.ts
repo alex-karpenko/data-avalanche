@@ -2,7 +2,7 @@
 // its columns at the source against Delta's, the jobs that copied it, and what copying it again
 // does.
 
-import { ago, bytes, clock, duration } from '../lib/format';
+import { ago, bytes, clock, duration, plural } from '../lib/format';
 import { compact } from '../lib/series';
 import { at, sinkName, tablesOf, type Facts } from '../model/facts';
 import { NO_TRUNCATE, sinkWords, type SinkWords } from '../model/sinks';
@@ -76,7 +76,7 @@ export function tableHeader(d: TableDetail, words: SinkWords): TableHeader {
   if (lake !== null) {
     parts.push(lake.location === null ? sink : `${sink} ${lake.location}`, `${words.version} ${lake.version}`);
     if (lake.rows !== null) parts.push(`${compact(lake.rows)} rows`);
-    if (lake.files !== null) parts.push(`${lake.files} files${lake.bytes === null ? '' : `, ${bytes(lake.bytes)}`}`);
+    if (lake.files !== null) parts.push(`${plural(lake.files, 'file')}${lake.bytes === null ? '' : `, ${bytes(lake.bytes)}`}`);
   } else {
     parts.push(d.delta_error === null ? words.none : `${sink} couldn't be read: ${d.delta_error}`);
   }
@@ -94,10 +94,11 @@ export interface FactLine {
 /**
  * The table in its sink's own terms (`delta.detail`): a topic's partitions, their offsets and its
  * messages (an offset span: commit markers and aborted messages take offsets too, so "up to"), its
- * cleanup policy (orange for an upsert topic not compacted, in `mode`) and registry subject; an object store's newest file and today's files. Empty for
- * Delta, whose header says it all, and from a node before 1.5.0.
+ * cleanup policy (orange for an upsert topic not compacted, in `mode`; `null`, a mode not known
+ * yet, warns of nothing) and registry subject; an object store's newest file and today's files.
+ * Empty for Delta, whose header says it all, and from a node before 1.5.0.
  */
-export function sinkFacts(d: TableDetail, mode: WriteMode): FactLine[] {
+export function sinkFacts(d: TableDetail, mode: WriteMode | null): FactLine[] {
   const f = d.delta?.detail ?? null;
   if (f === null) return [];
   const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
@@ -119,7 +120,7 @@ export function sinkFacts(d: TableDetail, mode: WriteMode): FactLine[] {
   }
   return [
     line('Newest file', f.last_file ?? 'none yet'),
-    line('Today', `${f.today} · ${f.today_files} files${f.today_files === 0 ? '' : `, ${bytes(f.today_bytes)}`}`),
+    line('Today', `${f.today} · ${plural(f.today_files, 'file')}${f.today_files === 0 ? '' : `, ${bytes(f.today_bytes)}`}`),
   ];
 }
 

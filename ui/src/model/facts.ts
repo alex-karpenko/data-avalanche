@@ -175,9 +175,28 @@ export function route(p: { source: SourceAt; sink: SinkAt }, long = false): stri
 }
 
 /**
- * Where a table goes in its sink: Kafka its topic (the template filled in), the object store and
- * Delta its folder under the sink's root, `public/orders`. A bare (MySQL) table's schema is the
- * source's database; `null` without the sink's facts (a node before 1.5.0).
+ * A name as one segment of a table's folder, as the sinks escape it (the storage crate's
+ * `escape_table_segment`): `%`, `/`, `~` and control characters become `~XX` per UTF-8 byte, and a
+ * name of `.` or `..` has its dots escaped.
+ */
+export function tableSegment(name: string): string {
+  if (name === '.' || name === '..') return name.replaceAll('.', '~2E');
+  let out = '';
+  for (const c of name) {
+    const code = c.codePointAt(0) ?? 0;
+    const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    if (c === '%' || c === '/' || c === '~' || control) {
+      for (const b of new TextEncoder().encode(c)) out += `~${b.toString(16).toUpperCase().padStart(2, '0')}`;
+    } else out += c;
+  }
+  return out;
+}
+
+/**
+ * Where a table goes in its sink: Kafka its topic (the template filled in; a topic's name is never
+ * escaped), the object store and Delta its folder under the sink's root, `public/orders`, each name
+ * escaped as the sinks do (a schema named `.pipeline-state` is `~2Epipeline-state`). A bare (MySQL)
+ * table's schema is the source's database; `null` without the sink's facts (a node before 1.5.0).
  */
 export function tableSink(p: { source: SourceAt; sink: SinkAt }, table: string): string | null {
   const dot = table.indexOf('.');
@@ -189,5 +208,6 @@ export function tableSink(p: { source: SourceAt; sink: SinkAt }, table: string):
     if (d.topic === undefined) return null;
     return d.topic.replaceAll('{prefix}', p.sink.prefix).replaceAll('{schema}', schema).replaceAll('{table}', name);
   }
-  return `${schema}/${name}`;
+  const folder = tableSegment(schema);
+  return `${folder === '.pipeline-state' ? '~2Epipeline-state' : folder}/${tableSegment(name)}`;
 }

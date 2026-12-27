@@ -89,6 +89,10 @@ describe("a table's page", () => {
       ['Newest file', 'dt=2026-11-25/part-00000000000000000041-e0000000007.parquet'],
       ['Today', 'dt=2026-11-25 · 3 files, 3 MB'],
     ]);
+    const one = { ...files, delta: { ...files.delta, detail: { ...files.delta.detail, today_files: 1, today_bytes: 512 } } };
+    expect(sinkFacts(one, 'changelog')[1].value).toBe('dt=2026-11-25 · 1 file, 512 bytes');
+    // A mode not known yet (the list not read): no upsert topic's warning.
+    expect(sinkFacts(topic, null)[3]).toEqual({ label: 'Cleanup policy', value: 'delete', tone: 'normal' });
     expect(sinkFacts(base, 'changelog')).toEqual([]);
   });
 

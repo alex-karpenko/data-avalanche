@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { route, tableSink } from './facts';
+import { route, tableSegment, tableSink } from './facts';
 import { facts } from './fixtures';
 
 describe('a pipeline\'s route', () => {
@@ -44,5 +44,13 @@ describe('a pipeline\'s route', () => {
     expect(tableSink(files, 'public.orders')).toBe('public/orders');
     expect(tableSink({ ...billing, sink: { ...billing.sink, detail: { state: 's3://s/' } } }, 'invoices')).toBe('billing/invoices');
     expect(tableSink(orders, 'public.orders')).toBeNull();
+    // A folder's names are escaped as the sinks escape them; a topic's aren't.
+    expect(tableSink(files, 'a/b.50%~x')).toBe('a~2Fb/50~25~7Ex');
+    expect(tableSink(files, 'public.tab\tbed')).toBe('public/tab~09bed');
+    const odd = { ...billing, source: { ...billing.source, db: '.pipeline-state' }, sink: { ...billing.sink, detail: { state: 's3://s/' } } };
+    expect(tableSink(odd, 'invoices')).toBe('~2Epipeline-state/invoices');
+    expect([tableSegment('..'), tableSegment('.'), tableSegment('a\u0085b')]).toEqual(['~2E~2E', '~2E', 'a~C2~85b']);
+    expect(tableSink(files, 'public.naïve')).toBe('public/naïve');
+    expect(tableSink(events, 'public.a-b')).toBe('shop.public.a-b');
   });
 });
