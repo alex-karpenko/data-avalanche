@@ -147,9 +147,10 @@ pub(crate) struct KafkaStream {
     decoder: Arc<dyn Decoder>,
     /// The tables read, by topic: streamed, or replaying.
     schemas: BTreeMap<String, TableSchema>,
-    /// The writer columns last found the same as the table's, by topic: a registry message's
-    /// columns are shared per schema id, so the same `Arc` again needs no comparison.
-    compared: BTreeMap<String, Arc<[ColumnSchema]>>,
+    /// The writer columns last compared with the table's, by topic, and what they were found: a
+    /// registry message's columns are shared per schema id, so the same `Arc` again needs no
+    /// comparison.
+    compared: BTreeMap<String, (Arc<[ColumnSchema]>, Fit)>,
     /// A message received and not decoded yet (D-M21c.9): kept until its decode returns, so a
     /// `next` cancelled while the decoder waits (for the registry) leaves it for the next call.
     undecoded: Option<OwnedMessage>,
@@ -339,15 +340,17 @@ impl KafkaStream {
         };
         let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
         // A change's or a truncate's writer columns are compared; a skip's change no schema, as
-        // a skip sends no signal.
+        // a skip sends no signal. A writer the table's schema holds is read into it (DA-SRC-44).
         let mut signal = None;
         let decoded = match h.decoded {
             Ok(Reading {
                 decoded: decoded @ (Decoded::Change { .. } | Decoded::Truncate { .. }),
                 columns: Some(columns),
             }) => match self.writer_changed(topic, &table, &columns) {
-                Ok(changed) => {
-                    signal = changed.map(|hint| StreamItem::SchemaSignal {
+                Ok(Fit::Same) => Ok(decoded),
+                Ok(Fit::Held) => self.read_into(topic, decoded),
+                Ok(Fit::Changed(hint)) => {
+                    signal = Some(StreamItem::SchemaSignal {
                         table: table.clone(),
                         seq,
                         hint,
@@ -421,26 +424,30 @@ impl KafkaStream {
             }));
     }
 
-    /// The hint of a schema signal when `columns`, a live message's writer's, aren't the ones the
-    /// stream reads `table` with; the stream reads on with them. A schema `TableSchema::new`
-    /// refuses (an identifier column dropped, say) is the table's halt.
+    /// How `columns`, a live message's writer's, fit the columns the stream reads `table` with:
+    /// the same; held by them (DA-SRC-44: an older writer's, read late from another partition),
+    /// its rows read into them; or changed, the hint of the schema signal that the stream then
+    /// reads on with. A schema `TableSchema::new` refuses (an identifier column dropped, say) is
+    /// the table's halt.
     fn writer_changed(
         &mut self,
         topic: &str,
         table: &TableRef,
         columns: &Arc<[ColumnSchema]>,
-    ) -> Result<Option<SchemaHint>, HaltReason> {
+    ) -> Result<Fit, HaltReason> {
         let Some(current) = self.schemas.get(topic) else {
-            return Ok(None);
+            return Ok(Fit::Same);
         };
-        if self
-            .compared
-            .get(topic)
-            .is_some_and(|c| Arc::ptr_eq(c, columns))
+        if let Some((c, fit)) = self.compared.get(topic)
+            && Arc::ptr_eq(c, columns)
         {
-            return Ok(None);
+            return Ok(fit.clone());
         }
-        if !same_columns(current.columns(), columns) {
+        let fit = if same_columns(current.columns(), columns) {
+            Fit::Same
+        } else if holds(current.columns(), columns) {
+            Fit::Held
+        } else {
             let new = TableSchema::new(
                 table.clone(),
                 columns.to_vec(),
@@ -448,11 +455,33 @@ impl KafkaStream {
             )?;
             let hint = SchemaHint::Columns(new.columns().to_vec());
             self.schemas.insert(topic.to_owned(), new);
-            self.compared.insert(topic.to_owned(), Arc::clone(columns));
-            return Ok(Some(hint));
+            self.compared
+                .insert(topic.to_owned(), (Arc::clone(columns), Fit::Same));
+            return Ok(Fit::Changed(hint));
+        };
+        self.compared
+            .insert(topic.to_owned(), (Arc::clone(columns), fit.clone()));
+        Ok(fit)
+    }
+
+    /// A held writer's change in the columns `topic`'s table is read with ([`project`]); a
+    /// truncate as it is.
+    fn read_into(&self, topic: &str, decoded: Decoded) -> Result<Decoded, HaltReason> {
+        let schema = self.schemas.get(topic).expect("a compared topic");
+        match decoded {
+            Decoded::Change {
+                op,
+                before,
+                after,
+                commit_ts_micros,
+            } => Ok(Decoded::Change {
+                op,
+                before: before.map(|b| project(schema, b)).transpose()?,
+                after: after.map(|a| project(schema, a)).transpose()?,
+                commit_ts_micros,
+            }),
+            other => Ok(other),
         }
-        self.compared.insert(topic.to_owned(), Arc::clone(columns));
-        Ok(None)
     }
 
     /// A message of a replaying table: before its partition's end it is replayed, after it held.
@@ -869,6 +898,44 @@ fn same_columns(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
         })
 }
 
+/// How a live message's writer columns fit the table's ([`KafkaStream::writer_changed`]).
+#[derive(Debug, Clone)]
+enum Fit {
+    Same,
+    Held,
+    Changed(SchemaHint),
+}
+
+/// Whether the table's columns `known` hold a writer's `writer` (DA-SRC-44): each writer column is
+/// one of them by name, of its type or one it widens ([`widens`]), and nullable only where that
+/// one is; and each column the writer lacks is nullable, null in its rows.
+fn holds(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
+    writer.iter().all(|w| {
+        known.iter().any(|k| {
+            k.name == w.name
+                && (k.nullable || !w.nullable)
+                && ((k.value_type == w.value_type && k.logical == w.logical)
+                    || widens(&w.value_type, &k.value_type))
+        })
+    }) && known
+        .iter()
+        .filter(|k| !writer.iter().any(|w| w.name == k.name))
+        .all(|k| k.nullable)
+}
+
+/// Whether a value of `from` is read into a column of `to` by widening it: a narrower integer, or
+/// `float32` into `float64` ([`project`]).
+fn widens(from: &ColumnValueType, to: &ColumnValueType) -> bool {
+    matches!(
+        (from, to),
+        (
+            ColumnValueType::Int16,
+            ColumnValueType::Int32 | ColumnValueType::Int64
+        ) | (ColumnValueType::Int32, ColumnValueType::Int64)
+            | (ColumnValueType::Float32, ColumnValueType::Float64)
+    )
+}
+
 /// A replayed `row` in `schema`'s columns, by name (D-M21c.7): a column the row lacks is null,
 /// one the schema lacks is left out (an older writer's, dropped since), and a value of a narrower
 /// integer or of `float32` is widened; a value another type gives halts the table
@@ -1057,7 +1124,39 @@ mod tests {
         TableRef, TableSchema,
     };
 
-    use super::{parse_cursor, project};
+    use super::{holds, parse_cursor, project};
+
+    /// DA-SRC-44: the table's columns hold an older writer's (a subset, a narrower integer or
+    /// float, NOT NULL where they're nullable), not a writer with a column they lack, of another or
+    /// a wider type, nullable where they aren't, or lacking one of their NOT NULL columns.
+    #[test]
+    fn the_table_s_columns_hold_an_older_writer_s_not_a_newer_one_s() {
+        let c = |name: &str, t: V| ColumnSchema::new(name, t, "x");
+        let known = [
+            c("id", V::Int64).not_null(),
+            c("n", V::Int64),
+            c("f", V::Float64),
+            c("v", V::Text),
+        ];
+        let holds = |writer: &[ColumnSchema]| holds(&known, writer);
+        assert!(holds(&known));
+        assert!(holds(&[c("id", V::Int64).not_null(), c("v", V::Text)]));
+        assert!(holds(&[
+            c("id", V::Int64).not_null(),
+            c("n", V::Int32),
+            c("f", V::Float32),
+            c("v", V::Text).not_null(),
+        ]));
+        assert!(!holds(&[c("id", V::Int64).not_null(), c("w", V::Int32)]));
+        assert!(!holds(&[c("id", V::Int64).not_null(), c("n", V::Text)]));
+        assert!(!holds(&[c("id", V::Int64), c("v", V::Text)]));
+        assert!(!holds(&[c("v", V::Text)]));
+        let narrow = [c("id", V::Int64).not_null(), c("n", V::Int16)];
+        assert!(!super::holds(
+            &narrow,
+            &[c("id", V::Int64).not_null(), c("n", V::Int32)]
+        ));
+    }
 
     /// D-M21c.7: a replayed row is read into the table's schema by name: a column it lacks is
     /// null, one the schema lacks is left out, a narrower integer or a `float32` is widened, and

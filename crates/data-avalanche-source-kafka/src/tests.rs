@@ -2381,13 +2381,12 @@ mod debezium_json {
         delete(&topic).await;
     }
 
-    /// D-M21c.6: a live message whose writer's columns differ from the table's is preceded, in
-    /// its transaction, by a schema signal of them; the next one of the same columns isn't; the
-    /// signal's columns augment the table by name.
+    /// DA-SRC-44: a live message of a writer the table's schema holds (an older one's, without a
+    /// column added since) is read into the schema, the column it lacks null, with no signal.
     #[tokio::test]
-    async fn a_changed_writer_schema_is_signalled_before_its_change() {
+    async fn an_older_writer_is_read_into_the_table_s_schema_without_a_signal() {
         require_it!();
-        let prefix = unique("kdbzsignal");
+        let prefix = unique("kdbzolder");
         let topic = format!("{prefix}.public.orders");
         create(&topic, 1).await;
         let p = producer();
@@ -2396,8 +2395,54 @@ mod debezium_json {
         let schema = resolved(&c).await;
         let mut s = replaying(&c, &schema).await;
         assert_eq!(replayed_rows(&mut s).await.len(), 3);
-        let update = |v: &str| event(&topic, "u", OLD, Value::Null, json!({"id": 3, "v": v}));
-        send_event(&p, &topic, update("d")).await;
+        let update = event(&topic, "u", OLD, Value::Null, json!({"id": 3, "v": "d"}));
+        send_event(&p, &topic, update).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::Change(e),
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        let after: Vec<_> = e
+            .after
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                ("id", C::Int64(3)),
+                ("v", C::Text("d".into())),
+                ("w", C::Null)
+            ]
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// D-M21c.6: a live message whose writer's columns the table's schema can't hold (a column
+    /// added) is preceded, in its transaction, by a schema signal of them, and the stream reads
+    /// on with them; the signal's columns augment the table by name. An older writer's message
+    /// after it is read into them (DA-SRC-44).
+    #[tokio::test]
+    async fn a_writer_the_table_can_t_hold_is_signalled_before_its_change() {
+        require_it!();
+        let prefix = unique("kdbzsignal");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, OLD, json!({"id": 1, "v": "a"})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 1);
+        insert(&p, &topic, NEW, json!({"id": 2, "v": "b", "w": 7})).await;
         let got = transaction(&mut s).await;
         let [
             StreamItem::Begin { .. },
@@ -2408,15 +2453,19 @@ mod debezium_json {
         else {
             panic!("{got:#?}")
         };
-        assert_eq!((table, e.op), (schema.table(), Op::Update));
-        send_event(&p, &topic, update("e")).await;
+        assert_eq!((table, e.op), (schema.table(), Op::Insert));
+        insert(&p, &topic, OLD, json!({"id": 3, "v": "c"})).await;
         let got = transaction(&mut s).await;
         assert!(
-            matches!(&got[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)] if e.op == Op::Update),
+            matches!(&got[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)]
+                if e.after.as_ref().unwrap().get("w") == Some(&C::Null)),
             "{got:#?}"
         );
         let (delta, new) = c.augment(&schema, hint).await.unwrap();
-        assert_eq!(delta.changes, [SchemaChange::DropColumn("w".into())]);
+        assert!(
+            matches!(&delta.changes[..], [SchemaChange::AddColumn(c)] if c.name == "w"),
+            "{delta:?}"
+        );
         let SchemaHint::Columns(columns) = hint else {
             panic!("{hint:?}")
         };
@@ -2425,6 +2474,101 @@ mod debezium_json {
             (new.columns(), new.identifier()),
             (&columns[..], &["id".to_owned()][..])
         );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// DA-SRC-44: a topic of two partitions, read behind an upstream `ADD COLUMN` that its
+    /// partitions passed at different offsets, interleaves the writers before and after it. The
+    /// table's schema moves once, to the newer writer's, and the older writer's rows are read
+    /// into it.
+    #[tokio::test]
+    async fn interleaved_writers_across_partitions_signal_once() {
+        require_it!();
+        let prefix = unique("kdbzinterleave");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 2).await;
+        let p = producer();
+        let on = |partition, columns, after| {
+            let (key, value) = event(&topic, "c", columns, Value::Null, after);
+            (partition, key, value)
+        };
+        for (partition, key, value) in [
+            on(0, OLD, json!({"id": 1, "v": "a"})),
+            on(1, OLD, json!({"id": 2, "v": "b"})),
+        ] {
+            send_dbz(&p, &topic, partition, key.as_deref(), &value).await;
+        }
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 2);
+        // Partition 0 passed the ALTER, partition 1 not yet: their messages alternate.
+        for (partition, key, value) in [
+            on(0, NEW, json!({"id": 3, "v": "c", "w": 3})),
+            on(1, OLD, json!({"id": 4, "v": "d"})),
+            on(0, NEW, json!({"id": 5, "v": "e", "w": 5})),
+            on(1, OLD, json!({"id": 6, "v": "f"})),
+        ] {
+            send_dbz(&p, &topic, partition, key.as_deref(), &value).await;
+        }
+        let mut signals = 0;
+        let mut w = BTreeMap::new();
+        for _ in 0..4 {
+            for item in transaction(&mut s).await {
+                match item {
+                    StreamItem::SchemaSignal { .. } => signals += 1,
+                    StreamItem::Change(e) => {
+                        let after = e.after.unwrap();
+                        let Some(C::Int64(id)) = after.get("id").cloned() else {
+                            panic!("{after:?}")
+                        };
+                        w.insert(id, after.get("w").cloned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(signals, 1);
+        assert_eq!(
+            w,
+            BTreeMap::from([
+                (3, Some(C::Int32(3))),
+                (4, Some(C::Null)),
+                (5, Some(C::Int32(5))),
+                (6, Some(C::Null)),
+            ])
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// DA-SRC-44 for a widening: once the table's column is the newer writer's `int64`, an older
+    /// writer's `int32` value is widened into it, with no signal and no halt.
+    #[tokio::test]
+    async fn an_older_narrower_writer_is_widened_not_signalled() {
+        require_it!();
+        const WIDE: &[(&str, &str)] = &[("id", "int64"), ("v", "string"), ("w", "int64")];
+        let prefix = unique("kdbzwiden");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, WIDE, json!({"id": 1, "v": "a", "w": 1})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 1);
+        insert(&p, &topic, NEW, json!({"id": 2, "v": "b", "w": 7})).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::Change(e),
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        assert_eq!(e.after.as_ref().unwrap().get("w"), Some(&C::Int64(7)));
         s.close().await.unwrap();
         delete(&topic).await;
     }
