@@ -16,8 +16,9 @@ use data_avalanche_codec::Encoding;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
-    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkError,
-    SourcePosition, SourceSeq, TableChangeLog, TableChangeSet, TableRef, TableSchema, TableSpec,
+    EvolveOutcome, ObjectSinkDetail, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink,
+    SinkDetail, SinkError, SourcePosition, SourceSeq, TableChangeLog, TableChangeSet, TableRef,
+    TableSchema, TableSinkFacts, TableSpec,
 };
 use data_avalanche_pipeline::{Lineage, TableLog};
 use object_store::memory::InMemory;
@@ -362,6 +363,64 @@ async fn an_append_writes_a_file_per_day_and_commits_the_marker() {
         Some("memory:///lake/p/public/items/")
     );
     assert_eq!(facts.version, 1);
+}
+
+/// The table's page: its newest day's last file, and today's files (none here: the events are
+/// of 2023). The Sink panel: the last file written, in the bucket's terms.
+#[tokio::test]
+async fn a_table_s_facts_name_its_newest_file_and_the_sink_its_last() {
+    let store = memory();
+    let s = created(&store).await;
+    assert_eq!(
+        s.detail(),
+        Some(SinkDetail::ObjectStore(ObjectSinkDetail::default()))
+    );
+    let l = log(
+        &[(100, &[(1, "a")], 1), (200, &[(2, "b"), (3, "c")], 25)],
+        false,
+    );
+    append(&s, l, 1).await;
+    append(&s, log(&[(300, &[(4, "d")], 1)], false), 1).await;
+    let Some(TableSinkFacts::ObjectStore(files)) = s.facts(&items()).await.unwrap().unwrap().detail
+    else {
+        panic!("an object store table's facts")
+    };
+    assert_eq!(
+        files.last_file.as_deref(),
+        Some("dt=2023-12-09/part-00000000000000000001-e0000000001.jsonl"),
+        "the newest day's last file, not the last written (an older day's)"
+    );
+    assert_eq!(
+        files.today,
+        format!("dt={}", jiff::Timestamp::now().strftime("%Y-%m-%d"))
+    );
+    assert_eq!((files.today_files, files.today_bytes), (0, 0));
+    let Some(SinkDetail::ObjectStore(d)) = s.detail() else {
+        panic!("the object store's detail")
+    };
+    assert_eq!(
+        d.last_file.as_deref(),
+        Some(
+            "memory:///lake/p/public/items/dt=2023-12-08/part-00000000000000000002-e0000000001.jsonl"
+        )
+    );
+    assert!(d.last_file_at.is_some());
+    // An event of today's (UTC) day: its file is the newest, and today's folder counts it.
+    let hour = (jiff::Timestamp::now().as_second() / 86_400 - DAY) * 24;
+    append(&s, log(&[(400, &[(5, "e")], hour)], false), 1).await;
+    let Some(TableSinkFacts::ObjectStore(files)) = s.facts(&items()).await.unwrap().unwrap().detail
+    else {
+        panic!("an object store table's facts")
+    };
+    assert_eq!(
+        files.last_file,
+        Some(format!(
+            "{}/part-00000000000000000003-e0000000001.jsonl",
+            files.today
+        ))
+    );
+    assert_eq!(files.today_files, 1);
+    assert!(files.today_bytes > 0);
 }
 
 #[tokio::test]

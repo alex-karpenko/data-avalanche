@@ -11,6 +11,7 @@ description = "The object-store sink: a table's change events as files in the bu
 workspace = true
 
 [dependencies]
+jiff.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true

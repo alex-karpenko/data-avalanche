@@ -348,6 +348,105 @@ pub struct TableFacts {
     pub bytes: Option<u64>,
     /// Its rows, when every data file records its count.
     pub rows: Option<u64>,
+    /// What only this sink says of the table; `None` for Delta, whose figures are the above.
+    pub detail: Option<TableSinkFacts>,
+}
+
+/// A table's facts in its sink's own terms (the console's table page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "sink", rename_all = "snake_case")]
+pub enum TableSinkFacts {
+    ObjectStore(ObjectTableFacts),
+    Kafka(KafkaTableFacts),
+}
+
+/// An object-store table's files, by their names (`dt=<day>/part-<sequence>-e<epoch>.<ext>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectTableFacts {
+    /// The newest day's last file (by sequence), its path in the table's folder.
+    pub last_file: Option<String>,
+    /// Today's (UTC) folder, `dt=<YYYY-MM-DD>`, and its files and their bytes.
+    pub today: String,
+    pub today_files: u64,
+    pub today_bytes: u64,
+}
+
+/// A Kafka table's topic, as the cluster and the registry hold it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KafkaTableFacts {
+    pub topic: String,
+    /// Each partition's offsets; empty when the cluster holds no such topic.
+    pub partitions: Vec<KafkaOffsets>,
+    /// The sum of each partition's `high - low`: an upper bound of its messages (compaction,
+    /// retention and the transactions' markers take offsets that are no message).
+    pub offset_span: u64,
+    /// `cleanup.policy` (`delete`, `compact`, `compact,delete`); `None` when it can't be read.
+    pub cleanup_policy: Option<String>,
+    /// The value's subject and its latest version; `None` without a registry, or when the
+    /// strategy names it by a record the reader doesn't know (`record`).
+    pub subject: Option<String>,
+    pub subject_version: Option<u32>,
+}
+
+/// One partition's oldest and next offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KafkaOffsets {
+    pub partition: u32,
+    pub low: u64,
+    pub high: u64,
+}
+
+/// What a sink knows of its own writing since the worker started, read every heartbeat for the
+/// pipeline's page (the console's Sink panel): its memory, no I/O. Delta has none: its tables'
+/// commits are the worker's figures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "sink", rename_all = "snake_case")]
+pub enum SinkDetail {
+    ObjectStore(ObjectSinkDetail),
+    Kafka(KafkaSinkDetail),
+}
+
+/// The object store's last file written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct ObjectSinkDetail {
+    /// Its URL: the sink's location and the file's key (`s3://lake/p/public/t/dt=…/part-….parquet`).
+    pub last_file: Option<String>,
+    pub last_file_at: Option<jiff::Timestamp>,
+}
+
+/// The Kafka producer's transactions, its last failure and the registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct KafkaSinkDetail {
+    pub transactional_id: String,
+    /// Transactions committed: each append's, and each of a marker alone (a table created, an
+    /// evolve, a reposition).
+    pub committed: u64,
+    /// Transactions aborted or lost: a failure after `begin_transaction`, a fence included.
+    pub aborted: u64,
+    pub last_failure: Option<SinkIncident>,
+    /// The last call to the registry; `None` without one, or before the first.
+    pub registry: Option<SinkIncident>,
+}
+
+/// When something happened, and what: `error` is `None` for a call that succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SinkIncident {
+    pub at: jiff::Timestamp,
+    pub error: Option<String>,
+    /// A newer producer fenced this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fenced: bool,
+}
+
+impl SinkIncident {
+    #[must_use]
+    pub fn now(error: Option<String>) -> Self {
+        Self {
+            at: jiff::Timestamp::now(),
+            error,
+            fenced: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +505,11 @@ pub trait Sink: Send + Sync {
     async fn facts(&self, table: &TableRef) -> Result<Option<TableFacts>, SinkError> {
         let _ = table;
         Ok(None)
+    }
+    /// What the sink knows of its own writing since it was built (the console's Sink panel):
+    /// memory only, read every heartbeat; `None` when it keeps nothing (Delta).
+    fn detail(&self) -> Option<SinkDetail> {
+        None
     }
     /// The tables the sink holds at the pipeline's location (Delta: each `<schema>/<table>/`
     /// root with a `_delta_log` under the pipeline's `sink.prefix`), whether the pipeline

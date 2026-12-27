@@ -166,6 +166,18 @@ async fn an_avro_table_s_messages_carry_the_ids_of_its_registered_schemas() {
     assert_eq!(id_of(got[4].1.as_deref().unwrap()), new_value_id);
     let values: Vec<Option<Vec<u8>>> = got.iter().map(|(_, v)| v.clone()).collect();
     assert_eq!(avro_ops(&values).await, ["c", "u", "d", "c"]);
+    // The table's page names the value's subject and its latest version; any node's reader
+    // asks the registry too. The Sink panel: the registry answered.
+    let r = KafkaSink::reader(avro_config(&prefix, RegistryConfig::new(REGISTRY)));
+    let Some(TableSinkFacts::Kafka(f)) = r.facts(&items()).await.unwrap().unwrap().detail else {
+        panic!("a Kafka table's facts")
+    };
+    assert_eq!(f.subject, Some(format!("{topic}-value")));
+    assert_eq!(f.subject_version, Some(2));
+    let Some(SinkDetail::Kafka(d)) = s.detail() else {
+        panic!("the writer's detail")
+    };
+    assert!(d.registry.is_some_and(|r| r.error.is_none()));
 }
 
 #[tokio::test]

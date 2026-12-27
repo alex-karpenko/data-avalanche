@@ -72,7 +72,7 @@ Least role: `operator`.
 
 ### `GET /v1/pipelines/{id}/live`
 
-What the pipeline's worker shows now, from the node that runs it: its phase, lag, source detail, and each table's state, figures and freshness; another node asks the lease holder
+What the pipeline's worker shows now, from the node that runs it: its phase, lag, source detail, the sink's own figures (`sink.detail`: a Kafka sink's transactions, an object store's last file), and each table's state, figures and freshness; another node asks the lease holder
 
 Least role: `viewer`.
 
@@ -201,7 +201,7 @@ Least role: `operator`.
 
 ### `GET /v1/pipelines/{id}/tables/{table}`
 
-A table of the pipeline, named as its config names it: what the worker shows of it, its halt and when it began, its sink type and the sink table's facts (`delta`, for every sink type: read on request, kept 30 s), its columns at the source against the sink's, and the snapshot jobs that copied it
+A table of the pipeline, named as its config names it: what the worker shows of it, its halt and when it began, its sink type and the sink table's facts (`delta`, for every sink type, with `detail` in the sink's own terms: a topic's partitions and offsets, an object store's files of today; read on request, kept 30 s), its columns at the source against the sink's, and the snapshot jobs that copied it
 
 Least role: `viewer`.
 

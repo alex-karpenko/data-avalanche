@@ -201,6 +201,9 @@ struct Fetched {
     schema: String,
     #[serde(default)]
     references: Vec<SchemaReference>,
+    /// A subject's version's: absent from `/schemas/ids/{id}`.
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 impl fmt::Debug for SchemaRegistry {
@@ -352,6 +355,33 @@ impl SchemaRegistry {
     /// [`RegistryError`], as [`Self::schema`].
     pub async fn latest(&self, subject: &str) -> Result<Option<RegisteredSchema>, RegistryError> {
         self.version(subject, "latest").await
+    }
+
+    /// The number of `subject`'s latest version; `None` when the registry holds no such subject
+    /// (the console's table page).
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`].
+    pub async fn latest_version(&self, subject: &str) -> Result<Option<u32>, RegistryError> {
+        let path = format!("/subjects/{}/versions/latest", path_segment(subject));
+        Ok(self.get(&path, subject).await?.and_then(|f| f.version))
+    }
+
+    /// The subjects the registry holds (`GET /subjects`), sorted.
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`]; an answer that isn't a list of names.
+    pub async fn subjects(&self) -> Result<Vec<String>, RegistryError> {
+        let what = "the subjects";
+        let req = self
+            .http
+            .get(format!("{}/subjects", self.url))
+            .header("accept", "application/vnd.schemaregistry.v1+json");
+        let (status, text) = self.send(req, Ctx::Read(what), false).await?;
+        let mut out: Vec<String> = serde_json::from_str(&text)
+            .map_err(|e| not_a_registry(what, status, &e.to_string()))?;
+        out.sort();
+        Ok(out)
     }
 
     /// The texts of `schema`'s references, and theirs, each by the name it is imported as. At
@@ -974,6 +1004,34 @@ mod tests {
         let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
         let s = r.latest("x-value").await.unwrap().unwrap();
         assert_eq!((s.id, s.text.as_str()), (12, "\"long\""));
+    }
+
+    /// The console's table page: a subject's latest version's number, and the subjects held.
+    #[tokio::test]
+    async fn a_subject_s_latest_version_and_the_subjects_are_read() {
+        let (url, requests) = answering(
+            200,
+            r#"{"subject":"x-value","version":3,"id":12,"schema":"\"long\""}"#,
+        );
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.latest_version("x-value").await, Ok(Some(3)));
+        assert_eq!(
+            requests.try_recv().unwrap().path,
+            "/subjects/x-value/versions/latest"
+        );
+        let (url, _) = answering(404, r#"{"error_code":40401,"message":"Subject not found"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.latest_version("x-value").await, Ok(None));
+        let (url, requests) = answering(200, r#"["b-value","a-key","a-value"]"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.subjects().await.unwrap(), ["a-key", "a-value", "b-value"]);
+        assert_eq!(requests.try_recv().unwrap().path, "/subjects");
+        let (url, _) = answering(200, r#"{"not":"a list"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert!(matches!(
+            r.subjects().await,
+            Err(RegistryError::ReadRefused { status: 200, .. })
+        ));
     }
 
     #[tokio::test]

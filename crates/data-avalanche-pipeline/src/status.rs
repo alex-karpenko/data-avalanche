@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use data_avalanche_config::Pipeline;
-use data_avalanche_core::{CommitCost, HaltReason, Op, SourceDetail, SourcePosition, TableRef};
+use data_avalanche_core::{
+    CommitCost, HaltReason, Op, SinkDetail, SourceDetail, SourcePosition, TableRef,
+};
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
@@ -169,6 +171,9 @@ pub struct WorkerStatus {
     /// failed read keeps the last one.
     pub source: Option<SourceDetail>,
     pub source_read_at: Option<Timestamp>,
+    /// What the sink knows of its own writing (`Sink::detail`), read every heartbeat: the
+    /// console's Sink panel. `None` for a sink that keeps nothing (Delta).
+    pub sink: Option<SinkDetail>,
 }
 
 /// What a stream session left pending when a reconnect ended it (DA-OBS-8).

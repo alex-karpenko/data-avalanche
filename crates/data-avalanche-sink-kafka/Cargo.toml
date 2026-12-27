@@ -11,6 +11,7 @@ description = "The Kafka sink: a table's change events as Debezium messages in i
 workspace = true
 
 [dependencies]
+jiff.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true

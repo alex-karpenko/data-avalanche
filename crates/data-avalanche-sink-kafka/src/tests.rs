@@ -9,9 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
-    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkError,
+    EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkDetail, SinkError,
     SourceEngine, SourceOrigin, SourcePosition, SourceSeq, TableChangeLog, TableChangeSet,
-    TableRef, TableSchema, TableSpec,
+    TableRef, TableSchema, TableSinkFacts, TableSpec,
 };
 use data_avalanche_pipeline::{Lineage, TableLog};
 use data_avalanche_testkit::require_it;
@@ -379,6 +379,31 @@ async fn an_append_is_its_events_and_its_marker_in_one_transaction() {
         Some(format!("{prefix}.public.items").as_str())
     );
     assert_eq!(facts.version, 2);
+    // The table's page: the topic's offsets (its 5 messages and 2 transactions' markers) and
+    // policy; JSON has no subject. The Sink panel: each writer's transactions.
+    let Some(TableSinkFacts::Kafka(topic)) = facts.detail else {
+        panic!("a Kafka table's facts")
+    };
+    assert_eq!(topic.topic, format!("{prefix}.public.items"));
+    assert_eq!(topic.partitions.len(), 1);
+    assert_eq!(topic.partitions[0].low, 0);
+    assert_eq!(topic.offset_span, 7, "5 messages and 2 commit markers");
+    assert_eq!(topic.cleanup_policy.as_deref(), Some("delete"));
+    assert_eq!((topic.subject, topic.subject_version), (None, None));
+    let Some(SinkDetail::Kafka(d)) = s.detail() else {
+        panic!("the writer's detail")
+    };
+    assert_eq!(d.transactional_id, format!("data-avalanche-{prefix}"));
+    assert_eq!(
+        (d.committed, d.aborted, d.registry),
+        (2, 0, None),
+        "the creation, the append"
+    );
+    let Some(SinkDetail::Kafka(d)) = again.detail() else {
+        panic!("the writer's detail")
+    };
+    assert_eq!(d.committed, 1, "the skipped replay commits nothing");
+    assert_eq!(KafkaSink::reader(config(&prefix)).detail(), None);
 }
 
 #[tokio::test]
@@ -513,6 +538,15 @@ async fn a_newer_producer_fences_the_older_and_a_newer_marker_fences_a_restart()
         CommitOutcome::Fenced { current_epoch: 2 },
         "it stays fenced"
     );
+    let Some(SinkDetail::Kafka(d)) = old.detail() else {
+        panic!("the writer's detail")
+    };
+    assert_eq!(
+        (d.committed, d.aborted),
+        (2, 1),
+        "the table's creation, its append; the fenced one"
+    );
+    assert!(d.last_failure.as_ref().is_some_and(|f| f.fenced), "{d:?}");
     append(&new, log(&[(20, &[(INS, 2, "b")])]), 2)
         .await
         .unwrap();
