@@ -15,7 +15,13 @@ fn labels(family: &MetricFamily) -> String {
     family
         .labels
         .iter()
-        .map(|l| format!("`{l}`"))
+        .map(|l| {
+            if family.per_table && l == "table" {
+                "`table` (with `per_table`)".to_owned()
+            } else {
+                format!("`{l}`")
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -32,11 +38,12 @@ pub(crate) fn page() -> String {
         "Every pipeline series has the labels `pipeline`, `source_host` and `source_db`. A \
          family's own labels follow them in the table.\n\n",
     );
-    let tabled: Vec<String> = families
+    let mut tabled: Vec<String> = families
         .iter()
         .filter(|f| f.per_table)
         .map(|f| format!("`{}`", f.name))
         .collect();
+    tabled.sort();
     let _ = writeln!(
         out,
         "With `sink.metrics.per_table` a `table` label is added to {}. Without it the label is \

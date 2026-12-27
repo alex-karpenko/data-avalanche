@@ -642,21 +642,24 @@ fn the_catalogue_has_every_family_with_its_labels() {
     );
 }
 
+/// The encoder leaves out a labelled family with no series, so a family `catalogue()`'s registry
+/// doesn't set vanishes from it. `everything()` sets every series: its families are the
+/// registry's whole, and `catalogue()` must hold each of them, with its kind.
 #[test]
 fn every_registered_family_has_a_sample() {
     let families = data_avalanche_telemetry::catalogue();
-    let text = Metrics::new().encode();
+    let text = everything(true).encode();
     for line in text.lines().filter_map(|l| l.strip_prefix("# HELP ")) {
         let name = line.split(' ').next().unwrap_or_default();
         assert!(
             families
                 .iter()
                 .any(|f| f.name == name || f.name.strip_suffix("_total") == Some(name)),
-            "{name} has no sample in catalogue()'s registry"
+            "{name} isn't in catalogue(): its registry leaves it unset"
         );
     }
     for f in &families {
-        assert!(!f.kind.is_empty(), "{} has no sample", f.name);
+        assert!(!f.kind.is_empty(), "{} has no kind", f.name);
     }
 }
 
