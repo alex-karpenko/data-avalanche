@@ -74,8 +74,11 @@ built into the binary, with the OpenSSL it uses for Kafka's TLS.
 
 ## Permissions
 
-On a cluster with an authorizer, the sink's user needs these ACLs. They follow from the calls the
-sink makes and Kafka's authorization of each; no run here had an authorizer.
+On a cluster with an authorizer, the sink's user needs these ACLs. Each follows from a call the
+sink makes and Kafka's authorization of it. Without `Describe` or `Write` on the transactional id,
+`Read` on the markers topic or `Describe` on the markers group, the start fails, naming the
+authorization; without `Write` on a table's topic, its appends fail; without `DescribeConfigs` on
+the markers topic, the start fails after 30 s with `no cleanup.policy`.
 
 | Resource | Operations | For |
 |---|---|---|
@@ -85,7 +88,7 @@ sink makes and Kafka's authorization of each; no run here had an authorizer.
 | | `Write` | the transactional writes of the table's messages and its marker record |
 | Topic: the markers topic | `Read` | reading the markers back at the writer's start, and for the table's page |
 | TransactionalId: `data-avalanche-<pipeline id>` | `Describe`, `Write` | the producer's transactions: finding their coordinator, `init_transactions`, each transaction's writes and commit |
-| Group: `data-avalanche-<pipeline id>-markers` | `Describe` | the markers' reader names this group and commits no offsets to it, but librdkafka looks up a named group's coordinator, which Kafka authorizes with `Describe`; a denial fails the read |
+| Group: `data-avalanche-<pipeline id>-markers` | `Describe` | the markers' reader names this group and commits no offsets to it, but the client looks up a named group's coordinator, which Kafka authorizes with `Describe` |
 
 With Avro or Protobuf the registry's user registers the key's and value's schemas under the
 table's subjects (`POST /subjects/<subject>/versions`), so it needs write on them; the table's page

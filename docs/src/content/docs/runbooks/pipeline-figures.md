@@ -37,7 +37,7 @@ The answer names the `node` that runs the worker, its `actual` state and `owner_
   (`last_stable` less `position`). The detail's `engine` says which (`postgres`, `mysql`,
   `kafka`).
 - `sink`: what the sink knows of its own writing since the worker started, as `detail` (its
-  `sink` says which); `null` for Delta, whose figures are the tables'. The object store: its
+  `sink` says which); `detail` is `null` for Delta, whose figures are the tables'. The object store: its
   `last_file` written (the URL) and `last_file_at`. Kafka: the producer's `transactional_id`,
   the transactions `committed` and `aborted`, the `last_failure` (`at`, `error`, and `fenced`
   when a newer producer fenced this one) and the `registry`'s last answer.

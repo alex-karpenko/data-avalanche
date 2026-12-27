@@ -2438,10 +2438,19 @@ no behaviour a spec describes.
 - **Written by hand:** a Limitations page; the corrections: `README.md` (the Kafka source, the
   layout), the overview, the CLI's `about`, the pipeline-figures runbook (the Kafka and MySQL
   source detail, `sink.detail`, the table page for every sink), a Kafka source's delivery, its
-  replayed snapshot, PostgreSQL's UTF8 refusal, and the Kafka sink's ACLs (from the calls it
-  makes; no run here had an authorizer).
-- **Carried past M21f:** to the release (item 7), `README.md`'s version line and `Status` list and
-  the chart's version.
+  replayed snapshot, PostgreSQL's UTF8 refusal, the Kafka sink's ACLs, and the chart's and the
+  image's descriptions.
+- **The Kafka sink's ACLs** follow from the calls it makes, and six are measured: the sink's
+  `tests::acls` deny each, one at a time, against a broker with `StandardAuthorizer` (test-infra's
+  `kafka-tls.sh`). `Describe` and `Write` on the transactional id, `Read` on the markers topic and
+  `Describe` on the markers reader's group (`<transactional id>-markers`, which commits nothing:
+  librdkafka still looks up its coordinator) each fail the start; `Write` on the table's topic
+  fails the append; `DescribeConfigs` on the markers topic fails the start after 30 s, unnamed.
+  Topic `Describe` and `Create` rest on the code. The plan's D-M21f.6 assumed the compose broker
+  had no authorizer; it has had one since M21d.
+- **Carried past M21f:** to the release (item 7), `README.md`'s version line and `Status` list,
+  the chart's `version` and `appVersion`, and the docs consistency check of CLAUDE.md's release
+  rule.
 
 Open (v1): 0. DA-OPS-16 is ✅; the 1.5.0 row DA-SRC-45 (🆕 🟥, §113.1) isn't counted.
 

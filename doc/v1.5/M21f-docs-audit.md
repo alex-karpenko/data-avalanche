@@ -589,7 +589,21 @@ Each item names what it was checked against. The report quotes the line.
     `group.id` and looks up its coordinator from the start (`rdkafka_cgrp.c`,
     `RD_KAFKA_CGRP_STATE_QUERY_COORD`); Kafka authorizes that lookup with the group's `Describe`,
     and librdkafka passes a `GROUP_AUTHORIZATION_FAILED` to the consumer, whose poll in
-    `markers.rs` (`read_to`) fails the read. From the code; no run here had an authorizer.
+    `markers.rs` (`read_to`) fails the read. Measured too (the review's fix): see the next item.
+  - **D-M21f.6's premise was wrong.** The compose broker has run `StandardAuthorizer` since M21d
+    (`test-infra/kafka-tls.sh`, `allow.everyone.if.no.acl.found=true`, `super.users=User:ANONYMOUS`).
+    The Kafka sink's ACLs are checked against the code, and six of them against a run too: the
+    sink's `tests::acls` (`DATA_AVALANCHE_IT`) deny the SASL user one operation on one of its own
+    resources (with every other operation allowed on it: once an ACL names a resource,
+    `allow.everyone.if.no.acl.found` stops applying to it), and assert the failure. Denied,
+    TransactionalId `Describe` and `Write`, the markers topic's `Read` and the markers group's
+    `Describe` each fail the start, naming the authorization; a table topic's `Write` fails the
+    append; the markers topic's `DescribeConfigs` fails the start after 30 s with
+    `no cleanup.policy`. Topic `Describe` and `Create` rest on the code. Measured on a throwaway
+    broker configured as `kafka-tls.sh` (no TLS listeners), since the developer's shared broker
+    predated M21d; CI starts its broker from `kafka-tls.sh`.
+  - The chart's (`Chart.yaml`) and the image's (`Dockerfile`) descriptions name the Kafka source,
+    as the CLI's `about` does (the review's ruling: the audit covers the chart).
 
 ## After the last task
 
