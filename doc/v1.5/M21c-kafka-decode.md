@@ -60,7 +60,8 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   - The KS-P1 halt's text says how to recover.
   - Not changed: the API, `openapi.json`, the console, the wire and the table formats.
 - **No new `HaltReason` variant** (the rollback rule, D-M21b.6): decode failures use
-  `TABLE_NOT_REPLICABLE`, `SCHEMA_MISMATCH`, `NUMERIC_OVERFLOW` and `NO_IDENTIFIER`.
+  `TABLE_NOT_REPLICABLE`, `SCHEMA_MISMATCH`, `NUMERIC_OVERFLOW`, `NO_IDENTIFIER` and
+  `NULL_IDENTIFIER`.
 
 **Spec:**
 - `doc/specs/Configuration_Specification.md` §9.2.3, §13 (V-148, V-156, V-157, V-158) and the
