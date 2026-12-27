@@ -16,6 +16,7 @@ pub use json::{json_key_schema, json_message, json_schema};
 pub use protobuf::{ProtobufSchema, protobuf_message};
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use data_avalanche_core::{ColumnSchema, ColumnValue, LogicalType, Op, Row};
 
@@ -80,8 +81,9 @@ pub enum DecodeError {
 pub struct ChangeMessage {
     pub body: Body,
     /// The row's columns, as the writer's schema gives them; `None` when the message has no row
-    /// schema (a tombstone, an upsert topic's delete).
-    pub columns: Option<Vec<ColumnSchema>>,
+    /// schema (a tombstone, an upsert topic's delete). A registry writer's messages read with the
+    /// same options share one: the same `Arc` while the writer is ([`Plans`]).
+    pub columns: Option<Arc<[ColumnSchema]>>,
     /// The key's fields, as the writer's key schema names them; `None` without a key schema
     /// (a keyless table, a truncate).
     pub key: Option<Vec<String>>,
@@ -141,13 +143,131 @@ pub fn key_fields(key: &ConnectSchema) -> Vec<String> {
 }
 
 /// One side of a message: its schema and its value, `None` for a null.
-pub(crate) type Side = Option<(ConnectSchema, Datum)>;
+pub(crate) type Side<'a> = Option<(&'a ConnectSchema, Datum)>;
 
-/// A message whose key and value have been read: its meaning in `opts.envelope`.
-pub(crate) fn message(
-    key: Side,
-    value: Side,
+/// A writer value schema's conversion plans (M21d): its row's columns and how each of its fields
+/// is read, built at the first message read with a table's options and shared by the messages
+/// after it. A cache, not part of the schema's meaning: a clone starts empty, and two compare
+/// equal.
+#[derive(Default)]
+pub(crate) struct Plans(Mutex<Vec<(DecodeOptions, Arc<Plan>)>>);
+
+impl Plans {
+    /// The plan for `opts`, built by `build` when there is none yet; a failure isn't kept.
+    fn get_or_build(
+        &self,
+        opts: &DecodeOptions,
+        build: impl FnOnce() -> Result<Plan, DecodeError>,
+    ) -> Result<Arc<Plan>, DecodeError> {
+        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, p)) = lock().iter().find(|(o, _)| o == opts) {
+            return Ok(Arc::clone(p));
+        }
+        let plan = Arc::new(build()?);
+        // Another thread may have built the same plan meanwhile: the one first kept is shared.
+        let mut plans = lock();
+        if let Some((_, p)) = plans.iter().find(|(o, _)| o == opts) {
+            return Ok(Arc::clone(p));
+        }
+        plans.push((opts.clone(), Arc::clone(&plan)));
+        Ok(plan)
+    }
+}
+
+impl Clone for Plans {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Plans {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Plans {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Plans")
+    }
+}
+
+/// A row schema's columns and each one's conversion, in its fields' order; `skip`, a field read
+/// and left out (`ExtractNewRecordState`'s [`DELETED_FIELD`]).
+pub(crate) struct Plan {
+    columns: Arc<[ColumnSchema]>,
+    convs: Vec<Conv>,
+    skip: Option<usize>,
+}
+
+impl Plan {
+    fn of(
+        row: &ConnectSchema,
+        opts: &DecodeOptions,
+        skip: Option<&str>,
+    ) -> Result<Self, DecodeError> {
+        let ConnectType::Struct(fields) = &row.kind else {
+            return Err(malformed("a row schema that isn't a struct"));
+        };
+        let skip = skip.and_then(|name| fields.iter().position(|f| f.name == name));
+        let (columns, convs): (Vec<_>, Vec<_>) = fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != skip)
+            .map(|(_, f)| column(&f.name, &f.schema, opts))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        Ok(Self {
+            columns: columns.into(),
+            convs,
+            skip,
+        })
+    }
+
+    /// `values`, the row's fields in order, as the plan's columns' values.
+    fn row(&self, mut values: Vec<Datum>) -> Result<Row, DecodeError> {
+        if let Some(i) = self.skip
+            && i < values.len()
+        {
+            values.remove(i);
+        }
+        if values.len() != self.columns.len() {
+            return Err(malformed(
+                "a row with another number of fields than its schema",
+            ));
+        }
+        self.columns
+            .iter()
+            .zip(&self.convs)
+            .zip(values)
+            .map(|((c, conv), d)| Ok((c.name.clone(), convert(&c.name, conv, d)?)))
+            .collect::<Result<Vec<(String, ColumnValue)>, _>>()
+            .map(Row)
+    }
+}
+
+/// `row`'s plan for `opts`: kept in `plans` (a registry writer's), else built for this message.
+fn planned(
+    plans: Option<&Plans>,
+    row: &ConnectSchema,
     opts: &DecodeOptions,
+    skip: Option<&str>,
+) -> Result<Arc<Plan>, DecodeError> {
+    let build = || Plan::of(row, opts, skip);
+    match plans {
+        Some(plans) => plans.get_or_build(opts, build),
+        None => build().map(Arc::new),
+    }
+}
+
+/// A message whose key and value have been read: its meaning in `opts.envelope`. `plans` are the
+/// value's writer schema's (none for JSON, whose messages carry their own).
+pub(crate) fn message(
+    key: Side<'_>,
+    value: Side<'_>,
+    opts: &DecodeOptions,
+    plans: Option<&Plans>,
 ) -> Result<ChangeMessage, DecodeError> {
     // A key that isn't a struct (a scalar key) names no fields: the `primary_key` override decides.
     let key_fields = key
@@ -155,15 +275,16 @@ pub(crate) fn message(
         .filter(|(s, _)| matches!(s.kind, ConnectType::Struct(_)))
         .map(|(s, _)| self::key_fields(s));
     match opts.envelope {
-        Envelope::Debezium => debezium(key_fields, value, opts),
-        Envelope::Upsert => upsert(key, key_fields, value, opts),
+        Envelope::Debezium => debezium(key_fields, value, opts, plans),
+        Envelope::Upsert => upsert(key, key_fields, value, opts, plans),
     }
 }
 
 fn debezium(
     key: Option<Vec<String>>,
-    value: Side,
+    value: Side<'_>,
     opts: &DecodeOptions,
+    plans: Option<&Plans>,
 ) -> Result<ChangeMessage, DecodeError> {
     let (schema, mut values) = match value {
         None => {
@@ -184,23 +305,24 @@ fn debezium(
     ) -> Option<(&'a ConnectField, &'a Datum)> {
         schema.field(name).map(|(i, f)| (f, &values[i]))
     }
-    let op = match field(&schema, &values, "op") {
+    let op = match field(schema, &values, "op") {
         Some((_, Datum::String(op))) => op.clone(),
         _ => return Err(malformed("a Debezium change event without its op")),
     };
     let commit_ts_micros =
-        field(&schema, &values, "source").and_then(|(f, d)| source_time(&f.schema, d));
-    let row_schema = field(&schema, &values, "after")
-        .or_else(|| field(&schema, &values, "before"))
-        .map(|(f, _)| f.schema.clone());
+        field(schema, &values, "source").and_then(|(f, d)| source_time(&f.schema, d));
+    let row_schema = schema
+        .field("after")
+        .or_else(|| schema.field("before"))
+        .map(|(_, f)| &f.schema);
     let op = match op.as_str() {
         "c" => Op::Insert,
         "u" => Op::Update,
         "d" => Op::Delete,
         "r" => Op::Snapshot,
         "t" => {
-            let columns = match &row_schema {
-                Some(s) => Some(columns(s, opts)?.into_iter().map(|(c, _)| c).collect()),
+            let columns = match row_schema {
+                Some(s) => Some(Arc::clone(&planned(plans, s, opts, None)?.columns)),
                 None => None,
             };
             return Ok(ChangeMessage {
@@ -217,49 +339,41 @@ fn debezium(
             "a Debezium change event without before and after",
         ));
     };
-    let columns = columns(&row_schema, opts)?;
+    let plan = planned(plans, row_schema, opts, None)?;
     let mut image = |name: &str| -> Result<Option<Row>, DecodeError> {
         let Some((i, _)) = schema.field(name) else {
             return Ok(None);
         };
         match std::mem::replace(&mut values[i], Datum::Null) {
             Datum::Null => Ok(None),
-            Datum::Struct(v) => row(&columns, v).map(Some),
+            Datum::Struct(v) => plan.row(v).map(Some),
             _ => Err(malformed(&format!("{name} isn't a row"))),
         }
     };
     let (before, after) = (image("before")?, image("after")?);
     Ok(ChangeMessage {
         body: Body::Change { op, before, after },
-        columns: Some(columns.into_iter().map(|(c, _)| c).collect()),
+        columns: Some(Arc::clone(&plan.columns)),
         key,
         commit_ts_micros,
     })
 }
 
 fn upsert(
-    key: Side,
+    key: Side<'_>,
     key_fields: Option<Vec<String>>,
-    value: Side,
+    value: Side<'_>,
     opts: &DecodeOptions,
+    plans: Option<&Plans>,
 ) -> Result<ChangeMessage, DecodeError> {
     match value {
-        Some((schema, Datum::Struct(mut values))) => {
+        Some((schema, Datum::Struct(values))) => {
             // `rewrite`'s marker: read, then left out of the row.
-            let deleted = match schema.field(DELETED_FIELD) {
-                Some((i, _)) => {
-                    let d = values.remove(i);
-                    let mut s = schema.clone();
-                    if let ConnectType::Struct(fields) = &mut s.kind {
-                        fields.remove(i);
-                    }
-                    (d == Datum::String("true".into()), s)
-                }
-                None => (false, schema),
-            };
-            let (deleted, schema) = deleted;
-            let columns = columns(&schema, opts)?;
-            let image = row(&columns, values)?;
+            let deleted = schema
+                .field(DELETED_FIELD)
+                .is_some_and(|(i, _)| values.get(i) == Some(&Datum::String("true".into())));
+            let plan = planned(plans, schema, opts, Some(DELETED_FIELD))?;
+            let image = plan.row(values)?;
             let (op, before, after) = if deleted {
                 (Op::Delete, Some(image), None)
             } else {
@@ -267,7 +381,7 @@ fn upsert(
             };
             Ok(ChangeMessage {
                 body: Body::Change { op, before, after },
-                columns: Some(columns.into_iter().map(|(c, _)| c).collect()),
+                columns: Some(Arc::clone(&plan.columns)),
                 key: key_fields,
                 commit_ts_micros: None,
             })
@@ -276,7 +390,7 @@ fn upsert(
         None => {
             let (schema, values) = match key {
                 Some((schema, Datum::Struct(values))) => (schema, values),
-                Some((schema, d)) => return scalar_tombstone(&schema, d, opts),
+                Some((schema, d)) => return scalar_tombstone(schema, d, opts),
                 None => return Err(malformed("a tombstone without a key")),
             };
             let pairs: Vec<_> = schema
@@ -341,20 +455,6 @@ fn columns(
         .iter()
         .map(|f| column(&f.name, &f.schema, opts))
         .collect()
-}
-
-fn row(columns: &[(ColumnSchema, Conv)], values: Vec<Datum>) -> Result<Row, DecodeError> {
-    if values.len() != columns.len() {
-        return Err(malformed(
-            "a row with another number of fields than its schema",
-        ));
-    }
-    columns
-        .iter()
-        .zip(values)
-        .map(|((c, conv), d)| Ok((c.name.clone(), convert(&c.name, conv, d)?)))
-        .collect::<Result<Vec<(String, ColumnValue)>, _>>()
-        .map(Row)
 }
 
 /// `source.ts_us`, else `source.ts_ms` × 1000.

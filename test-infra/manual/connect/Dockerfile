@@ -1,6 +1,7 @@
-# The manual-test setup's Debezium Connect (kafka.yaml): built by test-infra/manual/up.sh and
-# imported into k3s as da-manual-connect:dev. Debezium's image with Confluent's Avro and Protobuf
-# converters at the registry's version (up.sh passes compose.yaml's), as probes K7 and K12 ran it.
+# Debezium Connect: the manual-test setup's (kafka.yaml), built by test-infra/manual/up.sh and
+# imported into k3s as da-manual-connect:dev; and the E2E's, test-infra/compose.yaml's `connect`
+# (profile connect). Debezium's image with Confluent's Avro and Protobuf converters at the
+# registry's version (up.sh and compose.yaml pass it), as probes K7 and K12 ran it.
 FROM quay.io/debezium/connect:3.8.0.Final
 ARG CONFLUENT=8.4.1
 RUN set -e; for c in avro protobuf; do \

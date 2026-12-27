@@ -16,7 +16,9 @@ every change instead, in the source's order, each one once. The
 [object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink) writes that changelog
 as files (Parquet, Avro, JSON lines, JSON arrays, CBOR or CSV) that any reader opens without a
 table format. The [Kafka sink](/data-avalanche/configuration/kafka/) writes each table's changes to a
-Kafka topic as Debezium does, in JSON, Avro or Protobuf, or keeps an upsert topic of its rows.
+Kafka topic as Debezium does, in JSON, Avro or Protobuf, or keeps an upsert topic of its rows. The
+[Kafka source](/data-avalanche/configuration/kafka-source/) reads such topics, Debezium's from any
+database it captures, into any of these sinks.
 
 :::caution[Not ready for production]
 data-avalanche has not been run against production databases or workloads. Until it has been,

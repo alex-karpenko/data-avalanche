@@ -2,7 +2,7 @@
 title: Examples
 description: Complete config files for Google Cloud Storage, Azure, API authentication, tracing and split state.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 Each example is a whole config file. The repository's tests load every one of them, so they stay

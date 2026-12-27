@@ -22,7 +22,7 @@ use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 use super::avro::framed;
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
 use super::{
-    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Varint,
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Plans, Varint,
     malformed, message, too_deep, too_large, zigzag,
 };
 
@@ -70,6 +70,9 @@ pub struct ProtobufSchema {
     /// built at its first use, or refused (a recursive one, one past the size, depth or file
     /// bounds) without refusing the others.
     schemas: HashMap<String, OnceLock<Result<ConnectSchema, DecodeError>>>,
+    /// The conversion plans of the messages read with each message as their value's writer, by
+    /// full name.
+    plans: HashMap<String, Plans>,
     /// The Kafka Connect types the messages built so far hold, together (at most
     /// [`MAX_FILE_NODES`]).
     built: AtomicUsize,
@@ -80,6 +83,7 @@ impl Clone for ProtobufSchema {
         Self {
             messages: self.messages.clone(),
             schemas: self.schemas.clone(),
+            plans: self.plans.clone(),
             built: AtomicUsize::new(self.built.load(Ordering::Relaxed)),
         }
     }
@@ -145,9 +149,14 @@ impl ProtobufSchema {
             todo.extend(m.child_messages().filter(|c| !c.is_map_entry()));
             schemas.insert(m.full_name().to_owned(), OnceLock::new());
         }
+        let plans = schemas
+            .keys()
+            .map(|k| (k.clone(), Plans::default()))
+            .collect();
         Ok(Self {
             messages,
             schemas,
+            plans,
             built: AtomicUsize::new(0),
         })
     }
@@ -265,27 +274,31 @@ impl ProtobufSchema {
 ///
 /// # Errors
 /// [`DecodeError::Malformed`] for bytes the schema doesn't describe.
-pub fn protobuf_message(
-    key: Option<(&ProtobufSchema, &[u8])>,
-    value: Option<(&ProtobufSchema, &[u8])>,
+pub fn protobuf_message<'a>(
+    key: Option<(&'a ProtobufSchema, &[u8])>,
+    value: Option<(&'a ProtobufSchema, &[u8])>,
     opts: &DecodeOptions,
 ) -> Result<ChangeMessage, DecodeError> {
-    let side = |s: Option<(&ProtobufSchema, &[u8])>| -> Result<_, DecodeError> {
+    let side = |s: Option<(&'a ProtobufSchema, &[u8])>| -> Result<_, DecodeError> {
         let Some((schema, bytes)) = s else {
             return Ok(None);
         };
         let (desc, body) = schema.message(bytes)?;
         // The schema first: a message Connect can't read (a recursion, past the bounds) is
         // refused before its bytes are walked.
-        let s = schema.schema_of(&desc)?.clone();
+        let s = schema.schema_of(&desc)?;
+        let plans = schema.plans.get(desc.full_name());
         let m = DynamicMessage::decode(desc, body).map_err(|e| {
             DecodeError::Malformed(format!("a Protobuf message that doesn't decode: {e}"))
         })?;
-        Ok(Some((s, message_datum(&m)?)))
+        Ok(Some((s, message_datum(&m)?, plans)))
     };
-    let key = side(key)?;
-    let value = side(value)?;
-    message(key, value, opts)
+    let key = side(key)?.map(|(s, d, _)| (s, d));
+    let (value, plans) = match side(value)? {
+        Some((s, d, plans)) => (Some((s, d)), plans),
+        None => (None, None),
+    };
+    message(key, value, opts, plans)
 }
 
 /// `text` importing Confluent's `meta.proto` when it names `confluent.field_meta` without the

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
 use super::{
-    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Varint,
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, Plans, Varint,
     malformed, message, too_deep, too_large, zigzag,
 };
 
@@ -18,6 +18,8 @@ pub struct AvroSchema {
     nodes: Vec<Node>,
     root: usize,
     connect: ConnectSchema,
+    /// The conversion plans of the messages read with it as their value's writer.
+    plans: Plans,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +103,7 @@ impl AvroSchema {
             nodes: p.nodes,
             root,
             connect,
+            plans: Plans::default(),
         })
     }
 
@@ -189,12 +192,12 @@ pub fn framed(bytes: &[u8]) -> Result<(u32, &[u8]), DecodeError> {
 ///
 /// # Errors
 /// [`DecodeError::Malformed`] for bytes the schema doesn't describe.
-pub fn avro_message(
-    key: Option<(&AvroSchema, &[u8])>,
-    value: Option<(&AvroSchema, &[u8])>,
+pub fn avro_message<'a>(
+    key: Option<(&'a AvroSchema, &[u8])>,
+    value: Option<(&'a AvroSchema, &[u8])>,
     opts: &DecodeOptions,
 ) -> Result<ChangeMessage, DecodeError> {
-    let side = |s: Option<(&AvroSchema, &[u8])>| -> Result<_, DecodeError> {
+    let side = |s: Option<(&'a AvroSchema, &[u8])>| -> Result<_, DecodeError> {
         let Some((schema, bytes)) = s else {
             return Ok(None);
         };
@@ -204,11 +207,12 @@ pub fn avro_message(
         if !r.bytes.is_empty() {
             return Err(malformed("bytes after the Avro datum"));
         }
-        Ok((d != Datum::Null).then(|| (schema.connect.clone(), d)))
+        Ok((d != Datum::Null).then_some((&schema.connect, d)))
     };
+    let plans = value.map(|(schema, _)| &schema.plans);
     let key = side(key)?;
     let value = side(value)?;
-    message(key, value, opts)
+    message(key, value, opts, plans)
 }
 
 struct Reader<'a> {

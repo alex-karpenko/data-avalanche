@@ -467,8 +467,8 @@ fn column_type_overrides_apply() {
     let types: Vec<_> = m
         .columns
         .unwrap()
-        .into_iter()
-        .map(|c| (c.name, c.value_type))
+        .iter()
+        .map(|c| (c.name.clone(), c.value_type.clone()))
         .collect();
     let ty = |n: &str| types.iter().find(|(c, _)| c == n).unwrap().1.clone();
     assert_eq!(ty("c_smallint"), ColumnValueType::Int64);
@@ -519,8 +519,8 @@ fn an_upsert_row_rewritten_as_deleted_is_a_delete() {
             .columns
             .clone()
             .unwrap()
-            .into_iter()
-            .map(|c| c.name)
+            .iter()
+            .map(|c| c.name.clone())
             .collect();
         assert_eq!(columns, ["id", "v"]);
         let (got, before, after) = change(&m);
@@ -1067,4 +1067,55 @@ fn a_field_meta_without_its_import_compiles() {
         }
     );
     assert!(s.connect(1).is_none());
+}
+
+/// M21d: a registry writer's messages read with the same options share their columns, one `Arc`
+/// (the stream compares it by pointer first); other options get their own, and JSON's messages,
+/// which carry their schemas, each their own.
+#[test]
+fn a_writer_s_messages_share_their_columns() {
+    use std::sync::Arc;
+    let dir = golden("debezium", "pg");
+    let columns = |m: &ChangeMessage| Arc::clone(m.columns.as_ref().unwrap());
+    let shared = |ms: &[ChangeMessage]| {
+        let with: Vec<_> = ms
+            .iter()
+            .filter(|m| m.columns.is_some())
+            .map(columns)
+            .collect();
+        assert!(with.len() > 1);
+        with.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1]))
+    };
+    let opts = DecodeOptions::default();
+    assert!(shared(&read_avro(&dir, &opts)));
+    assert!(!shared(&read(&dir, &opts)));
+    // One schema read twice with other options: two plans, each shared.
+    let text = std::fs::read_to_string(dir.join("avro-schemas.json")).unwrap();
+    let schemas: Value = serde_json::from_str(&text).unwrap();
+    let value = AvroSchema::parse(schemas["value"]["schema"].as_str().unwrap()).unwrap();
+    let first = avro_lines(&dir)[0].clone();
+    let read_with =
+        |opts: &DecodeOptions| columns(&avro_message(None, Some((&value, &first)), opts).unwrap());
+    let other = DecodeOptions {
+        column_types: [("id".to_owned(), "string".parse().unwrap())].into(),
+        ..DecodeOptions::default()
+    };
+    let (a, b) = (read_with(&opts), read_with(&other));
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert!(Arc::ptr_eq(&a, &read_with(&opts)));
+    assert!(Arc::ptr_eq(&b, &read_with(&other)));
+}
+
+/// A set's `avro.jsonl` values, as bytes.
+fn avro_lines(dir: &Path) -> Vec<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+    std::fs::read_to_string(dir.join("avro.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let m: Value = serde_json::from_str(l).unwrap();
+            m["value"].as_str().map(|t| B64.decode(t).unwrap())
+        })
+        .collect()
 }

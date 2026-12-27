@@ -11,9 +11,10 @@ pipeline.
 
 ```mermaid
 flowchart TB
-  subgraph sources [Source databases]
+  subgraph sources [Sources]
     pg[(PostgreSQL<br/>slot + publication)]
     my[(MySQL / MariaDB<br/>binlog)]
+    ks[(Kafka<br/>change topics)]
   end
   subgraph node [A node]
     reader[Reader<br/>decodes the change stream]
@@ -29,6 +30,7 @@ flowchart TB
   end
   pg --> reader
   my --> reader
+  ks --> reader
   topics[(Kafka topics)]
   reader --> buffer --> sink --> tables
   sink --> topics
@@ -41,9 +43,10 @@ flowchart TB
 
 A pipeline joins one source database to one sink location:
 
-- **The reader** holds the source's change stream (a PostgreSQL replication slot, or a MySQL or
-  MariaDB binlog dump) and decodes each row into typed values, with the table's schema as of that
-  point in the stream.
+- **The reader** holds the source's change stream (a PostgreSQL replication slot, a MySQL or
+  MariaDB binlog dump, or a [Kafka source](/data-avalanche/configuration/kafka-source/)'s
+  topics) and decodes each row into typed values, with the table's schema as of that point in the
+  stream.
 - **The buffer** collects the decoded rows per table as Apache Arrow batches, a transaction at a
   time.
 - **The flush** collapses the buffered changes to one per key (the last one wins), and the

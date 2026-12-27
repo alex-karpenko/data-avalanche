@@ -64,6 +64,9 @@ transaction.state.log.min.isr=1
 group.initial.rebalance.delay.ms=0
 auto.create.topics.enable=false
 num.partitions=1
+authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+allow.everyone.if.no.acl.found=true
+super.users=User:ANONYMOUS
 PROPS
 /opt/kafka/bin/kafka-storage.sh format --ignore-formatted \
   -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" -c "$dir/server.properties" \

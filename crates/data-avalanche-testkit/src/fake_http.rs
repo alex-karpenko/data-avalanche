@@ -120,7 +120,7 @@ fn server_config(tls: &ServerTls) -> rustls::ServerConfig {
     builder.with_single_cert(certs, key).unwrap()
 }
 
-/// Reads one request from `conn`, answers it, and hands it over; false once nobody takes them.
+/// Reads one request from `conn`, hands it over, and answers it; false once nobody takes them.
 fn serve<S: Read + Write>(mut conn: S, answer: &Answer, tx: &mpsc::Sender<HttpRequest>) -> bool {
     let request = {
         let mut reader = BufReader::new(&mut conn);
@@ -165,6 +165,7 @@ fn serve<S: Read + Write>(mut conn: S, answer: &Answer, tx: &mpsc::Sender<HttpRe
         }
     };
     let (status, body) = answer(&request);
+    let taken = tx.send(request).is_ok();
     let head = format!(
         "HTTP/1.1 {status} S\r\ncontent-type: application/vnd.schemaregistry.v1+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
@@ -172,7 +173,7 @@ fn serve<S: Read + Write>(mut conn: S, answer: &Answer, tx: &mpsc::Sender<HttpRe
     let _ = conn.write_all(head.as_bytes());
     let _ = conn.write_all(body.as_bytes());
     let _ = conn.flush();
-    tx.send(request).is_ok()
+    taken
 }
 
 /// Answers `400` to a request that couldn't be read, and goes on to the next connection.

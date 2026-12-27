@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
 
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
-use super::{ChangeMessage, DecodeError, DecodeOptions, Side, malformed, message};
+use super::{ChangeMessage, DecodeError, DecodeOptions, malformed, message};
 
 /// A JSON message's key and value (`None`: a null, a tombstone's value) read back.
 ///
@@ -21,9 +21,10 @@ pub fn json_message(
     value: Option<&[u8]>,
     opts: &DecodeOptions,
 ) -> Result<ChangeMessage, DecodeError> {
-    let key = side(key, "key")?;
-    let value = side(value, "value")?;
-    message(key, value, opts)
+    let (ks, kd) = side(key, "key")?.unzip();
+    let (vs, vd) = side(value, "value")?.unzip();
+    // A JSON message carries its own schemas: no plan to share with the next.
+    message(ks.as_ref().zip(kd), vs.as_ref().zip(vd), opts, None)
 }
 
 /// The schema of a JSON message's key (`key`), its payload unread: what names the table's
@@ -65,7 +66,7 @@ fn split(bytes: &[u8], what: &str) -> Result<Option<(Value, Value)>, DecodeError
     Ok(Some((schema, payload)))
 }
 
-fn side(bytes: Option<&[u8]>, what: &str) -> Result<Side, DecodeError> {
+fn side(bytes: Option<&[u8]>, what: &str) -> Result<Option<(ConnectSchema, Datum)>, DecodeError> {
     let Some(bytes) = bytes else { return Ok(None) };
     let Some((schema, payload)) = split(bytes, what)? else {
         return Ok(None);
