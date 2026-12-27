@@ -50,6 +50,12 @@ under its new name, and a type change halts the table. See
 [The object-store sink](/data-avalanche/configuration/sink/#the-object-store-sink) and
 [The Kafka sink](/data-avalanche/configuration/kafka/#schema-changes).
 
+A [Kafka source](/data-avalanche/configuration/kafka-source/#schemas-and-their-changes) learns a
+change from the messages: a writer with a column added, a type changed or a NULL allowed changes
+the table as above. An older writer's message, read late from another partition, is read into the
+table's columns without a change, so a column dropped upstream stays in the table, null from then
+on.
+
 ## Online migrations
 
 MySQL tools that copy a table to a shadow and swap it in (gh-ost's `_t_gho`, pt-online-schema-change's

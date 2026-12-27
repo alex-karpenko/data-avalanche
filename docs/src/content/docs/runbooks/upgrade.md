@@ -105,6 +105,13 @@ mode and isn't now), and after it copy each with a
 [snapshot job](/data-avalanche/runbooks/snapshot-jobs/). One still under a dump mode at the upgrade
 is recorded by its first start on the new release.
 
+## From 1.4 to 1.5: the Kafka source
+
+A pipeline that reads Kafka (`source.type: kafka`, [The Kafka source](/data-avalanche/configuration/kafka-source/))
+goes in a config reloaded once every node runs 1.5: 1.4 doesn't know the source. To go back to
+1.4, remove such pipelines from the config first; their state stays where it was, and their topics
+are the producers'.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

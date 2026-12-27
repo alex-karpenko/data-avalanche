@@ -1,11 +1,13 @@
 ---
 title: Sources
-description: What PostgreSQL, MySQL and MariaDB need, and the source settings of a pipeline.
+description: What PostgreSQL, MySQL and MariaDB need, and the source settings of a pipeline; Kafka change topics have a page of their own.
 sidebar:
   order: 2
 ---
 
 A pipeline reads one database: a PostgreSQL database, or one MySQL or MariaDB database (schema).
+Or it reads change topics that Debezium or a Kafka sink writes: see
+[The Kafka source](/data-avalanche/configuration/kafka-source/), whose settings are its own.
 `source.type` picks the engine; the common keys (`host`, `port`, `db`, `user`, `password` or
 `credentials_file`, `ssl_mode`, `timeouts`) are the same for both. `ssl_mode` defaults to
 `require`. On MySQL and MariaDB, `verify-ca` checks the server's host name as well, as

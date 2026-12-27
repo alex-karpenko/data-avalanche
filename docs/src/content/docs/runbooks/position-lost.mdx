@@ -1,6 +1,6 @@
 ---
 title: A lost position
-description: A PostgreSQL slot lost, invalidated, made again or orphaned, a failover, a renamed publication, a WAL backlog, a purged binlog, a changed binlog server.
+description: A PostgreSQL slot lost, invalidated, made again or orphaned, a failover, a renamed publication, a WAL backlog, a purged binlog, a changed binlog server, a Kafka topic created again or its messages expired.
 sidebar:
   order: 3
 ---
@@ -219,6 +219,30 @@ copy of the server with the same `server_uuid` and the same file names. Prefer G
 and none of the above applies. Switching is a reload: the pipeline can't carry a file position
 over to a GTID one, so it starts from the server's position now (with
 `binlog_purge_action: re_snapshot`) and copies the tables as `snapshots.mode` says.
+
+</TabItem>
+<TabItem label="Kafka">
+
+## A Kafka topic changed, or its messages expired
+
+A [Kafka source](/data-avalanche/configuration/kafka-source/)'s position is each partition's next
+offset and the timestamp of the message before it. A start that can't resume it stops the pipeline
+in `error` under `offset_reset_action: error`, the default:
+
+- **`KAFKA_OFFSET_OUT_OF_RANGE`:** an offset before its partition's first message. Retention
+  deleted messages the pipeline hadn't read (it was stopped, or behind, longer than the topic's
+  `retention.ms`).
+- **`KAFKA_SOURCE_CHANGED`:** the brokers are another cluster's (its id differs); or a topic was
+  deleted and created again (an offset past its log's end, a partition it no longer has, or the
+  message before the position carries another timestamp); or an unclean leader election truncated
+  a partition's log.
+
+Point the pipeline back at its cluster if it moved by mistake. Otherwise set
+`source.kafka.offset_reset_action: re_snapshot` (a reload applies it) and
+`POST /v1/pipelines/<id>/restart`: each table's topic is read again from its start, as
+`snapshots.mode` says for a recovery (under `never`, from each partition's end, nothing copied).
+What the topic no longer holds can't come back: copy the tables with `"truncate": true` for an
+exact copy of what it does.
 
 </TabItem>
 </Tabs>
