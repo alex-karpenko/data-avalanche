@@ -2063,6 +2063,150 @@ async fn the_columns_are_the_newest_message_s_and_the_key_the_newest_keyed_one_s
     delete(&topic).await;
 }
 
+/// The start's newest messages read in batches (each its own wait) are the ones read at once:
+/// across a topic's partitions, the newest with a value and the newest with a key.
+#[tokio::test]
+async fn the_newest_messages_read_in_batches_are_the_same() {
+    require_it!();
+    let topic = unique("knewestbatch");
+    create(&topic, 3).await;
+    let p = producer();
+    // Partition 0: a keyed message; 1: a newer one without a key; 2: a tombstone, newest.
+    send_dbz(&p, &topic, 0, Some("k0"), "v0").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_dbz(&p, &topic, 1, None, "v1").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_tombstone(&p, &topic, 2).await;
+    let mut cfg = ClientConfig::new();
+    cfg.set("bootstrap.servers", BROKER)
+        .set("group.id", &topic)
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "error")
+        .set("isolation.level", "read_committed")
+        .set("enable.partition.eof", "false");
+    let reads: Vec<_> = (0..3).map(|p| (topic.clone(), p, 0, 1)).collect();
+    let at = |n: &crate::consumer::TopicNewest| {
+        use rdkafka::Message;
+        let at = |m: &Option<Arc<rdkafka::message::OwnedMessage>>| {
+            m.as_ref().map(|m| (m.partition(), m.offset()))
+        };
+        (at(&n.value), at(&n.keyed))
+    };
+    let mut got = vec![];
+    for batch in [1, crate::consumer::NEWEST_BATCH] {
+        let newest = crate::consumer::newest_messages_in(cfg.clone(), reads.clone(), T, batch)
+            .await
+            .unwrap();
+        got.push(at(&newest[&topic]));
+    }
+    assert_eq!(got, [(Some((1, 0)), Some((2, 0))); 2]);
+    delete(&topic).await;
+}
+
+/// A [`crate::KafkaDecoder`] of JSON upsert topics for a mirror pipeline, with `primary_key`.
+fn json_upsert_decoder(primary_key: &[(&str, &[&str])]) -> Arc<crate::KafkaDecoder> {
+    let options = data_avalanche_codec::decode::DecodeOptions {
+        envelope: data_avalanche_codec::decode::Envelope::Upsert,
+        ..Default::default()
+    };
+    Arc::new(
+        crate::KafkaDecoder::new(crate::DecoderConfig {
+            encoding: crate::Encoding::Json,
+            options,
+            primary_key: primary_key
+                .iter()
+                .map(|(t, k)| ((*t).to_owned(), k.iter().map(|c| (*c).to_owned()).collect()))
+                .collect(),
+            column_types: BTreeMap::new(),
+            keyless: false,
+        })
+        .unwrap(),
+    )
+}
+
+/// An upsert topic keyed by a scalar (`ExtractField$Key`), its newest keyed message a
+/// tombstone: without `tables.primary_key` its table has no identifier (`NO_IDENTIFIER`); with
+/// it, the table streams its rows as upserts and a tombstone as a delete of that column.
+#[tokio::test]
+async fn a_scalar_keyed_upsert_topic_streams_by_its_primary_key() {
+    require_it!();
+    let prefix = unique("kscalar");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let key = |id: i64| {
+        json!({"schema": {"type": "int64", "optional": false}, "payload": id}).to_string()
+    };
+    let row = |id: i64, v: &str| {
+        json!({
+            "schema": {"type": "struct", "optional": false, "name": format!("{topic}.Value"), "fields": [
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": "string", "optional": true, "field": "v"},
+            ]},
+            "payload": {"id": id, "v": v},
+        })
+        .to_string()
+    };
+    let tombstone = |id: i64| {
+        let k = key(id);
+        let p = &p;
+        let topic = &topic;
+        async move {
+            p.send(FutureRecord::<str, str>::to(topic).partition(0).key(&k), T)
+                .await
+                .map_err(|(e, _)| e)
+                .unwrap();
+        }
+    };
+    send_dbz(&p, &topic, 0, Some(&key(1)), &row(1, "a")).await;
+    tombstone(1).await;
+    let table = TableRef::new("public", "orders");
+    let pipeline = pipeline(&prefix, "public.*", "");
+    let unkeyed = KafkaConnector::new(&pipeline, json_upsert_decoder(&[])).unwrap();
+    let resolved = unkeyed.resolve_tables().await.unwrap();
+    assert_eq!(resolved.halted, [(table.clone(), HaltReason::NoIdentifier)]);
+    let c = KafkaConnector::new(
+        &pipeline,
+        json_upsert_decoder(&[("public.orders", &["id"])]),
+    )
+    .unwrap();
+    let resolved = c.resolve_tables().await.unwrap();
+    let [schema] = &resolved.tables[..] else {
+        panic!("{resolved:?}")
+    };
+    assert_eq!(schema.identifier(), ["id"]);
+    let StartPlan::Snapshot { from, .. } = c
+        .prepare(None, std::slice::from_ref(&table))
+        .await
+        .unwrap()
+        .plan
+    else {
+        panic!("a first start snapshots")
+    };
+    let mut s = c
+        .open_stream(&Checkpoint::from(from), std::slice::from_ref(schema))
+        .await
+        .unwrap();
+    send_dbz(&p, &topic, 0, Some(&key(2)), &row(2, "b")).await;
+    tombstone(2).await;
+    let mut changes = vec![];
+    while changes.len() < 2 {
+        let item = tokio::time::timeout(T, s.next()).await.unwrap().unwrap();
+        if let StreamItem::Change(e) = item {
+            changes.push((e.op, e.before.clone(), e.after.clone()));
+        }
+    }
+    let id = |i: i64| Some(Row(vec![("id".to_owned(), C::Int64(i))]));
+    assert_eq!(changes[0].0, Op::Update);
+    assert_eq!(
+        changes[0].2.as_ref().unwrap().get("v"),
+        Some(&C::Text("b".into()))
+    );
+    assert_eq!(changes[1], (Op::Delete, id(2), None));
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
 /// Debezium JSON events through [`crate::KafkaDecoder`] (`Encoding::Json`): `id int64` the key,
 /// `v string`, `w int32`, the source's commit time `source.ts_ms` 1_700_000_000_000.
 mod debezium_json {

@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use data_avalanche_codec::decode::{
-    AvroSchema, Body, ChangeMessage, ConnectSchema, DecodeError, DecodeOptions, Envelope,
-    ProtobufSchema, avro_message, framed, json_message, key_fields, protobuf_message, row_columns,
+    AvroSchema, Body, ChangeMessage, ConnectSchema, ConnectType, DecodeError, DecodeOptions,
+    Envelope, ProtobufSchema, avro_message, framed, json_key_schema, json_message, key_fields,
+    protobuf_message, row_columns,
 };
 use data_avalanche_core::{
-    ColumnSchema, HaltReason, LogicalType, SourceError, TableRef, TableSchema,
+    ColumnSchema, ColumnValue, HaltReason, LogicalType, Op, SourceError, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{
     RegisteredSchema, RegistryConfig, RegistryError, SchemaRegistry, SchemaType, SubjectStrategy,
@@ -76,16 +77,29 @@ type Writer = (u32, String);
 /// message the indexes name, by full name; `""` for Avro).
 type ColumnsById = HashMap<u32, HashMap<String, Arc<[ColumnSchema]>>>;
 
+/// A registry schema id's schema parsed, or why it was refused for good (the registry doesn't
+/// hold it, refused it, or it doesn't parse): an id's schema never changes, so neither is asked
+/// again. A registry that can't answer now isn't kept.
+type ById = HashMap<u32, Result<Arc<Parsed>, HaltReason>>;
+
+/// A table's options ([`KafkaDecoder::options`]).
+#[derive(Debug)]
+struct TableOptions {
+    /// Whether `tables.primary_key` names the table's identifier: the scalar key is fixed then.
+    configured: bool,
+    options: Arc<DecodeOptions>,
+}
+
 /// The source's [`Decoder`].
 #[derive(Debug)]
 pub struct KafkaDecoder {
     config: DecoderConfig,
     /// The encoding's registry (`None` for JSON).
     registry: Option<SchemaRegistry>,
-    /// The registry's schemas parsed, by id: an id's schema never changes.
-    parsed: Mutex<HashMap<u32, Arc<Parsed>>>,
-    /// Each table's options: the pipeline's, with the table's column overrides.
-    options: Mutex<HashMap<TableRef, Arc<DecodeOptions>>>,
+    /// The registry's schemas parsed, or refused, by id.
+    parsed: Mutex<ById>,
+    /// Each table's options: the pipeline's, with the table's column overrides and scalar key.
+    options: Mutex<HashMap<TableRef, TableOptions>>,
     /// Each table's row columns of a registry value schema, by the schema's id: a message's
     /// columns are its writer's schema's (D-M21c.6), shared.
     columns: Mutex<HashMap<TableRef, ColumnsById>>,
@@ -110,8 +124,25 @@ impl KafkaDecoder {
         })
     }
 
-    fn cache(&self) -> MutexGuard<'_, HashMap<u32, Arc<Parsed>>> {
+    fn cache(&self) -> MutexGuard<'_, ById> {
         self.parsed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registry id `id` kept: its schema parsed, or its refusal (a halt); `None` when not kept.
+    fn kept(&self, id: u32) -> Option<Result<Arc<Parsed>, DecodeFailure>> {
+        self.cache().get(&id).map(|p| match p {
+            Ok(p) => Ok(Arc::clone(p)),
+            Err(reason) => Err(DecodeFailure::Halt(reason.clone())),
+        })
+    }
+
+    /// `f`, a failure to read or parse registry id `id`, kept when it is a refusal: an id's
+    /// schema never changes, so asking again gets the same answer. A retry isn't kept.
+    fn refused(&self, id: u32, f: DecodeFailure) -> DecodeFailure {
+        if let DecodeFailure::Halt(reason) = &f {
+            self.cache().insert(id, Err(reason.clone()));
+        }
+        f
     }
 
     /// The parsed schema of registry id `id`.
@@ -120,10 +151,13 @@ impl KafkaDecoder {
         registry: &SchemaRegistry,
         id: u32,
     ) -> Result<Arc<Parsed>, DecodeFailure> {
-        if let Some(p) = self.cache().get(&id) {
-            return Ok(Arc::clone(p));
+        if let Some(p) = self.kept(id) {
+            return p;
         }
-        let s = registry.schema(id).await.map_err(registry_failure)?;
+        let s = match registry.schema(id).await {
+            Ok(s) => s,
+            Err(e) => return Err(self.refused(id, registry_failure(e))),
+        };
         self.parse_new(registry, &s).await
     }
 
@@ -133,22 +167,38 @@ impl KafkaDecoder {
         registry: &SchemaRegistry,
         s: &RegisteredSchema,
     ) -> Result<Arc<Parsed>, DecodeFailure> {
-        if let Some(p) = self.cache().get(&s.id) {
-            return Ok(Arc::clone(p));
+        if let Some(p) = self.kept(s.id) {
+            return p;
         }
         self.parse_new(registry, s).await
     }
 
-    /// `s`, not kept yet, parsed and kept by its id. A Protobuf schema is compiled with the
-    /// files it imports, read from the registry.
+    /// `s`, not kept yet, parsed and kept by its id, or its refusal kept. A schema is parsed
+    /// with the schemas it references, read from the registry: a Protobuf file's imports, an
+    /// Avro schema's named types.
     async fn parse_new(
         &self,
         registry: &SchemaRegistry,
         s: &RegisteredSchema,
     ) -> Result<Arc<Parsed>, DecodeFailure> {
-        let p = match (&self.config.encoding, s.kind) {
+        let p = self
+            .compile(registry, s)
+            .await
+            .map_err(|f| self.refused(s.id, f))?;
+        let p = Arc::new(p);
+        self.cache().insert(s.id, Ok(Arc::clone(&p)));
+        Ok(p)
+    }
+
+    async fn compile(
+        &self,
+        registry: &SchemaRegistry,
+        s: &RegisteredSchema,
+    ) -> Result<Parsed, DecodeFailure> {
+        Ok(match (&self.config.encoding, s.kind) {
             (Encoding::Avro(_), SchemaType::Avro) => {
-                Parsed::Avro(AvroSchema::parse(&s.text).map_err(halt)?)
+                let references = registry.references(s).await.map_err(registry_failure)?;
+                Parsed::Avro(AvroSchema::parse_with(&s.text, &references).map_err(halt)?)
             }
             (Encoding::Protobuf(_), SchemaType::Protobuf) => {
                 let references = registry.references(s).await.map_err(registry_failure)?;
@@ -160,27 +210,42 @@ impl KafkaDecoder {
                     s.id
                 ))));
             }
-        };
-        let p = Arc::new(p);
-        self.cache().insert(s.id, Arc::clone(&p));
-        Ok(p)
+        })
     }
 
-    /// `table`'s options: the pipeline's, with its `column_type_overrides` by column name.
-    fn options(&self, table: &TableRef) -> Arc<DecodeOptions> {
+    /// `table`'s options: the pipeline's, with its `column_type_overrides` by column name, and
+    /// its scalar key: its identifier's column when that is one, `tables.primary_key`'s, else
+    /// `identifier`'s (the resolved one; none at start).
+    fn options(&self, table: &TableRef, identifier: &[String]) -> Arc<DecodeOptions> {
         let mut all = self.options.lock().unwrap_or_else(PoisonError::into_inner);
-        let o = all.entry(table.clone()).or_insert_with(|| {
-            let prefix = format!("{}.{}.", table.schema, table.name);
-            let mut o = self.config.options.clone();
-            o.column_types = self
-                .config
-                .column_types
-                .iter()
-                .filter_map(|(k, l)| k.strip_prefix(&prefix).map(|c| (c.to_owned(), l.clone())))
-                .collect();
-            Arc::new(o)
-        });
-        Arc::clone(o)
+        if let Some(o) = all.get_mut(table) {
+            if !o.configured && o.options.scalar_key.as_deref() != one_name(identifier) {
+                let mut options = (*o.options).clone();
+                options.scalar_key = one_name(identifier).map(str::to_owned);
+                o.options = Arc::new(options);
+            }
+            return Arc::clone(&o.options);
+        }
+        let prefix = format!("{}.{}.", table.schema, table.name);
+        let mut options = self.config.options.clone();
+        options.column_types = self
+            .config
+            .column_types
+            .iter()
+            .filter_map(|(k, l)| k.strip_prefix(&prefix).map(|c| (c.to_owned(), l.clone())))
+            .collect();
+        let configured = self.configured_key(table);
+        options.scalar_key =
+            one_name(configured.map_or(identifier, Vec::as_slice)).map(str::to_owned);
+        let options = Arc::new(options);
+        all.insert(
+            table.clone(),
+            TableOptions {
+                configured: configured.is_some(),
+                options: Arc::clone(&options),
+            },
+        );
+        options
     }
 
     /// `table`'s columns of registry value schema `writer` (its id, and the message of it): kept
@@ -207,12 +272,15 @@ impl KafkaDecoder {
 
     /// `m` read with its writer's schemas, and its value's writer schema (`None` for JSON, or
     /// without a value).
+    /// `identifier` is the table's resolved identifier (none at start), which names a scalar
+    /// key's column.
     async fn read(
         &self,
         table: &TableRef,
+        identifier: &[String],
         m: &RawMessage<'_>,
     ) -> Result<(ChangeMessage, Option<Writer>), DecodeFailure> {
-        let opts = self.options(table);
+        let opts = self.options(table, identifier);
         let Some(registry) = &self.registry else {
             return Ok((json_message(m.key, m.value, &opts).map_err(halt)?, None));
         };
@@ -306,13 +374,26 @@ impl KafkaDecoder {
             return Ok(None);
         };
         let schema = self.parse(registry, &value).await?.connect()?;
-        let columns = row_columns(&schema, &self.options(table)).map_err(halt)?;
+        let columns = row_columns(&schema, &self.options(table, &[])).map_err(halt)?;
         Ok(Some(columns))
+    }
+
+    /// The schema of a message's key `k`, its value and its envelope unread; `None` for a null.
+    async fn key_schema(&self, k: &[u8]) -> Result<Option<ConnectSchema>, DecodeFailure> {
+        let Some(registry) = &self.registry else {
+            return json_key_schema(k).map_err(halt);
+        };
+        let (_, p) = self.framed(registry, k).await?;
+        match &*p {
+            Parsed::Avro(a) => Ok(Some(a.connect().clone())),
+            Parsed::Protobuf(s) => s.framed_connect(k).cloned().map(Some).map_err(halt),
+        }
     }
 
     /// The key schema's fields the table's identifier comes from when `tables.primary_key`
     /// doesn't name it (`None` then, unasked): `message_key`, the newest message's, else the
-    /// newest keyed message's, else (a registry) the latest key subject's.
+    /// newest keyed message's, else (a registry) the latest key subject's. A scalar key names no
+    /// fields: `None`.
     async fn key(
         &self,
         table: &TableRef,
@@ -326,13 +407,12 @@ impl KafkaDecoder {
         if message_key.is_some() {
             return Ok(message_key);
         }
-        if let Some(m) = keyed {
-            // Its key alone: the value may be another writer's, or none (a tombstone).
-            let only_key = RawMessage { value: None, ..m };
-            let (read, _) = self.read(table, &only_key).await?;
-            if read.key.is_some() {
-                return Ok(read.key);
-            }
+        // Its key's schema alone: the value may be another writer's, or none (a tombstone, which
+        // an upsert topic reads as a delete of its key's columns, unknown yet).
+        if let Some(k) = keyed.and_then(|m| m.key)
+            && let Some(schema) = self.key_schema(k).await?
+        {
+            return Ok(matches!(schema.kind, ConnectType::Struct(_)).then(|| key_fields(&schema)));
         }
         match &self.registry {
             Some(registry) => self.registered_key(registry, topic).await,
@@ -385,6 +465,42 @@ fn side<'a, T>(
     .transpose()
 }
 
+/// `name` when `key` is that one column.
+fn one_name(key: &[String]) -> Option<&str> {
+    match key {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// A change whose image holds a null in an identifier column (the after-image; a delete's
+/// before-image) is refused: its key would merge with another's, or none. Any encoding can
+/// carry one (a Protobuf decimal under the converter's default `optional.for.nullables=false`
+/// reads as null).
+fn null_identifier(schema: &TableSchema, decoded: &Decoded) -> Result<(), DecodeError> {
+    let Decoded::Change {
+        op, before, after, ..
+    } = decoded
+    else {
+        return Ok(());
+    };
+    let image = if *op == Op::Delete { before } else { after };
+    let Some(row) = image else {
+        return Ok(());
+    };
+    match schema
+        .identifier()
+        .iter()
+        .find(|c| row.get(c) == Some(&ColumnValue::Null))
+    {
+        Some(column) => Err(DecodeError::Value {
+            column: column.clone(),
+            detail: "an identifier column is null".into(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// A message that can't be read halts its table.
 fn halt(e: DecodeError) -> DecodeFailure {
     DecodeFailure::Halt(match e {
@@ -430,7 +546,7 @@ impl Decoder for KafkaDecoder {
         let failed = |f| source_error(table, f);
         let from_message = match newest.value {
             Some(m) => {
-                let (read, _) = self.read(table, &m).await.map_err(failed)?;
+                let (read, _) = self.read(table, &[], &m).await.map_err(failed)?;
                 read.columns.map(|c| (c, read.key))
             }
             None => None,
@@ -466,7 +582,9 @@ impl Decoder for KafkaDecoder {
         schema: &TableSchema,
         message: &RawMessage<'_>,
     ) -> Result<Reading, DecodeFailure> {
-        let (read, writer) = self.read(schema.table(), message).await?;
+        let (read, writer) = self
+            .read(schema.table(), schema.identifier(), message)
+            .await?;
         let decoded = match read.body {
             Body::Change { op, before, after } => Decoded::Change {
                 op,
@@ -479,6 +597,7 @@ impl Decoder for KafkaDecoder {
             },
             Body::Tombstone => Decoded::Skip,
         };
+        null_identifier(schema, &decoded).map_err(halt)?;
         let columns = match (read.columns, writer) {
             (Some(c), Some(w)) => Some(self.columns_of(schema.table(), &w, c)),
             (c, _) => c.map(Arc::from),
@@ -533,7 +652,7 @@ mod tests {
         config.options.envelope = Envelope::Upsert;
         let d = KafkaDecoder::new(config).unwrap();
         let schema = ProtobufSchema::parse(text, &[]).unwrap();
-        d.cache().insert(5, Arc::new(Parsed::Protobuf(schema)));
+        d.cache().insert(5, Ok(Arc::new(Parsed::Protobuf(schema))));
         d
     }
 
@@ -686,6 +805,207 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(keyed.identifier(), ["id"]);
+    }
+
+    fn upsert_decoder(
+        encoding: Encoding,
+        keyless: bool,
+        primary_key: &[(&str, &[&str])],
+    ) -> KafkaDecoder {
+        let mut d = decoder(encoding, keyless, primary_key);
+        d.config.options.envelope = Envelope::Upsert;
+        d
+    }
+
+    fn message<'a>(key: Option<&'a [u8]>, value: Option<&'a [u8]>) -> RawMessage<'a> {
+        RawMessage {
+            key,
+            value,
+            ..raw(None, b"")
+        }
+    }
+
+    /// An upsert topic keyed by a scalar (`ExtractField$Key`): the key names no field, so without
+    /// `tables.primary_key` a mirror's table has no identifier and a changelog's is keyless (the
+    /// newest keyed message, a tombstone, read for its key's schema alone); with it, the rows
+    /// stream as upserts and a tombstone as a delete of that column. A table whose resolved
+    /// identifier is one column reads a scalar-keyed tombstone the same way.
+    #[tokio::test]
+    async fn a_scalar_keyed_upsert_topic_takes_its_column_from_the_identifier() {
+        let key = json!({"schema": {"type": "int64", "optional": false}, "payload": 1}).to_string();
+        let value = json!({
+            "schema": {"type": "struct", "optional": false, "name": "dbz.public.orders.Value", "fields": [
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": "string", "optional": true, "field": "v"},
+            ]},
+            "payload": {"id": 1, "v": "a"},
+        })
+        .to_string();
+        let (key, value) = (key.as_bytes(), value.as_bytes());
+        let table = TableRef::new("public", "orders");
+        let schema = |d: KafkaDecoder| {
+            let table = table.clone();
+            async move {
+                let newest = Newest {
+                    value: Some(message(Some(key), Some(value))),
+                    keyed: Some(message(Some(key), None)),
+                };
+                let s = d.schema(&table, "dbz.public.orders", newest).await;
+                (d, s)
+            }
+        };
+        let (_, mirror) = schema(upsert_decoder(Encoding::Json, false, &[])).await;
+        assert!(
+            matches!(
+                mirror,
+                Err(SourceError::TableHalt {
+                    reason: HaltReason::NoIdentifier,
+                    ..
+                })
+            ),
+            "{mirror:?}"
+        );
+        let (_, keyless) = schema(upsert_decoder(Encoding::Json, true, &[])).await;
+        assert!(keyless.unwrap().unwrap().identifier().is_empty());
+        let keyed = upsert_decoder(Encoding::Json, false, &[("public.orders", &["id"])]);
+        let (d, resolved) = schema(keyed).await;
+        let resolved = resolved.unwrap().unwrap();
+        assert_eq!(resolved.identifier(), ["id"]);
+        let upsert = d
+            .decode(&resolved, &message(Some(key), Some(value)))
+            .await
+            .unwrap();
+        let Decoded::Change {
+            op: Op::Update,
+            after: Some(row),
+            ..
+        } = upsert.decoded
+        else {
+            panic!("{:?}", upsert.decoded)
+        };
+        assert_eq!(row.get("v"), Some(&ColumnValue::Text("a".into())));
+        for (d, schema) in [
+            (d, resolved),
+            // No `primary_key`: the resolved identifier's one column.
+            (upsert_decoder(Encoding::Json, false, &[]), orders()),
+        ] {
+            let read = d.decode(&schema, &message(Some(key), None)).await.unwrap();
+            match read.decoded {
+                Decoded::Change {
+                    op: Op::Delete,
+                    before: Some(row),
+                    after: None,
+                    ..
+                } => assert_eq!(row.0, [("id".to_owned(), ColumnValue::Int64(1))]),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// A change whose image holds a null in an identifier column halts its table
+    /// (`SCHEMA_MISMATCH`, the column named): an insert's after-image, a delete's before-image.
+    /// A null elsewhere reads.
+    #[tokio::test]
+    async fn a_null_in_an_identifier_column_halts_the_table() {
+        let event = |op: &str, before: serde_json::Value, after: serde_json::Value| {
+            let row = |field: &str| {
+                json!({"type": "struct", "optional": true, "field": field, "fields": [
+                    {"type": "int64", "optional": true, "field": "id"},
+                    {"type": "string", "optional": true, "field": "v"},
+                ]})
+            };
+            json!({
+                "schema": {"type": "struct", "optional": false, "fields": [
+                    row("before"), row("after"), {"type": "string", "optional": false, "field": "op"},
+                ]},
+                "payload": {"before": before, "after": after, "op": op},
+            })
+            .to_string()
+        };
+        let d = decoder(Encoding::Json, false, &[]);
+        let schema = orders();
+        for (op, before, after) in [
+            ("c", serde_json::Value::Null, json!({"id": null, "v": "a"})),
+            ("d", json!({"id": null, "v": "a"}), serde_json::Value::Null),
+        ] {
+            let value = event(op, before, after);
+            match d.decode(&schema, &raw(None, value.as_bytes())).await {
+                Err(DecodeFailure::Halt(HaltReason::SchemaMismatch { column, detail })) => {
+                    assert_eq!(
+                        (column.as_str(), detail.as_str()),
+                        ("id", "an identifier column is null"),
+                        "{op}"
+                    );
+                }
+                other => panic!("{op}: {other:?}"),
+            }
+        }
+        let value = event("c", serde_json::Value::Null, json!({"id": 1, "v": null}));
+        assert!(
+            d.decode(&schema, &raw(None, value.as_bytes()))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A schema id the registry refuses (here one it doesn't hold) halts the table once, and is
+    /// kept: the table's later messages don't ask again. A registry that fails now is asked again.
+    #[tokio::test]
+    async fn a_refused_schema_id_is_kept_and_a_failure_asked_again() {
+        let framed = [0u8, 0, 0, 0, 1, 2];
+        for (status, asked) in [(404, 1), (500, 2)] {
+            let (url, requests) = data_avalanche_testkit::fake_http(
+                Box::new(move |_| (status, r#"{"message":"no"}"#.into())),
+                None,
+            );
+            let d = decoder(Encoding::Avro(RegistryConfig::new(&url)), false, &[]);
+            for _ in 0..2 {
+                match (status, d.decode(&orders(), &raw(None, &framed)).await) {
+                    (404, Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason }))) => {
+                        assert_eq!(reason, "the schema registry holds no schema with id 1");
+                    }
+                    (500, Err(DecodeFailure::Retry(_))) => {}
+                    (_, other) => panic!("{status}: {other:?}"),
+                }
+            }
+            assert_eq!(requests.try_iter().count(), asked, "{status}");
+        }
+    }
+
+    /// An Avro writer's schema that uses a named type of a schema it references reads, the
+    /// reference read from the registry.
+    #[tokio::test]
+    async fn an_avro_schema_reads_with_its_references() {
+        let money = json!({"type": "record", "name": "Money", "namespace": "common", "fields": [
+            {"name": "amount", "type": "long"}]});
+        let root = json!({"type": "record", "name": "Value", "namespace": "dbz.public.orders", "fields": [
+            {"name": "id", "type": "long"}, {"name": "money", "type": "common.Money"}]});
+        let by_id = json!({"schema": root.to_string(), "references": [
+            {"name": "common.Money", "subject": "money", "version": 1}]})
+        .to_string();
+        let version = json!({"id": 2, "schema": money.to_string()}).to_string();
+        let (url, _requests) = data_avalanche_testkit::fake_http(
+            Box::new(move |req| match req.path.as_str() {
+                "/schemas/ids/1" => (200, by_id.clone()),
+                "/subjects/money/versions/1" => (200, version.clone()),
+                other => (404, format!("{{\"message\":\"{other}\"}}")),
+            }),
+            None,
+        );
+        let d = upsert_decoder(Encoding::Avro(RegistryConfig::new(&url)), false, &[]);
+        // id = 1, money.amount = 5.
+        let value = [0u8, 0, 0, 0, 1, 2, 10];
+        let read = d.decode(&orders(), &raw(None, &value)).await.unwrap();
+        let Decoded::Change {
+            after: Some(row), ..
+        } = read.decoded
+        else {
+            panic!("{:?}", read.decoded)
+        };
+        assert_eq!(
+            row.get("money"),
+            Some(&ColumnValue::Json(json!({"amount": 5})))
+        );
     }
 
     /// D-M21c.5's subjects: the record names by envelope under the record strategies, and

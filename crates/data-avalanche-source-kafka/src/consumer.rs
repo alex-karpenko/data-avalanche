@@ -652,17 +652,32 @@ impl PartitionRead for NewestRead {
     }
 }
 
-/// The newest messages of each topic in `reads` (`topic, partition, low, end`), read by one
-/// consumer of its own (`cfg`): each partition from [`NEWEST_WINDOW`] messages before its end
-/// (or its start) up to its end. Per topic, [`TopicNewest`]: its newest message with a value
-/// (each partition's last, the newest by timestamp across them, the Data-Flow spec's), and its
-/// newest with a key, the same way (a Debezium truncate has no key). A topic with neither in its
-/// windows is left out. A partition that doesn't reach its end within `wait` is `Transient`: its
-/// newest messages are unknown, so the start is retried.
+/// How many partitions' windows one read of [`newest_messages`] takes: each batch has its own
+/// wait, so a pipeline of many partitions isn't held to one deadline for all of them.
+pub(crate) const NEWEST_BATCH: usize = 256;
+
+/// The newest messages of each topic in `reads` (`topic, partition, low, end`), read by
+/// consumers of their own (`cfg`), [`NEWEST_BATCH`] partitions at a time: each partition from
+/// [`NEWEST_WINDOW`] messages before its end (or its start) up to its end. Per topic,
+/// [`TopicNewest`]: its newest message with a value (each partition's last, the newest by
+/// timestamp across them, the Data-Flow spec's), and its newest with a key, the same way (a
+/// Debezium truncate has no key). A topic with neither in its windows is left out. A partition
+/// that doesn't reach its end within `wait` (its batch's) is `Transient`: its newest messages are
+/// unknown, so the start is retried.
 pub(crate) async fn newest_messages(
     cfg: ClientConfig,
     reads: Vec<(String, u32, u64, u64)>,
     wait: Duration,
+) -> Result<BTreeMap<String, TopicNewest>, SourceError> {
+    newest_messages_in(cfg, reads, wait, NEWEST_BATCH).await
+}
+
+/// [`newest_messages`], `batch` partitions at a time.
+pub(crate) async fn newest_messages_in(
+    cfg: ClientConfig,
+    reads: Vec<(String, u32, u64, u64)>,
+    wait: Duration,
+    batch: usize,
 ) -> Result<BTreeMap<String, TopicNewest>, SourceError> {
     let reads: Vec<_> = reads
         .into_iter()
@@ -672,35 +687,50 @@ pub(crate) async fn newest_messages(
         return Ok(BTreeMap::new());
     }
     blocking(move || {
-        let mut tpl = TopicPartitionList::new();
-        for (topic, p, low, end) in &reads {
-            let from = end.saturating_sub(NEWEST_WINDOW).max(*low);
-            tpl.add_partition_offset(topic, *p as i32, Offset::Offset(from as i64))
-                .map_err(|e| classify(&e, "assign"))?;
+        let mut all = NewestRead::default();
+        for reads in reads.chunks(batch.max(1)) {
+            let newest = newest_batch(&cfg, reads, wait)?;
+            all.value.extend(newest.value);
+            all.keyed.extend(newest.keyed);
         }
-        let newest = NewestRead {
-            ends: reads
-                .into_iter()
-                .map(|(topic, p, _, end)| ((topic, p), end))
-                .collect(),
-            ..NewestRead::default()
-        };
-        let newest = read_partitions(&cfg, &tpl, wait, "the newest messages", newest)?;
-        if !newest.complete() {
-            let silent: Vec<String> = newest
-                .ends
-                .keys()
-                .filter(|k| !newest.done.contains(*k))
-                .map(|(t, p)| format!("{t}/{p}"))
-                .collect();
-            return Err(SourceError::Transient(format!(
-                "read the newest messages: {} didn't reach the end within {wait:?}",
-                silent.join(", ")
-            )));
-        }
-        Ok(newest.topics())
+        Ok(all.topics())
     })
     .await
+}
+
+/// One batch of [`newest_messages_in`], within `wait`.
+fn newest_batch(
+    cfg: &ClientConfig,
+    reads: &[(String, u32, u64, u64)],
+    wait: Duration,
+) -> Result<NewestRead, SourceError> {
+    let mut tpl = TopicPartitionList::new();
+    for (topic, p, low, end) in reads {
+        let from = end.saturating_sub(NEWEST_WINDOW).max(*low);
+        tpl.add_partition_offset(topic, *p as i32, Offset::Offset(from as i64))
+            .map_err(|e| classify(&e, "assign"))?;
+    }
+    let newest = NewestRead {
+        ends: reads
+            .iter()
+            .map(|(topic, p, _, end)| ((topic.clone(), *p), *end))
+            .collect(),
+        ..NewestRead::default()
+    };
+    let newest = read_partitions(cfg, &tpl, wait, "the newest messages", newest)?;
+    if !newest.complete() {
+        let silent: Vec<String> = newest
+            .ends
+            .keys()
+            .filter(|k| !newest.done.contains(*k))
+            .map(|(t, p)| format!("{t}/{p}"))
+            .collect();
+        return Err(SourceError::Transient(format!(
+            "read the newest messages: {} didn't reach the end within {wait:?}",
+            silent.join(", ")
+        )));
+    }
+    Ok(newest)
 }
 
 /// Each topic's newest of its partitions' messages `per_partition`, by timestamp, the lower
