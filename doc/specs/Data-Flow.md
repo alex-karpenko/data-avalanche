@@ -473,11 +473,14 @@ the table halts `NO_IDENTIFIER` in a mirror pipeline and is read keyless in a ch
 Mid-stream, a message whose writer columns the table's schema holds is read into the schema, as a
 replayed message is (below): each of its columns is one of the schema's, by name, of the same type
 or one the schema's widens (a narrower integer, `float32` into `float64`), and nullable only where
-the schema's is; and each column it lacks is nullable. That is an older writer's message read
-late, from a partition that passed an upstream change at a later offset than another. A message of
-any other writer is preceded, in its transaction, by a schema signal of its columns, and the
-stream reads on with them. So a column dropped upstream is never signalled: it stays in the table,
-null in the rows written since. Columns match by name: a rename is a drop and an add.
+the schema's is; and each column it lacks is none of the table's identifier columns (any other
+target column takes a null, S-O). That is an older writer's message read late, from a partition
+that passed an upstream change at a later offset than another. A message of any other writer is
+preceded, in its transaction, by a schema signal of its columns and of the schema's non-identifier
+columns it lacks, those kept and nullable, and the stream reads on with them. So a column dropped
+upstream is never signalled: it stays in the table, null in the rows written since, and the
+table's columns only grow. Columns match by name: a rename adds the new name, and the old one
+stays, null.
 
 **Replay.** A replayed message is read into the table's schema as it resolved, by name:
 - a column the message lacks is null, and one the schema lacks is left out;
