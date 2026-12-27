@@ -2523,7 +2523,8 @@ mod debezium_json {
                         let Some(C::Int64(id)) = after.get("id").cloned() else {
                             panic!("{after:?}")
                         };
-                        w.insert(id, after.get("w").cloned());
+                        // The partitions' order isn't fixed: a row read before the signal has no `w` (null).
+                        w.insert(id, after.get("w").cloned().unwrap_or(C::Null));
                     }
                     _ => {}
                 }
@@ -2533,10 +2534,10 @@ mod debezium_json {
         assert_eq!(
             w,
             BTreeMap::from([
-                (3, Some(C::Int32(3))),
-                (4, Some(C::Null)),
-                (5, Some(C::Int32(5))),
-                (6, Some(C::Null)),
+                (3, C::Int32(3)),
+                (4, C::Null),
+                (5, C::Int32(5)),
+                (6, C::Null),
             ])
         );
         s.close().await.unwrap();
