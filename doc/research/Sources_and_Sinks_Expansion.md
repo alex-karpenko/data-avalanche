@@ -333,7 +333,7 @@ sink:
 - **KS-P6 Debezium's own snapshot signals are a producer-side feature.** They don't reach us; our on-demand snapshot is the re-read of §7.1 (Q-SS-7).
 - **KS-P7 Exactly-once into Delta works naturally.** Offsets are deterministic positions, MERGE is idempotent, and the marker's pointwise `covers` is the guard.
 - **KS-P8 Producer-side aborted transactions** are skipped by `read_committed`. A hung producer stalls us (K-P3 from the other side): watch the last stable offset vs the high watermark and warn.
-- **KS-P9 The consumer group is for lag tools only** (D-M21b.10). librdkafka still looks for its coordinator for any consumer with a `group.id`, and puts a failure it doesn't retry (a group authorization failure) on the consumer's queue: the reads go past it with a warning, and a failed commit is logged. The control consumer (metadata, watermarks, the cluster id) has no group. 🧪 Unverified against a broker with ACLs (test-infra's is PLAINTEXT without them): M21d's E2E (M21b's review, R11).
+- **KS-P9 The consumer group is for lag tools only** (D-M21b.10). librdkafka still looks for its coordinator for any consumer with a `group.id`, and puts a failure it doesn't retry (a group authorization failure) on the consumer's queue: the reads go past it with a warning, and a failed commit is logged. The control consumer (metadata, watermarks, the cluster id) has no group. ✅ Verified in M21d (V7, 2026-12-27): against a broker with the `StandardAuthorizer` the denied group logs "Group authorization failed", the reads go on and the rows arrive. Test-infra's shared broker has no authorizer (PLAINTEXT, nothing denied): the E2E scenario sets the ACL with `kafka-acls.sh` (D-M21d.7) and fails with its precondition's text there, so it runs against a throwaway authorizer broker.
 - **KS-P10 A table excluded, then included again after retention passed** keeps its old offsets in the stored position: the start's range check then halts (or under `re_snapshot` replays) the whole pipeline, where the one table's snapshot would do. A documented limit (M21b's review, R13; M21d's docs).
 
 ### 7.0 As built (M21c, 1.5.0; DA-SRC-42, DA-SRC-43)
@@ -368,11 +368,18 @@ sink:
   `SchemaSignal { Columns }` comes inside the message's transaction before its change; `augment`
   diffs by name (add, drop, type, nullability; a rename is a drop and an add), and §7.2 of the
   schema-change spec classifies them. A schema `TableSchema::new` refuses halts the table.
-  - *Limit (DA-SRC-44, open):* a multi-partition topic read with lag interleaves writers from
-    before and after an upstream `ALTER`, and each switch is a signal. An added column flaps add,
-    soft-drop, add (a flush and an evolve each time); a widening flapped back (`int64` →
-    `int32`) halts `UNSAFE_DDL`. Projecting an older writer, or signalling only toward a newer
-    one, needs a ruling on Data-Flow Phase 2c.
+  - *DA-SRC-44, fixed in M21d (S-M21d.1, the hold rule):* a multi-partition topic read with lag
+    holds writers from before and after an upstream `ALTER` side by side. A live message whose
+    writer's columns the table's schema holds (each by name, of the same type or one it widens,
+    nullable only where the table's is, each missing column nullable) is read into the schema, as a
+    replay is; any other writer is signalled. An added column is one signal, not a flap. Its cost:
+    a column dropped upstream is never signalled, it stays in the table, null in the rows written
+    since.
+  - *Limit (DA-SRC-45, open): a topic created after the start* is read only from the next start.
+    The tables resolve at start; a pattern no topic fills yet warns ("matches no topic") and the
+    table comes with the next start, and `POST /v1/pipelines/<id>/restart` resolves again
+    (D-M21d.6, V5). A later release could re-resolve at each `heartbeat`, as added partitions are
+    found.
 - **A replay reads the table's schema as it resolved** (D-M21c.7): each message's row is projected
   onto it by name (a missing column null, an extra one dropped, a narrower integer or `float32`
   widened, anything else `SCHEMA_MISMATCH`). The replay's last message decides whether a missing
@@ -586,7 +593,10 @@ The config stays backward compatible, so these are minor releases:
   - **M21a:** `SourceCapabilities` refactor.
   - **M21b:** consumer, offsets, positions.
   - **M21c:** Debezium / row decode, registry.
-  - **M21d:** E2E Debezium → Delta.
+  - **M21d:** E2E Debezium → Delta (as built: Debezium JSON, Avro and Protobuf into a Delta mirror, an
+    upsert topic of our own sink into the object store, the registry stopped and started, a denied
+    group; the hold rule for DA-SRC-44; a writer's conversion plan built once; the docs site's Kafka
+    source page; DA-SRC-45 recorded).
   - **M21e:** the console's sink and source facts (DA-API-25; added by Oleksii, 2026-12-25): each sink's config and live status beside the source's, the Kafka source's partitions and lag.
   - **M21f:** the user-facing documentation audited and fixed for correctness, completeness and coverage (DA-OPS-16; added by Oleksii, 2026-12-25).
 - **Iceberg:** changelog mode can follow M19b, once a catalog milestone is planned and the arrow lines match (§8.1); mirror when the crate can delete.

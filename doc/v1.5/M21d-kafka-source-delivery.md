@@ -515,6 +515,16 @@ examples}.md`, `index.md`, `runbooks/{halted-table.md,position-lost.mdx,upgrade.
 - [ ] **Step 5: Commit** `research: the Kafka source delivered — §7.0, Hop 1; gap: v1 §113 — M21d`.
   It carries no `[skip ci]`: it may be the head of a PR with code.
 
+## Deviations found during execution
+
+- **Task 1's review:** `interleaved_writers_across_partitions_signal_once` is order-independent: an
+  absent `w` counts as null, since the partitions' order isn't fixed (`bc7f6a5`).
+- **Task 3:** the ACL scenario wasn't re-run against a broker with an authorizer in the task: V7 ran
+  it on the spike. The shared broker has none, and there the scenario fails with its precondition's
+  text.
+- **Task 4's review:** a truncate met in a replay: the docs now say a snapshot job meets it too,
+  and the table waits for the topic's retention to pass it (`ff09680`), plus three wording fixes.
+
 ## After the last task
 
 Pause (CLAUDE.md). The whole-branch review and its fix waves when Oleksii asks, then push and open

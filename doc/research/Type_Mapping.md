@@ -958,7 +958,9 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   - with the converter's default `optional.for.nullables=false`, plain proto3 fields read as
     required (K12 ran with `true`), and a NULL becomes its type's default: a plain field's NULL
     reads as `0` or `""`. A NULL decimal (`confluent.type.Decimal`, `VariableScaleDecimal`) is an
-    unset message, which reads as null; its column stays `NOT NULL` as declared. A decimal set
+    unset message, which reads as null; its column stays `NOT NULL` as declared. Confirmed in M21d
+    (V3, Debezium's `ProtobufConverter` at its defaults, PostgreSQL 19): the lake's rows held a NULL
+    decimal as null and a NULL text as `""`. A decimal set
     without its value's bytes is refused (Confluent writes a zero as one `0x00`).
 - **A null identifier.** A change with a null in an identifier column (its after-image, a
   delete's before-image) halts its table `NULL_IDENTIFIER`, the buffers' own code, in any
@@ -971,12 +973,13 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   schema (D-M21c.7), so a replayed upsert-topic tombstone's before-image is full width with nulls,
   where the live one is key-only (a live `__deleted: "true"` delete is full width already). A
   changelog sink's before-image differs between a replay and the live stream.
-- **Interleaved writers (DA-SRC-44, open).** A multi-partition topic read with lag holds writers
-  from before and after an upstream `ALTER` side by side, since its partitions pass the change at
-  different offsets. Each live message whose writer differs from the stream's current schema is
-  a signal (Data-Flow Phase 2c), so the schema flaps between them: an added column goes add,
-  soft-drop, add, each a flush and an evolve; a widening flapped back (`int64` → `int32`) halts
-  the table `UNSAFE_DDL`. A fix (an older writer projected, not signalled) needs a spec ruling.
+- **Interleaved writers (DA-SRC-44, fixed in M21d: the hold rule).** A multi-partition topic read
+  with lag holds writers from before and after an upstream `ALTER` side by side, since its
+  partitions pass the change at different offsets. A live message whose writer's columns the
+  table's schema holds is read into the schema, as a replayed message is (D-M21c.7); any other
+  writer is a schema signal (Data-Flow Phase 2c). A column added upstream is one signal, then the
+  older writers' messages read into the wider schema. A column dropped upstream is never signalled:
+  it stays in the table, null in the rows written since.
 - **Avro references.** An Avro writer's schema that references others (a named type of another
   subject) is read with them: their named types are defined first, in any order.
 - **Avro names and subjects.** An Avro record name can't hold `-`. Under `subject_strategy:
