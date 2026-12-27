@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
+use arrow_schema::DataType;
 use data_avalanche_codec::{
     ConnectField, ConnectSchema, ConnectType, Connector, DebeziumSource, DecodeError,
-    DecodeOptions, Encoding, Envelope, NumericOverflow, debezium_avro_schemas, decode,
+    DecodeOptions, Encoding, Envelope, NumericOverflow, debezium_avro_schemas,
+    debezium_protobuf_schemas, decode,
 };
 use data_avalanche_config::NumericOverflowAction;
 use data_avalanche_core::{
@@ -67,12 +69,17 @@ impl Target {
                 "`{logical}`{}",
                 if *as_text { " (kept as its text)" } else { "" }
             )),
-            Self::Halt(code) => format!(
-                "halts: [`{code}`]({BASE}/reference/halt-codes/#{})",
-                code.to_lowercase()
-            ),
+            Self::Halt(code) => format!("halts: {}", halt_link(code)),
         }
     }
+}
+
+/// A halt code, linked to its section of the halt-code page.
+fn halt_link(code: &str) -> String {
+    format!(
+        "[`{code}`]({BASE}/reference/halt-codes/#{})",
+        code.to_lowercase()
+    )
 }
 
 /// One row of a source's table: the type as a user writes it, the case it stands for (a setting,
@@ -305,6 +312,8 @@ fn postgres() -> Vec<Row> {
 struct My {
     written: &'static str,
     when: &'static str,
+    /// The `COLUMN_TYPE` the catalog reports, when it isn't the type as written.
+    reported: Option<&'static str>,
     charset: Option<&'static str>,
     tinyint1_as_bool: bool,
     action: NumericOverflowAction,
@@ -314,6 +323,7 @@ const fn my(written: &'static str) -> My {
     My {
         written,
         when: "",
+        reported: None,
         charset: None,
         tinyint1_as_bool: true,
         action: NumericOverflowAction::String,
@@ -360,7 +370,11 @@ const MYSQL: &[My] = &[
     text("longtext"),
     My { when: "character set `latin1`", charset: Some("latin1"), ..my("varchar(255)") },
     My { when: "character set `binary`", charset: Some("binary"), ..my("varchar(255)") },
-    My { when: "another character set, such as `ucs2`", charset: Some("ucs2"), ..my("varchar(255)") },
+    My {
+        when: "another character set, such as `ucs2`",
+        charset: Some("ucs2"),
+        ..my("varchar(255)")
+    },
     my("binary(16)"),
     my("varbinary(255)"),
     my("tinyblob"),
@@ -383,7 +397,8 @@ const MYSQL: &[My] = &[
     my("datetime(6)"),
     my("timestamp(6)"),
     my("year"),
-    my("json"),
+    My { when: "MySQL", ..my("json") },
+    My { when: "MariaDB, where it is a `longtext`", reported: Some("longtext"), ..text("json") },
     text("enum('a','b')"),
     text("set('a','b')"),
     My { when: "MariaDB", ..my("uuid") },
@@ -395,7 +410,11 @@ const MYSQL: &[My] = &[
 fn my_column(t: &My) -> CatalogColumn {
     CatalogColumn {
         charset: t.charset.map(str::to_owned),
-        ..CatalogColumn::from_schema(&ColumnSchema::new("c", V::Text, t.written))
+        ..CatalogColumn::from_schema(&ColumnSchema::new(
+            "c",
+            V::Text,
+            t.reported.unwrap_or(t.written),
+        ))
     }
 }
 
@@ -597,9 +616,12 @@ struct SinkRow {
     delta: String,
     /// The change files' Parquet column: physical type, then logical type.
     parquet: String,
-    /// The Kafka sink's Avro type, and its Kafka Connect name.
+    /// The Kafka sink's Avro type, with its `logicalType`.
     avro: String,
-    connect: Option<String>,
+    /// Its Kafka Connect type and semantic name, as the JSON messages' schemas carry them.
+    connect: String,
+    /// Its Protobuf field type, as the Kafka sink's `.proto` declares it (`optional` left out).
+    protobuf: String,
 }
 
 /// The value type a source decodes a column of logical type `logical` as, when no override
@@ -629,8 +651,8 @@ fn value_type(logical: &LogicalType) -> V {
     }
 }
 
-/// The logical types of the sinks' table: each scalar, a decimal standing for every
-/// `decimal(P,S)`, and a list standing for every `list<…>`.
+/// The logical types of the sinks' table: each scalar, decimals on each side of the precisions
+/// where the Parquet writer's physical type changes, and a list standing for every `list<…>`.
 fn logical_types() -> Vec<LogicalType> {
     use LogicalType as L;
     vec![
@@ -641,8 +663,32 @@ fn logical_types() -> Vec<LogicalType> {
         L::Float32,
         L::Float64,
         L::Decimal {
+            precision: 1,
+            scale: 0,
+        },
+        L::Decimal {
+            precision: 2,
+            scale: 0,
+        },
+        L::Decimal {
+            precision: 9,
+            scale: 2,
+        },
+        L::Decimal {
             precision: 10,
             scale: 2,
+        },
+        L::Decimal {
+            precision: 18,
+            scale: 2,
+        },
+        L::Decimal {
+            precision: 19,
+            scale: 2,
+        },
+        L::Decimal {
+            precision: 38,
+            scale: 10,
         },
         L::String,
         L::Binary,
@@ -676,43 +722,81 @@ fn log_of(logical: &LogicalType) -> TableChangeLog {
     )
 }
 
-/// The Avro type of a schema node: a nullable union's other member, an array's items.
-fn avro_type(node: &Value) -> (String, Option<String>) {
+/// A nullable union's other member; any other node itself.
+fn non_null(node: &Value) -> &Value {
     match node {
-        Value::String(s) => (s.clone(), None),
-        Value::Array(union) => avro_type(
-            union
-                .iter()
-                .find(|m| m.as_str() != Some("null"))
-                .expect("a union with a type"),
-        ),
+        Value::Array(union) => union
+            .iter()
+            .find(|m| m.as_str() != Some("null"))
+            .expect("a union with a type"),
+        other => other,
+    }
+}
+
+/// The Avro type of a schema node, with its `logicalType`; an array's with its items'.
+fn avro_type(node: &Value) -> String {
+    match non_null(node) {
+        Value::String(s) => s.clone(),
         Value::Object(o) => {
-            let connect = o
-                .get("connect.name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
             let t = o.get("type").and_then(Value::as_str).unwrap_or_default();
-            let text = match (t, o.get("logicalType").and_then(Value::as_str)) {
-                ("array", _) => format!("array<{}>", avro_type(&o["items"]).0),
+            match (t, o.get("logicalType").and_then(Value::as_str)) {
+                ("array", _) => format!("array<{}>", avro_type(&o["items"])),
                 (t, Some(logical)) => format!("{t} ({logical})"),
                 (t, None) => t.to_owned(),
-            };
-            (text, connect)
+            }
         }
         other => panic!("an Avro schema node {other}"),
     }
 }
 
-/// Column `c`'s Avro type in the Kafka sink's value schema (`before`, a nullable record).
-fn avro_column(log: &TableChangeLog) -> (String, Option<String>) {
-    let source = DebeziumSource {
+/// The Kafka Connect type of an Avro primitive without a `connect.type`.
+fn connect_of(avro: &str) -> &str {
+    match avro {
+        "int" => "int32",
+        "long" => "int64",
+        "float" => "float32",
+        "double" => "float64",
+        other => other,
+    }
+}
+
+/// The Kafka Connect type of a schema node (its `connect.type`, else its Avro type's), then its
+/// `connect.name`; an array's with its items'.
+fn connect_type(node: &Value) -> String {
+    match non_null(node) {
+        Value::String(s) => connect_of(s).to_owned(),
+        Value::Object(o) => {
+            let t = o.get("type").and_then(Value::as_str).unwrap_or_default();
+            if t == "array" {
+                return format!("array<{}>", connect_type(&o["items"]));
+            }
+            let base = o
+                .get("connect.type")
+                .and_then(Value::as_str)
+                .unwrap_or(connect_of(t));
+            match o.get("connect.name").and_then(Value::as_str) {
+                Some(name) => format!("{base} {name}"),
+                None => base.to_owned(),
+            }
+        }
+        other => panic!("an Avro schema node {other}"),
+    }
+}
+
+/// The Debezium source block the Kafka sink's schemas carry; it doesn't change a column's type.
+fn debezium_source() -> DebeziumSource {
+    DebeziumSource {
         connector: Connector::Postgresql,
         name: "p".into(),
         version: "0".into(),
         server_id: None,
         binlog_base: None,
-    };
-    let schemas = debezium_avro_schemas(log, &source, false).expect("an Avro schema");
+    }
+}
+
+/// Column `c` in the Kafka sink's Avro value schema (`before`, a nullable record).
+fn avro_column(log: &TableChangeLog) -> Value {
+    let schemas = debezium_avro_schemas(log, &debezium_source(), false).expect("an Avro schema");
     let value: Value = serde_json::from_str(&schemas.value).expect("JSON");
     let before = value["fields"]
         .as_array()
@@ -722,11 +806,40 @@ fn avro_column(log: &TableChangeLog) -> (String, Option<String>) {
         .as_array()
         .and_then(|u| u.iter().find(|m| m.is_object()))
         .expect("a nullable record");
-    let column = record["fields"]
+    record["fields"]
         .as_array()
         .and_then(|f| f.iter().find(|f| f["name"] == "c"))
-        .expect("column c");
-    avro_type(&column["type"])
+        .expect("column c")["type"]
+        .clone()
+}
+
+/// Column `c`'s field type in the Kafka sink's Protobuf value schema: `repeated` kept,
+/// `optional` (every nullable column) left out.
+fn protobuf_column(log: &TableChangeLog) -> String {
+    let schemas =
+        debezium_protobuf_schemas(log, &debezium_source(), false).expect("a Protobuf schema");
+    schemas
+        .value
+        .lines()
+        .find_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let at = words.windows(2).position(|w| w == ["c", "="])?;
+            let ty = words[..at].last()?;
+            Some(if words[0] == "repeated" {
+                format!("repeated {ty}")
+            } else {
+                (*ty).to_owned()
+            })
+        })
+        .expect("field c")
+}
+
+/// An Arrow type as its `Display` writes it, a list without its element field's name.
+fn arrow_text(t: &DataType) -> String {
+    match t {
+        DataType::List(element) => format!("List({})", arrow_text(element.data_type())),
+        other => other.to_string(),
+    }
 }
 
 fn time_unit(unit: &TimeUnit) -> &'static str {
@@ -799,15 +912,16 @@ fn parquet_column(log: &TableChangeLog) -> String {
 
 fn sink_row(logical: LogicalType) -> SinkRow {
     let log = log_of(&logical);
-    let (avro, connect) = avro_column(&log);
+    let avro = avro_column(&log);
     SinkRow {
-        arrow: arrow_type(&logical).to_string(),
+        arrow: arrow_text(&arrow_type(&logical)),
         delta: delta_type(&logical, NtzAs::default())
             .expect("a Delta type")
             .to_string(),
         parquet: parquet_column(&log),
-        avro,
-        connect,
+        connect: connect_type(&avro),
+        avro: avro_type(&avro),
+        protobuf: protobuf_column(&log),
         logical,
     }
 }
@@ -838,6 +952,25 @@ pub(crate) fn page() -> String {
         6,
         "the sources' type planners and the sinks' type mappers, over the source types xtask lists",
     );
+    let mismatch = halt_link(
+        HaltReason::SchemaMismatch {
+            column: String::new(),
+            detail: String::new(),
+        }
+        .code(),
+    );
+    let overflow = halt_link(
+        HaltReason::NumericOverflow {
+            column: String::new(),
+        }
+        .code(),
+    );
+    let rejected = halt_link(
+        HaltReason::SinkRejected {
+            detail: String::new(),
+        }
+        .code(),
+    );
     let tables = key("pipelinesnametables");
     let _ = write!(
         out,
@@ -846,16 +979,21 @@ pub(crate) fn page() -> String {
          tables below are what the code returns for each type.\n\n\
          A [`tables.column_type_overrides`]({tables}) entry sets a column's logical type in place \
          of the tables' (`int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`…). It \
-         must be the column's own type, `string` (the value's text; a MySQL, MariaDB or \
-         Kafka byte column has none and halts), a `decimal(P,S)` on a decimal column, or a lossless conversion (`int32` to `int64`, `timestamp_ntz` to \
-         `timestamp_tz`, …); any other halts the table with `SCHEMA_MISMATCH`. A key that names \
-         no column of its table changes nothing and warns \
-         ([V-127]({BASE}/reference/validation-rules/#v-127)).\n\n\
+         must be one of:\n\n\
+         - the column's own type;\n\
+         - `string`, the value's text (a MySQL, MariaDB or Kafka byte column has none);\n\
+         - a `decimal(P,S)` on a decimal column: on PostgreSQL, MySQL and MariaDB whatever its \
+         declared precision, on Kafka one of at most 38 digits (a wider one arrives as a \
+         `string`);\n\
+         - a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …).\n\n\
+         Any other halts the table with {mismatch}. A key that names no column of its table \
+         changes nothing and warns ([V-127]({BASE}/reference/validation-rules/#v-127)).\n\n\
          [`tables.numeric_overflow_action`]({tables}) decides a decimal wider than 38 digits: \
-         `string` (the default) keeps its text, `error` halts the table with `NUMERIC_OVERFLOW`. \
-         The tables show both.\n\n\
-         A type *kept as its text* has no closer mapping: the source warns about each such \
-         column when it resolves its tables.\n\n"
+         `string` (the default) keeps its text, `error` halts the table with {overflow}. Under \
+         `error`, a PostgreSQL `numeric` declared without a precision is a `decimal(38,18)`. The \
+         tables show both.\n\n\
+         A PostgreSQL or MySQL type *kept as its text* has no closer mapping: the source warns \
+         about each such column when it resolves its tables.\n\n"
     );
 
     out.push_str(
@@ -864,7 +1002,10 @@ pub(crate) fn page() -> String {
     );
     source_table(&mut out, &postgres(), "PostgreSQL type");
 
-    let unknown = my_target(&my("no_such_type"));
+    let unknown = match my_target(&my("no_such_type")) {
+        Target::Halt(code) => halt_link(code),
+        other => panic!("an unknown MySQL type plans as {other}"),
+    };
     let mysql_key = key("pipelinesnamesourcemysql");
     let _ = write!(
         out,
@@ -872,7 +1013,7 @@ pub(crate) fn page() -> String {
          [`source.mysql.tinyint1_as_bool`]({mysql_key}) is `true` (the default) and \
          `tinyint1_detection` is `information_schema`. A character column reads as text in the \
          UTF-8 family or `latin1`, and as bytes in `binary`. A type not listed here halts its \
-         table with `{unknown}`.\n\n"
+         table with {unknown}.\n\n"
     );
     source_table(&mut out, &mysql(), "MySQL or MariaDB type");
 
@@ -881,7 +1022,9 @@ pub(crate) fn page() -> String {
         out,
         "## Kafka source\n\nA column's type is its field's in the writer's schema: the Kafka \
          Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's \
-         logical types). An array of an array, a map and a struct are kept as JSON.\n\n\
+         logical types). An array of an array, a map and a struct are kept as JSON. A decimal \
+         wider than 38 digits arrives as a `string`, its text, without a warning: the writer's \
+         schema says what the column is.\n\n\
          **Protobuf loses the semantic names** ([`source.kafka.encoding`]({kafka_key}) \
          `protobuf`): Confluent's converter keeps only `int8`, `int16` and a decimal's precision \
          and scale, so a date arrives as an `int32`, a timestamp as an `int64`, and a \
@@ -891,36 +1034,48 @@ pub(crate) fn page() -> String {
     source_table(&mut out, &kafka(), "Kafka Connect type");
 
     let delta_key = key("pipelinesnamesinkdelta");
+    let sink_key = key("pipelinesnamesink");
     let _ = write!(
         out,
-        "## In the sinks\n\nEach logical type as each sink stores it. `decimal(10,2)` stands for \
-         every `decimal(P,S)` and `list<int32>` for every `list<…>`.\n\n\
+        "## In the sinks\n\nEach logical type as each sink stores it. A `decimal(P,S)` is stored \
+         with its own precision and scale; the decimal rows are those on each side of the \
+         precisions where the Parquet physical type changes. `list<int32>` stands for every \
+         `list<…>`.\n\n\
          - **Arrow** is the in-memory type every sink is handed.\n\
          - **Delta** is a new table's column type. A column also records its logical type in \
          its metadata. [`sink.delta.timestamp_ntz_as`]({delta_key}) makes a `timestamp_ntz` \
          column a `timestamp` (as a UTC instant) or a `string` instead; an existing column keeps \
          its type. Dates and timestamps outside 0001-01-01 … 9999-12-31 23:59:59.999999 (with \
-         PostgreSQL's `±infinity`) are clamped to that range; an identifier value outside it \
-         halts the table with `SINK_REJECTED`, since clamped keys would merge.\n\
+         PostgreSQL's `±infinity`) are clamped to that range. In `mirror` mode an identifier \
+         value outside it halts the table with {rejected}, since clamped keys would merge; in \
+         `changelog` mode it is clamped like any other value \
+         ([`sink.write_mode`]({sink_key})).\n\
          - **Parquet** is the column of an `object_store` sink's Parquet change files: physical \
-         type, then logical type.\n\
-         - **Kafka** is the Kafka sink's Avro type and Kafka Connect name. Its JSON messages' \
-         schemas use the same Connect types and names.\n\n"
+         type, then logical type. A decimal's physical type follows its precision: `INT32` from 2 \
+         to 9 digits, `INT64` at 1 digit and from 10 to 18, then a `FIXED_LEN_BYTE_ARRAY` as \
+         long as the precision needs.\n\
+         - **Kafka** is the Kafka sink's column in each encoding: the Avro type; the Kafka \
+         Connect type and semantic name, which the JSON messages' schemas carry and the Avro \
+         schema records; and the Protobuf field type, as Confluent's converter declares it. In \
+         Protobuf a nullable column is an `optional` field, a Connect `int16` keeps its type only \
+         in the field's `confluent.field_meta`, and the semantic names are lost.\n\n"
     );
-    out.push_str("| Logical type | Arrow | Delta | Parquet | Kafka |\n|---|---|---|---|---|\n");
+    out.push_str(
+        "| Logical type | Arrow | Delta | Parquet | Kafka Avro | Kafka Connect | Kafka Protobuf |\n\
+         |---|---|---|---|---|---|---|\n",
+    );
+    let code = |text: &str| cell(&format!("`{text}`"));
     for r in sinks() {
-        let kafka = match &r.connect {
-            Some(name) => format!("`{}`, `{name}`", r.avro),
-            None => format!("`{}`", r.avro),
-        };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | {} | {} | {} | {} |",
             r.logical,
-            cell(&format!("`{}`", r.arrow)),
-            cell(&format!("`{}`", r.delta)),
-            cell(&format!("`{}`", r.parquet)),
-            cell(&kafka),
+            code(&r.arrow),
+            code(&r.delta),
+            code(&r.parquet),
+            code(&r.avro),
+            code(&r.connect),
+            code(&r.protobuf),
         );
     }
     out
@@ -931,6 +1086,15 @@ mod tests {
     use data_avalanche_source_pg::PlanError;
 
     use super::*;
+
+    /// A logical type's kind: `decimal` for every `decimal(P,S)`, `list` for every `list<…>`.
+    fn kind(logical: &LogicalType) -> String {
+        match logical {
+            LogicalType::Decimal { .. } => "decimal".into(),
+            LogicalType::List(_) => "list".into(),
+            other => other.to_string(),
+        }
+    }
 
     /// The target of the first row of `written`: its default settings, where it has others.
     fn target(rows: &[Row], written: &str) -> String {
@@ -1031,39 +1195,106 @@ mod tests {
     #[test]
     fn every_logical_type_has_a_sink_row() {
         let rows = sinks();
-        let scalars: Vec<_> = rows
-            .iter()
-            .filter(|r| !matches!(r.logical, LogicalType::List(_)))
-            .collect();
-        assert_eq!(scalars.len(), 15, "{scalars:?}");
-        assert_eq!(rows.len() - scalars.len(), 1);
-        let row = |l: LogicalType| rows.iter().find(|r| r.logical == l).expect("a row");
-        let uuid = row(LogicalType::Uuid);
+        let mut kinds: Vec<String> = rows.iter().map(|r| kind(&r.logical)).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert_eq!(kinds.len(), 16, "15 scalar kinds and a list: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| *k == "list").count(), 1);
+        let row = |l: &str| {
+            rows.iter()
+                .find(|r| r.logical.to_string() == l)
+                .unwrap_or_else(|| panic!("no row {l}"))
+        };
+        let uuid = row("uuid");
         assert_eq!(uuid.delta, "string");
         assert_eq!(
-            (uuid.avro.as_str(), uuid.connect.as_deref()),
-            ("string", Some("io.debezium.data.Uuid"))
+            (uuid.avro.as_str(), uuid.connect.as_str()),
+            ("string", "string io.debezium.data.Uuid")
         );
-        let tz = row(LogicalType::TimestampTz);
-        assert_eq!(tz.parquet, "INT64, TIMESTAMP(MICROS, UTC)");
+        assert_eq!(row("timestamp_tz").parquet, "INT64, TIMESTAMP(MICROS, UTC)");
+        assert_eq!(row("int16").connect, "int16");
+        assert_eq!(row("int16").avro, "int");
+        assert_eq!(row("list<int32>").arrow, "List(Int32)");
+        assert_eq!(row("list<int32>").protobuf, "repeated int32");
+        assert_eq!(row("int16").protobuf, "int32");
+    }
+
+    #[test]
+    fn the_decimal_rows_show_where_the_parquet_type_changes() {
+        let rows = sinks();
+        let parquet = |l: &str| {
+            rows.iter()
+                .find(|r| r.logical.to_string() == l)
+                .unwrap_or_else(|| panic!("no row {l}"))
+                .parquet
+                .clone()
+        };
+        assert_eq!(parquet("decimal(1,0)"), "INT64, DECIMAL(1,0)");
+        assert_eq!(parquet("decimal(2,0)"), "INT32, DECIMAL(2,0)");
+        assert_eq!(parquet("decimal(9,2)"), "INT32, DECIMAL(9,2)");
+        assert_eq!(parquet("decimal(10,2)"), "INT64, DECIMAL(10,2)");
+        assert_eq!(parquet("decimal(18,2)"), "INT64, DECIMAL(18,2)");
+        assert!(parquet("decimal(19,2)").starts_with("FIXED_LEN_BYTE_ARRAY("));
+        assert!(parquet("decimal(38,10)").starts_with("FIXED_LEN_BYTE_ARRAY("));
+    }
+
+    /// The logical types the sources' rows produce.
+    fn produced() -> Vec<LogicalType> {
+        [postgres(), mysql(), kafka()]
+            .concat()
+            .into_iter()
+            .filter_map(|r| match r.target {
+                Target::Logical { logical, .. } => Some(logical),
+                Target::Halt(_) => None,
+            })
+            .collect()
     }
 
     #[test]
     fn every_logical_type_comes_from_a_source() {
-        let sources: Vec<String> = [postgres(), mysql(), kafka()]
-            .concat()
-            .iter()
-            .filter_map(|r| match &r.target {
-                Target::Logical { logical, .. } => Some(logical.to_string()),
-                Target::Halt(_) => None,
-            })
-            .collect();
+        let sources: Vec<String> = produced().iter().map(kind).collect();
         for r in sinks() {
             assert!(
-                sources.contains(&r.logical.to_string()),
+                sources.contains(&kind(&r.logical)),
                 "{} comes from no source",
                 r.logical
             );
         }
+    }
+
+    #[test]
+    fn every_source_type_has_a_sink_row() {
+        let sinks: Vec<String> = sinks().iter().map(|r| kind(&r.logical)).collect();
+        for l in produced() {
+            assert!(sinks.contains(&kind(&l)), "{l} has no sink row");
+        }
+    }
+
+    #[test]
+    fn mariadb_json_is_text() {
+        let rows = mysql();
+        let maria = rows
+            .iter()
+            .find(|r| r.written == "json" && r.when.contains("MariaDB"))
+            .expect("MariaDB's json");
+        assert_eq!(maria.target.to_string(), "string");
+    }
+
+    #[test]
+    fn the_prose_links_every_halt_code() {
+        let page = page();
+        for code in ["SCHEMA_MISMATCH", "NUMERIC_OVERFLOW", "SINK_REJECTED"] {
+            let named = page.matches(&format!("`{code}`")).count();
+            let linked = page.matches(&format!("[`{code}`]")).count();
+            assert!(named > 0, "{code}");
+            assert_eq!(named, linked, "{code} is named without a link");
+        }
+    }
+
+    #[test]
+    fn the_clamped_identifier_halts_only_in_mirror_mode() {
+        let page = page();
+        assert!(page.contains("In `mirror` mode an identifier value outside it halts"));
+        assert!(page.contains("in `changelog` mode it is clamped"));
     }
 }

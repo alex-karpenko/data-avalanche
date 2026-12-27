@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 data-avalanche-config.workspace = true
 data-avalanche-core.workspace = true
+arrow-schema.workspace = true
 data-avalanche-api.workspace = true
 data-avalanche-codec.workspace = true
 data-avalanche-sink-delta.workspace = true

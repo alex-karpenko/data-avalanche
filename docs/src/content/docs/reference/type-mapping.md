@@ -10,11 +10,18 @@ sidebar:
 
 A column's type travels in two steps. The source maps its type to a **logical type**, the same for every source; the sink then stores the logical type in its own type. The tables below are what the code returns for each type.
 
-A [`tables.column_type_overrides`](/data-avalanche/reference/configuration/#pipelinesnametables) entry sets a column's logical type in place of the tables' (`int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`…). It must be the column's own type, `string` (the value's text; a MySQL, MariaDB or Kafka byte column has none and halts), a `decimal(P,S)` on a decimal column, or a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …); any other halts the table with `SCHEMA_MISMATCH`. A key that names no column of its table changes nothing and warns ([V-127](/data-avalanche/reference/validation-rules/#v-127)).
+A [`tables.column_type_overrides`](/data-avalanche/reference/configuration/#pipelinesnametables) entry sets a column's logical type in place of the tables' (`int64`, `decimal(38,10)`, `string`, `timestamp_tz`, `list<int32>`…). It must be one of:
 
-[`tables.numeric_overflow_action`](/data-avalanche/reference/configuration/#pipelinesnametables) decides a decimal wider than 38 digits: `string` (the default) keeps its text, `error` halts the table with `NUMERIC_OVERFLOW`. The tables show both.
+- the column's own type;
+- `string`, the value's text (a MySQL, MariaDB or Kafka byte column has none);
+- a `decimal(P,S)` on a decimal column: on PostgreSQL, MySQL and MariaDB whatever its declared precision, on Kafka one of at most 38 digits (a wider one arrives as a `string`);
+- a lossless conversion (`int32` to `int64`, `timestamp_ntz` to `timestamp_tz`, …).
 
-A type *kept as its text* has no closer mapping: the source warns about each such column when it resolves its tables.
+Any other halts the table with [`SCHEMA_MISMATCH`](/data-avalanche/reference/halt-codes/#schema_mismatch). A key that names no column of its table changes nothing and warns ([V-127](/data-avalanche/reference/validation-rules/#v-127)).
+
+[`tables.numeric_overflow_action`](/data-avalanche/reference/configuration/#pipelinesnametables) decides a decimal wider than 38 digits: `string` (the default) keeps its text, `error` halts the table with [`NUMERIC_OVERFLOW`](/data-avalanche/reference/halt-codes/#numeric_overflow). Under `error`, a PostgreSQL `numeric` declared without a precision is a `decimal(38,18)`. The tables show both.
+
+A PostgreSQL or MySQL type *kept as its text* has no closer mapping: the source warns about each such column when it resolves its tables.
 
 ## PostgreSQL
 
@@ -118,7 +125,7 @@ The built-in types, then the kinds of type a database defines and the extension 
 
 ## MySQL and MariaDB
 
-`tinyint(1)` is a boolean while [`source.mysql.tinyint1_as_bool`](/data-avalanche/reference/configuration/#pipelinesnamesourcemysql) is `true` (the default) and `tinyint1_detection` is `information_schema`. A character column reads as text in the UTF-8 family or `latin1`, and as bytes in `binary`. A type not listed here halts its table with `SCHEMA_MISMATCH`.
+`tinyint(1)` is a boolean while [`source.mysql.tinyint1_as_bool`](/data-avalanche/reference/configuration/#pipelinesnamesourcemysql) is `true` (the default) and `tinyint1_detection` is `information_schema`. A character column reads as text in the UTF-8 family or `latin1`, and as bytes in `binary`. A type not listed here halts its table with [`SCHEMA_MISMATCH`](/data-avalanche/reference/halt-codes/#schema_mismatch).
 
 | MySQL or MariaDB type | Logical type |
 |---|---|
@@ -173,7 +180,8 @@ The built-in types, then the kinds of type a database defines and the extension 
 | `datetime(6)` | `timestamp_ntz` |
 | `timestamp(6)` | `timestamp_tz` |
 | `year` | `int32` |
-| `json` | `json` |
+| `json` (MySQL) | `json` |
+| `json` (MariaDB, where it is a `longtext`) | `string` |
 | `enum('a','b')` | `string` |
 | `set('a','b')` | `list<string>` |
 | `uuid` (MariaDB) | `uuid` |
@@ -182,7 +190,7 @@ The built-in types, then the kinds of type a database defines and the extension 
 
 ## Kafka source
 
-A column's type is its field's in the writer's schema: the Kafka Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's logical types). An array of an array, a map and a struct are kept as JSON.
+A column's type is its field's in the writer's schema: the Kafka Connect type, and its semantic name when it has one (Debezium's, or Kafka Connect's logical types). An array of an array, a map and a struct are kept as JSON. A decimal wider than 38 digits arrives as a `string`, its text, without a warning: the writer's schema says what the column is.
 
 **Protobuf loses the semantic names** ([`source.kafka.encoding`](/data-avalanche/reference/configuration/#pipelinesnamesourcekafka) `protobuf`): Confluent's converter keeps only `int8`, `int16` and a decimal's precision and scale, so a date arrives as an `int32`, a timestamp as an `int64`, and a `ZonedTimestamp`, a `Uuid` and a `Json` as a `string`. The columns take those types ([Kafka source](/data-avalanche/configuration/kafka-source/)).
 
@@ -223,28 +231,34 @@ A column's type is its field's in the writer's schema: the Kafka Connect type, a
 
 ## In the sinks
 
-Each logical type as each sink stores it. `decimal(10,2)` stands for every `decimal(P,S)` and `list<int32>` for every `list<…>`.
+Each logical type as each sink stores it. A `decimal(P,S)` is stored with its own precision and scale; the decimal rows are those on each side of the precisions where the Parquet physical type changes. `list<int32>` stands for every `list<…>`.
 
 - **Arrow** is the in-memory type every sink is handed.
-- **Delta** is a new table's column type. A column also records its logical type in its metadata. [`sink.delta.timestamp_ntz_as`](/data-avalanche/reference/configuration/#pipelinesnamesinkdelta) makes a `timestamp_ntz` column a `timestamp` (as a UTC instant) or a `string` instead; an existing column keeps its type. Dates and timestamps outside 0001-01-01 … 9999-12-31 23:59:59.999999 (with PostgreSQL's `±infinity`) are clamped to that range; an identifier value outside it halts the table with `SINK_REJECTED`, since clamped keys would merge.
-- **Parquet** is the column of an `object_store` sink's Parquet change files: physical type, then logical type.
-- **Kafka** is the Kafka sink's Avro type and Kafka Connect name. Its JSON messages' schemas use the same Connect types and names.
+- **Delta** is a new table's column type. A column also records its logical type in its metadata. [`sink.delta.timestamp_ntz_as`](/data-avalanche/reference/configuration/#pipelinesnamesinkdelta) makes a `timestamp_ntz` column a `timestamp` (as a UTC instant) or a `string` instead; an existing column keeps its type. Dates and timestamps outside 0001-01-01 … 9999-12-31 23:59:59.999999 (with PostgreSQL's `±infinity`) are clamped to that range. In `mirror` mode an identifier value outside it halts the table with [`SINK_REJECTED`](/data-avalanche/reference/halt-codes/#sink_rejected), since clamped keys would merge; in `changelog` mode it is clamped like any other value ([`sink.write_mode`](/data-avalanche/reference/configuration/#pipelinesnamesink)).
+- **Parquet** is the column of an `object_store` sink's Parquet change files: physical type, then logical type. A decimal's physical type follows its precision: `INT32` from 2 to 9 digits, `INT64` at 1 digit and from 10 to 18, then a `FIXED_LEN_BYTE_ARRAY` as long as the precision needs.
+- **Kafka** is the Kafka sink's column in each encoding: the Avro type; the Kafka Connect type and semantic name, which the JSON messages' schemas carry and the Avro schema records; and the Protobuf field type, as Confluent's converter declares it. In Protobuf a nullable column is an `optional` field, a Connect `int16` keeps its type only in the field's `confluent.field_meta`, and the semantic names are lost.
 
-| Logical type | Arrow | Delta | Parquet | Kafka |
-|---|---|---|---|---|
-| `bool` | `Boolean` | `boolean` | `BOOLEAN` | `boolean` |
-| `int16` | `Int16` | `short` | `INT32, INT(16, signed)` | `int` |
-| `int32` | `Int32` | `integer` | `INT32` | `int` |
-| `int64` | `Int64` | `long` | `INT64` | `long` |
-| `float32` | `Float32` | `float` | `FLOAT` | `float` |
-| `float64` | `Float64` | `double` | `DOUBLE` | `double` |
-| `decimal(10,2)` | `Decimal128(10, 2)` | `decimal(10,2)` | `INT64, DECIMAL(10,2)` | `bytes (decimal)`, `org.apache.kafka.connect.data.Decimal` |
-| `string` | `Utf8` | `string` | `BYTE_ARRAY, STRING` | `string` |
-| `binary` | `Binary` | `binary` | `BYTE_ARRAY` | `bytes` |
-| `date` | `Date32` | `date` | `INT32, DATE` | `int`, `io.debezium.time.Date` |
-| `time` | `Time64(µs)` | `string` | `BYTE_ARRAY, STRING` | `long`, `io.debezium.time.MicroTime` |
-| `timestamp_tz` | `Timestamp(µs, "UTC")` | `timestamp` | `INT64, TIMESTAMP(MICROS, UTC)` | `string`, `io.debezium.time.ZonedTimestamp` |
-| `timestamp_ntz` | `Timestamp(µs)` | `timestamp_ntz` | `INT64, TIMESTAMP(MICROS)` | `long`, `io.debezium.time.MicroTimestamp` |
-| `uuid` | `FixedSizeBinary(16)` | `string` | `BYTE_ARRAY, STRING` | `string`, `io.debezium.data.Uuid` |
-| `json` | `Utf8` | `string` | `BYTE_ARRAY, JSON` | `string`, `io.debezium.data.Json` |
-| `list<int32>` | `List(Int32, field: 'element')` | `array<integer>` | `LIST of INT32` | `array<int>` |
+| Logical type | Arrow | Delta | Parquet | Kafka Avro | Kafka Connect | Kafka Protobuf |
+|---|---|---|---|---|---|---|
+| `bool` | `Boolean` | `boolean` | `BOOLEAN` | `boolean` | `boolean` | `bool` |
+| `int16` | `Int16` | `short` | `INT32, INT(16, signed)` | `int` | `int16` | `int32` |
+| `int32` | `Int32` | `integer` | `INT32` | `int` | `int32` | `int32` |
+| `int64` | `Int64` | `long` | `INT64` | `long` | `int64` | `int64` |
+| `float32` | `Float32` | `float` | `FLOAT` | `float` | `float32` | `float` |
+| `float64` | `Float64` | `double` | `DOUBLE` | `double` | `float64` | `double` |
+| `decimal(1,0)` | `Decimal128(1, 0)` | `decimal(1,0)` | `INT64, DECIMAL(1,0)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(2,0)` | `Decimal128(2, 0)` | `decimal(2,0)` | `INT32, DECIMAL(2,0)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(9,2)` | `Decimal128(9, 2)` | `decimal(9,2)` | `INT32, DECIMAL(9,2)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(10,2)` | `Decimal128(10, 2)` | `decimal(10,2)` | `INT64, DECIMAL(10,2)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(18,2)` | `Decimal128(18, 2)` | `decimal(18,2)` | `INT64, DECIMAL(18,2)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(19,2)` | `Decimal128(19, 2)` | `decimal(19,2)` | `FIXED_LEN_BYTE_ARRAY(9), DECIMAL(19,2)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `decimal(38,10)` | `Decimal128(38, 10)` | `decimal(38,10)` | `FIXED_LEN_BYTE_ARRAY(16), DECIMAL(38,10)` | `bytes (decimal)` | `bytes org.apache.kafka.connect.data.Decimal` | `confluent.type.Decimal` |
+| `string` | `Utf8` | `string` | `BYTE_ARRAY, STRING` | `string` | `string` | `string` |
+| `binary` | `Binary` | `binary` | `BYTE_ARRAY` | `bytes` | `bytes` | `bytes` |
+| `date` | `Date32` | `date` | `INT32, DATE` | `int` | `int32 io.debezium.time.Date` | `int32` |
+| `time` | `Time64(µs)` | `string` | `BYTE_ARRAY, STRING` | `long` | `int64 io.debezium.time.MicroTime` | `int64` |
+| `timestamp_tz` | `Timestamp(µs, "UTC")` | `timestamp` | `INT64, TIMESTAMP(MICROS, UTC)` | `string` | `string io.debezium.time.ZonedTimestamp` | `string` |
+| `timestamp_ntz` | `Timestamp(µs)` | `timestamp_ntz` | `INT64, TIMESTAMP(MICROS)` | `long` | `int64 io.debezium.time.MicroTimestamp` | `int64` |
+| `uuid` | `FixedSizeBinary(16)` | `string` | `BYTE_ARRAY, STRING` | `string` | `string io.debezium.data.Uuid` | `string` |
+| `json` | `Utf8` | `string` | `BYTE_ARRAY, JSON` | `string` | `string io.debezium.data.Json` | `string` |
+| `list<int32>` | `List(Int32)` | `array<integer>` | `LIST of INT32` | `array<int>` | `array<int32>` | `repeated int32` |
