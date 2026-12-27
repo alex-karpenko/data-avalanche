@@ -842,9 +842,10 @@ fn column_of<'a>(messages: &'a [ChangeMessage], name: &str) -> &'a ColumnSchema 
 }
 
 /// K12: Debezium's Protobuf messages and ours read back alike (the count, the ops, the keys, the
-/// columns' names, the values but for the known divergences), and with what Protobuf loses (D-M21c.11): the semantic names are gone, so a
-/// date is an `int32`, a timestamp an `int64`, and a zoned timestamp, a UUID and JSON text. What
-/// `confluent.field_meta` keeps is kept: `int16`, a decimal's precision and scale.
+/// columns' names, the values but for the known divergences), and with what Protobuf loses
+/// (D-M21c.11): the semantic names are gone, so a date is an `int32`, a timestamp an `int64`,
+/// and a zoned timestamp, a UUID and JSON text. What `confluent.field_meta` keeps is kept:
+/// `int16`, a decimal's precision and scale.
 #[test]
 fn debezium_protobuf_reads_back() {
     let opts = DecodeOptions::default();
@@ -893,7 +894,33 @@ fn debezium_protobuf_reads_back() {
                         ("pg-keyed", "before", "n") => {
                             theirs == ColumnValue::Int32(0) && ours == ColumnValue::Null
                         }
-                        ("mysql", _, "c_bool" | "c_ubigint" | "c_set") => true,
+                        // MySQL's BOOLEAN is a tinyint: 1 is true.
+                        ("mysql", _, "c_bool") => matches!(
+                            (&theirs, &ours),
+                            (ColumnValue::Int16(i), ColumnValue::Bool(b)) if (*i != 0) == *b
+                        ),
+                        // `BIGINT UNSIGNED`: Debezium's bits, our `decimal(20,0)`.
+                        ("mysql", _, "c_ubigint") => {
+                            theirs == ColumnValue::Int64(-1)
+                                && ours == ColumnValue::Numeric(Decimal::new(u64::MAX.into(), 0))
+                        }
+                        // A `SET`: Debezium's text, our list (an empty one where its is null).
+                        ("mysql", _, "c_set") => match (&theirs, &ours) {
+                            (ColumnValue::Text(t), ColumnValue::Array { values, .. }) => {
+                                let ours: Vec<_> = values
+                                    .iter()
+                                    .map(|v| match v {
+                                        ColumnValue::Text(s) => s.as_str(),
+                                        _ => "",
+                                    })
+                                    .collect();
+                                ours == t.split(',').collect::<Vec<_>>()
+                            }
+                            (ColumnValue::Null, ColumnValue::Array { values, .. }) => {
+                                values.is_empty()
+                            }
+                            _ => false,
+                        },
                         _ => false,
                     };
                     assert!(known, "{at}: {side} {column}: {theirs:?} vs {ours:?}");

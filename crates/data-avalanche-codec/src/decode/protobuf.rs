@@ -10,6 +10,7 @@
 //! `ZonedTimestamp`, a `Uuid` and a `Json` a `string`: the columns take those types.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use prost_reflect::{
     Cardinality, DynamicMessage, FieldDescriptor, Kind, MapKey, MessageDescriptor, ReflectMessage,
@@ -19,7 +20,10 @@ use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 
 use super::avro::framed;
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
-use super::{ChangeMessage, DecodeError, DecodeOptions, malformed, message};
+use super::{
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, malformed,
+    message, too_deep, too_large,
+};
 
 /// Confluent's `confluent/meta.proto` (schema-registry's `protobuf-types`).
 const META_PROTO: &str = r#"syntax = "proto3";
@@ -58,8 +62,10 @@ const SCHEMA_FILE: &str = "__data_avalanche_schema.proto";
 pub struct ProtobufSchema {
     /// The file's top-level messages, in order: what a message index names first.
     messages: Vec<MessageDescriptor>,
-    /// Each message of the file (top-level and nested) as Kafka Connect sees it, by full name.
-    schemas: HashMap<String, ConnectSchema>,
+    /// Each message of the file (top-level and nested) as Kafka Connect sees it, by full name:
+    /// built at its first use, or refused (a recursive one, one past the size or depth bounds)
+    /// without refusing the others.
+    schemas: HashMap<String, OnceLock<Result<ConnectSchema, DecodeError>>>,
 }
 
 /// The schema's own text and its references, before Confluent's bundled files.
@@ -90,14 +96,20 @@ impl ProtobufSchema {
     /// bundled; a text naming `confluent.field_meta` without importing `meta.proto` (as the
     /// registry prints `ProtobufConverter`'s schemas) gets the import.
     ///
+    /// A message Kafka Connect can't read (a recursive one, or one past the size or depth
+    /// bounds) is refused at its use, not here: [`Self::connect`] gives `None` for it, and a
+    /// message of it is [`DecodeError::Malformed`].
+    ///
     /// # Errors
-    /// [`DecodeError::Malformed`] for a `.proto` that doesn't compile, or a recursive message
-    /// (Kafka Connect has no recursive types).
+    /// [`DecodeError::Malformed`] for a `.proto` that doesn't compile.
     pub fn parse(text: &str, references: &[(String, String)]) -> Result<Self, DecodeError> {
         let mut files = ChainFileResolver::new();
         files.add(Files {
             schema: with_meta_import(text),
-            references: references.to_vec(),
+            references: references
+                .iter()
+                .map(|(name, text)| (name.clone(), with_meta_import(text)))
+                .collect(),
         });
         files.add(GoogleFileResolver::new());
         let mut compiler = protox::Compiler::with_file_resolver(files);
@@ -114,19 +126,45 @@ impl ProtobufSchema {
         let mut todo = messages.clone();
         while let Some(m) = todo.pop() {
             todo.extend(m.child_messages().filter(|c| !c.is_map_entry()));
-            let s = message_schema(&m, false, &mut vec![])?;
-            schemas.insert(m.full_name().to_owned(), s);
+            schemas.insert(m.full_name().to_owned(), OnceLock::new());
         }
         Ok(Self { messages, schemas })
     }
 
     /// The schema of the file's top-level message `index` (0: the first) as Kafka Connect sees
-    /// it; `None` past the file's messages.
+    /// it; `None` past the file's messages, or for a message Kafka Connect can't read.
     pub fn connect(&self, index: usize) -> Option<ConnectSchema> {
-        self.messages
-            .get(index)
-            .and_then(|m| self.schemas.get(m.full_name()))
-            .cloned()
+        let m = self.messages.get(index)?;
+        self.schema_of(m).ok().cloned()
+    }
+
+    /// The full name of the message a framed message's indexes name.
+    ///
+    /// # Errors
+    /// [`DecodeError::Malformed`] for indexes the schema doesn't have.
+    pub fn message_name(&self, bytes: &[u8]) -> Result<&str, DecodeError> {
+        let (m, _) = self.message(bytes)?;
+        self.schemas
+            .get_key_value(m.full_name())
+            .map(|(name, _)| name.as_str())
+            .ok_or_else(|| malformed("a message index naming no message of the schema"))
+    }
+
+    /// Message `m`'s Connect schema, built at its first use.
+    fn schema_of(&self, m: &MessageDescriptor) -> Result<&ConnectSchema, DecodeError> {
+        let cell = self
+            .schemas
+            .get(m.full_name())
+            .ok_or_else(|| malformed("a message index naming no message of the schema"))?;
+        cell.get_or_init(|| {
+            message_schema(m, false, &mut Walk::default())
+                .map(|b| b.schema)
+                .map_err(|e| {
+                    DecodeError::Malformed(format!("the Protobuf message {}: {e}", m.full_name()))
+                })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
     }
 
     /// The message a framed message's indexes name, and the bytes after them. An empty list
@@ -181,14 +219,12 @@ pub fn protobuf_message(
             return Ok(None);
         };
         let (desc, body) = schema.message(bytes)?;
-        let m = DynamicMessage::decode(desc.clone(), body).map_err(|e| {
+        // The schema first: a message Connect can't read (a recursion, past the bounds) is
+        // refused before its bytes are walked.
+        let s = schema.schema_of(&desc)?.clone();
+        let m = DynamicMessage::decode(desc, body).map_err(|e| {
             DecodeError::Malformed(format!("a Protobuf message that doesn't decode: {e}"))
         })?;
-        let s = schema
-            .schemas
-            .get(desc.full_name())
-            .cloned()
-            .ok_or_else(|| malformed("a Protobuf message without its schema"))?;
         Ok(Some((s, message_datum(&m)?)))
     };
     let key = side(key)?;
@@ -280,92 +316,179 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// A Connect schema, with how many types it has and how deep they nest.
+#[derive(Clone)]
+struct Built {
+    schema: ConnectSchema,
+    nodes: usize,
+    depth: usize,
+}
+
+impl Built {
+    fn leaf(schema: ConnectSchema) -> Self {
+        Self {
+            schema,
+            nodes: 1,
+            depth: 1,
+        }
+    }
+}
+
+/// One message's expansion: the messages being expanded (one met again is a recursion), and
+/// those built, by full name (a message used twice is built once).
+#[derive(Default)]
+struct Walk {
+    visiting: Vec<String>,
+    built: HashMap<String, Built>,
+}
+
 /// Message `m` as a Connect schema: a struct of its fields, `confluent.type.Decimal` a
-/// `Decimal`. `visiting` holds the messages being read: one met again is a recursion.
+/// `Decimal`. Refused when recursive, past [`MAX_SCHEMA_NODES`] types or past
+/// [`MAX_SCHEMA_DEPTH`] levels.
 fn message_schema(
     m: &MessageDescriptor,
     optional: bool,
-    visiting: &mut Vec<String>,
-) -> Result<ConnectSchema, DecodeError> {
+    walk: &mut Walk,
+) -> Result<Built, DecodeError> {
     let full = m.full_name();
     if full == DECIMAL {
         let mut s = ConnectSchema::new(ConnectType::Bytes);
         s.optional = optional;
         s.name = Some("org.apache.kafka.connect.data.Decimal".into());
-        return Ok(s);
+        return Ok(Built::leaf(s));
     }
-    if visiting.iter().any(|v| v == full) {
+    if let Some(b) = walk.built.get(full) {
+        let mut b = b.clone();
+        b.schema.optional = optional;
+        return Ok(b);
+    }
+    if walk.visiting.iter().any(|v| v == full) {
         return Err(malformed(
             "a recursive Protobuf message: Kafka Connect has no recursive types",
         ));
     }
-    visiting.push(full.to_owned());
-    let fields = m
-        .fields()
-        .map(|f| {
-            Ok(ConnectField {
-                name: f.name().to_owned(),
-                schema: field_schema(&f, visiting)?,
-            })
-        })
-        .collect::<Result<_, DecodeError>>()?;
-    visiting.pop();
-    let mut s = ConnectSchema::new(ConnectType::Struct(fields));
-    s.optional = optional;
-    s.name = Some(if m.name() == "VariableScaleDecimal" {
+    if walk.visiting.len() >= MAX_SCHEMA_DEPTH {
+        return Err(too_deep("a Protobuf"));
+    }
+    walk.visiting.push(full.to_owned());
+    let fields = message_fields(m, walk);
+    walk.visiting.pop();
+    let (fields, nodes, depth) = fields?;
+    let mut schema = ConnectSchema::new(ConnectType::Struct(fields));
+    schema.name = Some(if variable_scale_decimal(m) {
         "io.debezium.data.VariableScaleDecimal".to_owned()
     } else {
         full.to_owned()
     });
-    Ok(s)
+    let mut b = Built {
+        schema,
+        nodes,
+        depth,
+    };
+    walk.built.insert(full.to_owned(), b.clone());
+    b.schema.optional = optional;
+    Ok(b)
+}
+
+/// `m`'s fields, and the struct's size and depth with them.
+fn message_fields(
+    m: &MessageDescriptor,
+    walk: &mut Walk,
+) -> Result<(Vec<ConnectField>, usize, usize), DecodeError> {
+    let (mut nodes, mut depth) = (1, 1);
+    let mut fields = Vec::with_capacity(m.fields().len());
+    for f in m.fields() {
+        let b = field_schema(&f, walk)?;
+        nodes += b.nodes;
+        depth = depth.max(b.depth + 1);
+        if nodes > MAX_SCHEMA_NODES {
+            return Err(too_large("a Protobuf"));
+        }
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(too_deep("a Protobuf"));
+        }
+        fields.push(ConnectField {
+            name: f.name().to_owned(),
+            schema: b.schema,
+        });
+    }
+    Ok((fields, nodes, depth))
+}
+
+/// Debezium's `VariableScaleDecimal`: a message of that name holding `int32 scale` and `bytes
+/// value`, and nothing else.
+fn variable_scale_decimal(m: &MessageDescriptor) -> bool {
+    let has = |name: &str, kind: Kind| {
+        m.get_field_by_name(name)
+            .is_some_and(|f| !f.is_list() && f.kind() == kind)
+    };
+    m.name() == "VariableScaleDecimal"
+        && m.fields().len() == 2
+        && has("scale", Kind::Int32)
+        && has("value", Kind::Bytes)
+}
+
+/// A message Kafka Connect reads as one value, not a struct: `confluent.type.Decimal`, and
+/// Debezium's `VariableScaleDecimal`.
+fn scalar_message(m: &MessageDescriptor) -> bool {
+    m.full_name() == DECIMAL || variable_scale_decimal(m)
 }
 
 /// Whether field `f` is optional as Connect sees it: `optional` in proto3 (a synthetic oneof),
-/// a oneof's member, or proto2's `optional`. A list or a map has no presence; proto3's plain
-/// fields, messages among them, are required (`Source source = 3` in Debezium's envelope).
+/// a oneof's member, proto2's `optional`, or a message (which always has presence: an unset
+/// one reads as null). A list or a map has no presence. A decimal message is a value, required
+/// unless `optional` (a `NOT NULL` decimal column, an identifier's): an unset one reads as
+/// zero.
 fn optional(f: &FieldDescriptor) -> bool {
-    !f.is_list()
-        && !f.is_map()
-        && (f.containing_oneof().is_some()
-            || f.parent_file().syntax() == Syntax::Proto2
-                && f.cardinality() == Cardinality::Optional)
+    if f.is_list() || f.is_map() {
+        return false;
+    }
+    let message = matches!(f.kind(), Kind::Message(m) if !scalar_message(&m));
+    message
+        || f.containing_oneof().is_some()
+        || f.parent_file().syntax() == Syntax::Proto2 && f.cardinality() == Cardinality::Optional
 }
 
-fn field_schema(
-    f: &FieldDescriptor,
-    visiting: &mut Vec<String>,
-) -> Result<ConnectSchema, DecodeError> {
+fn field_schema(f: &FieldDescriptor, walk: &mut Walk) -> Result<Built, DecodeError> {
     if f.is_map() {
         let Kind::Message(entry) = f.kind() else {
             return Err(malformed("a Protobuf map without its entry"));
         };
-        let k = element_schema(&entry.map_entry_key_field(), &[], false, visiting)?;
-        let v = element_schema(&entry.map_entry_value_field(), &[], true, visiting)?;
-        let mut s = ConnectSchema::new(ConnectType::Map(Box::new(k), Box::new(v)));
+        let k = element_schema(&entry.map_entry_key_field(), &[], false, walk)?;
+        let v = element_schema(&entry.map_entry_value_field(), &[], true, walk)?;
+        let (nodes, depth) = (1 + k.nodes + v.nodes, 1 + k.depth.max(v.depth));
+        let mut s = ConnectSchema::new(ConnectType::Map(Box::new(k.schema), Box::new(v.schema)));
         s.optional = true;
-        return Ok(s);
+        return Ok(Built {
+            schema: s,
+            nodes,
+            depth,
+        });
     }
     let meta = params(f);
-    let mut s = element_schema(f, &meta, optional(f), visiting)?;
-    // A decimal's precision and scale: the element's, a list's too.
-    if s.name.as_deref() == Some("org.apache.kafka.connect.data.Decimal") {
-        for (from, to) in [
-            ("precision", "connect.decimal.precision"),
-            ("scale", "scale"),
-        ] {
-            if let Some(v) = param(&meta, from) {
-                s.parameters.insert(to.into(), v.to_owned());
-            }
-        }
+    let mut b = element_schema(f, &meta, optional(f), walk)?;
+    // `confluent.field_meta`'s params are the Connect parameters: the element's, a list's too.
+    // A decimal's precision is also Connect's `connect.decimal.precision`.
+    if b.schema.name.as_deref() == Some("org.apache.kafka.connect.data.Decimal")
+        && let Some(p) = param(&meta, "precision")
+    {
+        b.schema
+            .parameters
+            .insert("connect.decimal.precision".into(), p.to_owned());
     }
+    b.schema.parameters.extend(meta);
     if f.is_list() {
         // A `repeated` field has no presence: a null list reads as an empty one (K12).
-        s.optional = false;
-        let mut list = ConnectSchema::new(ConnectType::Array(Box::new(s)));
+        b.schema.optional = false;
+        let mut list = ConnectSchema::new(ConnectType::Array(Box::new(b.schema)));
         list.optional = true;
-        return Ok(list);
+        return Ok(Built {
+            schema: list,
+            nodes: b.nodes + 1,
+            depth: b.depth + 1,
+        });
     }
-    Ok(s)
+    Ok(b)
 }
 
 /// The schema of one value of field `f` (an element of a list, a map's key or value).
@@ -373,10 +496,10 @@ fn element_schema(
     f: &FieldDescriptor,
     meta: &[(String, String)],
     optional: bool,
-    visiting: &mut Vec<String>,
-) -> Result<ConnectSchema, DecodeError> {
+    walk: &mut Walk,
+) -> Result<Built, DecodeError> {
     let kind = match f.kind() {
-        Kind::Message(m) => return message_schema(&m, optional, visiting),
+        Kind::Message(m) => return message_schema(&m, optional, walk),
         Kind::Bool => ConnectType::Boolean,
         Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => match param(meta, "connect.type") {
             Some("int8") => ConnectType::Int8,
@@ -399,15 +522,16 @@ fn element_schema(
     };
     let mut s = ConnectSchema::new(kind);
     s.optional = optional;
-    Ok(s)
+    Ok(Built::leaf(s))
 }
 
-/// Message `m`'s values in its fields' order: a field with presence that isn't set is null.
+/// Message `m`'s values in its fields' order: an optional field that isn't set is null, a
+/// required one its default.
 fn message_datum(m: &DynamicMessage) -> Result<Datum, DecodeError> {
     m.descriptor()
         .fields()
         .map(|f| {
-            if f.supports_presence() && !m.has_field(&f) {
+            if optional(&f) && !m.has_field(&f) {
                 return Ok(Datum::Null);
             }
             match &*m.get_field(&f) {
@@ -466,8 +590,16 @@ fn element_datum(f: &FieldDescriptor, v: &Value) -> Result<Datum, DecodeError> {
 }
 
 /// A `confluent.type.Decimal`'s unscaled bytes, its scale checked against its field's (the
-/// column's): a value at another scale would read as another number.
+/// column's): a value at another scale would read as another number. No bytes are zero, at
+/// any scale (an unset decimal).
 fn decimal_datum(f: &FieldDescriptor, m: &DynamicMessage) -> Result<Datum, DecodeError> {
+    let value = match m.get_field_by_name("value").as_deref() {
+        Some(Value::Bytes(b)) => b.to_vec(),
+        _ => vec![],
+    };
+    if value.is_empty() {
+        return Ok(Datum::Bytes(value));
+    }
     let declared: i64 = match param(&params(f), "scale") {
         Some(s) => s
             .parse()
@@ -484,10 +616,7 @@ fn decimal_datum(f: &FieldDescriptor, m: &DynamicMessage) -> Result<Datum, Decod
             f.name()
         )));
     }
-    Ok(match m.get_field_by_name("value").as_deref() {
-        Some(Value::Bytes(b)) => Datum::Bytes(b.to_vec()),
-        _ => Datum::Bytes(vec![]),
-    })
+    Ok(Datum::Bytes(value))
 }
 
 fn key_datum(k: &MapKey) -> Datum {
@@ -516,25 +645,151 @@ mod tests {
         message_datum(&DynamicMessage::decode(desc, body).unwrap())
     }
 
+    fn decoded(s: &ProtobufSchema, bytes: &[u8]) -> Result<ChangeMessage, DecodeError> {
+        let opts = DecodeOptions {
+            envelope: super::super::Envelope::Upsert,
+            ..DecodeOptions::default()
+        };
+        protobuf_message(None, Some((s, bytes)), &opts)
+    }
+
+    /// A recursive message is refused at its use, not with the file: the file's other messages
+    /// read on (Minor 7).
     #[test]
     fn a_recursive_message_is_refused() {
+        let recursive = "a recursive Protobuf message: Kafka Connect has no recursive types";
         for text in [
             "syntax = \"proto3\"; message N { optional N next = 1; }",
             "syntax = \"proto3\"; message A { B b = 1; } message B { repeated A a = 1; }",
             "syntax = \"proto3\"; message M { map<string, M> children = 1; }",
         ] {
-            assert_eq!(
-                ProtobufSchema::parse(text, &[]).unwrap_err(),
-                DecodeError::Malformed(
-                    "a recursive Protobuf message: Kafka Connect has no recursive types".into()
-                ),
-                "{text}"
-            );
+            let s = ProtobufSchema::parse(text, &[]).unwrap();
+            assert!(s.connect(0).is_none(), "{text}");
+            match decoded(&s, &framed_with(&[0], &[])) {
+                Err(DecodeError::Malformed(m)) => assert!(m.ends_with(recursive), "{text}: {m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        // An unused recursive message refuses only itself.
+        let text = "syntax = \"proto3\"; message Ok { int32 x = 1; } message N { N next = 1; }";
+        let s = ProtobufSchema::parse(text, &[]).unwrap();
+        assert!(s.connect(0).is_some());
+        assert!(s.connect(1).is_none());
+        assert!(decoded(&s, &framed_with(&[0], &[0x08, 0x05])).is_ok());
+        match decoded(&s, &framed_with(&[2, 2], &[])) {
+            Err(DecodeError::Malformed(m)) => assert!(m.contains("message N: a recursive"), "{m}"),
+            other => panic!("{other:?}"),
         }
         // A message used twice, not inside itself, is no recursion.
         let text =
             "syntax = \"proto3\"; message P { Q a = 1; Q b = 2; } message Q { int32 x = 1; }";
-        assert!(ProtobufSchema::parse(text, &[]).is_ok());
+        assert!(
+            ProtobufSchema::parse(text, &[])
+                .unwrap()
+                .connect(0)
+                .is_some()
+        );
+    }
+
+    /// `n` messages `M0`..: each `M<i>` holding `fields` fields of `M<i+1>`, the last an `int32`.
+    fn chain(n: usize, fields: usize) -> String {
+        let mut text = String::from("syntax = \"proto3\";\n");
+        for i in 0..n {
+            text.push_str(&format!("message M{i} {{"));
+            for f in 0..fields {
+                text.push_str(&format!(" M{} f{f} = {};", i + 1, f + 1));
+            }
+            text.push_str(" }\n");
+        }
+        text.push_str(&format!("message M{n} {{ int32 x = 1; }}\n"));
+        text
+    }
+
+    /// A small text can stand for an exponential tree (two fields of the next message, 40
+    /// levels: 2^40 types) or a deep one: each is refused, quickly, and only where it is used.
+    #[test]
+    fn a_schema_past_its_bounds_is_refused() {
+        let started = std::time::Instant::now();
+        let fan = ProtobufSchema::parse(&chain(40, 2), &[]).unwrap();
+        assert!(fan.connect(0).is_none());
+        match decoded(&fan, &framed_with(&[0], &[])) {
+            Err(DecodeError::Malformed(m)) => {
+                assert!(m.contains("more than 100000 Kafka Connect types"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Its last messages are small: they read.
+        assert!(decoded(&fan, &framed_with(&[2, 80], &[])).is_ok());
+        let deep = ProtobufSchema::parse(&chain(1_000, 1), &[]).unwrap();
+        assert!(deep.connect(0).is_none());
+        match decoded(&deep, &framed_with(&[0], &[])) {
+            Err(DecodeError::Malformed(m)) => assert!(m.contains("nest more than 64"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // 64 levels read (63 messages and the last's `int32`); one more doesn't.
+        let at = |messages: usize| {
+            ProtobufSchema::parse(&chain(messages - 1, 1), &[])
+                .unwrap()
+                .connect(0)
+                .is_some()
+        };
+        assert!(at(63));
+        assert!(!at(64));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// A reference printed as the registry prints `ProtobufConverter`'s schemas (`field_meta`
+    /// without its import) compiles too.
+    #[test]
+    fn a_reference_gets_the_meta_import() {
+        let other = "syntax = \"proto3\";\npackage other;\nmessage O { int32 s = 1 [(confluent.field_meta) = { params: [{ key: \"connect.type\", value: \"int16\" }] }]; }";
+        let text = "syntax = \"proto3\"; import \"other.proto\"; message M { other.O o = 1; }";
+        let s = ProtobufSchema::parse(text, &[("other.proto".into(), other.into())]).unwrap();
+        let m = s.connect(0).unwrap();
+        assert_eq!(
+            m.fields()[0].schema.fields()[0].schema.kind,
+            ConnectType::Int16
+        );
+    }
+
+    /// Every `field_meta` param is a Connect parameter.
+    #[test]
+    fn the_field_meta_params_are_the_parameters() {
+        let text = r#"syntax = "proto3";
+            message M { optional string s = 1 [(confluent.field_meta) = { params: [{ key: "a", value: "1" }, { key: "b", value: "2" }] }]; }"#;
+        let m = ProtobufSchema::parse(text, &[])
+            .unwrap()
+            .connect(0)
+            .unwrap();
+        let p = &m.fields()[0].schema.parameters;
+        assert_eq!(p.get("a").map(String::as_str), Some("1"));
+        assert_eq!(p.get("b").map(String::as_str), Some("2"));
+    }
+
+    /// Debezium's semantic name goes only to a `VariableScaleDecimal` of its shape.
+    #[test]
+    fn a_variable_scale_decimal_is_known_by_its_shape() {
+        let name = |body: &str| {
+            let text = format!(
+                "syntax = \"proto3\"; message M {{ optional VariableScaleDecimal d = 1; }} message VariableScaleDecimal {{ {body} }}"
+            );
+            let m = ProtobufSchema::parse(&text, &[])
+                .unwrap()
+                .connect(0)
+                .unwrap();
+            m.fields()[0].schema.name.clone().unwrap()
+        };
+        assert_eq!(
+            name("int32 scale = 1; bytes value = 2;"),
+            "io.debezium.data.VariableScaleDecimal"
+        );
+        for other in [
+            "string scale = 1; bytes value = 2;",
+            "int32 scale = 1; bytes value = 2; int32 extra = 3;",
+            "int32 scale = 1; repeated bytes value = 2;",
+        ] {
+            assert_eq!(name(other), "VariableScaleDecimal", "{other}");
+        }
     }
 
     /// The indexes: none (`0x00`) is the first message; `[1]` the second; `[0, 1]` the first's
@@ -586,7 +841,8 @@ mod tests {
         let s = ProtobufSchema::parse(text, &[]).unwrap();
         let schema = s.connect(0).unwrap();
         let optional: Vec<bool> = schema.fields().iter().map(|f| f.schema.optional).collect();
-        assert_eq!(optional, [true, false, false, false, true]);
+        // A message has presence: optional, an unset one null.
+        assert_eq!(optional, [true, false, true, false, true]);
         assert_eq!(
             value(&s, &framed_with(&[0], &[0x20, 0x01])).unwrap(),
             Datum::Struct(vec![
@@ -608,6 +864,12 @@ mod tests {
         let s = ProtobufSchema::parse(text, &[]).unwrap();
         let m = s.connect(0).unwrap();
         let d = &m.fields()[0].schema;
+        // A decimal is a value: required unless `optional`, an unset one zero.
+        assert!(!d.optional);
+        assert_eq!(
+            value(&s, &framed_with(&[0], &[])).unwrap(),
+            Datum::Struct(vec![Datum::Bytes(vec![])])
+        );
         assert_eq!(d.parameters.get("scale").map(String::as_str), Some("2"));
         // d = {value: [0x01], scale: 2}, then scale 3.
         let at = |scale: u8| framed_with(&[0], &[0x0A, 5, 0x0A, 1, 0x01, 0x18, scale]);

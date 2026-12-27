@@ -341,3 +341,24 @@ fn source_time(s: &ConnectSchema, d: &Datum) -> Option<i64> {
 pub(crate) fn malformed(what: &str) -> DecodeError {
     DecodeError::Malformed(what.to_owned())
 }
+
+/// The most Kafka Connect types a writer's schema expands to: a named type is expanded at each
+/// use, so a small text can stand for an exponential tree.
+pub(crate) const MAX_SCHEMA_NODES: usize = 100_000;
+
+/// The deepest a writer's schema's types nest (a struct, a list or a map in another).
+pub(crate) const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// A schema (`a_format`: "an Avro", "a Protobuf") expanding past [`MAX_SCHEMA_NODES`].
+pub(crate) fn too_large(a_format: &str) -> DecodeError {
+    DecodeError::Malformed(format!(
+        "{a_format} schema that expands to more than {MAX_SCHEMA_NODES} Kafka Connect types"
+    ))
+}
+
+/// A schema (`a_format`) nesting past [`MAX_SCHEMA_DEPTH`].
+pub(crate) fn too_deep(a_format: &str) -> DecodeError {
+    DecodeError::Malformed(format!(
+        "{a_format} schema whose types nest more than {MAX_SCHEMA_DEPTH} levels deep"
+    ))
+}

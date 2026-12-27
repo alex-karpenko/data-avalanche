@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use super::connect::{ConnectField, ConnectSchema, ConnectType, Datum};
-use super::{ChangeMessage, DecodeError, DecodeOptions, malformed, message};
+use super::{
+    ChangeMessage, DecodeError, DecodeOptions, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, malformed,
+    message, too_deep, too_large,
+};
 
 /// A writer schema from the registry, parsed.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +55,7 @@ impl AvroSchema {
             .map_err(|e| DecodeError::Malformed(format!("an Avro schema that isn't JSON: {e}")))?;
         let mut p = Parser::default();
         let root = p.node(&v, "")?;
-        let connect = p.connect(root, &mut Vec::new())?;
+        let connect = p.connect(root, &mut Walk::default(), 1)?;
         Ok(Self {
             nodes: p.nodes,
             root,
@@ -242,6 +245,14 @@ impl Reader<'_> {
     }
 }
 
+/// A schema's expansion into Kafka Connect's: the records being expanded (one met again is a
+/// recursion) and the types made so far.
+#[derive(Default)]
+struct Walk {
+    visiting: Vec<usize>,
+    nodes: usize,
+}
+
 #[derive(Default)]
 struct Parser {
     nodes: Vec<Node>,
@@ -386,9 +397,24 @@ impl Parser {
         Ok(self.push(kind, props))
     }
 
-    /// Node `at` as Kafka Connect's `AvroData` reads it.
-    fn connect(&self, at: usize, visiting: &mut Vec<usize>) -> Result<ConnectSchema, DecodeError> {
+    /// Node `at` as Kafka Connect's `AvroData` reads it, at level `depth` (the root's is 1; a
+    /// union is no level of its own: its branch is the value's type).
+    fn connect(
+        &self,
+        at: usize,
+        walk: &mut Walk,
+        depth: usize,
+    ) -> Result<ConnectSchema, DecodeError> {
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(too_deep("an Avro"));
+        }
         let node = &self.nodes[at];
+        if !matches!(node.kind, Kind::Union(_)) {
+            walk.nodes += 1;
+            if walk.nodes > MAX_SCHEMA_NODES {
+                return Err(too_large("an Avro"));
+            }
+        }
         let prop = |k: &str| node.props.get(k).and_then(Value::as_str);
         let mut parameters: BTreeMap<String, String> = node
             .props
@@ -445,28 +471,30 @@ impl Parser {
             Kind::String | Kind::Enum(_) => ConnectType::String,
             Kind::Record(full, fields) => {
                 name.get_or_insert_with(|| full.clone());
-                if visiting.contains(&at) {
+                if walk.visiting.contains(&at) {
                     return Err(malformed(
                         "a recursive Avro schema: Kafka Connect has no recursive types",
                     ));
                 }
-                visiting.push(at);
+                walk.visiting.push(at);
                 let fields = fields
                     .iter()
                     .map(|(n, f)| {
                         Ok(ConnectField {
                             name: n.clone(),
-                            schema: self.connect(*f, visiting)?,
+                            schema: self.connect(*f, walk, depth + 1)?,
                         })
                     })
                     .collect::<Result<_, DecodeError>>()?;
-                visiting.pop();
+                walk.visiting.pop();
                 ConnectType::Struct(fields)
             }
-            Kind::Array(items) => ConnectType::Array(Box::new(self.connect(*items, visiting)?)),
+            Kind::Array(items) => {
+                ConnectType::Array(Box::new(self.connect(*items, walk, depth + 1)?))
+            }
             Kind::Map(values) => ConnectType::Map(
                 Box::new(ConnectSchema::new(ConnectType::String)),
-                Box::new(self.connect(*values, visiting)?),
+                Box::new(self.connect(*values, walk, depth + 1)?),
             ),
             Kind::Union(branches) => {
                 let others: Vec<usize> = branches
@@ -476,11 +504,11 @@ impl Parser {
                     .collect();
                 return match others.as_slice() {
                     [one] if others.len() < branches.len() => {
-                        let mut s = self.connect(*one, visiting)?;
+                        let mut s = self.connect(*one, walk, depth)?;
                         s.optional = true;
                         Ok(s)
                     }
-                    [one] => self.connect(*one, visiting),
+                    [one] => self.connect(*one, walk, depth),
                     _ => Err(malformed("an Avro union of more than null and one type")),
                 };
             }
@@ -594,6 +622,48 @@ mod tests {
                 "a recursive Avro schema: Kafka Connect has no recursive types".into()
             )
         );
+    }
+
+    /// A root record whose fields define records `R<n>`..`R0` in turn, each `R<i>` holding
+    /// `fields` fields of `R<i+1>` (the last an `int`): named types reused, the JSON shallow.
+    fn chain(n: usize, fields: usize) -> String {
+        let mut defs = vec![format!(
+            r#"{{"name":"d{n}","type":{{"type":"record","name":"R{n}","fields":[{{"name":"x","type":"int"}}]}}}}"#
+        )];
+        for i in (0..n).rev() {
+            let fs: Vec<String> = (0..fields)
+                .map(|f| format!(r#"{{"name":"f{f}","type":"R{}"}}"#, i + 1))
+                .collect();
+            defs.push(format!(
+                r#"{{"name":"d{i}","type":{{"type":"record","name":"R{i}","fields":[{}]}}}}"#,
+                fs.join(",")
+            ));
+        }
+        format!(
+            r#"{{"type":"record","name":"Root","fields":[{}]}}"#,
+            defs.join(",")
+        )
+    }
+
+    /// A small text can stand for an exponential tree (each record two fields of the next, 40
+    /// levels: 2^40 types) or a deep one: each is refused, quickly.
+    #[test]
+    fn a_schema_past_its_bounds_is_refused() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            AvroSchema::parse(&chain(40, 2)).unwrap_err(),
+            DecodeError::Malformed(
+                "an Avro schema that expands to more than 100000 Kafka Connect types".into()
+            )
+        );
+        let deep = DecodeError::Malformed(
+            "an Avro schema whose types nest more than 64 levels deep".into(),
+        );
+        assert_eq!(AvroSchema::parse(&chain(1_000, 1)).unwrap_err(), deep);
+        // 64 levels read: the root, 62 records and the last's `int`; one more doesn't.
+        assert!(AvroSchema::parse(&chain(61, 1)).is_ok());
+        assert_eq!(AvroSchema::parse(&chain(62, 1)).unwrap_err(), deep);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

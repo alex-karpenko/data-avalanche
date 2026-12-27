@@ -60,15 +60,22 @@ impl Parsed {
             Self::Avro(a) => Ok(a.connect().clone()),
             Self::Protobuf(p) => p.connect(0).ok_or_else(|| {
                 halt(DecodeError::Malformed(
-                    "a Protobuf schema without a message".into(),
+                    "a Protobuf schema whose first message Kafka Connect can't read (none, a \
+                     recursive one, or one past the size or nesting bounds)"
+                        .into(),
                 ))
             }),
         }
     }
 }
 
-/// A table's row columns, by registry value schema id.
-type ColumnsById = HashMap<u32, Arc<[ColumnSchema]>>;
+/// A message's writer schema: its registry id, and the message of it (a Protobuf file's message
+/// the indexes name, by full name; `""` for Avro).
+type Writer = (u32, String);
+
+/// A table's row columns, by registry value schema id and the message of it (a Protobuf file's
+/// message the indexes name, by full name; `""` for Avro).
+type ColumnsById = HashMap<u32, HashMap<String, Arc<[ColumnSchema]>>>;
 
 /// The source's [`Decoder`].
 #[derive(Debug)]
@@ -177,32 +184,35 @@ impl KafkaDecoder {
         Arc::clone(o)
     }
 
-    /// `table`'s columns of registry value schema `id`: kept from the first message read with
-    /// it (`read`), then shared.
+    /// `table`'s columns of registry value schema `writer` (its id, and the message of it): kept
+    /// from the first message read with it (`read`), then shared.
     fn columns_of(
         &self,
         table: &TableRef,
-        id: u32,
+        (id, message): &Writer,
         read: Vec<ColumnSchema>,
     ) -> Arc<[ColumnSchema]> {
         let mut all = self.columns.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(c) = all.get(table).and_then(|t| t.get(&id)) {
+        let of_id = all
+            .entry(table.clone())
+            .or_default()
+            .entry(*id)
+            .or_default();
+        if let Some(c) = of_id.get(message) {
             return Arc::clone(c);
         }
         let c: Arc<[ColumnSchema]> = Arc::from(read);
-        all.entry(table.clone())
-            .or_default()
-            .insert(id, Arc::clone(&c));
+        of_id.insert(message.clone(), Arc::clone(&c));
         c
     }
 
-    /// `m` read with its writer's schemas, and its value's registry schema id (`None` for
-    /// JSON, or without a value).
+    /// `m` read with its writer's schemas, and its value's writer schema (`None` for JSON, or
+    /// without a value).
     async fn read(
         &self,
         table: &TableRef,
         m: &RawMessage<'_>,
-    ) -> Result<(ChangeMessage, Option<u32>), DecodeFailure> {
+    ) -> Result<(ChangeMessage, Option<Writer>), DecodeFailure> {
         let opts = self.options(table);
         let Some(registry) = &self.registry else {
             return Ok((json_message(m.key, m.value, &opts).map_err(halt)?, None));
@@ -226,7 +236,13 @@ impl KafkaDecoder {
             _ => avro_message(side(key, avro)?, side(value, avro)?, &opts),
         }
         .map_err(halt)?;
-        Ok((read, value_id))
+        // The message of a Protobuf file its indexes name: another has other columns.
+        let message = match value.and_then(|(p, bytes)| Some((protobuf(p)?, *bytes))) {
+            Some((p, bytes)) => p.message_name(bytes).map_err(halt)?.to_owned(),
+            None => String::new(),
+        };
+        let writer = value_id.map(|id| (id, message));
+        Ok((read, writer))
     }
 
     /// The schema id a framed side of a message names, and that schema parsed.
@@ -451,7 +467,7 @@ impl Decoder for KafkaDecoder {
         schema: &TableSchema,
         message: &RawMessage<'_>,
     ) -> Result<Reading, DecodeFailure> {
-        let (read, value_id) = self.read(schema.table(), message).await?;
+        let (read, writer) = self.read(schema.table(), message).await?;
         let decoded = match read.body {
             Body::Change { op, before, after } => Decoded::Change {
                 op,
@@ -464,8 +480,8 @@ impl Decoder for KafkaDecoder {
             },
             Body::Tombstone => Decoded::Skip,
         };
-        let columns = match (read.columns, value_id) {
-            (Some(c), Some(id)) => Some(self.columns_of(schema.table(), id, c)),
+        let columns = match (read.columns, writer) {
+            (Some(c), Some(w)) => Some(self.columns_of(schema.table(), &w, c)),
             (c, _) => c.map(Arc::from),
         };
         Ok(Reading { decoded, columns })
@@ -502,6 +518,82 @@ mod tests {
             timestamp_ms: Some(0),
             key,
             value: Some(value),
+        }
+    }
+
+    /// A Protobuf decoder whose registry holds `text` as schema id 5 (kept as parsed, so no
+    /// registry is asked), reading upsert topics.
+    fn protobuf_decoder(text: &str) -> KafkaDecoder {
+        let mut config = DecoderConfig {
+            encoding: Encoding::Protobuf(RegistryConfig::new("http://127.0.0.1:9")),
+            options: DecodeOptions::default(),
+            primary_key: BTreeMap::new(),
+            column_types: BTreeMap::new(),
+            keyless: true,
+        };
+        config.options.envelope = Envelope::Upsert;
+        let d = KafkaDecoder::new(config).unwrap();
+        let schema = ProtobufSchema::parse(text, &[]).unwrap();
+        d.cache().insert(5, Arc::new(Parsed::Protobuf(schema)));
+        d
+    }
+
+    fn orders() -> TableSchema {
+        TableSchema::new(
+            TableRef::new("public", "orders"),
+            vec![ColumnSchema::new("id", ColumnValueType::Int64, "int64").not_null()],
+            vec!["id".into()],
+        )
+        .unwrap()
+    }
+
+    /// Two messages of one Protobuf schema id, its file's first and second: each read with its
+    /// own columns, kept apart.
+    #[tokio::test]
+    async fn the_columns_are_the_messages_of_a_schema_id() {
+        let d = protobuf_decoder(
+            "syntax = \"proto3\"; message A { int64 id = 1; string x = 2; } message B { int64 id = 1; int32 y = 2; }",
+        );
+        let schema = orders();
+        let names = |r: &Reading| {
+            r.columns
+                .as_deref()
+                .unwrap()
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // id 5, the indexes `[0]` (one `0x00`) or `[1]` (count 1, index 1: `0x02 0x02`).
+        let a = [0u8, 0, 0, 0, 5, 0, 0x08, 0x01];
+        let b = [0u8, 0, 0, 0, 5, 2, 2, 0x08, 0x02];
+        for _ in 0..2 {
+            let ra = d.decode(&schema, &raw(None, &a)).await.unwrap();
+            let rb = d.decode(&schema, &raw(None, &b)).await.unwrap();
+            assert_eq!(names(&ra), ["id", "x"]);
+            assert_eq!(names(&rb), ["id", "y"]);
+        }
+    }
+
+    /// A message of a Protobuf message Kafka Connect can't read (here a recursive one, unused
+    /// by the file's first) halts its table, the text naming why.
+    #[tokio::test]
+    async fn a_message_connect_can_t_read_halts_its_table() {
+        let d = protobuf_decoder(
+            "syntax = \"proto3\"; message A { int64 id = 1; } message N { int64 id = 1; N next = 2; }",
+        );
+        let schema = orders();
+        assert!(
+            d.decode(&schema, &raw(None, &[0, 0, 0, 0, 5, 0, 0x08, 0x01]))
+                .await
+                .is_ok()
+        );
+        match d.decode(&schema, &raw(None, &[0, 0, 0, 0, 5, 2, 2])).await {
+            Err(DecodeFailure::Halt(HaltReason::NotReplicable { reason })) => assert_eq!(
+                reason,
+                "a message can't be read: the Protobuf message N: a recursive Protobuf message: \
+                 Kafka Connect has no recursive types"
+            ),
+            other => panic!("{other:?}"),
         }
     }
 
