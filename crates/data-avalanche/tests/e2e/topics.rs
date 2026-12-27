@@ -18,6 +18,85 @@ use crate::harness::{E2e, KAFKA};
 /// test-infra's schema registry.
 pub const REGISTRY: &str = "http://127.0.0.1:58081";
 
+/// test-infra's schema registry as its other containers reach it (Debezium's converters).
+pub const REGISTRY_IN_DOCKER: &str = "http://schema-registry:8081";
+
+/// test-infra's broker and registry containers.
+pub const KAFKA_CONTAINER: &str = "data-avalanche-test-kafka-1";
+pub const REGISTRY_CONTAINER: &str = "data-avalanche-test-schema-registry-1";
+
+/// `docker <args>`, which must succeed: its output.
+pub fn docker(args: &[&str]) -> String {
+    let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker runs");
+    assert!(
+        out.status.success(),
+        "docker {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `kafka-acls.sh <args>` in test-infra's broker, on its PLAINTEXT listener (whose principal,
+/// `ANONYMOUS`, is a super user: `kafka-tls.sh`).
+///
+/// # Panics
+/// When the broker runs without an authorizer (started from a checkout before M21d), saying so.
+pub fn acls(args: &[&str]) {
+    let out = std::process::Command::new("docker")
+        .args([
+            "exec",
+            KAFKA_CONTAINER,
+            "/opt/kafka/bin/kafka-acls.sh",
+            "--bootstrap-server",
+            "localhost:59092",
+        ])
+        .args(args)
+        .output()
+        .expect("docker runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !text.contains("SecurityDisabledException"),
+        "test-infra's kafka runs without an authorizer: start it again from a checkout with M21d's kafka-tls.sh"
+    );
+    assert!(out.status.success(), "kafka-acls.sh {args:?}: {text}");
+}
+
+/// The registry stopped until dropped, on every path out of the test; dropped, it is started
+/// again and answers.
+pub struct RegistryDown;
+
+impl RegistryDown {
+    pub fn new() -> Self {
+        docker(&["stop", REGISTRY_CONTAINER]);
+        Self
+    }
+}
+
+impl Drop for RegistryDown {
+    fn drop(&mut self) {
+        docker(&["start", REGISTRY_CONTAINER]);
+        for _ in 0..120 {
+            let up = std::process::Command::new("curl")
+                .args(["-sf", &format!("{REGISTRY}/subjects")])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if up {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        panic!("the registry doesn't answer after its start");
+    }
+}
+
 /// A message's key and value, as bytes; `None` for a null.
 pub type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -71,6 +150,28 @@ fn read_once(topic: &str) -> Option<Vec<Raw>> {
             Some(Ok(m)) => out.push((m.key().map(<[u8]>::to_vec), m.payload().map(<[u8]>::to_vec))),
         }
     }
+}
+
+/// The messages `topic` holds over all its partitions, by their high watermarks: a count for a
+/// topic written without transactions (Debezium's), whose offsets hold no commit markers. `0`
+/// while it doesn't exist.
+pub fn count(topic: &str) -> i64 {
+    let consumer: BaseConsumer = client().create().expect("a client");
+    let meta = consumer
+        .fetch_metadata(Some(topic), Duration::from_secs(10))
+        .expect("the broker's metadata");
+    let Some(t) = meta.topics().first().filter(|t| t.error().is_none()) else {
+        return 0;
+    };
+    t.partitions()
+        .iter()
+        .map(|p| {
+            let (low, high) = consumer
+                .fetch_watermarks(topic, p.id(), Duration::from_secs(10))
+                .expect("the watermarks");
+            high - low
+        })
+        .sum()
 }
 
 /// A JSON message's key or value without its schema (`sink.kafka.schemas` is on by default).

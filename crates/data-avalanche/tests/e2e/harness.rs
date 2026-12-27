@@ -76,6 +76,12 @@ pub struct Options<'a> {
     /// `, encoding: avro`): `Some("")` for the defaults. Its `sink.prefix` is
     /// [`E2e::topic_prefix`], and its state is under the store's bucket, `<prefix>/state`.
     pub kafka: Option<&'a str>,
+    /// `source.type: kafka`: the pipeline reads the topics prefixed [`E2e::topic_prefix`] (the
+    /// Debezium connector's topic prefix, a Kafka sink's `sink.prefix`), with these
+    /// `source.kafka` entries beyond `prefix` (the inside of a flow map, e.g.
+    /// `brokers: ["127.0.0.1:59092"], security_protocol: plaintext`). The source database is
+    /// still the test's: another pipeline, or Debezium, writes the topics from it.
+    pub kafka_source: Option<&'a str>,
     /// `source` keys beyond the connection, one YAML line, e.g. `timeouts: { command: 2s }`.
     pub source: &'a str,
     /// `source.postgres` entries, on PostgreSQL.
@@ -92,8 +98,9 @@ pub struct Options<'a> {
     pub cluster: &'a str,
     /// `globals.cluster.memberlist` entries, e.g. `, join_members: ["127.0.0.1:7946"]`.
     pub memberlist: &'a str,
-    /// More pipelines, YAML under `pipelines:` (2-space indent); `@SCHEMA@`, `@PREFIX@` and
-    /// `@BUCKET@` are replaced, `@INCLUDE@` by the pattern of every table of the test, and a line
+    /// More pipelines, YAML under `pipelines:` (2-space indent); `@SCHEMA@`, `@PREFIX@`,
+    /// `@BUCKET@` and `@TOPICS@` ([`E2e::topic_prefix`]) are replaced, `@INCLUDE@` by the pattern
+    /// of every table of the test, and a line
     /// `@SOURCE(<suffix>)@` by the source block ([`E2e::source_block`]).
     pub pipelines: &'a str,
     /// `globals.api` entries beyond the address, e.g. `, auth: jwt, jwt: { … }`.
@@ -140,7 +147,8 @@ pub struct E2e {
     /// The suffixes of [`Options::pipelines`]' `@SOURCE(<suffix>)@`: the test's other sources,
     /// which [`Self::cleanup`] drops too.
     sources: Vec<String>,
-    /// The pipeline writes Kafka topics ([`Options::kafka`]): [`Self::cleanup`] deletes them.
+    /// The test's pipelines write or read Kafka topics ([`Options::kafka`],
+    /// [`Options::kafka_source`], `@TOPICS@`): [`Self::cleanup`] deletes them.
     kafka: bool,
 }
 
@@ -174,6 +182,13 @@ impl E2e {
                     db.exec(sql).await.expect(sql);
                 }
                 drop_slot(&db, &schema).await;
+                // The other pipelines' sources, which a failed run leaves too.
+                for suffix in source_suffixes(o.pipelines) {
+                    drop_slot(&db, &format!("{schema}{suffix}")).await;
+                    db.exec(&format!("DROP PUBLICATION IF EXISTS {schema}{suffix}_pub"))
+                        .await
+                        .expect("a publication dropped");
+                }
                 db.exec(&format!(
                     "DROP PUBLICATION IF EXISTS {schema}_pub;
                      DROP SCHEMA IF EXISTS {schema} CASCADE;
@@ -217,7 +232,9 @@ impl E2e {
             client: Client::default(),
             cleaned: false,
             sources: source_suffixes(o.pipelines),
-            kafka: o.kafka.is_some(),
+            kafka: o.kafka.is_some()
+                || o.kafka_source.is_some()
+                || o.pipelines.contains("@TOPICS@"),
         };
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
@@ -282,6 +299,18 @@ impl E2e {
         }
     }
 
+    /// The `source` block of a pipeline that reads the test's topics ([`Options::kafka_source`]):
+    /// `entries` in `source.kafka` beside its `prefix`, `extra` one more line of `source` keys.
+    fn kafka_source_block(&self, entries: &str, extra: &str) -> String {
+        format!(
+            "    source:
+      type: kafka
+      {extra}
+      kafka: {{ prefix: {topics}, {entries} }}",
+            topics = self.topic_prefix(),
+        )
+    }
+
     /// `@SCHEMA@.` as the source's table patterns qualify a name.
     fn qualify(&self, text: &str) -> String {
         let q = match self.source {
@@ -293,6 +322,11 @@ impl E2e {
 
     fn yaml(&self, o: &Options<'_>) -> String {
         let include = self.qualify("@SCHEMA@.*");
+        // A Kafka source's tables are its topics' `<schema>.<table>`, on either database.
+        let main_include = match o.kafka_source {
+            Some(_) => format!("{}.*", self.schema),
+            None => include.clone(),
+        };
         let mut more = o.pipelines.to_owned();
         while let Some(at) = more.find("@SOURCE(") {
             let end = at + more[at..].find(")@").expect("@SOURCE(<suffix>)@");
@@ -303,7 +337,8 @@ impl E2e {
             .replace("@INCLUDE@", &include)
             .replace("@SCHEMA@", &self.schema)
             .replace("@PREFIX@", &self.prefix)
-            .replace("@BUCKET@", &self.store.bucket());
+            .replace("@BUCKET@", &self.store.bucket())
+            .replace("@TOPICS@", &self.topic_prefix());
         format!(
             r#"config_version: 1
 globals:
@@ -319,7 +354,7 @@ pipelines:
   {test}:
     id: {test}
 {source}
-    tables: {{ include: ['{include}']{tables} }}
+    tables: {{ include: ['{main_include}']{tables} }}
     {sink_line}
     {pipeline}
 {more}
@@ -328,7 +363,10 @@ pipelines:
             cloud = self.store.cloud(),
             prefix = self.prefix,
             test = self.test,
-            source = self.source_block("", o.port, o.source, o.postgres, o.mysql),
+            source = match o.kafka_source {
+                Some(entries) => self.kafka_source_block(entries, o.source),
+                None => self.source_block("", o.port, o.source, o.postgres, o.mysql),
+            },
             tables = self.qualify(o.tables),
             sink_line = self.sink_line(o),
             pipeline = o.pipeline,

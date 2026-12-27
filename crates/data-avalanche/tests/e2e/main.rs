@@ -9,6 +9,7 @@
 mod api;
 mod changelog;
 mod cluster;
+mod connect;
 mod console_app;
 mod console_history;
 mod console_nodes;
@@ -26,6 +27,7 @@ mod idp;
 mod jobs;
 mod k3s;
 mod kafka;
+mod kafka_source;
 mod lifecycle;
 mod mysql;
 mod nodes;

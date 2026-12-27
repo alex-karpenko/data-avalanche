@@ -192,7 +192,8 @@ jobs:
 
   # The slice-1 E2E suite on PostgreSQL 19 (roadmap §5.3): the binary as a process, built with its
   # crash points, against test-infra's servers and the replica pairs, the console's flows in a
-  # browser. The store is RustFS; the GCS subset is e2e-gcs. No secrets.
+  # browser, and Debezium Connect for the Kafka source's scenarios (kafka_source.rs). The store is
+  # RustFS; the GCS subset is e2e-gcs. No secrets.
   e2e-postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -217,7 +218,7 @@ jobs:
       # gets them). This runs before the checkout, reserve-ports.sh right after it.
       - name: Reserve the test ports
         run: |
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53398,54318,55414-55425,56443,56686,58080-58081,59000,59092-59095
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=53311-53398,54318,55414-55425,56443,56686,58080-58083,59000,59092-59095
       - uses: actions/checkout@v7
       - name: Keep the test ports out of the ephemeral range
         run: test-infra/reserve-ports.sh
@@ -246,15 +247,20 @@ jobs:
       # and M12d's, whose standby synchronizes the failover slots (DA-SRC-33).
       - name: Start the replica pairs
         run: docker compose -f test-infra/compose.yaml --profile replica up -d --wait postgres-primary postgres-replica postgres-sync-primary postgres-sync-replica
+      # Debezium Connect (profile connect, its image built here): the Kafka source's Debezium
+      # scenarios put their connectors on it (M21d).
+      - name: Start Debezium Connect
+        run: docker compose -f test-infra/compose.yaml --profile connect up -d --wait connect
       # The slice-1 E2E suite (roadmap §5.3): the binary as a process, built with its crash points.
       - name: Slice-1 E2E
         env:
           DATA_AVALANCHE_PG_REPLICA: "55420:55421"
           DATA_AVALANCHE_PG_SYNC_REPLICA: "55422:55423"
+          DATA_AVALANCHE_E2E_CONNECT: "1"
         run: cargo test --locked -p data-avalanche --features e2e-hooks --test e2e -- --test-threads=1
       - name: Container logs on failure
         if: failure()
-        run: docker compose -f test-infra/compose.yaml --profile replica logs --no-color
+        run: docker compose -f test-infra/compose.yaml --profile replica --profile connect logs --no-color
       - name: Sockets on the replica pairs' ports on failure
         if: failure()
         run: sudo ss -tanp | grep -E ':5542[0-3]\b' || true
@@ -266,7 +272,8 @@ jobs:
   # e2e-postgres job: MySQL 9.7 in GTID and file/position mode, MariaDB 12.3 in GTID mode (MySQL 8.4,
   # MariaDB 12.3's file/position mode, 11.8, 11.4 and 10.11 run in weekly.yml). The failover
   # scenario on mysql-97-nogtid fails over to mysql-97, so mysql-97 runs in every job. The Kafka
-  # scenarios (kafka.rs) need the broker and the schema registry. No secrets.
+  # scenarios (kafka.rs, and kafka_source.rs but Debezium's) need the broker and the schema
+  # registry. No secrets.
   e2e-mysql:
     runs-on: ubuntu-latest
     timeout-minutes: 90

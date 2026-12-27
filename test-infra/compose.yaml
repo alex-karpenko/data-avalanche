@@ -2,6 +2,7 @@
 # GCS has no usable emulator for object_store; GCS tests use a real bucket (see README.md).
 # `matrix` profile adds the older supported versions (P-8). `init` profile = one-shot bucket creation.
 # `replica` profile = two PostgreSQL primaries with their standbys (the failover E2Es).
+# `connect` profile = Debezium Connect (the Kafka source's E2Es).
 # Host ports are fixed and non-default; see README.md.
 name: data-avalanche-test
 
@@ -161,7 +162,9 @@ services:
   # Kafka 4.4 (KRaft, one node) for the Kafka sink's tests (M20c): PLAINTEXT on 59092,
   # SASL_PLAINTEXT on 59093, SSL with a client certificate required on 59094, SASL_SSL on 59095.
   # SASL user and password `avalanche` (PLAIN and SCRAM-SHA-512); throwaway certificates made at
-  # every start (kafka-tls.sh). Topics are never auto-created; new ones get one partition.
+  # every start (kafka-tls.sh). Topics are never auto-created; new ones get one partition. ACLs
+  # are on, everything allowed where none is set; the PLAINTEXT listeners' ANONYMOUS is a super
+  # user, which sets them (M21d's denied consumer group).
   kafka:
     image: "apache/kafka:4.4.0"
     # Root: it writes the throwaway CA and client pair into the bind-mounted .tls, which the image's non-root user can't on Linux (the other TLS services' entrypoints run as root too).
@@ -192,6 +195,31 @@ services:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request as u; u.urlopen(\"http://localhost:8081/subjects\")'"]
       start_period: 20s
       interval: 2s
+      retries: 60
+  # Debezium Connect 3.8 with Confluent's Avro and Protobuf converters (manual/connect/Dockerfile,
+  # as probes K7 and K12 ran it), for the Kafka source's E2E (M21d, tests/e2e/kafka_source.rs):
+  # REST on 58083, its configs, offsets and statuses in the broker (DOCKER listener). Each test
+  # puts its own connector and deletes it. Only the e2e-postgres job starts it (profile connect),
+  # with DATA_AVALANCHE_E2E_CONNECT=1; the image is built at the first start.
+  connect:
+    profiles: [connect]
+    build: { context: ./manual/connect, args: { CONFLUENT: "8.4.1" } }
+    image: data-avalanche-test-connect:3.8.0
+    depends_on:
+      kafka: { condition: service_healthy }
+      schema-registry: { condition: service_healthy }
+    ports: ["58083:8083"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:19094
+      GROUP_ID: data-avalanche-test-connect
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      HEAP_OPTS: "-Xms256m -Xmx768m"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connector-plugins >/dev/null"]
+      start_period: 30s
+      interval: 3s
       retries: 60
   rustfs:
     image: "rustfs/rustfs:1.0.7"

@@ -1,0 +1,226 @@
+//! The E2E suite's Debezium (M21d, D-M21d.1): test-infra's Connect (profile `connect`, Debezium
+//! 3.8 with Confluent's Avro and Protobuf converters) reads the test's PostgreSQL schema into
+//! topics prefixed [`E2e::topic_prefix`], the topics a Kafka source pipeline reads. Each test puts
+//! its own connector, named by that prefix, and [`remove`] deletes it with its slot.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::harness::{E2e, eventually};
+use crate::source::Source;
+use crate::topics::REGISTRY_IN_DOCKER;
+
+/// test-infra's Connect, its REST API.
+pub const CONNECT: &str = "http://127.0.0.1:58083";
+
+/// Whether this run has test-infra's Connect (`DATA_AVALANCHE_E2E_CONNECT=1`, the e2e-postgres
+/// job's): a Debezium scenario without it is skipped, saying so.
+pub fn available(test: &str) -> bool {
+    let on = std::env::var("DATA_AVALANCHE_E2E_CONNECT").is_ok_and(|v| v == "1");
+    if !on {
+        eprintln!("skipped {test}: set DATA_AVALANCHE_E2E_CONNECT=1 with test-infra's connect up");
+    }
+    on
+}
+
+/// How the connector writes its messages: Kafka Connect's converters.
+#[derive(Debug, Clone, Copy)]
+pub enum Converter {
+    /// `JsonConverter`, its schemas in each message (`schemas.enable`).
+    Json,
+    /// Confluent's `AvroConverter` through the registry.
+    Avro,
+    /// Confluent's `ProtobufConverter` through the registry, at its defaults
+    /// (`optional.for.nullables=false`).
+    Protobuf,
+}
+
+impl Converter {
+    fn settings(self) -> Value {
+        let registry = |class: &str| {
+            json!({
+                "key.converter": class, "key.converter.schema.registry.url": REGISTRY_IN_DOCKER,
+                "value.converter": class, "value.converter.schema.registry.url": REGISTRY_IN_DOCKER,
+            })
+        };
+        match self {
+            Self::Json => json!({
+                "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+                "key.converter.schemas.enable": "true",
+                "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+                "value.converter.schemas.enable": "true",
+            }),
+            Self::Avro => registry("io.confluent.connect.avro.AvroConverter"),
+            Self::Protobuf => registry("io.confluent.connect.protobuf.ProtobufConverter"),
+        }
+    }
+}
+
+/// The connector's slot and publication: the test's schema's, `_dbz`.
+fn slot(e: &E2e) -> String {
+    format!("{}_dbz", e.schema)
+}
+
+/// The PostgreSQL server as Connect reaches it on test-infra's network: the service
+/// `postgres-<major>` of host port `554<major>`.
+fn host(e: &E2e) -> String {
+    let Source::Postgres { port } = e.source else {
+        panic!("Debezium's scenarios read PostgreSQL")
+    };
+    format!("postgres-{}", port - 55400)
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("an HTTP client")
+}
+
+/// Puts the test's connector: Debezium's PostgreSQL connector on the test's schema, its snapshot
+/// first (`r` events), then its changes, into topics of `partitions` partitions, written by
+/// `converter`, with `extra` settings. Connectors an earlier run of the test left are deleted
+/// first. Returns once its task runs and each of `tables` has its topic, its snapshot's first
+/// message in it: a pipeline resolves its tables at its start, so it must start after them.
+pub async fn debezium(
+    e: &E2e,
+    converter: Converter,
+    partitions: u32,
+    extra: Value,
+    tables: &[&str],
+) {
+    let name = e.topic_prefix();
+    let c = client();
+    let stale = format!("e2e_{}_", e.test);
+    let listed = c
+        .get(format!("{CONNECT}/connectors"))
+        .send()
+        .await
+        .expect("Connect answers")
+        .text()
+        .await
+        .expect("its answer");
+    let listed: Vec<String> = serde_json::from_str(&listed).expect("a list of connectors");
+    for old in listed.iter().filter(|n| n.starts_with(&stale)) {
+        delete(&c, old).await;
+    }
+    drop_slot(e).await;
+    let mut config = json!({
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "database.hostname": host(e), "database.port": "5432",
+        "database.user": "avalanche", "database.password": "avalanche",
+        "database.dbname": "avalanche",
+        "topic.prefix": name,
+        "plugin.name": "pgoutput", "slot.name": slot(e),
+        "publication.name": format!("{}_pub", slot(e)),
+        "publication.autocreate.mode": "filtered",
+        "schema.include.list": e.schema,
+        "topic.creation.default.replication.factor": "1",
+        "topic.creation.default.partitions": partitions.to_string(),
+    });
+    let o = config.as_object_mut().expect("an object");
+    for (k, v) in converter
+        .settings()
+        .as_object()
+        .into_iter()
+        .chain(extra.as_object())
+        .flatten()
+    {
+        o.insert(k.clone(), v.clone());
+    }
+    let r = c
+        .put(format!("{CONNECT}/connectors/{name}/config"))
+        .header("Content-Type", "application/json")
+        .body(config.to_string())
+        .send()
+        .await
+        .expect("Connect answers");
+    assert!(
+        r.status().is_success(),
+        "{name}: {}",
+        r.text().await.unwrap_or_default()
+    );
+    eventually(
+        "the connector's task runs",
+        Duration::from_secs(60),
+        async || {
+            let Ok(r) = c
+                .get(format!("{CONNECT}/connectors/{name}/status"))
+                .send()
+                .await
+            else {
+                return false;
+            };
+            let s: Value =
+                serde_json::from_str(&r.text().await.unwrap_or_default()).unwrap_or_default();
+            if s["tasks"][0]["state"] == "FAILED" {
+                panic!("{name}: {}", s["tasks"][0]["trace"]);
+            }
+            s["connector"]["state"] == "RUNNING" && s["tasks"][0]["state"] == "RUNNING"
+        },
+    )
+    .await;
+    for table in tables {
+        let topic = e.topic(table);
+        eventually(
+            &format!("Debezium's snapshot in {topic}"),
+            Duration::from_secs(60),
+            async || crate::topics::count(&topic) > 0,
+        )
+        .await;
+    }
+}
+
+/// Deletes the test's connector and its slot and publication: before [`E2e::cleanup`], which
+/// deletes the topics.
+pub async fn remove(e: &E2e) {
+    delete(&client(), &e.topic_prefix()).await;
+    drop_slot(e).await;
+}
+
+async fn delete(c: &reqwest::Client, name: &str) {
+    let _ = c
+        .delete(format!("{CONNECT}/connectors/{name}"))
+        .send()
+        .await;
+    eventually(
+        "the connector is gone",
+        Duration::from_secs(30),
+        async || {
+            c.get(format!("{CONNECT}/connectors/{name}"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+        },
+    )
+    .await;
+}
+
+/// Drops the connector's slot once no walsender holds it (a deleted connector's task stops
+/// within seconds), and its publication.
+async fn drop_slot(e: &E2e) {
+    let slot = slot(e);
+    eventually(
+        "the connector's slot is free",
+        Duration::from_secs(30),
+        async || {
+            e.db.exec(&format!(
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+                 WHERE slot_name = '{slot}' AND NOT active"
+            ))
+            .await
+            .is_ok()
+                && !e
+                    .db
+                    .any(&format!(
+                        "SELECT 1 FROM pg_replication_slots WHERE slot_name = '{slot}'"
+                    ))
+                    .await
+        },
+    )
+    .await;
+    e.db.exec(&format!("DROP PUBLICATION IF EXISTS {slot}_pub"))
+        .await
+        .expect("the publication dropped");
+}

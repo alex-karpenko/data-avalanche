@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-27
 domain: Architecture
 tags: [v1, implementation-plan, index, conventions]
 ---
@@ -73,6 +73,7 @@ This folder holds the plan for **building** v1. The design it implements is in `
 | `DATA_AVALANCHE_PG_PORT=<port>` (from M5) | The PostgreSQL server of the PostgreSQL source's integration tests and of the E2E suite (default `postgres-19`, 55419, since 1.2.0 M18a; `weekly.yml` runs 15–18) |
 | `DATA_AVALANCHE_PG_REPLICA=<primary port>:<replica port>` (from M12a) | The PostgreSQL failover E2E scenario on `test-infra`'s `replica` profile (`55420:55421`); unset, it is skipped |
 | `DATA_AVALANCHE_PG_SYNC_REPLICA=<primary port>:<replica port>` | The slot-sync failover E2E scenario on the `replica` profile's slot-sync pair (DA-SRC-33); unset, it is skipped |
+| `DATA_AVALANCHE_E2E_CONNECT=1` (from 1.5.0 M21d) | The Kafka source's Debezium E2E scenarios (`kafka_source.rs`) on `test-infra`'s `connect` profile (Debezium Connect on 58083), with `DATA_AVALANCHE_IT` and the suite on PostgreSQL; unset, they are skipped |
 | `DATA_AVALANCHE_E2E_STORE=rustfs\|azurite\|s3\|gcs\|azure` (from M12c) | The store of an E2E run's state and lake (default `rustfs`); the cloud subset (`test-infra/cloud-e2e.txt`) on a real cloud |
 | `DATA_AVALANCHE_LOAD` (non-empty, from M12c) | Enables the acceptance runs (`--test load`), with `DATA_AVALANCHE_IT`; `cargo xtask bench\|chaos\|soak` sets both |
 | `DATA_AVALANCHE_UI=required` (from 1.1.0 M15) | The API crate's build fails unless `ui/dist` holds the console's app (`npm ci && npm run build` in `ui/`); unset, a build without it serves the "isn't built" page. CI and the image set it |

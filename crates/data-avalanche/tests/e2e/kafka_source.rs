@@ -1,0 +1,408 @@
+//! M21d (D-M21d.1, D-M21d.2): pipelines that read Kafka (`source.type: kafka`), on test-infra's
+//! broker and schema registry. Debezium (test-infra's Connect, PostgreSQL only) writes JSON with
+//! its schemas into a Delta mirror across a crash, Avro with a column added while the pipeline
+//! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
+//! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
+//! registry is down and back, and JSON read past a consumer group the broker denies.
+
+use std::time::Duration;
+
+use data_avalanche_testkit::require_it;
+use serde_json::json;
+
+use crate::connect::{self, Converter};
+use crate::harness::{E2e, Options, Proc, eventually};
+use crate::topics::{RegistryDown, acls, count, raw};
+
+/// The test broker's PLAINTEXT listener, as `source.kafka` entries.
+const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
+
+/// A pipeline `<test>_up` from the test's database into Kafka topics of the run's prefix
+/// (`@TOPICS@`), with these more `sink.kafka` entries and `sink` keys.
+fn upstream(test: &str, kafka: &str, sink: &str) -> String {
+    format!(
+        r#"  {test}_up:
+    id: {test}_up
+@SOURCE(_up)@
+    tables: {{ include: ['@INCLUDE@'], snapshots: {{ mode: initial }} }}
+    state: {{ bucket: @BUCKET@, prefix: @PREFIX@/state_up }}
+    sink: {{ type: kafka, prefix: @TOPICS@, kafka: {{ brokers: ["127.0.0.1:59092"], security_protocol: plaintext{kafka} }}, flush: {{ seconds: 1 }}{sink} }}
+"#
+    )
+}
+
+/// The test's process started, and its Kafka pipeline restarted (`POST …/restart`) once the
+/// upstream pipeline has written `table`'s topic: a pipeline resolves its tables at its start, so
+/// a topic created after it is read from its next (the upstream creates it at its own start).
+async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
+    let mut p = e.start(&[]);
+    p.ready().await;
+    let topic = e.topic(table);
+    eventually(
+        "the upstream wrote its topic",
+        Duration::from_secs(60),
+        async || count(&topic) > 0,
+    )
+    .await;
+    let (code, body) = p.ask(&e.test, "restart").await;
+    assert_eq!(code, 202, "{body}");
+    p
+}
+
+/// Debezium's JSON with its schemas (`schemas.enable`) into a Delta mirror: its snapshot's `r`
+/// events and the changes after them, the pipeline crashing after its first commit. After the
+/// restart the lake holds the source's rows, decimals included, and the changes made since.
+#[tokio::test]
+async fn debezium_json_into_a_delta_mirror_across_a_crash() {
+    require_it!();
+    crate::postgres_only!();
+    if !connect::available("debezium_json_into_a_delta_mirror_across_a_crash") {
+        return;
+    }
+    let e = E2e::new(
+        "ksrc_json",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text, n numeric(10,2));
+         INSERT INTO items SELECT g, 'row ' || g, g / 4.0 FROM generate_series(1, 20) g;",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(PLAINTEXT),
+            ..Options::default()
+        },
+    )
+    .await;
+    connect::debezium(&e, Converter::Json, 1, json!({}), &["items"]).await;
+    e.exec(
+        "UPDATE items SET doc = 'changed' WHERE id % 3 = 0;
+         DELETE FROM items WHERE id % 5 = 0;
+         INSERT INTO items VALUES (21, 'new', 1.5);",
+    )
+    .await;
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.mirrored("items", &["id", "doc", "n"]).await;
+    e.exec("UPDATE items SET n = NULL WHERE id = 1; DELETE FROM items WHERE id = 2;")
+        .await;
+    e.mirrored("items", &["id", "doc", "n"]).await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    connect::remove(&e).await;
+    e.cleanup().await;
+}
+
+/// Debezium's Avro through the registry, into topics of two partitions. The pipeline stops; the
+/// rows change, a column is added (the value's next schema), and they change again; restarted,
+/// it reads both partitions behind the `ALTER`, so their older and newer writers interleave
+/// (DA-SRC-44). The table takes the column once (one `schema.applied` event) and holds the
+/// source's rows.
+#[tokio::test]
+async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
+    require_it!();
+    crate::postgres_only!();
+    if !connect::available("debezium_avro_adds_a_column_read_behind_on_two_partitions") {
+        return;
+    }
+    let e = E2e::new(
+        "ksrc_avro",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items SELECT g, 'row ' || g FROM generate_series(1, 40) g;",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!(
+                "{PLAINTEXT}, encoding: avro, schema_registry: {{ url: \"{}\" }}",
+                crate::topics::REGISTRY
+            )),
+            ..Options::default()
+        },
+    )
+    .await;
+    connect::debezium(&e, Converter::Avro, 2, json!({}), &["items"]).await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.mirrored("items", &["id", "doc"]).await;
+    assert!(p.terminate().await.success());
+    e.exec(
+        "UPDATE items SET doc = 'before' WHERE id % 2 = 0;
+         ALTER TABLE items ADD COLUMN notes text;
+         UPDATE items SET doc = 'after', notes = 'n' || id WHERE id % 2 = 1;",
+    )
+    .await;
+    let topic = e.topic("items");
+    eventually(
+        "Debezium wrote the changes",
+        Duration::from_secs(60),
+        async || count(&topic) >= 80,
+    )
+    .await;
+    let p = e.start(&[]);
+    e.mirrored("items", &["id", "doc", "notes"]).await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    // One schema change applied: the column added, not an add, a drop and an add again.
+    let (code, v) = p
+        .call("GET", &format!("/v1/events?kind=schema&object={}", e.test))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    let kinds: Vec<_> = v["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(kinds, ["schema.applied"], "{v}");
+    assert!(p.terminate().await.success());
+    connect::remove(&e).await;
+    e.cleanup().await;
+}
+
+/// Debezium's Protobuf at the converter's defaults (`optional.for.nullables=false`, M21c's
+/// carried capture): a NULL decimal arrives unset and reads as null; a NULL text becomes its
+/// type's default, `""` (`Type_Mapping.md`, Protobuf's losses).
+#[tokio::test]
+async fn debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null() {
+    require_it!();
+    crate::postgres_only!();
+    if !connect::available(
+        "debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null",
+    ) {
+        return;
+    }
+    let e = E2e::new(
+        "ksrc_proto",
+        "CREATE TABLE prices (id bigint PRIMARY KEY, amount numeric(10,2), note text);
+         INSERT INTO prices VALUES (1, 1.50, 'a'), (2, NULL, NULL), (3, 0, 'z');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!(
+                "{PLAINTEXT}, encoding: protobuf, schema_registry: {{ url: \"{}\" }}",
+                crate::topics::REGISTRY
+            )),
+            ..Options::default()
+        },
+    )
+    .await;
+    connect::debezium(&e, Converter::Protobuf, 1, json!({}), &["prices"]).await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.exec(
+        "UPDATE prices SET amount = NULL WHERE id = 1; INSERT INTO prices VALUES (4, NULL, 'd');",
+    )
+    .await;
+    let want = [
+        ["1", "NULL", "a"],
+        ["2", "NULL", ""],
+        ["3", "0.00", "z"],
+        ["4", "NULL", "d"],
+    ]
+    .map(|r| r.map(str::to_owned).to_vec())
+    .to_vec();
+    eventually(
+        "the lake holds the four rows",
+        Duration::from_secs(60),
+        async || {
+            e.try_rows("prices", &["id", "amount", "note"])
+                .await
+                .as_ref()
+                == Some(&want)
+        },
+    )
+    .await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    connect::remove(&e).await;
+    e.cleanup().await;
+}
+
+/// Our own Kafka sink's upsert topic (mirror mode) read as `envelope: upsert` into an
+/// object-store changelog: the topic's rows replayed as upserts, then an update, and a delete's
+/// tombstone as a delete of its key.
+#[tokio::test]
+async fn an_upsert_topic_into_an_object_store_changelog() {
+    require_it!();
+    let test = "ksrc_upsert";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!("{PLAINTEXT}, envelope: upsert")),
+            object_store: Some("encoding: jsonl"),
+            pipelines: &upstream(test, "", ", write_mode: mirror"),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    let ids = async || {
+        e.files("items")
+            .await
+            .iter()
+            .map(|v| {
+                (
+                    v["_op"].as_str().unwrap().to_owned(),
+                    v["id"].as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    eventually(
+        "the topic's rows replayed",
+        Duration::from_secs(60),
+        async || ids().await.len() >= 3,
+    )
+    .await;
+    e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
+        .await;
+    eventually(
+        "the update and the delete",
+        Duration::from_secs(60),
+        async || ids().await.len() >= 5,
+    )
+    .await;
+    // An upsert topic's row is an upsert (`U`), its tombstone a delete (`D`): the replay's three
+    // rows, in the upstream's copy's order, then the transaction's two (the sink writes a
+    // flush's deletes before its upserts).
+    let files = e.files("items").await;
+    let all = ids().await;
+    let mut first: Vec<_> = all[..3].to_vec();
+    first.sort();
+    assert_eq!(
+        first,
+        [
+            ("U".to_owned(), 1),
+            ("U".to_owned(), 2),
+            ("U".to_owned(), 3)
+        ],
+        "{all:?}"
+    );
+    let mut last: Vec<_> = all[3..].to_vec();
+    last.sort();
+    assert_eq!(last, [("D".to_owned(), 3), ("U".to_owned(), 2)], "{all:?}");
+    let changed = files[3..]
+        .iter()
+        .find(|v| v["_op"] == "U")
+        .expect("the update");
+    assert_eq!(changed["doc"], "changed");
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// Avro through the registry while the registry is down: the pipeline, paused, meets the value's
+/// next schema (a column added) when it resumes, and can't read it. It halts nothing and lands
+/// nothing of it; once the registry is back, the rows land with the column.
+#[tokio::test]
+async fn the_registry_down_and_back_loses_nothing() {
+    require_it!();
+    let test = "ksrc_registry";
+    let registry = crate::topics::REGISTRY;
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!(
+                "{PLAINTEXT}, encoding: avro, schema_registry: {{ url: \"{registry}\" }}"
+            )),
+            pipelines: &upstream(
+                test,
+                &format!(", encoding: avro, schema_registry: {{ url: \"{registry}\" }}"),
+                "",
+            ),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    e.mirrored("items", &["id", "doc"]).await;
+    let (code, body) = p.ask(&e.test, "pause").await;
+    assert_eq!(code, 202, "{body}");
+    let topic = e.topic("items");
+    let before = raw(&topic).len();
+    e.exec("ALTER TABLE items ADD COLUMN notes text; INSERT INTO items VALUES (3, 'c', 'n');")
+        .await;
+    eventually(
+        "the upstream wrote the row",
+        Duration::from_secs(60),
+        async || raw(&topic).len() > before,
+    )
+    .await;
+    {
+        let _down = RegistryDown::new();
+        let (code, body) = p.ask(&e.test, "resume").await;
+        assert_eq!(code, 202, "{body}");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            e.halts().await.tables.is_empty(),
+            "no halt while it is down"
+        );
+        assert_eq!(
+            e.ids("items").await,
+            [1, 2],
+            "nothing of the new schema yet"
+        );
+    }
+    e.mirrored("items", &["id", "doc", "notes"]).await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// A broker whose ACLs deny the pipeline's consumer group (M21b's R11): the reads never need the
+/// group, so the table is mirrored; committing the offsets for lag tools fails, with a warning.
+#[tokio::test]
+async fn a_denied_consumer_group_doesn_t_stop_the_reads() {
+    require_it!();
+    let test = "ksrc_acl";
+    acls(&["--list"]);
+    let group = format!("data-avalanche.{test}");
+    acls(&[
+        "--add",
+        "--deny-principal",
+        "User:avalanche",
+        "--operation",
+        "All",
+        "--group",
+        &group,
+    ]);
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(
+                r#"brokers: ["127.0.0.1:59093"], security_protocol: sasl_plaintext, sasl: { mechanism: scram-sha-512, user: avalanche, password: avalanche }"#,
+            ),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    e.mirrored("items", &["id", "doc"]).await;
+    e.exec("INSERT INTO items VALUES (3, 'c')").await;
+    e.mirrored("items", &["id", "doc"]).await;
+    eventually(
+        "the commit's warning",
+        Duration::from_secs(30),
+        async || p.log().contains("Group authorization failed"),
+    )
+    .await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    acls(&[
+        "--remove",
+        "--force",
+        "--deny-principal",
+        "User:avalanche",
+        "--operation",
+        "All",
+        "--group",
+        &group,
+    ]);
+    e.cleanup().await;
+}
