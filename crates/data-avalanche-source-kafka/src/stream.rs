@@ -2,7 +2,8 @@
 //!
 //! Each message is one transaction: `Begin` (its identity the offset after it in its partition),
 //! its change, then `Commit` at the stream's whole position. A message whose writer's columns
-//! differ from the table's has a schema signal of them before its change (D-M21c.6).
+//! the table's don't hold has a schema signal before its change (D-M21c.6), of its columns and the
+//! table's non-identifier ones it lacks (S-M21d.3), so the table's columns only grow.
 //!
 //! A replayed table's topic is read from its start (or after its cursor) up to the position the
 //! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12), each row read into the
@@ -322,9 +323,11 @@ impl KafkaStream {
     }
 
     /// A live message's transaction: its change, its table's truncate, a skip, or its table's
-    /// halt. A message whose writer's columns differ from the table's is preceded, in its
-    /// transaction, by a schema signal of them, and the stream reads on with them (D-M21c.6); a
-    /// schema that can't be replicated halts the table in place of the message.
+    /// halt. A message of a writer the table's columns hold is read into them (DA-SRC-44). One of
+    /// any other writer is preceded, in its transaction, by a schema signal of its columns and the
+    /// table's non-identifier ones it lacks ([`signalled`], S-M21d.3), and it and the stream read
+    /// on with them (D-M21c.6); a schema that can't be replicated halts the table in place of the
+    /// message.
     fn emit(&mut self, topic: &str, h: Held) {
         let Some(table) = self.schemas.get(topic).map(|s| s.table().clone()) else {
             return;
@@ -349,13 +352,16 @@ impl KafkaStream {
             }) => match self.writer_changed(topic, &table, &columns) {
                 Ok(Fit::Same) => Ok(decoded),
                 Ok(Fit::Held) => self.read_into(topic, decoded),
-                Ok(Fit::Changed(hint)) => {
+                Ok(Fit::Changed { hint, then }) => {
                     signal = Some(StreamItem::SchemaSignal {
                         table: table.clone(),
                         seq,
                         hint,
                     });
-                    Ok(decoded)
+                    match *then {
+                        Fit::Held => self.read_into(topic, decoded),
+                        _ => Ok(decoded),
+                    }
                 }
                 Err(reason) => Err(reason),
             },
@@ -425,10 +431,12 @@ impl KafkaStream {
     }
 
     /// How `columns`, a live message's writer's, fit the columns the stream reads `table` with:
-    /// the same; held by them (DA-SRC-44: an older writer's, read late from another partition),
-    /// its rows read into them; or changed, the hint of the schema signal that the stream then
-    /// reads on with. A schema `TableSchema::new` refuses (an identifier column dropped, say) is
-    /// the table's halt.
+    /// the same; held by them ([`holds`], DA-SRC-44: an older writer's, read late from another
+    /// partition), its rows read into them; or changed: the hint of the schema signal, the
+    /// writer's columns and the table's non-identifier ones it lacks ([`signalled`], S-M21d.3),
+    /// that the stream then reads on with, and how the writer fits them (the same, or held when
+    /// they keep a column it lacks or a type they widen). A schema `TableSchema::new` refuses (an
+    /// identifier column dropped, say) is the table's halt.
     fn writer_changed(
         &mut self,
         topic: &str,
@@ -445,19 +453,27 @@ impl KafkaStream {
         }
         let fit = if same_columns(current.columns(), columns) {
             Fit::Same
-        } else if holds(current.columns(), columns) {
+        } else if holds(current.columns(), current.identifier(), columns) {
             Fit::Held
         } else {
             let new = TableSchema::new(
                 table.clone(),
-                columns.to_vec(),
+                signalled(current, columns),
                 current.identifier().to_vec(),
             )?;
+            let then = if same_columns(new.columns(), columns) {
+                Fit::Same
+            } else {
+                Fit::Held
+            };
             let hint = SchemaHint::Columns(new.columns().to_vec());
             self.schemas.insert(topic.to_owned(), new);
             self.compared
-                .insert(topic.to_owned(), (Arc::clone(columns), Fit::Same));
-            return Ok(Fit::Changed(hint));
+                .insert(topic.to_owned(), (Arc::clone(columns), then.clone()));
+            return Ok(Fit::Changed {
+                hint,
+                then: Box::new(then),
+            });
         };
         self.compared
             .insert(topic.to_owned(), (Arc::clone(columns), fit.clone()));
@@ -903,24 +919,69 @@ fn same_columns(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
 enum Fit {
     Same,
     Held,
-    Changed(SchemaHint),
+    /// A schema signal of `hint`, then the writer's rows read as `then` says (`Same` or `Held`).
+    Changed {
+        hint: SchemaHint,
+        then: Box<Fit>,
+    },
 }
 
-/// Whether the table's columns `known` hold a writer's `writer` (DA-SRC-44): each writer column is
-/// one of them by name, of its type or one it widens ([`widens`]), and nullable only where that
-/// one is; and each column the writer lacks is nullable, null in its rows.
-fn holds(known: &[ColumnSchema], writer: &[ColumnSchema]) -> bool {
-    writer.iter().all(|w| {
-        known.iter().any(|k| {
-            k.name == w.name
-                && (k.nullable || !w.nullable)
-                && ((k.value_type == w.value_type && k.logical == w.logical)
-                    || widens(&w.value_type, &k.value_type))
-        })
-    }) && known
+/// Whether the table's columns `known` hold a writer's `writer` (DA-SRC-44, S-M21d.3): each writer
+/// column is one of them by name, of its type or one it widens ([`widens`]), and nullable only
+/// where that one is; and each column the writer lacks is none of the table's `identifier`
+/// columns, whatever its nullability: any other target column takes a null (S-O).
+fn holds(known: &[ColumnSchema], identifier: &[String], writer: &[ColumnSchema]) -> bool {
+    writer
         .iter()
-        .filter(|k| !writer.iter().any(|w| w.name == k.name))
-        .all(|k| k.nullable)
+        .all(|w| known.iter().any(|k| k.name == w.name && holds_column(k, w)))
+        && known
+            .iter()
+            .filter(|k| !writer.iter().any(|w| w.name == k.name))
+            .all(|k| !identifier.contains(&k.name))
+}
+
+/// Whether the table's column `k` holds a writer's column `w` of its name: of its type or one it
+/// widens, and nullable only where `k` is.
+fn holds_column(k: &ColumnSchema, w: &ColumnSchema) -> bool {
+    (k.nullable || !w.nullable) && holds_type(k, w)
+}
+
+/// Whether the table's column `k` takes `w`'s values: the same type, or one `k`'s widens.
+fn holds_type(k: &ColumnSchema, w: &ColumnSchema) -> bool {
+    (k.value_type == w.value_type && k.logical == w.logical) || widens(&w.value_type, &k.value_type)
+}
+
+/// The columns of the schema signal before a message of a writer `current` doesn't hold
+/// (S-M21d.3), so the table's columns only grow:
+/// - `current`'s columns in their order: one the writer has stays `current`'s when its type holds
+///   the writer's (nullable if either is), else it is the writer's (`augment` then classifies the
+///   type change); one the writer lacks is kept, nullable, unless it is an identifier column (left
+///   out, so `TableSchema::new` refuses the schema and the table halts);
+/// - then the writer's columns `current` lacks, in the writer's order.
+fn signalled(current: &TableSchema, writer: &[ColumnSchema]) -> Vec<ColumnSchema> {
+    let mut out: Vec<ColumnSchema> = current
+        .columns()
+        .iter()
+        .filter_map(|k| match writer.iter().find(|w| w.name == k.name) {
+            Some(w) if holds_type(k, w) => Some(ColumnSchema {
+                nullable: k.nullable || w.nullable,
+                ..k.clone()
+            }),
+            Some(w) => Some(w.clone()),
+            None if current.identifier().contains(&k.name) => None,
+            None => Some(ColumnSchema {
+                nullable: true,
+                ..k.clone()
+            }),
+        })
+        .collect();
+    out.extend(
+        writer
+            .iter()
+            .filter(|w| current.column(&w.name).is_none())
+            .cloned(),
+    );
+    out
 }
 
 /// Whether a value of `from` is read into a column of `to` by widening it: a narrower integer, or
@@ -1124,21 +1185,23 @@ mod tests {
         TableRef, TableSchema,
     };
 
-    use super::{holds, parse_cursor, project};
+    use super::{holds, parse_cursor, project, signalled};
 
-    /// DA-SRC-44: the table's columns hold an older writer's (a subset, a narrower integer or
-    /// float, NOT NULL where they're nullable), not a writer with a column they lack, of another or
-    /// a wider type, nullable where they aren't, or lacking one of their NOT NULL columns.
+    /// DA-SRC-44 (S-M21d.3): the table's columns hold an older writer's (a subset, lacking any
+    /// non-identifier column, NOT NULL or not; a narrower integer or float; NOT NULL where they're
+    /// nullable), not a writer with a column they lack, of another or a wider type, nullable where
+    /// they aren't, or lacking an identifier column.
     #[test]
     fn the_table_s_columns_hold_an_older_writer_s_not_a_newer_one_s() {
         let c = |name: &str, t: V| ColumnSchema::new(name, t, "x");
+        let id = ["id".to_owned()];
         let known = [
             c("id", V::Int64).not_null(),
             c("n", V::Int64),
             c("f", V::Float64),
             c("v", V::Text),
         ];
-        let held = |writer: &[ColumnSchema]| holds(&known, writer);
+        let held = |writer: &[ColumnSchema]| holds(&known, &id, writer);
         assert!(held(&known));
         assert!(held(&[c("id", V::Int64).not_null(), c("v", V::Text)]));
         assert!(held(&[
@@ -1154,6 +1217,7 @@ mod tests {
         let narrow = [c("id", V::Int64).not_null(), c("n", V::Int16)];
         assert!(!holds(
             &narrow,
+            &id,
             &[c("id", V::Int64).not_null(), c("n", V::Int32)]
         ));
         // The same type under another logical type is another column.
@@ -1166,12 +1230,84 @@ mod tests {
         let strict = [c("id", V::Int64).not_null(), c("m", V::Int64).not_null()];
         assert!(holds(
             &strict,
+            &id,
             &[c("id", V::Int64).not_null(), c("m", V::Int64).not_null()]
         ));
         assert!(!holds(
             &strict,
+            &id,
             &[c("id", V::Int64).not_null(), c("m", V::Int64)]
         ));
+        // A NOT NULL column the writer lacks is held unless it is an identifier column.
+        assert!(holds(&strict, &id, &[c("id", V::Int64).not_null()]));
+        assert!(!holds(&strict, &id, &[c("m", V::Int64).not_null()]));
+        let both = ["id".to_owned(), "m".to_owned()];
+        assert!(!holds(&strict, &both, &[c("id", V::Int64).not_null()]));
+    }
+
+    /// S-M21d.3: a schema signal carries the table's columns, then the writer's new ones: one the
+    /// writer lacks kept, nullable (an identifier column left out); one whose type the table's
+    /// holds stays the table's, nullable if either is; one of another type is the writer's.
+    #[test]
+    fn a_signal_keeps_the_table_s_columns_and_adds_the_writer_s() {
+        let c = |name: &str, t: V| ColumnSchema::new(name, t, "x");
+        let current = TableSchema::new(
+            TableRef::new("public", "t"),
+            vec![
+                c("id", V::Int64).not_null(),
+                c("k", V::Int64).not_null(),
+                c("n", V::Int64).not_null(),
+                c("v", V::Text),
+                c("w", V::Int32).not_null(),
+                c("t", V::Int32),
+            ],
+            vec!["id".into(), "k".into()],
+        )
+        .unwrap();
+        let shape = |columns: Vec<ColumnSchema>| -> Vec<(String, V, bool)> {
+            columns
+                .into_iter()
+                .map(|c| (c.name, c.value_type, c.nullable))
+                .collect()
+        };
+        let col = |n: &str, t: V, nullable: bool| (n.to_owned(), t, nullable);
+        let writer = [
+            c("x", V::Text),
+            c("t", V::Text),
+            c("n", V::Int32),
+            c("k", V::Int64).not_null(),
+            c("id", V::Int64).not_null(),
+            c("y", V::Bool).not_null(),
+        ];
+        assert_eq!(
+            shape(signalled(&current, &writer)),
+            [
+                col("id", V::Int64, false),
+                col("k", V::Int64, false),
+                // Held, widened: the table's type, nullable as the writer's is.
+                col("n", V::Int64, true),
+                // Lacked: kept, nullable.
+                col("v", V::Text, true),
+                col("w", V::Int32, true),
+                // Another type: the writer's.
+                col("t", V::Text, true),
+                // New, in the writer's order.
+                col("x", V::Text, true),
+                col("y", V::Bool, false),
+            ]
+        );
+        // An identifier column the writer lacks is left out, so the schema is refused.
+        let without_k = [c("id", V::Int64).not_null(), c("x", V::Text)];
+        let columns = signalled(&current, &without_k);
+        assert!(columns.iter().all(|c| c.name != "k"), "{columns:?}");
+        assert!(
+            TableSchema::new(
+                current.table().clone(),
+                columns,
+                current.identifier().to_vec()
+            )
+            .is_err()
+        );
     }
 
     /// D-M21c.7: a replayed row is read into the table's schema by name: a column it lacks is

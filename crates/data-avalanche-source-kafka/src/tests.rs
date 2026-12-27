@@ -2259,9 +2259,21 @@ mod debezium_json {
         before: Value,
         after: Value,
     ) -> (Option<String>, String) {
+        event_with(topic, op, columns, &["id"], before, after)
+    }
+
+    /// [`event`], the columns `required` NOT NULL (`"optional": false`), the others nullable.
+    fn event_with(
+        topic: &str,
+        op: &str,
+        columns: &[(&str, &str)],
+        required: &[&str],
+        before: Value,
+        after: Value,
+    ) -> (Option<String>, String) {
         let fields: Vec<Value> = columns
             .iter()
-            .map(|(n, t)| field(n, t, *n != "id"))
+            .map(|(n, t)| field(n, t, !required.contains(n)))
             .collect();
         let row = |f: &str| json!({"type": "struct", "optional": true, "name": format!("{topic}.Value"), "field": f, "fields": fields});
         let value = json!({
@@ -2501,6 +2513,132 @@ mod debezium_json {
         assert_eq!(
             (new.columns(), new.identifier()),
             (&columns[..], &["id".to_owned()][..])
+        );
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// DA-SRC-44 (S-M21d.3): an older writer lacking a column the table has NOT NULL (Protobuf's
+    /// defaults, or `ADD COLUMN … NOT NULL DEFAULT`) is held all the same: the column isn't an
+    /// identifier one, so its rows take a null, with no signal.
+    #[tokio::test]
+    async fn an_older_writer_without_a_required_column_is_held() {
+        require_it!();
+        let prefix = unique("kdbzrequired");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        let newer = event_with(
+            &topic,
+            "c",
+            NEW,
+            &["id", "w"],
+            Value::Null,
+            json!({"id": 1, "v": "a", "w": 7}),
+        );
+        send_event(&p, &topic, newer).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        assert!(!schema.column("w").unwrap().nullable, "{schema:?}");
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 1);
+        insert(&p, &topic, OLD, json!({"id": 2, "v": "b"})).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::Change(e),
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        assert_eq!(e.after.as_ref().unwrap().get("w"), Some(&C::Null));
+        s.close().await.unwrap();
+        delete(&topic).await;
+    }
+
+    /// DA-SRC-44 (S-M21d.3): a column whose drop was held stays through the next schema signal:
+    /// the signal carries the writer's columns and the table's it lacks, kept nullable, so the
+    /// table's columns only grow, and the change after it is read into them.
+    #[tokio::test]
+    async fn a_held_drop_stays_through_the_next_change() {
+        require_it!();
+        const LATER: &[(&str, &str)] = &[("id", "int64"), ("v", "string"), ("x", "string")];
+        let prefix = unique("kdbzkeep");
+        let topic = format!("{prefix}.public.orders");
+        create(&topic, 1).await;
+        let p = producer();
+        insert(&p, &topic, NEW, json!({"id": 1, "v": "a", "w": 7})).await;
+        let c = connector(&pipeline(&prefix, "public.*", ""));
+        let schema = resolved(&c).await;
+        let mut s = replaying(&c, &schema).await;
+        assert_eq!(replayed_rows(&mut s).await.len(), 1);
+        // `w` dropped upstream: the table holds the writer, no signal.
+        insert(&p, &topic, OLD, json!({"id": 2, "v": "b"})).await;
+        let got = transaction(&mut s).await;
+        assert!(
+            matches!(&got[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)]
+                if e.after.as_ref().unwrap().get("w") == Some(&C::Null)),
+            "{got:#?}"
+        );
+        // Then `x` added: one signal, `w` kept.
+        insert(&p, &topic, LATER, json!({"id": 3, "v": "c", "x": "y"})).await;
+        let got = transaction(&mut s).await;
+        let [
+            StreamItem::Begin { .. },
+            StreamItem::SchemaSignal { hint, .. },
+            StreamItem::Change(e),
+            StreamItem::Commit(_),
+        ] = &got[..]
+        else {
+            panic!("{got:#?}")
+        };
+        let SchemaHint::Columns(columns) = hint else {
+            panic!("{hint:?}")
+        };
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.value_type.clone(), c.nullable))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("id", V::Int64, false),
+                ("v", V::Text, true),
+                ("w", V::Int32, true),
+                ("x", V::Text, true),
+            ]
+        );
+        let (delta, _) = c.augment(&schema, hint).await.unwrap();
+        assert!(
+            matches!(&delta.changes[..], [SchemaChange::AddColumn(c)] if c.name == "x"),
+            "{delta:?}"
+        );
+        let after: Vec<_> = e
+            .after
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                ("id", C::Int64(3)),
+                ("v", C::Text("c".into())),
+                ("w", C::Null),
+                ("x", C::Text("y".into())),
+            ]
+        );
+        // The same writer again: no signal, read into the table's columns.
+        insert(&p, &topic, LATER, json!({"id": 4, "v": "d", "x": "z"})).await;
+        let got = transaction(&mut s).await;
+        assert!(
+            matches!(&got[..], [StreamItem::Begin { .. }, StreamItem::Change(e), StreamItem::Commit(_)]
+                if e.after.as_ref().unwrap().get("w") == Some(&C::Null)
+                    && e.after.as_ref().unwrap().0.len() == 4),
+            "{got:#?}"
         );
         s.close().await.unwrap();
         delete(&topic).await;
