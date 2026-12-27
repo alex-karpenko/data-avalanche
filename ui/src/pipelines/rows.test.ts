@@ -21,7 +21,8 @@ describe("the pipeline list's rows", () => {
     expect(rows.map((r) => r.id)).toEqual(['orders-pg', 'billing-mysql', 'customers', 'inventory']);
     const [orders, billing, customers, inventory] = rows;
     expect(orders).toMatchObject({
-      route: 'PG orders@pg-prod-replica → Δ lake/orders-pg',
+      from: 'PG orders@pg-prod-replica',
+      to: 'Δ lake/orders-pg',
       node: 'n2',
       away: true,
       changes: 1840,

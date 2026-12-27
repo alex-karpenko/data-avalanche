@@ -292,18 +292,23 @@
     </div>
 
         <h4>Tables · 14</h4>
-        <table><tr><th>Table</th><th>State</th><th>Changes/min</th><th>Last commit</th><th>Delta v</th><th>Files / MERGE</th><th>Schema</th></tr>
-          <tr><td><b>public.refunds</b></td><td><span class="chip c-halt">halted</span></td><td>—</td><td>13:41</td><td>2 210</td><td>—</td><td style="color:var(--error)">int → text refused</td></tr>
-          <tr><td>public.orders</td><td><span class="chip c-run">running</span></td><td>1 840</td><td>8 s ago</td><td>18 044</td><td>6</td><td>+1 column today</td></tr>
-          <tr><td>public.order_items</td><td><span class="chip c-run">running</span></td><td>5 210</td><td>8 s ago</td><td>18 040</td><td>14</td><td class="muted">unchanged</td></tr>
-          <tr><td class="muted" colspan="7">… 11 more</td></tr>
+        <table><tr><th>Table</th><th>State</th><th>Folder</th><th>Changes/min</th><th>Last commit</th><th>Delta v</th><th>Files / MERGE</th><th>Schema</th></tr>
+          <tr><td><b>public.refunds</b></td><td><span class="chip c-halt">halted</span></td><td class="muted">public/refunds</td><td>—</td><td>13:41</td><td>2 210</td><td>—</td><td style="color:var(--error)">int → text refused</td></tr>
+          <tr><td>public.orders</td><td><span class="chip c-run">running</span></td><td class="muted">public/orders</td><td>1 840</td><td>8 s ago</td><td>18 044</td><td>6</td><td>+1 column today</td></tr>
+          <tr><td>public.order_items</td><td><span class="chip c-run">running</span></td><td class="muted">public/order_items</td><td>5 210</td><td>8 s ago</td><td>18 040</td><td>14</td><td class="muted">unchanged</td></tr>
+          <tr><td class="muted" colspan="8">… 11 more</td></tr>
         </table>
       </div>
       <div>
         <h4>Source</h4>
         <table><tr><td>Slot</td><td><code>da_orders</code> <span class="chip c-run">active</span></td></tr>
           <tr><td>WAL held</td><td>210 MB <div class="meter" style="margin-top:3px"><i style="width:7%"></i></div><span class="muted" style="font-size:11px">of max_slot_wal_keep_size 3 GB</span></td></tr>
+          <tr><td>WAL status</td><td>reserved</td></tr><tr><td>Restart LSN</td><td><code>3/A41C0000</code></td></tr>
           <tr><td>Confirmed LSN</td><td><code>3/A41C2B10</code></td></tr><tr><td>Publication</td><td><code>da_orders</code> · 14 tables</td></tr></table>
+        <h4>Sink · Delta</h4>
+        <table><tr><td>Location</td><td><code>s3://lake/orders/</code></td></tr><tr><td>Write mode</td><td>mirror</td></tr>
+          <tr><td>Partitioned</td><td><code>public.orders</code></td></tr><tr><td>Checkpoint</td><td>every 10 commits</td></tr>
+          <tr><td>State</td><td><code>s3://lake/orders/.pipeline-state/</code></td></tr></table>
         <h4>Snapshot</h4>
         <div style="border:1px solid var(--border);border-radius:8px;padding:8px">
           <div><b>#121</b> public.order_items · started by <span class="who-act">Oleksii</span> 13:10</div>
@@ -322,6 +327,39 @@
       </div>
     </div>
   </div></div></div>
+
+<div class="mockup" style="margin-top:22px"><div class="mockup-header">orders-kafka: a Kafka source into a Kafka sink (M21e)</div><div class="mockup-body da" style="padding:18px">
+  <div class="muted">Kafka <code>dbz@kafka-1:9092</code> → Kafka <code>kafka-1:9092 shop.{schema}.{table}</code> · on <span class="lnk">node-a</span> · lease epoch 3, renews in 5 s</div>
+  <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:18px;margin-top:10px">
+    <div>
+      <h4>Tables · 2</h4>
+      <table><tr><th>Table</th><th>State</th><th>Topic</th><th>Changes/min</th><th>Last commit</th><th>Sequence</th><th>Schema</th></tr>
+        <tr><td>public.orders</td><td><span class="chip c-run">running</span></td><td class="muted">shop.public.orders</td><td>1 120</td><td>2 s ago</td><td>4 410</td><td class="muted">unchanged</td></tr>
+        <tr><td>public.items</td><td><span class="chip c-run">running</span></td><td class="muted">shop.public.items</td><td>310</td><td>2 s ago</td><td>4 402</td><td class="muted">unchanged</td></tr>
+      </table>
+    </div>
+    <div>
+      <h4>Source</h4>
+      <table><tr><td>Cluster</td><td><code>MkU3OEVBNTcwNTJENDM2Qk</code></td></tr>
+        <tr><td>Brokers</td><td><code>kafka-1:9092, kafka-2:9092</code> · sasl_ssl</td></tr>
+        <tr><td>Group</td><td><code>data-avalanche.orders-kafka</code></td></tr>
+        <tr><td>Registry</td><td><code>https://registry:8081</code> · topic</td></tr>
+        <tr><td><code>dbz.public.orders</code></td><td>3 partitions · lag 14</td></tr>
+        <tr><td><code>dbz.public.items</code></td><td style="color:#a85f00">1 partition · lag 2 · an open transaction holds back p0</td></tr></table>
+      <h4>Sink · Kafka</h4>
+      <table><tr><td>Brokers</td><td><code>kafka-1:9092</code> · sasl_ssl · scram-sha-512</td></tr>
+        <tr><td>Topics</td><td><code>{prefix}.{schema}.{table}</code> · changelog · avro, zstd</td></tr>
+        <tr><td>Markers</td><td><code>shop._data_avalanche_markers</code></td></tr>
+        <tr><td>Transactional id</td><td><code>data-avalanche-orders-kafka</code></td></tr>
+        <tr><td>Creates topics</td><td>6 partitions × 3 replicas</td></tr>
+        <tr><td>Registry</td><td><code>https://registry:8081</code> · topic · reached 4 s ago</td></tr>
+        <tr><td>Transactions</td><td style="color:#a85f00">8 812 committed · 1 aborted</td></tr>
+        <tr><td>Last failure</td><td style="color:#a85f00">3 h ago: a broker timed out</td></tr>
+        <tr><td>State</td><td><code>s3://state/orders-kafka/</code></td></tr></table>
+      <div class="muted" style="font-size:11.5px;margin-top:6px">The config's facts (no user, password or key) and the sink's own figures since its worker started. A fenced producer reads red: a newer owner took the pipeline over.</div>
+    </div>
+  </div>
+</div></div>
 
 <div class="mockup" style="margin-top:22px"><div class="mockup-header">Clicking Restart: what it does, and a note</div><div class="mockup-body da" style="padding:18px">
   <div class="dlg">

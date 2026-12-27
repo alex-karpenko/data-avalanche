@@ -12,14 +12,16 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use data_avalanche_codec::encode_days;
 use data_avalanche_core::{
-    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaDelta, SchemaOp, Sink,
-    SinkCapabilities, SinkError, SinkKind, SinkTableState, TableChangeLog, TableChangeSet,
-    TableFacts, TableRef, TableSpec, WriteMode, appended_schema, check_log_columns,
+    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, ObjectSinkDetail, ObjectTableFacts,
+    SchemaDelta, SchemaOp, Sink, SinkCapabilities, SinkDetail, SinkError, SinkKind, SinkTableState,
+    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSinkFacts, TableSpec, WriteMode,
+    appended_schema, check_log_columns,
 };
 use data_avalanche_storage::{
     COLOCATED_STATE_DIR, ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore,
@@ -41,6 +43,40 @@ const MULTIPART_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many markers `held_tables` reads at once.
 const MARKER_READS: usize = 16;
+
+/// How long a table's facts may list its files beyond its marker.
+const FACTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The append sequence of a data file's name (`part-<sequence>-e<epoch>.<ext>`); `None` for a
+/// name the sink doesn't write.
+fn sequence_of(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("part-")?.split_once('-')?.0;
+    (digits.len() == 20).then(|| digits.parse().ok()).flatten()
+}
+
+/// A day's files (sorted by name) as a reader keeps them: of the files that share a sequence,
+/// only the highest epoch's (a stale node's late write at a committed sequence is no file of the
+/// log).
+fn one_per_sequence(files: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let epoch_of = |name: &str| {
+        name.split_once("-e")
+            .and_then(|(_, rest)| rest.split('.').next())
+            .and_then(|e| e.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut kept: Vec<(String, u64)> = Vec::with_capacity(files.len());
+    for file in files {
+        match kept.last_mut() {
+            Some(last) if sequence_of(&last.0) == sequence_of(&file.0) => {
+                if epoch_of(&file.0) > epoch_of(&last.0) {
+                    *last = file;
+                }
+            }
+            _ => kept.push(file),
+        }
+    }
+    kept
+}
 
 fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
@@ -64,6 +100,8 @@ pub struct ObjectSink {
     store: Arc<dyn ObjectStore>,
     docs: ObjectStoreVersioned,
     capabilities: SinkCapabilities,
+    /// The last data file written: the console's Sink panel ([`Sink::detail`]).
+    last_file: std::sync::Mutex<ObjectSinkDetail>,
     /// Tests: what happens just before an append's commit compare-and-swap (after its files,
     /// when it has any).
     #[cfg(test)]
@@ -128,6 +166,7 @@ impl ObjectSink {
                 schema_ops: [SchemaOp::AddColumn].into(),
                 partition_transforms: BTreeSet::new(),
             },
+            last_file: std::sync::Mutex::default(),
             #[cfg(test)]
             after_files: std::sync::Mutex::new(AfterFiles::Continue),
             #[cfg(test)]
@@ -271,7 +310,85 @@ impl ObjectSink {
                 return Err(failed(e));
             }
         }
+        *self.last_file.lock().expect("not poisoned") = ObjectSinkDetail {
+            last_file: Some(format!("{}{key}", self.config.location)),
+            last_file_at: Some(jiff::Timestamp::now()),
+        };
         Ok(())
+    }
+
+    /// The table's committed files: those of an append up to `committed` (the marker's
+    /// sequence: what a reader keeps; a crashed or fenced attempt's file above it isn't one).
+    /// Its newest day's last (by sequence), and today's (UTC) count and bytes. Two listings: the
+    /// table's `dt=` folders, then the newest day's files (and today's, when a later day is the
+    /// newest). A file of an older day written later (its events' day) isn't the newest: the
+    /// Sink panel's last file is.
+    async fn files_of(
+        &self,
+        table: &TableRef,
+        committed: u64,
+    ) -> Result<ObjectTableFacts, SinkError> {
+        let dir = table_dir(table);
+        let listed = |e: object_store::Error| SinkError::Transient {
+            reason: format!("listing {dir}: {e}"),
+        };
+        let root = Path::parse(join(&[&self.config.prefix, &dir]))
+            .map_err(|e| permanent(format!("invalid folder {dir}: {e}")))?;
+        let days: Vec<String> = self
+            .store
+            .list_with_delimiter(Some(&root))
+            .await
+            .map_err(listed)?
+            .common_prefixes
+            .iter()
+            .filter_map(|p| {
+                p.filename()
+                    .filter(|f| f.starts_with("dt="))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let today = format!("dt={}", jiff::Timestamp::now().strftime("%Y-%m-%d"));
+        let files_in = |day: String| {
+            let folder = root.clone().join(day.as_str());
+            async move {
+                let mut files: Vec<(String, u64)> = self
+                    .store
+                    .list(Some(&folder))
+                    .try_filter_map(|m| async move {
+                        let name = m.location.filename().unwrap_or_default();
+                        Ok(sequence_of(name)
+                            .is_some_and(|n| n <= committed)
+                            .then(|| (name.to_owned(), m.size)))
+                    })
+                    .try_collect()
+                    .await?;
+                files.sort();
+                Ok::<_, object_store::Error>((day, one_per_sequence(files)))
+            }
+        };
+        let newest = days.iter().max().cloned();
+        let mut last_file = None;
+        let (mut today_files, mut today_bytes) = (0, 0);
+        let mut count = |files: &[(String, u64)]| {
+            today_files = files.len() as u64;
+            today_bytes = files.iter().map(|(_, b)| b).sum();
+        };
+        if let Some(day) = newest {
+            let (day, files) = files_in(day).await.map_err(listed)?;
+            last_file = files.last().map(|(f, _)| format!("{day}/{f}"));
+            if day == today {
+                count(&files);
+            } else if days.contains(&today) {
+                // A day after today's (events of a clock ahead): today's folder is listed too.
+                count(&files_in(today.clone()).await.map_err(listed)?.1);
+            }
+        }
+        Ok(ObjectTableFacts {
+            last_file,
+            today,
+            today_files,
+            today_bytes,
+        })
     }
 
     /// The log's files, named for append `sequence` by `epoch`: one per UTC day of its events.
@@ -590,13 +707,38 @@ impl Sink for ObjectSink {
     }
 
     async fn facts(&self, table: &TableRef) -> Result<Option<TableFacts>, SinkError> {
-        Ok(self.marker_doc(table).await?.map(|(doc, _)| TableFacts {
+        let Some((doc, _)) = self.marker_doc(table).await? else {
+            return Ok(None);
+        };
+        // The files are best-effort, within their own deadline: the marker's facts say where
+        // the table is and its sequence whatever the listing does.
+        let detail = match tokio::time::timeout(FACTS_TIMEOUT, self.files_of(table, doc.sequence))
+            .await
+        {
+            Ok(Ok(files)) => Some(TableSinkFacts::ObjectStore(files)),
+            Ok(Err(e)) => {
+                tracing::warn!(%table, "a table's facts leave its files out: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%table, "a table's facts leave its files out: no listing in {FACTS_TIMEOUT:?}");
+                None
+            }
+        };
+        Ok(Some(TableFacts {
             location: Some(format!("{}{}/", self.config.location, table_dir(table))),
             version: doc.sequence,
             files: None,
             bytes: None,
             rows: None,
+            detail,
         }))
+    }
+
+    fn detail(&self) -> Option<SinkDetail> {
+        Some(SinkDetail::ObjectStore(
+            self.last_file.lock().expect("not poisoned").clone(),
+        ))
     }
 
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {

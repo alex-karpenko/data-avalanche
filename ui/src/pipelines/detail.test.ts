@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
-import { activity, header, marks, position, snapshotPanel, sourceLines, tableLines } from './detail';
+import type { SinkAt } from '../model/types';
+import { activity, header, marks, position, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
 
 const lease = () => facts().cluster!.pipelines[0];
@@ -82,22 +83,30 @@ describe("a pipeline's page", () => {
     expect(lines.map((t) => [t.table, t.schema])).toEqual([['invoices', 'billing.invoices: column note added']]);
   });
 
-  it("shows PostgreSQL's slot, WAL held against its limit, the confirmed LSN and the publication", () => {
+  it("shows PostgreSQL's slot, WAL held against its limit, its WAL status, the restart and confirmed LSNs and the publication", () => {
     expect(sourceLines(liveFigures()).map((l) => [l.label, l.value, l.tone])).toEqual([
       ['Slot', 'da_orders active', 'normal'],
       ['WAL held', '210 MB of max_slot_wal_keep_size 3 GB', 'normal'],
+      ['WAL status', 'reserved', 'normal'],
+      ['Restart LSN', '3/A41C0000', 'normal'],
       ['Confirmed LSN', '3/A41C2B10', 'normal'],
       ['Publication', 'da_orders · 14 tables', 'normal'],
     ]);
     const f = liveFigures();
-    f.source!.detail!.slot = { name: 'da_orders', active: false, confirmed_flush: null, wal_held_bytes: 2 * 1024 ** 3 };
+    f.source!.detail!.slot = { name: 'da_orders', active: false, confirmed_flush: null, wal_held_bytes: 2 * 1024 ** 3, wal_status: 'unreserved' };
     f.source!.detail!.publication = null;
     expect(sourceLines(f).map((l) => [l.value, l.tone])).toEqual([
       ['da_orders inactive', 'orange'],
       ['2 GB of max_slot_wal_keep_size 3 GB', 'orange'],
+      ['unreserved', 'orange'],
+      ['—', 'normal'],
       ['—', 'normal'],
       ['none by its name', 'red'],
     ]);
+    f.source!.detail!.slot!.wal_status = 'lost';
+    expect(sourceLines(f)[2]).toEqual({ label: 'WAL status', value: 'lost: the slot is invalidated, the pipeline must start afresh', tone: 'red' });
+    f.source!.detail!.slot = null;
+    expect(sourceLines(f).map((l) => l.label)).toEqual(['Slot', 'WAL held', 'Confirmed LSN', 'Publication']);
   });
 
   it("shows MySQL's position, how long it keeps binlogs, and how far behind it reads; nothing without a worker", () => {
@@ -110,6 +119,157 @@ describe("a pipeline's page", () => {
     ]);
     expect(sourceLines({ ...f, source: null })).toEqual([]);
     expect(position('binlog:mysql-bin.000042:1337')).toBe('mysql-bin.000042:1337');
+  });
+
+  it("shows MySQL's server, GTID mode and row image (red when not FULL); MariaDB has no GTID mode", () => {
+    const f = liveFigures();
+    f.source = {
+      detail: { engine: 'mysql', head: 'mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77', binlog_expire_seconds: null, server: 'mysql', gtid_mode: 'ON', binlog_row_image: 'FULL', server_id: 7 },
+      behind_seconds: null,
+    };
+    expect(sourceLines(f).map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Server', 'MySQL · server id 7', 'normal'],
+      ['Position', '3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77', 'normal'],
+      ['GTID mode', 'ON', 'normal'],
+      ['Row image', 'FULL', 'normal'],
+      ['Binlogs kept', 'never expire', 'normal'],
+      ['Behind', '—', 'normal'],
+    ]);
+    Object.assign(f.source.detail!, { server: 'mariadb', gtid_mode: null, binlog_row_image: 'MINIMAL', head: 'mariadb-gtid:0-1-77' });
+    expect(sourceLines(f).map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Server', 'MariaDB · server id 7', 'normal'],
+      ['Position', '0-1-77', 'normal'],
+      ['Row image', 'MINIMAL: FULL is required', 'red'],
+      ['Binlogs kept', 'never expire', 'normal'],
+      ['Behind', '—', 'normal'],
+    ]);
+  });
+
+  it("shows a Kafka source's cluster, brokers, group, registry and each topic's lag, orange while a transaction holds a partition back", () => {
+    const f = liveFigures();
+    const part = (partition: number, position: number | null, high: number, stable: number) => ({
+      partition,
+      position,
+      low_watermark: 0,
+      high_watermark: high,
+      last_stable: stable,
+      lag: position === null ? null : stable - position,
+    });
+    f.source = {
+      detail: {
+        engine: 'kafka',
+        cluster_id: 'MkU3OEVBNTcwNTJENDM2Qk',
+        group: null,
+        topics: [
+          { topic: 'dbz.public.orders', table: 'public.orders', partitions: [part(0, 40, 52, 52), part(1, 10, 12, 12)] },
+          { topic: 'dbz.public.items', table: 'public.items', partitions: [part(0, 5, 9, 6)] },
+          { topic: 'dbz.public.new', table: 'public.new', partitions: [part(0, null, 3, 3)] },
+        ],
+      },
+    };
+    const facts = { brokers: ['k1:9092', 'k2:9092'], security_protocol: 'sasl_ssl', registry: { url: 'https://registry:8081', subject_strategy: 'topic' as const } };
+    expect(sourceLines(f, undefined, facts).map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Cluster', 'MkU3OEVBNTcwNTJENDM2Qk', 'normal'],
+      ['Brokers', 'k1:9092, k2:9092 · sasl_ssl', 'normal'],
+      ['Group', "none: offsets are kept in the pipeline's state only", 'normal'],
+      ['Registry', 'https://registry:8081 · topic', 'normal'],
+      ['dbz.public.orders', '2 partitions · lag 14', 'normal'],
+      ['dbz.public.items', '1 partition · lag 1 · an open transaction holds back p0', 'orange'],
+      ['dbz.public.new', '1 partition · not read yet', 'normal'],
+    ]);
+  });
+
+  it("shows the sink's config facts and its own live figures, by sink", () => {
+    const f = liveFigures();
+    const kafka: SinkAt = {
+      type: 'kafka',
+      write_mode: 'changelog',
+      bucket: null,
+      prefix: 'shop',
+      detail: {
+        state: 's3://state/orders-pg/',
+        brokers: ['k1:9092'],
+        security_protocol: 'sasl_ssl',
+        sasl_mechanism: 'scram-sha-512',
+        topic: '{prefix}.{schema}.{table}',
+        markers_topic: 'shop._data_avalanche_markers',
+        transactional_id: 'data-avalanche-orders-pg',
+        encoding: 'avro',
+        compression: 'zstd',
+        create_topics: true,
+        partitions: 6,
+        replication_factor: 3,
+        registry: { url: 'https://registry:8081', subject_strategy: 'topic' },
+      },
+    };
+    f.sink = {
+      detail: {
+        sink: 'kafka',
+        transactional_id: 'data-avalanche-orders-pg',
+        committed: 1200,
+        aborted: 1,
+        last_failure: { at: iso(NOW - 120_000), error: 'the producer was fenced', fenced: true },
+        registry: { at: iso(NOW - 4_000), error: null },
+      },
+    };
+    expect(sinkLines(kafka, f, NOW).map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Brokers', 'k1:9092 · sasl_ssl · scram-sha-512', 'normal'],
+      ['Topics', '{prefix}.{schema}.{table} · changelog · avro, zstd', 'normal'],
+      ['Markers', 'shop._data_avalanche_markers', 'normal'],
+      ['Transactional id', 'data-avalanche-orders-pg', 'normal'],
+      ['Creates topics', '6 partitions × 3 replicas', 'normal'],
+      ['Registry', 'https://registry:8081 · topic · reached 4 s ago', 'normal'],
+      ['Transactions', '1200 committed · 1 aborted', 'orange'],
+      ['Fenced', '2 min ago: the producer was fenced', 'red'],
+      ['State', 's3://state/orders-pg/', 'normal'],
+    ]);
+    const files: SinkAt = {
+      type: 'object_store',
+      write_mode: 'changelog',
+      bucket: 'lake',
+      prefix: 'cdc',
+      detail: {
+        state: 's3://lake/cdc/.pipeline-state/',
+        location: 's3://lake/cdc/',
+        encoding: 'parquet',
+        compression: 'zstd',
+        layout: '<schema>/<table>/dt=<day>/part-<sequence>-e<epoch>.<ext>',
+        marker: '<schema>/<table>/_data_avalanche/marker',
+      },
+    };
+    f.sink = { detail: { sink: 'object_store', last_file: 's3://lake/cdc/public/orders/dt=2026-11-25/part-00000000000000000041-e0000000007.parquet', last_file_at: iso(NOW - 3_000) } };
+    expect(sinkLines(files, f, NOW).map((l) => [l.label, l.value])).toEqual([
+      ['Location', 's3://lake/cdc/'],
+      ['Write mode', 'changelog'],
+      ['Files', 'parquet, zstd'],
+      ['Layout', '<schema>/<table>/dt=<day>/part-<sequence>-e<epoch>.<ext>'],
+      ['Marker', '<schema>/<table>/_data_avalanche/marker'],
+      ['Last file', 's3://lake/cdc/public/orders/dt=2026-11-25/part-00000000000000000041-e0000000007.parquet · 3 s ago'],
+      ['State', 's3://lake/cdc/.pipeline-state/'],
+    ]);
+    const delta: SinkAt = { type: 'delta', bucket: 'lake', prefix: 'orders', detail: { state: 's3://lake/orders/.pipeline-state/', location: 's3://lake/orders/', checkpoint_interval: 10, partitioned: [] } };
+    expect(sinkLines(delta, null, NOW).map((l) => [l.label, l.value])).toEqual([
+      ['Location', 's3://lake/orders/'],
+      ['Write mode', 'mirror'],
+      ['Partitioned', 'no table'],
+      ['Checkpoint', 'every 10 commits'],
+      ['State', 's3://lake/orders/.pipeline-state/'],
+    ]);
+    expect(sinkLines({ ...delta, detail: undefined }, null, NOW)).toEqual([]);
+    // One of each is singular; a size the config leaves out is the broker's.
+    const one = { ...kafka, detail: { ...kafka.detail!, partitions: 1, replication_factor: null } };
+    expect(sinkLines(one, null, NOW).find((l) => l.label === 'Creates topics')?.value).toBe("1 partition × the broker's replicas");
+    const brokers = { ...kafka, detail: { ...kafka.detail!, partitions: null, replication_factor: 1 } };
+    expect(sinkLines(brokers, null, NOW).find((l) => l.label === 'Creates topics')?.value).toBe("the broker's partitions × 1 replica");
+    // Iceberg (v2) has neither Delta's partitioning nor its checkpoints.
+    const iceberg: SinkAt = { type: 'iceberg', bucket: 'lake', prefix: 'orders', detail: { state: 's3://lake/orders/.pipeline-state/', location: 's3://lake/orders/' } };
+    expect(sinkLines(iceberg, null, NOW).map((l) => l.label)).toEqual(['Location', 'Write mode', 'State']);
+  });
+
+  it("says a Kafka source's topic without partitions has none, not that they aren't read", () => {
+    const f = liveFigures();
+    f.source = { detail: { engine: 'kafka', cluster_id: null, group: null, topics: [{ topic: 'dbz.public.empty', table: 'public.empty', partitions: [] }] } };
+    expect(sourceLines(f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal' });
   });
 
   it('shows the running job with its progress, and the three ended last', () => {

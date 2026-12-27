@@ -20,7 +20,9 @@ test('the list keeps its filters in the address, opens a row from the keyboard, 
   await signedIn(page, '/ui/pipelines');
   await expect(page.locator('h2')).toHaveText('Pipelines');
   const row = page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${pipeline}"]`) });
-  await expect(row).toContainText(" → Δ ");
+  // The list's Source and Sink cells (the first two muted ones): `PG <name>@<host>` and `Δ <location>`.
+  await expect(row.locator('td.muted').nth(0)).toContainText('PG ');
+  await expect(row.locator('td.muted').nth(1)).toHaveText(/^Δ /);
   await expect(row.locator('.chip')).toHaveText('running', { timeout: 15_000 });
   await page.click('.chips >> text=Paused');
   await expect(page).toHaveURL(/\/ui\/pipelines\?show=paused$/);

@@ -271,8 +271,61 @@ describe("a pipeline's page", () => {
     expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Delta v', 'Files / MERGE', 'Schema']);
     unmount(mounted!);
     t = await render({ sink: 'object_store' });
-    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Version', 'Schema']);
+    expect(heads(t)).toEqual(['Table', 'State', 'Changes/min', 'Last commit', 'Sequence', 'Schema']);
     expect([...t.querySelectorAll('.cols table tbody tr')].map((r) => r.querySelectorAll('td').length)).toEqual([6, 6]);
+  });
+
+  it("shows a Sink panel from the sink's facts, and each table's folder", async () => {
+    const t = await render({ sink: 'object_store', mode: 'changelog' });
+    expect([...t.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Snapshot']);
+    unmount(mounted!);
+    const api = client();
+    const page = new PipelinePage(api, 'orders-pg', liveFigures(), () => NOW);
+    page.detail = detail({
+      sink: {
+        type: 'object_store',
+        write_mode: 'changelog',
+        bucket: 'lake',
+        prefix: 'orders-pg',
+        detail: { state: 's3://lake/orders-pg/.pipeline-state/', location: 's3://lake/orders-pg/', encoding: 'parquet', compression: 'zstd', layout: 'L', marker: 'M' },
+      },
+    });
+    const model = new Model(api);
+    model.facts = facts();
+    const target = document.createElement('div');
+    document.body.replaceChildren(target);
+    mounted = mount(Pipeline, { target, props: { page, model, session: session('viewer'), api, now: NOW, stale: false, last: NOW, offline: false } });
+    await tick();
+    flushSync();
+    expect([...target.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Sink · Object store', 'Snapshot']);
+    const panel = [...target.querySelectorAll('aside section')][1];
+    expect([...panel.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Location', 'Write mode', 'Files', 'Layout', 'Marker', 'State']);
+    expect([...target.querySelectorAll('.cols table thead th')].map((h) => h.textContent)).toContain('Folder');
+    expect([...target.querySelectorAll('.cols table tbody tr')][0].textContent).toContain('public/refunds');
+  });
+
+  it("says no worker runs the sink only once its figures say so, not before they're read", async () => {
+    const api = client();
+    const page = new PipelinePage(api, 'orders-pg', null, () => NOW);
+    page.detail = detail({
+      sink: { type: 'object_store', write_mode: 'changelog', bucket: 'lake', prefix: 'orders-pg', detail: { state: 's3://s/', location: 's3://lake/orders-pg/' } },
+    });
+    const model = new Model(api);
+    model.facts = facts();
+    const target = document.createElement('div');
+    document.body.replaceChildren(target);
+    mounted = mount(Pipeline, { target, props: { page, model, session: session('viewer'), api, now: NOW, stale: false, last: NOW, offline: false } });
+    await tick();
+    flushSync();
+    const sinkPanel = () => [...target.querySelectorAll('aside section')].find((s) => s.querySelector('h3')?.textContent?.startsWith('Sink'));
+    expect(sinkPanel()?.textContent).not.toContain('No worker runs it now');
+    // The Source panel too: before the first read it says nothing misleading.
+    expect(target.querySelector('aside')?.textContent).not.toContain('No worker runs it now');
+    expect(target.querySelector('aside')?.textContent).toContain('Not read yet');
+    page.figures = { ...liveFigures(), source: null, worker: null };
+    flushSync();
+    expect(target.querySelector('aside')?.textContent).toContain("No worker runs it now: the source's detail");
+    expect(sinkPanel()?.textContent).toContain("No worker runs it now: the sink's own figures come from the node that runs it.");
   });
 
   it("offers a Kafka mirror's snapshot no truncate, saying why; a changelog's says what its truncate appends", async () => {

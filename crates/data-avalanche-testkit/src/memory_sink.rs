@@ -14,9 +14,9 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use data_avalanche_core::{
     CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, SchemaChange, SchemaDelta, SchemaOp,
-    Sink, SinkCapabilities, SinkError, SinkKind, SinkTableState, SourceOrigin, SourcePosition,
-    TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind, TxnPin,
-    UNCHANGED_MASK_PREFIX, WriteMode, added_column_field,
+    Sink, SinkCapabilities, SinkDetail, SinkError, SinkKind, SinkTableState, SourceOrigin,
+    SourcePosition, TableChangeLog, TableChangeSet, TableFacts, TableRef, TableSpec, TransformKind,
+    TxnPin, UNCHANGED_MASK_PREFIX, WriteMode, added_column_field,
 };
 use tokio::sync::watch;
 
@@ -214,6 +214,8 @@ pub struct MemorySink {
     held: Arc<watch::Sender<bool>>,
     /// What `bind_source` was told last, and how many tables the sink held then.
     bound: Arc<Mutex<Option<(SourceOrigin, usize)>>>,
+    /// What [`Sink::detail`] answers ([`Self::set_detail`]).
+    detail: Arc<Mutex<Option<SinkDetail>>>,
 }
 
 impl Default for MemorySink {
@@ -243,7 +245,13 @@ impl MemorySink {
             faults: Arc::default(),
             held: Arc::new(watch::Sender::new(false)),
             bound: Arc::new(Mutex::new(None)),
+            detail: Arc::default(),
         }
+    }
+
+    /// What [`Sink::detail`] answers from now on.
+    pub fn set_detail(&self, detail: Option<SinkDetail>) {
+        *self.detail.lock().expect("not poisoned") = detail;
     }
 
     /// The same sink declaring the mirror write mode only (a sink without changelog support).
@@ -385,6 +393,10 @@ impl Sink for MemorySink {
         &self.capabilities
     }
 
+    fn detail(&self) -> Option<SinkDetail> {
+        self.detail.lock().expect("not poisoned").clone()
+    }
+
     /// The version and the rows; the reference sink keeps no files.
     async fn facts(&self, table: &TableRef) -> Result<Option<TableFacts>, SinkError> {
         self.fault(SinkOp::TableState, table)?;
@@ -394,6 +406,7 @@ impl Sink for MemorySink {
             files: None,
             bytes: None,
             rows: Some(t.rows.len() as u64),
+            detail: None,
         }))
     }
 
@@ -793,6 +806,7 @@ mod tests {
                 files: None,
                 bytes: None,
                 rows: Some(1),
+                detail: None,
             })
         );
         assert_eq!(

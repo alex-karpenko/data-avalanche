@@ -1143,6 +1143,9 @@ impl<'c> Session<'c> {
             let source = self.core.source.clone();
             self.detail_read.spawn(async move { source.detail().await });
         }
+        // The sink's own figures: its memory, read here at once.
+        let sink = self.core.sink.detail();
+        self.core.update(|st| st.sink = sink);
         self.report_progress();
         let why = self.watchdog.beat(self.reads_stream())?;
         Some(End::Source(SourceError::Transient(why)))
@@ -1511,7 +1514,9 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use data_avalanche_core::position::Lsn;
-    use data_avalanche_core::{ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkError};
+    use data_avalanche_core::{
+        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkDetail, SinkError,
+    };
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
     use super::*;
@@ -2465,17 +2470,27 @@ mod tests {
         let detail = SourceDetail::Mysql(data_avalanche_core::MySqlDetail {
             head: w.source.wal_end(),
             binlog_expire_seconds: Some(60),
+            server: "mysql".into(),
+            gtid_mode: None,
+            binlog_row_image: None,
+            server_id: None,
+        });
+        let sink = SinkDetail::ObjectStore(data_avalanche_core::ObjectSinkDetail {
+            last_file: Some("s3://lake/p/public/a/dt=2026-12-27/part-1-e1.jsonl".into()),
+            last_file_at: Some(jiff::Timestamp::now()),
         });
         let driver = async {
             w.source.set_retained(Some(1024));
             w.source.set_behind(Some(Duration::from_secs(3)));
             w.source.set_detail(Some(detail.clone()));
-            wait_until("the lag and the detail are reported", || {
+            w.sink.set_detail(Some(sink.clone()));
+            wait_until("the lag and the details are reported", || {
                 let st = status.borrow();
                 st.retained_bytes == Some(1024)
                     && st.source_behind == Some(Duration::from_secs(3))
                     && st.source.as_ref() == Some(&detail)
                     && st.source_read_at.is_some()
+                    && st.sink.as_ref() == Some(&sink)
             })
             .await;
             w.source.set_retained(Some(65 << 20));

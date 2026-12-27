@@ -8,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use data_avalanche_cluster::Members;
-use data_avalanche_config::Pipeline;
+use data_avalanche_config::{Cloud, Pipeline};
 use data_avalanche_core::SourcePosition;
 use data_avalanche_state::{
     Action, ActualState, DesiredState, LeaseDoc, PipelineDocs, Request, StateError, StatusDoc,
@@ -131,7 +131,7 @@ pub(crate) fn liveness(members: &Members, lease: &LeaseDoc) -> Liveness {
 
 /// A pipeline as the list shows it: its states, its holder, and where it reads and writes (the
 /// console's list names them, Admin_Console §4).
-fn summary(p: &Pipeline, r: &Read, members: &Members) -> Value {
+fn summary(p: &Pipeline, r: &Read, members: &Members, cloud: Cloud) -> Value {
     let (actual, _) = actual(r.lease.as_ref(), r.status.as_ref());
     let held = r.lease.as_ref().filter(|l| !l.released);
     json!({
@@ -147,12 +147,14 @@ fn summary(p: &Pipeline, r: &Read, members: &Members) -> Value {
             "host": p.source.host,
             "port": p.source.port,
             "db": p.source.db,
+            "detail": crate::facts::source(p),
         },
         "sink": {
             "type": p.sink.kind.as_str(),
             "write_mode": p.sink.write_mode.as_str(),
             "bucket": p.sink.bucket,
             "prefix": p.sink.prefix,
+            "detail": crate::facts::sink(cloud, p),
         },
     })
 }
@@ -192,7 +194,7 @@ pub(crate) async fn list(State(api): State<Api>) -> Response {
     let mut out = vec![];
     for (p, r) in read {
         match r {
-            Ok(r) => out.push(summary(&p, &r, &members)),
+            Ok(r) => out.push(summary(&p, &r, &members, config.globals.cloud)),
             Err(e) => return unavailable(&e),
         }
     }
@@ -227,7 +229,8 @@ pub(crate) async fn get(State(api): State<Api>, Path(id): Path<String>) -> Respo
     };
     let (actual, status) = actual(r.lease.as_ref(), r.status.as_ref());
     let members = node.members.borrow().clone();
-    let mut v = summary(&p, &r, &members);
+    let cloud = node.coordinator.config().await.globals.cloud;
+    let mut v = summary(&p, &r, &members, cloud);
     v["actual_state"] = json!(actual);
     v["error"] = json!(status.and_then(|s| s.error.clone()));
     v["code"] = json!(status.and_then(|s| s.code.clone()));
@@ -482,11 +485,20 @@ mod tests {
         assert_eq!(v["halted_tables"], json!([]));
         assert_eq!(
             v["source"],
-            json!({ "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop" })
+            json!({
+                "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop",
+                "detail": { "publication": "orders_pub", "slot": "orders_slot", "ssl_mode": "require" },
+            })
         );
         assert_eq!(
             v["sink"],
-            json!({ "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop" })
+            json!({
+                "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop",
+                "detail": {
+                    "location": "s3://lake/shop/", "checkpoint_interval": 20, "partitioned": [],
+                    "state": "s3://lake/shop/.pipeline-state/",
+                },
+            })
         );
 
         let lease = held_by(&lone, "node-b").await;
@@ -681,8 +693,17 @@ mod tests {
             json!({ "pipelines": [{
                 "id": "orders", "name": "orders", "desired_state": "running",
                 "actual_state": "paused", "lag_target_seconds": 60.0, "holder": "node-b", "holder_stale": true,
-                "source": { "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop" },
-                "sink": { "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop" },
+                "source": {
+                    "type": "postgres", "host": "db.example.com", "port": 5432, "db": "shop",
+                    "detail": { "publication": "orders_pub", "slot": "orders_slot", "ssl_mode": "require" },
+                },
+                "sink": {
+                    "type": "delta", "write_mode": "mirror", "bucket": "lake", "prefix": "shop",
+                    "detail": {
+                        "location": "s3://lake/shop/", "checkpoint_interval": 20, "partitioned": [],
+                        "state": "s3://lake/shop/.pipeline-state/",
+                    },
+                },
             }] })
         );
     }

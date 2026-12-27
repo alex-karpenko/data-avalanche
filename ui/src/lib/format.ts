@@ -9,6 +9,11 @@ export function duration(seconds: number): string {
   return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
 }
 
+/** A count and its noun, plural unless one: `1 file`, `3 files`. */
+export function plural(n: number, one: string): string {
+  return `${n} ${one}${n === 1 ? '' : 's'}`;
+}
+
 /** A threshold's span: `30 s`, `90 s`, `5 min`, `1 h`, `24 h`, `7 d`. */
 export function span(seconds: number): string {
   const n = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));

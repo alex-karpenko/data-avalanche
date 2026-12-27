@@ -454,6 +454,7 @@ impl Sink for DeltaSink {
                 files: Some(files),
                 bytes: Some(bytes),
                 rows,
+                detail: None,
             }))
         })
         .await

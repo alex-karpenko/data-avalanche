@@ -21,10 +21,13 @@ data-avalanche-core.workspace = true
 data-avalanche-storage.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+jiff.workspace = true
 object_store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
@@ -34,4 +37,3 @@ data-avalanche-pipeline.workspace = true
 data-avalanche-testkit.workspace = true
 parquet.workspace = true
 proptest.workspace = true
-tokio.workspace = true

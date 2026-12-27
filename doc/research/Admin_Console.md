@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-25
+updated: 2026-12-27
 domain: Architecture
-tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1]
+tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1, v1.5]
 ---
 
 # Admin Console — Design (1.1.0)
@@ -281,6 +281,52 @@ it" follows the events' pages.
   server says neither.
 - **An address that names no page** says "Not found", where before it showed the Overview or "not
   in this build yet".
+
+### 4.7 The sink's and source's facts as M21e builds them (1.5.0)
+
+DA-API-25. Oleksii's calls (2026-12-27): the sink's live status is the sink's memory (no I/O on a
+heartbeat); mockups 05, 06 and 07 are updated; a topic's message count is an offset span,
+labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
+
+- **The config facts.** `GET /v1/pipelines` and `/v1/pipelines/{id}` give `source.detail` and
+  `sink.detail`, built from the resolved config by any node: no I/O, no credentials (a SASL or
+  registry user and password, a TLS key, and a Kafka client's free-form `properties` are left
+  out; a registry URL loses any userinfo, query and fragment). Per sink: Delta its root, the
+  tables with a partitioning entry, its checkpoint interval; the object store its location,
+  encoding, compression, layout and marker path; Kafka its brokers, security protocol and SASL
+  mechanism, topic template, markers topic, `transactional.id`, encoding, compression,
+  tombstones, created topics' partitions and replicas, the registry and its subject strategy.
+  Every sink: where the state lives. A Kafka source: its brokers, topic, prefix, the consumer
+  group when offsets are committed, envelope, encoding, registry.
+- **The sink's live figures.** A `Sink::detail()` with no I/O, read at each heartbeat into the
+  worker's status beside the source's: Kafka's transactions committed and aborted since the
+  worker started (a marker-only transaction counts too; a `begin_transaction` that failed began
+  none, so it is a failure, not an abort), its last failure (fenced or not: a transaction the
+  broker aborted for its timeout is no fence), the registry's last answer (the last request the
+  client sent, answered or failed: an id it holds sends none); the object store's last file and
+  when. Delta has none: its tables'
+  figures (version, last commit) say it.
+- **A table's sink facts** come with its `TableFacts` (`detail`), read on request: a topic's
+  partitions with their low and high offsets, its messages as "up to N (offsets)" (a commit
+  marker or an aborted message takes an offset too), `cleanup.policy` (orange for an upsert
+  topic not compacted), the registry's value subject and its latest version (the `record`
+  strategy names no subject per topic: none shown); an object store's newest file (the newest
+  day's last) and today's folder with its files and bytes, counting only the files a reader keeps
+  (a sequence up to the marker's, and of the files that share a sequence the highest epoch's: an
+  uncommitted attempt's file and a stale node's late write aren't counted). Beyond the marker
+  they are best-effort, read within 5 s: a figure the cluster, the registry or the bucket doesn't
+  give in time (or a topic listed with an error) is left out with a warning in the log, and the
+  table's location and version, the marker's, are shown whatever happens. "Version" is in the
+  sink's words: Delta's version, the object store's file sequence, Kafka's marker sequence.
+- **The pages.** The route says where the data goes (`Kafka kafka:9092 shop.{schema}.{table}`,
+  `files lake/shop (parquet)`) and, for a Kafka source, its prefix at its first broker. The
+  pipelines list splits it into Source and Sink columns. A pipeline's page has a Sink panel under
+  the Source panel, and its tables a Topic or Folder column (a folder's names escaped as the sinks
+  escape them, `~XX`). The Source panel adds PostgreSQL's
+  WAL status (red when `lost`, orange when `unreserved`) and restart LSN; MySQL's server and
+  server id, GTID mode (MySQL only) and row image (red unless `FULL`); a Kafka source's cluster,
+  brokers, group, registry and each topic's partitions and lag, orange while an open transaction
+  holds a partition's last stable offset behind its high watermark.
 
 ## 5. Actions
 

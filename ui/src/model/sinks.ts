@@ -25,6 +25,9 @@ export interface SinkWords {
   emptied: (many: boolean) => string;
   /** Each halt code's fix, in short (the runbook's "Fix the cause"). */
   fixes: Record<string, string>;
+  /** What the sink's count of a table's commits is called: Delta's `version`, the object
+   * store's `file sequence` (its files' numbers), Kafka's `marker sequence` (its appends). */
+  version: string;
 }
 
 /** The fixes every sink shares. */
@@ -88,6 +91,7 @@ const DELTA_MIRROR: SinkWords = {
     return `the job emptied ${p} first, so lake readers see ${p} partly copied until a new job copies ${p}`;
   },
   fixes: DELTA_FIXES,
+  version: 'version',
 };
 
 /** A log's cancelled truncating copy: its truncate event went first, then part of its rows. */
@@ -99,7 +103,14 @@ function logEmptied(readers: string): (many: boolean) => string {
 }
 
 /** A changelog's words; `to(it)` says where its events go (` to the table's files`), or nothing. */
-function log(none: string, notYet: string, unknown: string, to: (it: string) => string, fixes: Record<string, string>): SinkWords {
+function log(
+  none: string,
+  notYet: string,
+  unknown: string,
+  to: (it: string) => string,
+  fixes: Record<string, string>,
+  version: string,
+): SinkWords {
   return {
     none,
     notYet,
@@ -112,11 +123,12 @@ function log(none: string, notYet: string, unknown: string, to: (it: string) => 
     deleted: 'A row deleted at the source meanwhile gets no delete event, unless the copy truncates first (a T event).',
     emptied: logEmptied('readers'),
     fixes,
+    version,
   };
 }
 
-const DELTA_LOG = log('no Delta table yet', 'not in Delta yet', "Delta's unknown", () => '', DELTA_FIXES);
-const FILES = log('no files yet', 'not in the files yet', "the files' unknown", (it) => ` to ${it}'s files`, FILES_FIXES);
+const DELTA_LOG = log('no Delta table yet', 'not in Delta yet', "Delta's unknown", () => '', DELTA_FIXES, 'version');
+const FILES = log('no files yet', 'not in the files yet', "the files' unknown", (it) => ` to ${it}'s files`, FILES_FIXES, 'file sequence');
 
 const KAFKA_LOG: SinkWords = {
   none: 'no messages yet',
@@ -130,6 +142,7 @@ const KAFKA_LOG: SinkWords = {
   deleted: 'A row deleted at the source meanwhile gets no delete event in the topic, unless the copy truncates first (a truncate event).',
   emptied: logEmptied('consumers'),
   fixes: KAFKA_FIXES,
+  version: 'marker sequence',
 };
 
 const KAFKA_UPSERT: SinkWords = {
@@ -145,6 +158,7 @@ const KAFKA_UPSERT: SinkWords = {
   emptied: (many) =>
     `the job's truncate halted ${many ? 'them' : 'it'} and wrote nothing (an upsert topic can't be emptied), so ${many ? 'their topics keep' : 'its topic keeps'} the messages`,
   fixes: KAFKA_FIXES,
+  version: 'marker sequence',
 };
 
 /** Why a Kafka mirror's job doesn't offer truncate. */

@@ -1937,6 +1937,7 @@ dependencies = [
  "arrow-row",
  "arrow-schema",
  "async-trait",
+ "jiff",
  "proptest",
  "serde",
  "serde_json",
@@ -2062,6 +2063,7 @@ dependencies = [
  "data-avalanche-testkit",
  "flate2",
  "futures-util",
+ "jiff",
  "object_store 0.14.3",
  "parquet",
  "proptest",
@@ -2069,6 +2071,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
+ "tracing",
  "zstd 0.14.6",
 ]
 

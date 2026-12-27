@@ -362,6 +362,7 @@ pub(crate) async fn get(
                     "files": f.files,
                     "bytes": f.bytes,
                     "rows": f.rows,
+                    "detail": f.detail,
                     "read_at": r.at,
                 })
             }),

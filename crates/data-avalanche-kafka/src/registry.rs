@@ -3,13 +3,15 @@
 //! Confluent Schema Registry's REST API (`POST /subjects/<subject>/versions`), which Karapace and
 //! Apicurio's compatibility API speak too. Registering is idempotent: the same schema under the
 //! same subject answers the id it was given first, so each (subject, type, schema) is asked once
-//! per process and its id kept. The registry's compatibility check decides whether a new schema is taken: a
-//! refusal names the rule and the field (probe K6).
+//! per process and its id kept. The registry's compatibility check decides whether a new schema
+//! is taken: a refusal names the rule and the field (probe K6).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
+
+use data_avalanche_core::SinkIncident;
 
 use crate::Tls;
 
@@ -172,6 +174,9 @@ pub struct SchemaRegistry {
     by_id: Mutex<HashMap<u32, RegisteredSchema>>,
     /// The schemas read by (subject, version), for references: a version never changes.
     by_version: Mutex<HashMap<(String, u32), RegisteredSchema>>,
+    /// The last request's outcome: answered, or failed with its error (the console's Sink panel).
+    /// An id or a schema kept sends no request, so it doesn't change it.
+    last_answer: Mutex<Option<SinkIncident>>,
 }
 
 /// A schema the registry holds: its id, type, text and the imports it references.
@@ -201,6 +206,9 @@ struct Fetched {
     schema: String,
     #[serde(default)]
     references: Vec<SchemaReference>,
+    /// The subject's version that holds the schema: absent from `/schemas/ids/{id}`.
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 impl fmt::Debug for SchemaRegistry {
@@ -272,7 +280,22 @@ impl SchemaRegistry {
             ids: Mutex::new(HashMap::new()),
             by_id: Mutex::new(HashMap::new()),
             by_version: Mutex::new(HashMap::new()),
+            last_answer: Mutex::new(None),
         })
+    }
+
+    /// The last request sent and its outcome: when it was answered, or when it failed and why
+    /// (an answer that isn't the registry's JSON among the failures). `None` before the first
+    /// request: an id or a schema the client kept sends none.
+    pub fn last_answer(&self) -> Option<SinkIncident> {
+        self.last_answer.lock().expect("not poisoned").clone()
+    }
+
+    /// Records `r`'s outcome as the last answer, and returns it.
+    fn noted<T>(&self, r: Result<T, RegistryError>) -> Result<T, RegistryError> {
+        *self.last_answer.lock().expect("not poisoned") =
+            Some(SinkIncident::now(r.as_ref().err().map(ToString::to_string)));
+        r
     }
 
     /// The subject strategy the registry's subjects follow.
@@ -313,12 +336,14 @@ impl SchemaRegistry {
             .header("accept", "application/vnd.schemaregistry.v1+json")
             .body(body);
         let (status, text) = self.send(req, Ctx::Subject(subject), false).await?;
-        let id = serde_json::from_str::<Registered>(&text)
-            .map_err(|e| RegistryError::Failed {
-                subject: subject.to_owned(),
-                status,
-                message: format!("an answer without an id ({e})"),
-            })?
+        let id = self
+            .noted(
+                serde_json::from_str::<Registered>(&text).map_err(|e| RegistryError::Failed {
+                    subject: subject.to_owned(),
+                    status,
+                    message: format!("an answer without an id ({e})"),
+                }),
+            )?
             .id;
         self.ids.lock().expect("not poisoned").insert(key, id);
         Ok(id)
@@ -352,6 +377,34 @@ impl SchemaRegistry {
     /// [`RegistryError`], as [`Self::schema`].
     pub async fn latest(&self, subject: &str) -> Result<Option<RegisteredSchema>, RegistryError> {
         self.version(subject, "latest").await
+    }
+
+    /// The number of `subject`'s latest version; `None` when the registry holds no such subject
+    /// (the console's table page).
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`].
+    pub async fn latest_version(&self, subject: &str) -> Result<Option<u32>, RegistryError> {
+        let path = format!("/subjects/{}/versions/latest", path_segment(subject));
+        Ok(self.get(&path, subject).await?.and_then(|f| f.version))
+    }
+
+    /// The subjects the registry holds (`GET /subjects`), sorted.
+    ///
+    /// # Errors
+    /// [`RegistryError`], as [`Self::schema`]; an answer that isn't a list of names.
+    pub async fn subjects(&self) -> Result<Vec<String>, RegistryError> {
+        let what = "the subjects";
+        let req = self
+            .http
+            .get(format!("{}/subjects", self.url))
+            .header("accept", "application/vnd.schemaregistry.v1+json");
+        let (status, text) = self.send(req, Ctx::Read(what), false).await?;
+        let mut out: Vec<String> = self.noted(
+            serde_json::from_str(&text).map_err(|e| not_a_registry(what, status, &e.to_string())),
+        )?;
+        out.sort();
+        Ok(out)
     }
 
     /// The texts of `schema`'s references, and theirs, each by the name it is imported as. At
@@ -444,15 +497,27 @@ impl SchemaRegistry {
         if status == 404 {
             return Ok(None);
         }
-        serde_json::from_str::<Fetched>(&text)
-            .map(Some)
-            .map_err(|e| not_a_registry(what, status, &e.to_string()))
+        self.noted(
+            serde_json::from_str::<Fetched>(&text)
+                .map(Some)
+                .map_err(|e| not_a_registry(what, status, &e.to_string())),
+        )
     }
 
     /// Sends `req` with the registry's authentication, and maps what isn't a success to an error:
     /// the same for a registration and a read. A 2xx answers its status and body (and a 404 does
-    /// when `not_found_ok`: the caller's rule).
+    /// when `not_found_ok`: the caller's rule). The outcome is the last answer.
     async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+        ctx: Ctx<'_>,
+        not_found_ok: bool,
+    ) -> Result<(u16, String), RegistryError> {
+        let r = self.request(req, ctx, not_found_ok).await;
+        self.noted(r)
+    }
+
+    async fn request(
         &self,
         mut req: reqwest::RequestBuilder,
         ctx: Ctx<'_>,
@@ -689,6 +754,35 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
         assert_eq!(body, serde_json::json!({ "schema": "\"long\"" }));
         assert_eq!(req.header("authorization"), None);
+    }
+
+    /// The Sink panel's "reached": a request answered, not an id kept; a failure with its error.
+    #[tokio::test]
+    async fn the_last_answer_is_a_request_s_not_a_kept_id_s() {
+        let (url, _) = answering(200, r#"{"id":5}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.last_answer(), None, "no request yet");
+        r.register("t-value", SchemaType::Avro, "\"long\"")
+            .await
+            .unwrap();
+        let first = r.last_answer().unwrap();
+        assert_eq!(first.error, None);
+        r.register("t-value", SchemaType::Avro, "\"long\"")
+            .await
+            .unwrap();
+        assert_eq!(r.last_answer(), Some(first), "the kept id sent no request");
+        let (url, _) = answering(500, r#"{"error_code":50001,"message":"store down"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        let e = r
+            .register("t-value", SchemaType::Avro, "\"long\"")
+            .await
+            .unwrap_err();
+        assert_eq!(r.last_answer().unwrap().error, Some(e.to_string()));
+        // An answer that isn't the registry's JSON is a failure too.
+        let (url, _) = answering(200, "<html>");
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert!(r.subjects().await.is_err());
+        assert!(r.last_answer().unwrap().error.is_some());
     }
 
     #[tokio::test]
@@ -974,6 +1068,34 @@ mod tests {
         let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
         let s = r.latest("x-value").await.unwrap().unwrap();
         assert_eq!((s.id, s.text.as_str()), (12, "\"long\""));
+    }
+
+    /// The console's table page: a subject's latest version's number, and the subjects held.
+    #[tokio::test]
+    async fn a_subject_s_latest_version_and_the_subjects_are_read() {
+        let (url, requests) = answering(
+            200,
+            r#"{"subject":"x-value","version":3,"id":12,"schema":"\"long\""}"#,
+        );
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.latest_version("x-value").await, Ok(Some(3)));
+        assert_eq!(
+            requests.try_recv().unwrap().path,
+            "/subjects/x-value/versions/latest"
+        );
+        let (url, _) = answering(404, r#"{"error_code":40401,"message":"Subject not found"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.latest_version("x-value").await, Ok(None));
+        let (url, requests) = answering(200, r#"["b-value","a-key","a-value"]"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert_eq!(r.subjects().await.unwrap(), ["a-key", "a-value", "b-value"]);
+        assert_eq!(requests.try_recv().unwrap().path, "/subjects");
+        let (url, _) = answering(200, r#"{"not":"a list"}"#);
+        let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+        assert!(matches!(
+            r.subjects().await,
+            Err(RegistryError::ReadRefused { status: 200, .. })
+        ));
     }
 
     #[tokio::test]

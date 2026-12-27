@@ -34,7 +34,14 @@ export function liveFigures(): Figures {
       detail: {
         engine: 'postgres',
         head: 'pg:3/A41C9000',
-        slot: { name: 'da_orders', active: true, confirmed_flush: 'pg:3/A41C2B10', wal_held_bytes: 210 * 1024 ** 2 },
+        slot: {
+          name: 'da_orders',
+          active: true,
+          confirmed_flush: 'pg:3/A41C2B10',
+          restart_lsn: 'pg:3/A41C0000',
+          wal_held_bytes: 210 * 1024 ** 2,
+          wal_status: 'reserved',
+        },
         max_slot_wal_keep_size: 3 * 1024 ** 3,
         publication: { name: 'da_orders', tables: 14 },
       },

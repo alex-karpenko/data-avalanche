@@ -246,6 +246,7 @@ pub(crate) fn answer(
         "owner_epoch": s.owner_epoch,
         "worker": worker,
         "source": source,
+        "sink": w.map(|w| json!({ "detail": w.sink })),
         // Without a worker (stopped, or starting), the pipeline's halts from storage.
         "tables": match (w, halts) {
             (Some(w), _) => tables(p, s, w, halts, now),
@@ -392,7 +393,8 @@ mod tests {
 
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        CommitCost, HaltReason, PgDetail, SourceDetail, SourcePosition, TableRef,
+        CommitCost, HaltReason, KafkaSinkDetail, PgDetail, SinkDetail, SinkIncident, SourceDetail,
+        SourcePosition, TableRef,
     };
     use data_avalanche_pipeline::{SnapshotProgress, TableCommit, WorkerStatus};
     use data_avalanche_state::{Holder, TableHalt};
@@ -432,6 +434,16 @@ mod tests {
             })),
             source_read_at: Some(now),
             retained_bytes: Some(4096),
+            sink: Some(SinkDetail::Kafka(KafkaSinkDetail {
+                transactional_id: "data-avalanche-orders".into(),
+                committed: 12,
+                aborted: 1,
+                last_failure: Some(SinkIncident {
+                    fenced: true,
+                    ..SinkIncident::now(Some("fenced".into()))
+                }),
+                registry: None,
+            })),
             ..WorkerStatus::default()
         };
         w.committed(&TableCommit {
@@ -525,6 +537,13 @@ mod tests {
         assert!(v["worker"]["lag_seconds"].as_f64().unwrap() >= 90.0, "{v}");
         assert_eq!(v["source"]["detail"]["engine"], "postgres");
         assert_eq!(v["source"]["retained_bytes"], 4096);
+        let sink = &v["sink"]["detail"];
+        assert_eq!(
+            (&sink["sink"], &sink["committed"], &sink["aborted"]),
+            (&json!("kafka"), &json!(12), &json!(1))
+        );
+        assert_eq!(sink["last_failure"]["fenced"], true);
+        assert_eq!(sink["registry"], Value::Null);
         let orders = by_table(&v, "public.orders");
         assert_eq!(orders["state"], "streaming");
         assert_eq!(

@@ -11,11 +11,11 @@
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
-  import { at, reportsMergeCost } from '../model/facts';
+  import { at, reportsMergeCost, sinkName } from '../model/facts';
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
-  import { activity, header, marks, snapshotPanel, sourceLines, tableLines } from './detail';
+  import { activity, header, marks, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
 
@@ -41,7 +41,9 @@
   // What a copy does in the sink's words, and whether a job may truncate (DA-API-24).
   const sinkAt = $derived(page.detail?.sink ?? item?.sink);
   const words = $derived(sinkWords(sinkAt?.type, sinkAt?.write_mode));
-  const source = $derived(sourceLines(page.figures, thresholds(model.facts)));
+  const source = $derived(sourceLines(page.figures, thresholds(model.facts), (page.detail?.source ?? item?.source)?.detail));
+  const sink = $derived(sinkAt === undefined ? [] : sinkLines(sinkAt, page.figures, now));
+  const located = $derived(tables.some((t) => t.sink !== null));
   const snap = $derived(snapshotPanel(page.jobs, now));
   const lines = $derived(activity(page.events, now));
   const since = $derived(now / 1000 - SPAN_S);
@@ -172,13 +174,18 @@
       <h3>Tables · {tables.length}</h3>
       <table>
         <thead>
-          <tr><th>Table</th><th>State</th><th class="tick w8">Changes/min</th><th class="tick w10">Last commit</th><th>{merges ? 'Delta v' : 'Version'}</th>{#if merges}<th>Files / MERGE</th>{/if}<th>Schema</th></tr>
+          <tr>
+            <th>Table</th><th>State</th>{#if located}<th>{sinkAt?.type === 'kafka' ? 'Topic' : 'Folder'}</th>{/if}<th class="tick w8">Changes/min</th>
+            <th class="tick w10">Last commit</th><th>{merges ? 'Delta v' : words.version === 'version' ? 'Version' : 'Sequence'}</th>
+            {#if merges}<th>Files / MERGE</th>{/if}<th>Schema</th>
+          </tr>
         </thead>
         <tbody>
           {#each tables as t (t.table)}
             <tr>
               <td><a href={t.href}>{t.table}</a></td>
               <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
+              {#if located}<td class="muted">{t.sink ?? '—'}</td>{/if}
               <td class="tick">{t.changes ?? '—'}</td>
               <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
@@ -186,7 +193,7 @@
               <td class="schema">{t.schema}</td>
             </tr>
           {:else}
-            <tr><td colspan={merges ? 7 : 6} class="muted">No table known yet: no worker runs it, and none is halted.</td></tr>
+            <tr><td colspan={6 + (merges ? 1 : 0) + (located ? 1 : 0)} class="muted">No table known yet: no worker runs it, and none is halted.</td></tr>
           {/each}
         </tbody>
       </table>
@@ -195,7 +202,7 @@
     <aside>
       <section class={['panel', { stale }]}>
         <h3>Source</h3>
-        {#if page.figures?.source == null}
+        {#if page.figures !== null && page.figures.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
         {:else if source.length === 0}
           <p class="muted">
@@ -209,6 +216,17 @@
         {/if}
         {#if readAt !== null}<p class="muted">read {ago(readAt, now)}</p>{/if}
       </section>
+      {#if sink.length > 0 && sinkAt !== undefined}
+        <section class={['panel', { stale }]}>
+          <h3>Sink · {sinkName(sinkAt.type)}</h3>
+          <dl>
+            {#each sink as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
+          </dl>
+          {#if page.figures !== null && page.figures.source == null && sinkAt.type !== 'delta'}
+            <p class="muted">No worker runs it now: the sink's own figures come from the node that runs it.</p>
+          {/if}
+        </section>
+      {/if}
       <section class={['panel', { stale }]}>
         <h3>Snapshot</h3>
         {#if snap.current !== null}
@@ -348,6 +366,7 @@
   }
   dd {
     margin: 0;
+    overflow-wrap: anywhere;
   }
   dd.orange {
     color: var(--orange);
