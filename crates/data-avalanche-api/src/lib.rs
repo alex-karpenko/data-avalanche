@@ -17,6 +17,7 @@ mod cluster;
 mod config;
 mod console;
 mod events;
+mod facts;
 mod follow;
 mod generations;
 mod history;
@@ -391,7 +392,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                 "GET",
                 "/v1/pipelines",
                 Viewer,
-                "Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink",
+                "Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink with what their config says of them (`detail`, no credentials)",
                 &[(200, "the pipelines")],
             ),
             get(pipelines::list),

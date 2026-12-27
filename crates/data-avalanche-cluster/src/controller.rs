@@ -2118,6 +2118,10 @@ mod tests {
             SourceDetail::Mysql(data_avalanche_core::MySqlDetail {
                 head: f.source.wal_end(),
                 binlog_expire_seconds: expire,
+                server: "mysql".into(),
+                gtid_mode: None,
+                binlog_row_image: None,
+                server_id: None,
             })
         };
         f.source.set_detail(Some(detail(Some(604_800))));

@@ -286,8 +286,8 @@ async fn a_purged_file_follows_the_purge_action() {
     cleanup(&n).await;
 }
 
-/// The pipeline's page shows the server's write position, as the current position reads it, and
-/// how long the server keeps its binlogs (`0`: never expired, so none).
+/// The pipeline's page shows the server's write position, as the current position reads it, how
+/// long the server keeps its binlogs (`0`: never expired, so none), and its replication settings.
 #[tokio::test]
 async fn the_detail_shows_the_head_and_the_binlog_expiry() {
     require_it!();
@@ -309,6 +309,27 @@ async fn the_detail_shows_the_head_and_the_binlog_expiry() {
         .unwrap()
         .unwrap();
     assert_eq!(d.binlog_expire_seconds, (expire > 0).then_some(expire));
+    // The replication settings the start checks, as the server has them.
+    let version: String = a.query_first("SELECT VERSION()").await.unwrap().unwrap();
+    let mariadb = version.contains("MariaDB");
+    assert_eq!(d.server, if mariadb { "mariadb" } else { "mysql" });
+    assert_eq!(d.binlog_row_image.as_deref(), Some("FULL"));
+    let id: u64 = a
+        .query_first("SELECT @@GLOBAL.server_id")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.server_id, Some(id));
+    if mariadb {
+        assert_eq!(d.gtid_mode, None);
+    } else {
+        let mode: String = a
+            .query_first("SELECT @@GLOBAL.gtid_mode")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.gtid_mode, Some(mode));
+    }
     cleanup(&n).await;
 }
 

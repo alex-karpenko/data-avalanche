@@ -2470,6 +2470,10 @@ mod tests {
         let detail = SourceDetail::Mysql(data_avalanche_core::MySqlDetail {
             head: w.source.wal_end(),
             binlog_expire_seconds: Some(60),
+            server: "mysql".into(),
+            gtid_mode: None,
+            binlog_row_image: None,
+            server_id: None,
         });
         let sink = SinkDetail::ObjectStore(data_avalanche_core::ObjectSinkDetail {
             last_file: Some("s3://lake/p/public/a/dt=2026-12-27/part-1-e1.jsonl".into()),

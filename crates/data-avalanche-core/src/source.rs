@@ -543,6 +543,13 @@ pub struct MySqlDetail {
     /// `binlog_expire_logs_seconds`: how long the server keeps a binlog. `None` when it never
     /// expires them (`0`).
     pub binlog_expire_seconds: Option<u64>,
+    /// `mysql` or `mariadb`.
+    pub server: String,
+    /// MySQL's `gtid_mode` (`ON`, `OFF`, …); `None` on MariaDB, whose GTIDs are always on.
+    pub gtid_mode: Option<String>,
+    /// `binlog_row_image`: `FULL` is required (config §11.2).
+    pub binlog_row_image: Option<String>,
+    pub server_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1113,10 +1120,28 @@ mod tests {
         let my = SourceDetail::Mysql(MySqlDetail {
             head: SourcePosition::Pg(Lsn(0x30)),
             binlog_expire_seconds: Some(2_592_000),
+            server: "mysql".into(),
+            gtid_mode: Some("ON".into()),
+            binlog_row_image: Some("FULL".into()),
+            server_id: Some(1),
         });
         let v = serde_json::to_value(&my).unwrap();
         assert_eq!(v["engine"], "mysql");
         assert_eq!(v["binlog_expire_seconds"], 2_592_000);
+        assert_eq!(
+            (
+                &v["server"],
+                &v["gtid_mode"],
+                &v["binlog_row_image"],
+                &v["server_id"]
+            ),
+            (
+                &serde_json::json!("mysql"),
+                &serde_json::json!("ON"),
+                &serde_json::json!("FULL"),
+                &serde_json::json!(1)
+            )
+        );
     }
 
     #[test]

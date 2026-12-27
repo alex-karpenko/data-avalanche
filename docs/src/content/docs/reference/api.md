@@ -26,7 +26,7 @@ Pipelines: their state, and the lifecycle commands.
 
 ### `GET /v1/pipelines`
 
-Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink
+Every pipeline: its desired and actual states, its lag target, its holder, and its source and sink with what their config says of them (`detail`, no credentials)
 
 Least role: `viewer`.
 

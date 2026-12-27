@@ -428,25 +428,41 @@ impl MySqlConnector {
         }))
     }
 
-    /// The server's write position and how long it keeps its binlogs, for the pipeline's page.
+    /// The server's write position, how long it keeps its binlogs and its replication settings,
+    /// for the pipeline's page.
     pub async fn detail(&self) -> Result<Option<SourceDetail>, SourceError> {
         let head = self.position_now().await?;
-        let expire: Option<u64> = self
+        let flavour = self.flavour().await?;
+        let mysql = flavour == Flavour::Mysql;
+        let row: Option<BinlogSettings> = self
             .conn
-            .command("read the binlog expiry", |c| {
+            .command("read the binlog settings", move |c| {
                 Box::pin(async move {
-                    c.query_first("SELECT @@GLOBAL.binlog_expire_logs_seconds")
-                        .await
+                    // MariaDB has no `gtid_mode`: its GTIDs are always on.
+                    let gtid = if mysql { "@@GLOBAL.gtid_mode" } else { "NULL" };
+                    c.query_first(format!(
+                        "SELECT @@GLOBAL.binlog_expire_logs_seconds, @@GLOBAL.binlog_row_image, \
+                         @@GLOBAL.server_id, {gtid}"
+                    ))
+                    .await
                 })
             })
             .await?;
+        let (expire, row_image, server_id, gtid_mode) = row.unwrap_or_default();
         Ok(Some(SourceDetail::Mysql(MySqlDetail {
             head,
             // 0: the server never expires its binlogs.
             binlog_expire_seconds: expire.filter(|s| *s > 0),
+            server: if mysql { "mysql" } else { "mariadb" }.into(),
+            gtid_mode,
+            binlog_row_image: row_image,
+            server_id,
         })))
     }
 }
+
+/// `binlog_expire_logs_seconds`, `binlog_row_image`, `server_id` and `gtid_mode` (`NULL` on MariaDB).
+type BinlogSettings = (Option<u64>, Option<String>, Option<u64>, Option<String>);
 
 #[cfg(test)]
 mod tests {
