@@ -164,7 +164,12 @@ impl Plans {
             return Ok(Arc::clone(p));
         }
         let plan = Arc::new(build()?);
-        lock().push((opts.clone(), Arc::clone(&plan)));
+        // Another thread may have built the same plan meanwhile: the one first kept is shared.
+        let mut plans = lock();
+        if let Some((_, p)) = plans.iter().find(|(o, _)| o == opts) {
+            return Ok(Arc::clone(p));
+        }
+        plans.push((opts.clone(), Arc::clone(&plan)));
         Ok(plan)
     }
 }

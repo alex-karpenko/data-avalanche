@@ -232,6 +232,33 @@ fn transactional_producer(prefix: &str) -> FutureProducer {
     p
 }
 
+/// Waits (30 s at most) until a `read_committed` read of partition 0 of `topic` sees `n`
+/// messages: `commit_transaction` returns before the partition's commit marker lands, and until
+/// it does the last stable offset is behind the messages.
+async fn committed(topic: &str, n: usize) {
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", BROKER)
+        .set("group.id", format!("{topic}-committed"))
+        .set("enable.auto.commit", "false")
+        .set("isolation.level", "read_committed")
+        .create()
+        .unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, 0, Offset::Beginning)
+        .unwrap();
+    consumer.assign(&tpl).unwrap();
+    let (mut seen, until) = (0, std::time::Instant::now() + Duration::from_secs(30));
+    while seen < n {
+        assert!(
+            std::time::Instant::now() < until,
+            "{topic}: {seen} of {n} committed"
+        );
+        if matches!(consumer.poll(Duration::from_millis(200)), Some(Ok(_))) {
+            seen += 1;
+        }
+    }
+}
+
 async fn send(p: &FutureProducer, topic: &str, partition: i32, value: Value) {
     p.send(
         FutureRecord::to(topic)
@@ -1398,6 +1425,7 @@ async fn a_replay_of_a_transactional_topic_leaves_a_fingerprint() {
         send(&tx, &topic, 0, json!({"op": "c", "id": i})).await;
     }
     tx.commit_transaction(T).unwrap();
+    committed(&topic, 3).await;
     let c = connector(&pipeline(&prefix, "public.*", ""));
     let table = TableRef::new("public", "orders");
     let StartPlan::Snapshot { from, .. } = c
@@ -2509,12 +2537,15 @@ mod debezium_json {
             on(1, OLD, json!({"id": 4, "v": "d"})),
             on(0, NEW, json!({"id": 5, "v": "e", "w": 5})),
             on(1, OLD, json!({"id": 6, "v": "f"})),
+            // An older writer on partition 0 after its newer ones (a partition's order is kept),
+            // so whichever partition is read first, an older message follows a newer one.
+            on(0, OLD, json!({"id": 7, "v": "g"})),
         ] {
             send_dbz(&p, &topic, partition, key.as_deref(), &value).await;
         }
         let mut signals = 0;
         let mut w = BTreeMap::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             for item in transaction(&mut s).await {
                 match item {
                     StreamItem::SchemaSignal { .. } => signals += 1,
@@ -2538,6 +2569,7 @@ mod debezium_json {
                 (4, C::Null),
                 (5, C::Int32(5)),
                 (6, C::Null),
+                (7, C::Null),
             ])
         );
         s.close().await.unwrap();

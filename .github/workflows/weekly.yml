@@ -42,7 +42,7 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: astral-sh/setup-uv@v10.4.2
-      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs).
+      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs, and kafka_source.rs but Debezium's).
       - name: Start PostgreSQL ${{ matrix.version }}, RustFS, Jaeger, Kafka and its registry
         run: |
           docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "postgres-${{ matrix.version }}" rustfs jaeger kafka schema-registry
@@ -119,7 +119,7 @@ jobs:
         run: test-infra/reserve-ports.sh
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: astral-sh/setup-uv@v10.4.2
-      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs).
+      # Kafka and its registry: the E2E's Kafka scenarios (kafka.rs, and kafka_source.rs but Debezium's).
       - name: Start ${{ matrix.service }}, mysql-84, RustFS, Jaeger, Kafka and its registry
         run: |
           docker compose -f test-infra/compose.yaml --profile matrix up -d --wait "${{ matrix.service }}" mysql-84 rustfs jaeger kafka schema-registry

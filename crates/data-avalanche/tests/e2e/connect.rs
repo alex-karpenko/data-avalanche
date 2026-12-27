@@ -92,7 +92,9 @@ pub async fn debezium(
 ) {
     let name = e.topic_prefix();
     let c = client();
-    let stale = format!("e2e_{}_", e.test);
+    // Every `e2e_*` connector: the tests run one at a time, so any is a leftover (a failed
+    // scenario's connector keeps its slot active, and its WAL growing, until deleted).
+    let stale = "e2e_";
     let listed = c
         .get(format!("{CONNECT}/connectors"))
         .send()
@@ -102,10 +104,10 @@ pub async fn debezium(
         .await
         .expect("its answer");
     let listed: Vec<String> = serde_json::from_str(&listed).expect("a list of connectors");
-    for old in listed.iter().filter(|n| n.starts_with(&stale)) {
+    for old in listed.iter().filter(|n| n.starts_with(stale)) {
         delete(&c, old).await;
     }
-    drop_slot(e).await;
+    sweep(e).await;
     let mut config = json!({
         "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
         "database.hostname": host(e), "database.port": "5432",
@@ -195,6 +197,36 @@ async fn delete(c: &reqwest::Client, name: &str) {
         },
     )
     .await;
+}
+
+/// Drops every leftover connector slot (`e2e_*_dbz`) once no walsender holds it, and the
+/// publications (`e2e_*_dbz_pub`) of slots that are gone, on the test's PostgreSQL server.
+async fn sweep(e: &E2e) {
+    eventually(
+        "the connectors' slots are free",
+        Duration::from_secs(30),
+        async || {
+            !e.db
+                .any("SELECT 1 FROM pg_replication_slots WHERE slot_name LIKE 'e2e\\_%\\_dbz' AND active")
+                .await
+        },
+    )
+    .await;
+    e.db.exec(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+         WHERE slot_name LIKE 'e2e\\_%\\_dbz' AND NOT active",
+    )
+    .await
+    .expect("the leftover slots dropped");
+    e.db.exec(
+        "DO $$ DECLARE r record; BEGIN
+           FOR r IN SELECT pubname FROM pg_publication WHERE pubname LIKE 'e2e\\_%\\_dbz\\_pub' LOOP
+             EXECUTE format('DROP PUBLICATION %I', r.pubname);
+           END LOOP;
+         END $$",
+    )
+    .await
+    .expect("the leftover publications dropped");
 }
 
 /// Drops the connector's slot once no walsender holds it (a deleted connector's task stops

@@ -81,7 +81,20 @@ impl RegistryDown {
 
 impl Drop for RegistryDown {
     fn drop(&mut self) {
-        docker(&["start", REGISTRY_CONTAINER]);
+        // Dropped while a test's assertion unwinds, a panic here would abort the whole binary:
+        // then best effort, and say what failed.
+        let unwinding = std::thread::panicking();
+        let started = std::process::Command::new("docker")
+            .args(["start", REGISTRY_CONTAINER])
+            .output();
+        if !started.as_ref().is_ok_and(|o| o.status.success()) {
+            let message = format!("the registry's container didn't start: {started:?}");
+            if unwinding {
+                eprintln!("{message}");
+                return;
+            }
+            panic!("{message}");
+        }
         for _ in 0..120 {
             let up = std::process::Command::new("curl")
                 .args(["-sf", &format!("{REGISTRY}/subjects")])
@@ -93,7 +106,11 @@ impl Drop for RegistryDown {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        panic!("the registry doesn't answer after its start");
+        if unwinding {
+            eprintln!("the registry doesn't answer after its start");
+        } else {
+            panic!("the registry doesn't answer after its start");
+        }
     }
 }
 

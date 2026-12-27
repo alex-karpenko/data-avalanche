@@ -1138,23 +1138,39 @@ mod tests {
             c("f", V::Float64),
             c("v", V::Text),
         ];
-        let holds = |writer: &[ColumnSchema]| holds(&known, writer);
-        assert!(holds(&known));
-        assert!(holds(&[c("id", V::Int64).not_null(), c("v", V::Text)]));
-        assert!(holds(&[
+        let held = |writer: &[ColumnSchema]| holds(&known, writer);
+        assert!(held(&known));
+        assert!(held(&[c("id", V::Int64).not_null(), c("v", V::Text)]));
+        assert!(held(&[
             c("id", V::Int64).not_null(),
             c("n", V::Int32),
             c("f", V::Float32),
             c("v", V::Text).not_null(),
         ]));
-        assert!(!holds(&[c("id", V::Int64).not_null(), c("w", V::Int32)]));
-        assert!(!holds(&[c("id", V::Int64).not_null(), c("n", V::Text)]));
-        assert!(!holds(&[c("id", V::Int64), c("v", V::Text)]));
-        assert!(!holds(&[c("v", V::Text)]));
+        assert!(!held(&[c("id", V::Int64).not_null(), c("w", V::Int32)]));
+        assert!(!held(&[c("id", V::Int64).not_null(), c("n", V::Text)]));
+        assert!(!held(&[c("id", V::Int64), c("v", V::Text)]));
+        assert!(!held(&[c("v", V::Text)]));
         let narrow = [c("id", V::Int64).not_null(), c("n", V::Int16)];
-        assert!(!super::holds(
+        assert!(!holds(
             &narrow,
             &[c("id", V::Int64).not_null(), c("n", V::Int32)]
+        ));
+        // The same type under another logical type is another column.
+        let json = ColumnSchema {
+            logical: data_avalanche_core::LogicalType::Json,
+            ..c("v", V::Text)
+        };
+        assert!(!held(&[c("id", V::Int64).not_null(), json]));
+        // A nullable writer column isn't held by a NOT NULL one that isn't the key.
+        let strict = [c("id", V::Int64).not_null(), c("m", V::Int64).not_null()];
+        assert!(holds(
+            &strict,
+            &[c("id", V::Int64).not_null(), c("m", V::Int64).not_null()]
+        ));
+        assert!(!holds(
+            &strict,
+            &[c("id", V::Int64).not_null(), c("m", V::Int64)]
         ));
     }
 

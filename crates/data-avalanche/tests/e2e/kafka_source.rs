@@ -32,8 +32,10 @@ fn upstream(test: &str, kafka: &str, sink: &str) -> String {
 }
 
 /// The test's process started, and its Kafka pipeline restarted (`POST …/restart`) once the
-/// upstream pipeline has written `table`'s topic: a pipeline resolves its tables at its start, so
-/// a topic created after it is read from its next (the upstream creates it at its own start).
+/// upstream pipeline has committed a message to `table`'s topic: a pipeline resolves its tables
+/// at its start, so a topic created after it is read from its next (the upstream creates it at
+/// its own start). A `read_committed` read decides, not the watermarks, which count the open
+/// transaction's messages too.
 async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
     let mut p = e.start(&[]);
     p.ready().await;
@@ -41,7 +43,7 @@ async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
     eventually(
         "the upstream wrote its topic",
         Duration::from_secs(60),
-        async || count(&topic) > 0,
+        async || !raw(&topic).is_empty(),
     )
     .await;
     let (code, body) = p.ask(&e.test, "restart").await;
@@ -235,9 +237,10 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
     )
     .await;
     let p = started_after_the_topic(&e, "items").await;
-    let ids = async || {
-        e.files("items")
-            .await
+    // The changelog's rows (the files') and their `(op, id)`, from one read.
+    let rows = async || {
+        let files = e.files("items").await;
+        let all: Vec<_> = files
             .iter()
             .map(|v| {
                 (
@@ -245,12 +248,13 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
                     v["id"].as_i64().unwrap(),
                 )
             })
-            .collect::<Vec<_>>()
+            .collect();
+        (files, all)
     };
     eventually(
         "the topic's rows replayed",
         Duration::from_secs(60),
-        async || ids().await.len() >= 3,
+        async || rows().await.1.len() >= 3,
     )
     .await;
     e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
@@ -258,14 +262,13 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
     eventually(
         "the update and the delete",
         Duration::from_secs(60),
-        async || ids().await.len() >= 5,
+        async || rows().await.1.len() >= 5,
     )
     .await;
     // An upsert topic's row is an upsert (`U`), its tombstone a delete (`D`): the replay's three
     // rows, in the upstream's copy's order, then the transaction's two (the sink writes a
     // flush's deletes before its upserts).
-    let files = e.files("items").await;
-    let all = ids().await;
+    let (files, all) = rows().await;
     let mut first: Vec<_> = all[..3].to_vec();
     first.sort();
     assert_eq!(
@@ -334,7 +337,14 @@ async fn the_registry_down_and_back_loses_nothing() {
         let _down = RegistryDown::new();
         let (code, body) = p.ask(&e.test, "resume").await;
         assert_eq!(code, 202, "{body}");
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // The reader met the outage: the log has the registry's failed fetch (the error's own
+        // text, `RegistryError::Unreachable`), not only the passing of time.
+        eventually(
+            "the reader's failed registry fetch",
+            Duration::from_secs(60),
+            async || p.log().contains("the schema registry at"),
+        )
+        .await;
         assert!(
             e.halts().await.tables.is_empty(),
             "no halt while it is down"
