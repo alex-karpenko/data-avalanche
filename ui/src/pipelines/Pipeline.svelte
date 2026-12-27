@@ -202,7 +202,7 @@
     <aside>
       <section class={['panel', { stale }]}>
         <h3>Source</h3>
-        {#if page.figures?.source == null}
+        {#if page.figures !== null && page.figures.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
         {:else if source.length === 0}
           <p class="muted">

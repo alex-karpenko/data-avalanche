@@ -552,8 +552,8 @@ pub struct KafkaClient {
     pub properties: BTreeMap<String, String>,
 }
 
-/// The markers topic's default name after the sink's prefix: `<prefix>._data_avalanche_markers`.
-pub const KAFKA_MARKERS_SUFFIX: &str = "_data_avalanche_markers";
+/// The markers topic's default name after the sink's prefix (core's, kept here under its old path).
+pub use data_avalanche_core::KAFKA_MARKERS_SUFFIX;
 
 /// The default `sink.kafka.topic`: one topic per table, Debezium's names.
 pub const KAFKA_TOPIC_DEFAULT: &str = "{prefix}.{schema}.{table}";

@@ -11,8 +11,9 @@ use data_avalanche_kafka::RegistryConfig;
 use data_avalanche_kafka::{KafkaClient, RESERVED, topic_name_error};
 
 /// The suffix of the default markers topic, after the sink's prefix:
-/// `<prefix>._data_avalanche_markers`. It has [`RESERVED`], which no table's topic has.
-pub const MARKERS_SUFFIX: &str = "_data_avalanche_markers";
+/// `<prefix>._data_avalanche_markers`. It has [`RESERVED`], which no table's topic has. Core's
+/// constant, shared with the config's rules and the console.
+pub use data_avalanche_core::KAFKA_MARKERS_SUFFIX as MARKERS_SUFFIX;
 
 /// The default topic template: one topic per table, Debezium's name (D-M20c.15).
 pub const TOPIC_DEFAULT: &str = "{prefix}.{schema}.{table}";

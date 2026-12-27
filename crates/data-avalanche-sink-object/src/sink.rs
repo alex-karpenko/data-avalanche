@@ -54,6 +54,30 @@ fn sequence_of(name: &str) -> Option<u64> {
     (digits.len() == 20).then(|| digits.parse().ok()).flatten()
 }
 
+/// A day's files (sorted by name) as a reader keeps them: of the files that share a sequence,
+/// only the highest epoch's (a stale node's late write at a committed sequence is no file of the
+/// log).
+fn one_per_sequence(files: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let epoch_of = |name: &str| {
+        name.split_once("-e")
+            .and_then(|(_, rest)| rest.split('.').next())
+            .and_then(|e| e.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut kept: Vec<(String, u64)> = Vec::with_capacity(files.len());
+    for file in files {
+        match kept.last_mut() {
+            Some(last) if sequence_of(&last.0) == sequence_of(&file.0) => {
+                if epoch_of(&file.0) > epoch_of(&last.0) {
+                    *last = file;
+                }
+            }
+            _ => kept.push(file),
+        }
+    }
+    kept
+}
+
 fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
         reason: reason.into(),
@@ -339,7 +363,7 @@ impl ObjectSink {
                     .try_collect()
                     .await?;
                 files.sort();
-                Ok::<_, object_store::Error>((day, files))
+                Ok::<_, object_store::Error>((day, one_per_sequence(files)))
             }
         };
         let newest = days.iter().max().cloned();

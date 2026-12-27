@@ -319,8 +319,12 @@ describe("a pipeline's page", () => {
     flushSync();
     const sinkPanel = () => [...target.querySelectorAll('aside section')].find((s) => s.querySelector('h3')?.textContent?.startsWith('Sink'));
     expect(sinkPanel()?.textContent).not.toContain('No worker runs it now');
+    // The Source panel too: before the first read it says nothing misleading.
+    expect(target.querySelector('aside')?.textContent).not.toContain('No worker runs it now');
+    expect(target.querySelector('aside')?.textContent).toContain('Not read yet');
     page.figures = { ...liveFigures(), source: null, worker: null };
     flushSync();
+    expect(target.querySelector('aside')?.textContent).toContain("No worker runs it now: the source's detail");
     expect(sinkPanel()?.textContent).toContain("No worker runs it now: the sink's own figures come from the node that runs it.");
   });
 

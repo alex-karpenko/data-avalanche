@@ -414,6 +414,10 @@ pub struct ObjectSinkDetail {
     pub last_file_at: Option<jiff::Timestamp>,
 }
 
+/// The markers topic's default name after the sink's prefix: `<prefix>._data_avalanche_markers`.
+/// The sink's, the config's cross-rules and the console's.
+pub const KAFKA_MARKERS_SUFFIX: &str = "_data_avalanche_markers";
+
 /// A Kafka sink's producer `transactional.id`: one per pipeline, so that a new owner's
 /// `init_transactions` fences the old one's producer (probe K2). The sink's and the console's.
 #[must_use]

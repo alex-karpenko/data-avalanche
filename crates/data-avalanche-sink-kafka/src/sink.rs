@@ -604,7 +604,7 @@ impl KafkaSink {
     /// aborted (or lost with its producer). A `begin_transaction` that failed began nothing.
     fn failed(&self, reason: String, fenced: bool, begun: bool) {
         let mut d = self.detail.lock().expect("not poisoned");
-        d.aborted += u64::from(begun);
+        d.aborted += aborted_count(begun);
         d.last_failure = Some(SinkIncident {
             fenced,
             ..SinkIncident::now(Some(reason))
@@ -777,7 +777,7 @@ impl KafkaSink {
         };
         // A transaction older than its timeout is aborted by the broker the same way as a fence
         // (probe K4): that is no fence, the producer is rebuilt and the append retried.
-        let fenced = class == Class::Fenced && began.elapsed() < self.config.transaction_timeout;
+        let fenced = is_fence(class, began.elapsed(), self.config.transaction_timeout);
         self.failed(reason.clone(), fenced, begun);
         // The state stays `Idle` below, but for a fence.
         match class {
@@ -1031,6 +1031,19 @@ fn registry_error(table: &TableRef, e: &RegistryError) -> SinkError {
     } else {
         permanent(reason)
     }
+}
+
+/// Whether a failed transaction was fenced by a newer producer: the class says fenced, and the
+/// transaction was younger than its timeout (an older one the broker aborted for its timeout,
+/// probe K4: no fence, the producer is rebuilt and the append retried).
+fn is_fence(class: Class, elapsed: Duration, timeout: Duration) -> bool {
+    class == Class::Fenced && elapsed < timeout
+}
+
+/// What a failed transaction adds to the aborted count: one that began, not a failed
+/// `begin_transaction` (it began nothing).
+fn aborted_count(begun: bool) -> u64 {
+    u64::from(begun)
 }
 
 fn fenced_ensure(table: &TableRef) -> SinkError {
@@ -1479,4 +1492,27 @@ fn merged_position(
         Some(s) if !reposition => s.committed_position.union(&marker.committed_position)?,
         _ => marker.committed_position.clone(),
     })
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    /// I3: a transaction the broker aborted for its timeout is no fence; a young one is.
+    #[test]
+    fn a_timeout_s_abort_is_not_a_fence() {
+        let timeout = Duration::from_secs(60);
+        assert!(is_fence(Class::Fenced, Duration::from_secs(1), timeout));
+        assert!(!is_fence(Class::Fenced, timeout, timeout));
+        assert!(!is_fence(Class::Fenced, timeout * 2, timeout));
+        assert!(!is_fence(Class::Transient, Duration::ZERO, timeout));
+        assert!(!is_fence(Class::Permanent, Duration::ZERO, timeout));
+    }
+
+    /// T1a: a `begin_transaction` that failed began nothing, so it is not counted as aborted.
+    #[test]
+    fn a_failed_begin_is_not_an_aborted_transaction() {
+        assert_eq!(aborted_count(true), 1);
+        assert_eq!(aborted_count(false), 0);
+    }
 }

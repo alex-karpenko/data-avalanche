@@ -167,11 +167,20 @@ pub(crate) fn topic_in<C: ClientContext>(
     let Some(t) = md.topics().iter().find(|t| t.name() == topic) else {
         return Ok(TopicMeta::Absent);
     };
-    Ok(match t.error().map(RDKafkaErrorCode::from) {
-        None => TopicMeta::Partitions(t.partitions().iter().map(|p| p.id()).collect()),
+    Ok(topic_meta(
+        t.error().map(RDKafkaErrorCode::from),
+        t.partitions().iter().map(|p| p.id()).collect(),
+    ))
+}
+
+/// A listed topic's class from its metadata error: only `UnknownTopicOrPartition` means the
+/// cluster doesn't hold it, another error leaves the topic's state unknown (M1).
+fn topic_meta(error: Option<RDKafkaErrorCode>, partitions: Vec<i32>) -> TopicMeta {
+    match error {
+        None => TopicMeta::Partitions(partitions),
         Some(RDKafkaErrorCode::UnknownTopicOrPartition) => TopicMeta::Absent,
         Some(code) => TopicMeta::Failed(code),
-    })
+    }
 }
 
 /// Whether a `cleanup.policy` value includes `compact`.
@@ -199,4 +208,25 @@ pub(crate) fn upsert_topic_warning(topic: &str, policy: &str) -> Option<String> 
             "the upsert topic {topic} also deletes (cleanup.policy {policy:?}): rows unchanged for longer than its retention.ms age out; set cleanup.policy=compact"
         )
     })
+}
+
+#[cfg(test)]
+mod topic_meta_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unknown_topic_is_absent() {
+        use RDKafkaErrorCode as C;
+        assert_eq!(
+            topic_meta(None, vec![0, 1]),
+            TopicMeta::Partitions(vec![0, 1])
+        );
+        assert_eq!(
+            topic_meta(Some(C::UnknownTopicOrPartition), vec![]),
+            TopicMeta::Absent
+        );
+        for code in [C::TopicAuthorizationFailed, C::LeaderNotAvailable] {
+            assert_eq!(topic_meta(Some(code), vec![]), TopicMeta::Failed(code));
+        }
+    }
 }

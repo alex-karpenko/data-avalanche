@@ -40,11 +40,11 @@ pub use logical::{LogicalType, LogicalTypeError, MAX_LIST_DEPTH};
 pub use position::{PositionError, SourcePosition};
 pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_compatible};
 pub use sink::{
-    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, KafkaOffsets, KafkaSinkDetail,
-    KafkaTableFacts, ObjectSinkDetail, ObjectTableFacts, PartitionField, PartitionTransform,
-    SchemaOp, Sink, SinkCapabilities, SinkDetail, SinkError, SinkIncident, SinkKind,
-    SinkTableState, SnapshotStep, TableFacts, TableSinkFacts, TableSpec, TransformKind, TxnPin,
-    WriteMode, kafka_transactional_id,
+    CommitCost, CommitMarker, CommitOutcome, EvolveOutcome, KAFKA_MARKERS_SUFFIX, KafkaOffsets,
+    KafkaSinkDetail, KafkaTableFacts, ObjectSinkDetail, ObjectTableFacts, PartitionField,
+    PartitionTransform, SchemaOp, Sink, SinkCapabilities, SinkDetail, SinkError, SinkIncident,
+    SinkKind, SinkTableState, SnapshotStep, TableFacts, TableSinkFacts, TableSpec, TransformKind,
+    TxnPin, WriteMode, kafka_transactional_id,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KafkaDetail,

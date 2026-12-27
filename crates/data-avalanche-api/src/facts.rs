@@ -78,7 +78,7 @@ pub(crate) fn sink(cloud: Cloud, p: &Pipeline) -> Value {
                 "sasl_mechanism": k.client.sasl.as_ref().map(|a| a.mechanism.as_str()),
                 "topic": k.topic,
                 "markers_topic": k.markers_topic.clone().unwrap_or_else(|| {
-                    format!("{}.{}", s.prefix, data_avalanche_config::KAFKA_MARKERS_SUFFIX)
+                    format!("{}.{}", s.prefix, data_avalanche_core::KAFKA_MARKERS_SUFFIX)
                 }),
                 "transactional_id": kafka_transactional_id(&p.id),
                 "encoding": k.encoding.as_str(),

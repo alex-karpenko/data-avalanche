@@ -442,7 +442,7 @@ async fn a_table_s_facts_count_only_the_files_the_marker_counts() {
     );
     let (today_files, today_bytes) = (files.today_files, files.today_bytes);
     for stray in ["part-00000000000000000002-e0000000001.jsonl", "notes.txt"] {
-        let key = format!("p/public/items/{}/{stray}", files.today);
+        let key = format!("lake/p/public/items/{}/{stray}", files.today);
         store
             .put(&Path::from(key.as_str()), PutPayload::from(vec![b'x'; 64]))
             .await
@@ -458,6 +458,52 @@ async fn a_table_s_facts_count_only_the_files_the_marker_counts() {
         (files.today_files, files.today_bytes),
         (today_files, today_bytes)
     );
+}
+
+/// Of the files that share a sequence only the highest epoch's count (a stale node's late
+/// write at a committed sequence is no file of the log): one file, and that epoch's bytes.
+#[tokio::test]
+async fn a_table_s_facts_count_the_highest_epoch_of_a_sequence() {
+    let store = memory();
+    let s = created(&store).await;
+    let hour = (jiff::Timestamp::now().as_second() / 86_400 - DAY) * 24;
+    append(&s, log(&[(100, &[(1, "a")], hour)], false), 2).await;
+    let Some(TableSinkFacts::ObjectStore(files)) = s.facts(&items()).await.unwrap().unwrap().detail
+    else {
+        panic!("an object store table's facts")
+    };
+    let (today_files, today_bytes) = (files.today_files, files.today_bytes);
+    assert_eq!(today_files, 1);
+    let put = |name: &'static str, size: usize| {
+        let key = format!("lake/p/public/items/{}/{name}", files.today);
+        let store = store.clone();
+        async move {
+            store
+                .put(
+                    &Path::from(key.as_str()),
+                    PutPayload::from(vec![b'x'; size]),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let count = || async {
+        let Some(TableSinkFacts::ObjectStore(f)) = s.facts(&items()).await.unwrap().unwrap().detail
+        else {
+            panic!("an object store table's facts")
+        };
+        (f.today_files, f.today_bytes, f.last_file)
+    };
+    // A late write of an older epoch at the committed sequence: not counted.
+    put("part-00000000000000000001-e0000000001.jsonl", 64).await;
+    let (n, bytes, last) = count().await;
+    assert_eq!((n, bytes), (today_files, today_bytes));
+    assert!(last.unwrap().ends_with("-e0000000002.jsonl"));
+    // A higher epoch's file at that sequence replaces it: one file, its bytes.
+    put("part-00000000000000000001-e0000000003.jsonl", 77).await;
+    let (n, bytes, last) = count().await;
+    assert_eq!((n, bytes), (1, 77));
+    assert!(last.unwrap().ends_with("-e0000000003.jsonl"));
 }
 
 #[tokio::test]
