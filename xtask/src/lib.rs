@@ -13,6 +13,7 @@ mod config;
 pub mod deps;
 mod examples;
 mod halts;
+mod metrics;
 mod rules;
 
 use std::path::{Path, PathBuf};
@@ -43,6 +44,7 @@ pub fn generated() -> Vec<(PathBuf, String)> {
         (reference.join("validation-rules.md"), rules::page()),
         (reference.join("api.md"), api::page()),
         (reference.join("halt-codes.md"), halts::page()),
+        (reference.join("metrics.md"), metrics::page()),
         (PathBuf::from("docs/public/openapi.json"), api::document()),
     ]
 }

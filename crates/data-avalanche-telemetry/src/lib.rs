@@ -13,9 +13,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+mod catalogue;
 mod process;
 mod traces;
 
+pub use catalogue::{MetricFamily, catalogue};
 pub use process::{
     PROCESS_SAMPLE, ProcessFigures, Reading, read_process, read_process_at, sample_process,
 };
@@ -494,12 +496,12 @@ impl Metrics {
         );
         r.register(
             "reconcile_log_entries",
-            "Stream transactions the snapshot reconciler keeps (DA-SNAP-11)",
+            "Stream transactions the snapshot reconciler keeps",
             f.reconcile_log_entries.clone(),
         );
         r.register(
             "reconcile_log_keys",
-            "Keys the snapshot reconciler's transactions wrote (DA-SNAP-11)",
+            "Keys the snapshot reconciler's transactions wrote",
             f.reconcile_log_keys.clone(),
         );
         r.register(

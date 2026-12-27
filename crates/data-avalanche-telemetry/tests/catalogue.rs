@@ -589,3 +589,80 @@ fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashbo
         }
     }
 }
+
+#[test]
+fn the_catalogue_has_every_family_with_its_labels() {
+    let families = data_avalanche_telemetry::catalogue();
+    assert_eq!(families.len(), 41);
+    for f in &families {
+        assert!(
+            matches!(f.kind.as_str(), "counter" | "gauge" | "histogram"),
+            "{}",
+            f.name
+        );
+        assert!(!f.help.is_empty(), "{}", f.name);
+    }
+    let find = |name: &str| {
+        families
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"))
+    };
+    for (name, extra) in CATALOGUE {
+        let base = name.strip_suffix("_count").unwrap_or(name);
+        let f = families
+            .iter()
+            .find(|f| f.name == *name || f.name == base)
+            .unwrap_or_else(|| panic!("{name} isn't in the catalogue"));
+        let want: Vec<&str> = match extra {
+            Some(extra) => PIPELINE.iter().chain(*extra).copied().collect(),
+            None => Vec::new(),
+        };
+        let have: BTreeSet<&str> = f
+            .labels
+            .iter()
+            .map(String::as_str)
+            .filter(|l| *l != "table")
+            .collect();
+        assert_eq!(have, want.into_iter().collect::<BTreeSet<_>>(), "{name}");
+    }
+    let read = find("data_avalanche_rows_read_total");
+    assert_eq!(read.kind, "counter");
+    assert_eq!(read.labels, ["pipeline", "source_host", "source_db", "op"]);
+    assert!(!read.per_table);
+    assert!(find("data_avalanche_rows_written_total").per_table);
+    let tabled: BTreeSet<&str> = families
+        .iter()
+        .filter(|f| f.per_table)
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        tabled,
+        PER_TABLE.iter().map(|(n, _)| *n).collect::<BTreeSet<_>>()
+    );
+}
+
+#[test]
+fn every_registered_family_has_a_sample() {
+    let families = data_avalanche_telemetry::catalogue();
+    let text = Metrics::new().encode();
+    for line in text.lines().filter_map(|l| l.strip_prefix("# HELP ")) {
+        let name = line.split(' ').next().unwrap_or_default();
+        assert!(
+            families
+                .iter()
+                .any(|f| f.name == name || f.name.strip_suffix("_total") == Some(name)),
+            "{name} has no sample in catalogue()'s registry"
+        );
+    }
+    for f in &families {
+        assert!(!f.kind.is_empty(), "{} has no sample", f.name);
+    }
+}
+
+#[test]
+fn help_texts_name_no_gap_id() {
+    for f in data_avalanche_telemetry::catalogue() {
+        assert!(!f.help.contains("DA-"), "{}: {}", f.name, f.help);
+    }
+}

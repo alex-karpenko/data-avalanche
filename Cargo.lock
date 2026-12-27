@@ -7657,6 +7657,7 @@ dependencies = [
  "data-avalanche-api",
  "data-avalanche-config",
  "data-avalanche-core",
+ "data-avalanche-telemetry",
  "rcgen",
  "reqwest 0.13.5",
  "serde",
