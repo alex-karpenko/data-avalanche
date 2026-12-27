@@ -356,8 +356,8 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     ),
     f(
         "globals.console.prometheus.url",
-        Note("required"),
-        "Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Absent, the console uses its built-in history only. Required in the block (V-137).",
+        Note("required with prometheus"),
+        "Where chart ranges older than the built-in history come from: Prometheus's base URL, http or https (V-130). Required once the `prometheus` block is given (V-137); without the block, the console uses its built-in history only.",
     ),
     f(
         "globals.console.prometheus.basic.user",

@@ -562,7 +562,34 @@ Each item names what it was checked against. The report quotes the line.
 
 ## Deviations found during execution
 
-(none yet)
+- **Every task:** each task's review fixes are extra commits beyond the plan's one commit per
+  task.
+- **T1:** `BINLOG_PAYLOAD_INVALID`'s recovery is written from the code, not in the plan's
+  suggested words: restart first; a re-snapshot under `binlog_purge_action: re_snapshot` only
+  once the server has purged past the position, per mode.
+- **T2:** `Metrics` now records the names it registers (an `add` helper, `Metrics::registered()`),
+  so the catalogue's test sees a family that is set nowhere.
+- **T3:** the sinks' table has seven decimal rows (Parquet's physical type follows the precision),
+  and Kafka Connect and Protobuf columns. The out-of-range key halts only in mirror mode.
+- **T4:** the services in `compose.yaml`'s default profile count as "every change" (`ci.yml` runs
+  `test-infra/up.sh`, which starts them). Real GCS isn't run from forks, and the page says so.
+- **T5:** the required set widened from the plan's six rules to every rule that makes a key
+  required: 33 rules and 5 keys of `rules/structure.rs` (the table is in the task's report),
+  `config_version` among them. `state.bucket`'s Default reads "required with sink.type kafka;
+  else sink.bucket".
+- **T6:**
+  - `globals.console.prometheus.url`'s Default reads "required with prometheus", and its
+    description says the URL is required once the block is given: "required" beside "Absent, the
+    console uses its built-in history only" read as a contradiction (T5's re-review).
+  - The docs site's own description (`docs/astro.config.mjs`) names the Kafka source, as
+    `index.md`'s does.
+  - The Kafka sink's ACLs add `Describe` on the markers reader's group
+    (`data-avalanche-<id>-markers`), against the plan's "no group ACL". The reader commits nothing,
+    but librdkafka 2.16.0 (vendored by `rdkafka-sys` 4.11.1) creates a group handle for any
+    `group.id` and looks up its coordinator from the start (`rdkafka_cgrp.c`,
+    `RD_KAFKA_CGRP_STATE_QUERY_COORD`); Kafka authorizes that lookup with the group's `Describe`,
+    and librdkafka passes a `GROUP_AUTHORIZATION_FAILED` to the consumer, whose poll in
+    `markers.rs` (`read_to`) fails the read. From the code; no run here had an authorizer.
 
 ## After the last task
 

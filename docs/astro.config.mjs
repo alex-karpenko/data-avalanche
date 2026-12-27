@@ -15,7 +15,7 @@ export default defineConfig({
     starlight({
       title: 'data-avalanche',
       customCss: ['./src/styles/custom.css'],
-      description: 'Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake tables or change files on object storage, or into Kafka topics.',
+      description: 'Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake tables or change files on object storage, or into Kafka topics.',
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/alex-karpenko/data-avalanche' },
       ],

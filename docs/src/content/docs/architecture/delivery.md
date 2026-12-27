@@ -79,6 +79,23 @@ owner's producer and aborts its open transaction, and the marker records the lea
 restarted older writer is refused. A commit whose answer is lost is read back from the markers
 topic at the writer's next start, and isn't written again.
 
+## From a Kafka source
+
+A [Kafka source](/data-avalanche/configuration/kafka-source/) reads its topics `read_committed`:
+a producer's aborted transaction is never read, and an open one is read once it commits. Its
+position is each partition's offset, so the position guard skips what a replay of the topic has
+already written, as for a database.
+
+The source doesn't recognize a change sent to the topic twice: each message is a change of its
+own, ordered by its offset. An upstream that delivers at least once can, after a restart of its
+own, send changes again at new offsets:
+- **A mirror table converges.** The repeated changes are applied again in their order, so the table
+  ends on each row's last state; until the repeats catch up, a row may show an older version.
+- **A changelog appends them again**: its readers see those changes twice.
+
+An upstream that writes each change once avoids both: a transactional producer, such as a
+data-avalanche [Kafka sink](#kafka-topics), whose consumers read `read_committed`.
+
 ## What stops a table instead
 
 When a change can't be applied correctly (an unsafe schema change, a value the table can't hold,

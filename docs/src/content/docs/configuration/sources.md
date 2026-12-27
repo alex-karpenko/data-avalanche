@@ -33,6 +33,8 @@ it, but it is no longer tested.
   (`effective_wal_level` shows which).
 - A free replication slot and WAL sender per pipeline (`max_replication_slots`,
   `max_wal_senders`).
+- A database whose encoding is `UTF8`: the start refuses any other (`SHOW server_encoding` in
+  the database says which).
 
 **Each table**
 

@@ -8,7 +8,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "data-avalanche",
     version,
-    about = "Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake"
+    about = "Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake, \
+             change files on object storage, or Kafka"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -70,7 +71,10 @@ mod tests {
         let about = Cli::command().get_about().map(|a| a.to_string());
         assert_eq!(
             about.as_deref(),
-            Some("Change data capture from PostgreSQL, MySQL and MariaDB into Delta Lake")
+            Some(
+                "Change data capture from PostgreSQL, MySQL, MariaDB and Kafka into Delta Lake, \
+                 change files on object storage, or Kafka"
+            )
         );
     }
 
