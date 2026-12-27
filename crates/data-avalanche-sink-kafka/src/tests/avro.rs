@@ -177,7 +177,52 @@ async fn an_avro_table_s_messages_carry_the_ids_of_its_registered_schemas() {
     let Some(SinkDetail::Kafka(d)) = s.detail() else {
         panic!("the writer's detail")
     };
-    assert!(d.registry.is_some_and(|r| r.error.is_none()));
+    let reached = d.registry.expect("the registry answered");
+    assert_eq!(reached.error, None);
+    // An append whose schemas' ids are kept asks the registry nothing: its last answer stays.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let l = log_of(schema_with_note(), &[(40, &[(INS, 3, "c")])]);
+    append(&s, l, 1).await.unwrap();
+    let Some(SinkDetail::Kafka(d)) = s.detail() else {
+        panic!("the writer's detail")
+    };
+    assert_eq!(d.registry, Some(reached), "no request, no answer");
+}
+
+/// A registry that takes the connection and never answers: the table's page still has its
+/// marker's facts and its offsets, within the facts' own deadline, and no subject's version.
+#[tokio::test]
+async fn a_registry_that_never_answers_leaves_the_table_s_facts_their_marker() {
+    require_it!();
+    let prefix = unique("avrohang");
+    let topic = format!("{prefix}.public.items");
+    let s = bound(avro_config(&prefix, RegistryConfig::new(REGISTRY)));
+    s.ensure_table(&spec(true)).await.unwrap();
+    append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().collect();
+        drop(held);
+    });
+    let mut registry = RegistryConfig::new(&format!("http://127.0.0.1:{port}"));
+    registry.subject_strategy = SubjectStrategy::TopicRecord;
+    let r = KafkaSink::reader(avro_config(&prefix, registry));
+    let started = std::time::Instant::now();
+    let facts = r.facts(&items()).await.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(facts.location.as_deref(), Some(topic.as_str()));
+    assert_eq!(facts.version, 1);
+    let Some(TableSinkFacts::Kafka(f)) = facts.detail else {
+        panic!("the topic's offsets were read")
+    };
+    assert_eq!(f.partitions.len(), 1);
+    assert_eq!(f.cleanup_policy.as_deref(), Some("delete"));
+    assert_eq!((f.subject, f.subject_version), (None, None));
 }
 
 #[tokio::test]
@@ -366,6 +411,19 @@ async fn a_registry_s_server_error_is_retried() {
     );
     let request = requests.try_recv().expect("the registry got the POST");
     assert!(request.path.starts_with("/subjects/"), "{}", request.path);
+    // The Sink panel: the registry's last answer is the failure, and no transaction began.
+    let Some(SinkDetail::Kafka(d)) = s.detail() else {
+        panic!("the writer's detail")
+    };
+    let failed = d.registry.expect("the registry's last answer");
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("store unavailable")),
+        "{failed:?}"
+    );
+    assert_eq!((d.committed, d.aborted), (1, 0), "the table's creation");
     assert!(s.table_state(&items()).await.unwrap().marker.is_none());
     assert!(raw(&format!("{prefix}.public.items")).is_empty());
 }

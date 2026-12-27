@@ -244,6 +244,47 @@ async fn create_topic(name: &str, config: &[(&str, &str)]) {
 
 // --- No broker ---
 
+/// The topic-record strategy's value subject: the one `<topic>-<record>` that isn't the key's.
+#[tokio::test]
+async fn the_value_subject_is_the_topic_s_one_record_subject_not_its_key_s() {
+    use data_avalanche_kafka::{RegistryConfig, SchemaRegistry, SubjectStrategy};
+    let subject = async |status: u16, body: &str| {
+        let body = body.to_owned();
+        let (url, _) =
+            data_avalanche_testkit::fake_http(Box::new(move |_| (status, body.clone())), None);
+        let mut c = RegistryConfig::new(&url);
+        c.subject_strategy = SubjectStrategy::TopicRecord;
+        crate::sink::value_subject(&SchemaRegistry::new(&c).unwrap(), "t").await
+    };
+    assert_eq!(
+        subject(200, r#"["t-t.Key", "t-t.Envelope", "u-u.Envelope"]"#).await,
+        Some("t-t.Envelope".into()),
+        "the key's is left out"
+    );
+    assert_eq!(
+        subject(200, r#"["t-", "t-t.Key"]"#).await,
+        None,
+        "an empty record name isn't one"
+    );
+    assert_eq!(
+        subject(200, r#"["t-t.Envelope", "t-archive-value"]"#).await,
+        None,
+        "topics t and t-archive: two candidates, neither guessed"
+    );
+    assert_eq!(
+        subject(500, r#"{"message":"down"}"#).await,
+        None,
+        "the subjects unread"
+    );
+    let (url, _) = data_avalanche_testkit::fake_http(Box::new(|_| (500, String::new())), None);
+    let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
+    assert_eq!(
+        crate::sink::value_subject(&r, "t").await,
+        Some("t-value".into()),
+        "the topic strategy asks nothing"
+    );
+}
+
 #[test]
 fn a_topic_name_is_the_prefix_schema_and_table_when_kafka_allows_it() {
     let s = KafkaSink::new(config("shop"));
@@ -404,6 +445,41 @@ async fn an_append_is_its_events_and_its_marker_in_one_transaction() {
     };
     assert_eq!(d.committed, 1, "the skipped replay commits nothing");
     assert_eq!(KafkaSink::reader(config(&prefix)).detail(), None);
+}
+
+/// A table whose topic was deleted: its page still has the marker's facts, and the topic has no
+/// partitions and no `cleanup.policy`.
+#[tokio::test]
+async fn a_table_whose_topic_is_gone_has_no_partitions() {
+    require_it!();
+    let prefix = unique("gone");
+    let topic = format!("{prefix}.public.items");
+    let s = bound(config(&prefix));
+    s.ensure_table(&spec(true)).await.unwrap();
+    append(&s, log(&[(10, &[(INS, 1, "a")])]), 1).await.unwrap();
+    let admin: AdminClient<DefaultClientContext> = plain().create().unwrap();
+    let r = admin
+        .delete_topics(&[&topic], &AdminOptions::new())
+        .await
+        .unwrap();
+    r[0].as_ref().unwrap();
+    // The deletion takes a moment to reach the metadata.
+    let reader = KafkaSink::reader(config(&prefix));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let topic_facts = loop {
+        let facts = reader.facts(&items()).await.unwrap().unwrap();
+        assert_eq!(facts.location.as_deref(), Some(topic.as_str()));
+        assert_eq!(facts.version, 1);
+        if let Some(TableSinkFacts::Kafka(f)) = facts.detail
+            && f.partitions.is_empty()
+        {
+            break f;
+        }
+        assert!(std::time::Instant::now() < deadline, "{topic} still listed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(topic_facts.offset_span, 0);
+    assert_eq!(topic_facts.cleanup_policy, None);
 }
 
 #[tokio::test]

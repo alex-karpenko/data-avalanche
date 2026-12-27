@@ -414,6 +414,13 @@ pub struct ObjectSinkDetail {
     pub last_file_at: Option<jiff::Timestamp>,
 }
 
+/// A Kafka sink's producer `transactional.id`: one per pipeline, so that a new owner's
+/// `init_transactions` fences the old one's producer (probe K2). The sink's and the console's.
+#[must_use]
+pub fn kafka_transactional_id(pipeline_id: &str) -> String {
+    format!("data-avalanche-{pipeline_id}")
+}
+
 /// The Kafka producer's transactions, its last failure and the registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct KafkaSinkDetail {
@@ -423,8 +430,11 @@ pub struct KafkaSinkDetail {
     pub committed: u64,
     /// Transactions aborted or lost: a failure after `begin_transaction`, a fence included.
     pub aborted: u64,
+    /// The last failure of a transaction, a failed `begin_transaction` included. `fenced` when a
+    /// newer producer fenced this one; a transaction the broker aborted for its timeout isn't.
     pub last_failure: Option<SinkIncident>,
-    /// The last call to the registry; `None` without one, or before the first.
+    /// The registry's last answer: the last request sent to it, answered or failed (an id the
+    /// client kept sends none). `None` without a registry, or before the first request.
     pub registry: Option<SinkIncident>,
 }
 

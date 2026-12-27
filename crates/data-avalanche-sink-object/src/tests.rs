@@ -423,6 +423,43 @@ async fn a_table_s_facts_name_its_newest_file_and_the_sink_its_last() {
     assert!(files.today_bytes > 0);
 }
 
+/// A file no committed marker counts (an older epoch's attempt at the next sequence, which the
+/// next append deletes) isn't the newest file, nor one of today's: a reader doesn't keep it.
+#[tokio::test]
+async fn a_table_s_facts_count_only_the_files_the_marker_counts() {
+    let store = memory();
+    let s = created(&store).await;
+    let hour = (jiff::Timestamp::now().as_second() / 86_400 - DAY) * 24;
+    append(&s, log(&[(100, &[(1, "a")], hour)], false), 2).await;
+    let Some(TableSinkFacts::ObjectStore(files)) = s.facts(&items()).await.unwrap().unwrap().detail
+    else {
+        panic!("an object store table's facts")
+    };
+    let committed = files.last_file.clone().expect("the append's file");
+    assert!(
+        committed.ends_with("part-00000000000000000001-e0000000002.jsonl"),
+        "{committed}"
+    );
+    let (today_files, today_bytes) = (files.today_files, files.today_bytes);
+    for stray in ["part-00000000000000000002-e0000000001.jsonl", "notes.txt"] {
+        let key = format!("p/public/items/{}/{stray}", files.today);
+        store
+            .put(&Path::from(key.as_str()), PutPayload::from(vec![b'x'; 64]))
+            .await
+            .unwrap();
+    }
+    let facts = s.facts(&items()).await.unwrap().unwrap();
+    assert_eq!(facts.version, 1);
+    let Some(TableSinkFacts::ObjectStore(files)) = facts.detail else {
+        panic!("an object store table's facts")
+    };
+    assert_eq!(files.last_file, Some(committed));
+    assert_eq!(
+        (files.today_files, files.today_bytes),
+        (today_files, today_bytes)
+    );
+}
+
 #[tokio::test]
 async fn a_replayed_log_is_skipped_and_a_longer_one_appends_the_rest() {
     let store = memory();

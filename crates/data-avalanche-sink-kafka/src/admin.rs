@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use data_avalanche_core::SinkError;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
+use rdkafka::client::{Client, ClientContext};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 
 use crate::error::{Class, Errors, classify};
@@ -29,17 +30,14 @@ impl KafkaSink {
             .operation_timeout(Some(CALL_TIMEOUT))
     }
 
-    /// Whether `topic` exists (the metadata, no auto-creation).
+    /// Whether `topic` exists (the metadata, no auto-creation): it is listed without an error.
     pub(crate) async fn exists(&self, topic: &str) -> Result<bool, SinkError> {
         let admin = self.admin()?;
         let name = topic.to_owned();
-        let md = blocking(move || admin.inner().fetch_metadata(Some(&name), CALL_TIMEOUT))
+        let found = blocking(move || topic_in(admin.inner(), &name, CALL_TIMEOUT))
             .await?
             .map_err(|e| transient(self.errors.reason(&format!("the metadata of {topic}"), &e)))?;
-        Ok(md
-            .topics()
-            .iter()
-            .any(|t| t.name() == topic && t.error().is_none()))
+        Ok(matches!(found, TopicMeta::Partitions(_)))
     }
 
     /// Creates `topic` (another's creation first is fine), then waits until the metadata shows
@@ -146,6 +144,34 @@ impl KafkaSink {
         }
         Ok(())
     }
+}
+
+/// A topic as the cluster's metadata lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TopicMeta {
+    /// Not listed, or listed as `UnknownTopicOrPartition`: the cluster doesn't hold it.
+    Absent,
+    /// Listed with another error (`TopicAuthorizationFailed`, `LeaderNotAvailable`, …).
+    Failed(RDKafkaErrorCode),
+    /// Its partitions' ids.
+    Partitions(Vec<i32>),
+}
+
+/// `topic` in the metadata `client` fetches (a blocking call, at most `timeout`).
+pub(crate) fn topic_in<C: ClientContext>(
+    client: &Client<C>,
+    topic: &str,
+    timeout: Duration,
+) -> Result<TopicMeta, KafkaError> {
+    let md = client.fetch_metadata(Some(topic), timeout)?;
+    let Some(t) = md.topics().iter().find(|t| t.name() == topic) else {
+        return Ok(TopicMeta::Absent);
+    };
+    Ok(match t.error().map(RDKafkaErrorCode::from) {
+        None => TopicMeta::Partitions(t.partitions().iter().map(|p| p.id()).collect()),
+        Some(RDKafkaErrorCode::UnknownTopicOrPartition) => TopicMeta::Absent,
+        Some(code) => TopicMeta::Failed(code),
+    })
 }
 
 /// Whether a `cleanup.policy` value includes `compact`.

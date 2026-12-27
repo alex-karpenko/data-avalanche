@@ -32,7 +32,7 @@ use rdkafka::admin::{NewTopic, TopicReplication};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 
-use crate::admin::{is_compact, upsert_topic_warning};
+use crate::admin::{TopicMeta, is_compact, topic_in, upsert_topic_warning};
 use crate::config::{DEBEZIUM_VERSION, KafkaSinkConfig, MessageEncoding};
 use crate::error::{Class, Errors, classify, classify_code};
 use crate::record::{MarkerRecord, marker_key};
@@ -40,6 +40,10 @@ use data_avalanche_kafka::{RegistryError, SchemaRegistry, SchemaType, SubjectStr
 
 /// How long the start's `init_transactions`, an admin call or a read of the markers may take.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a table's facts may read its topic and its subject beyond its marker: the table's
+/// page shows what was read by then (its marker's facts always), well within the API's wait.
+pub(crate) const FACTS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a send waits for room in librdkafka's queue before it tries again.
 const QUEUE_WAIT: Duration = Duration::from_millis(10);
@@ -569,13 +573,10 @@ impl KafkaSink {
         };
         let strategy = registry.strategy();
         let key_id = match (key, key_name) {
-            (Some(text), Some(name)) => {
-                let id = registry
-                    .register(&strategy.subject(topic, name, true), kind, text)
-                    .await;
-                self.reached(id.as_ref().err());
-                id.map_err(|e| registry_error(table, &e))?
-            }
+            (Some(text), Some(name)) => registry
+                .register(&strategy.subject(topic, name, true), kind, text)
+                .await
+                .map_err(|e| registry_error(table, &e))?,
             (None, _) => 0,
             (Some(_), None) => {
                 return Err(permanent(format!(
@@ -585,75 +586,125 @@ impl KafkaSink {
         };
         let value_id = registry
             .register(&strategy.subject(topic, value_name, false), kind, value)
-            .await;
-        self.reached(value_id.as_ref().err());
-        Ok((key_id, value_id.map_err(|e| registry_error(table, &e))?))
+            .await
+            .map_err(|e| registry_error(table, &e))?;
+        Ok((key_id, value_id))
     }
 
-    /// A transaction that failed after it began: aborted, or lost with its producer.
-    fn failed(&self, reason: String, fenced: bool) {
+    /// A figure of a table's page that couldn't be read: left out, and logged.
+    fn unread(&self, topic: &str, why: &str) {
+        tracing::warn!(
+            pipeline = %self.config.pipeline_id,
+            topic,
+            "a table's facts leave a figure out: {why}"
+        );
+    }
+
+    /// A transaction that failed: its reason is the last failure, and one that began counts as
+    /// aborted (or lost with its producer). A `begin_transaction` that failed began nothing.
+    fn failed(&self, reason: String, fenced: bool, begun: bool) {
         let mut d = self.detail.lock().expect("not poisoned");
-        d.aborted += 1;
+        d.aborted += u64::from(begun);
         d.last_failure = Some(SinkIncident {
             fenced,
             ..SinkIncident::now(Some(reason))
         });
     }
 
-    /// A call to the registry: answered, or failed with `e`.
-    fn reached(&self, e: Option<&RegistryError>) {
-        self.detail.lock().expect("not poisoned").registry =
-            Some(SinkIncident::now(e.map(ToString::to_string)));
-    }
-
-    /// The table's topic as the cluster and the registry hold it, for the table's page. A
-    /// figure that can't be read is left out (`cleanup_policy`, the subject's version); a topic
-    /// the cluster doesn't hold has no partitions.
+    /// The table's topic as the cluster and the registry hold it, for the table's page, read
+    /// within [`FACTS_TIMEOUT`]: its offsets first, then its `cleanup.policy` and its subject at
+    /// once. A figure that can't be read in time is left out (`cleanup_policy`, the subject, its
+    /// version); a topic the cluster doesn't hold has no partitions.
+    ///
+    /// # Errors
+    /// The offsets can't be read in time, or the metadata lists the topic with an error other
+    /// than `UnknownTopicOrPartition` (not authorized, no leader).
     async fn topic_page(&self, topic: &str) -> Result<KafkaTableFacts, SinkError> {
+        let deadline = Instant::now() + FACTS_TIMEOUT;
         let admin = self.admin()?;
         let name = topic.to_owned();
-        let partitions = blocking(move || {
+        // Each blocking call waits at most what is left, so the read ends near the deadline.
+        let offsets = blocking(move || {
             let c = admin.inner();
-            let md = c.fetch_metadata(Some(&name), CALL_TIMEOUT)?;
+            let left = || {
+                let d = deadline.saturating_duration_since(Instant::now());
+                (!d.is_zero()).then_some(d).ok_or(KafkaError::MetadataFetch(
+                    RDKafkaErrorCode::OperationTimedOut,
+                ))
+            };
+            let ids = match topic_in(c, &name, left()?)? {
+                TopicMeta::Absent => vec![],
+                TopicMeta::Failed(code) => return Err(KafkaError::MetadataFetch(code)),
+                TopicMeta::Partitions(ids) => ids,
+            };
             let mut out = vec![];
-            if let Some(t) = md
-                .topics()
-                .iter()
-                .find(|t| t.name() == name && t.error().is_none())
-            {
-                for p in t.partitions() {
-                    let (low, high) = c.fetch_watermarks(&name, p.id(), CALL_TIMEOUT)?;
-                    out.push(KafkaOffsets {
-                        partition: u32::try_from(p.id()).unwrap_or_default(),
-                        low: u64::try_from(low).unwrap_or_default(),
-                        high: u64::try_from(high).unwrap_or_default(),
-                    });
-                }
+            for id in ids {
+                let (low, high) = c.fetch_watermarks(&name, id, left()?)?;
+                out.push(KafkaOffsets {
+                    partition: u32::try_from(id).unwrap_or_default(),
+                    low: u64::try_from(low).unwrap_or_default(),
+                    high: u64::try_from(high).unwrap_or_default(),
+                });
             }
             out.sort_by_key(|o| o.partition);
             Ok::<_, KafkaError>(out)
-        })
-        .await?
-        .map_err(|e| transient(self.errors.reason(&format!("the offsets of {topic}"), &e)))?;
+        });
+        let offsets_failed =
+            |e: &KafkaError| transient(self.errors.reason(&format!("the offsets of {topic}"), e));
+        let partitions = tokio::time::timeout_at(deadline.into(), offsets)
+            .await
+            .map_err(|_| {
+                offsets_failed(&KafkaError::MetadataFetch(
+                    RDKafkaErrorCode::OperationTimedOut,
+                ))
+            })??
+            .map_err(|e| offsets_failed(&e))?;
         let offset_span = partitions
             .iter()
             .map(|p| p.high.saturating_sub(p.low))
             .sum();
-        let cleanup_policy = if partitions.is_empty() {
-            None
-        } else {
-            self.cleanup_policy(topic).await.ok()
-        };
-        let (subject, subject_version) = match &self.registry {
-            Ok(Some(r)) => match value_subject(r, topic).await {
-                Some(s) => {
-                    let v = r.latest_version(&s).await.ok().flatten();
-                    (Some(s), v)
+        let policy = async {
+            if partitions.is_empty() {
+                return None;
+            }
+            match tokio::time::timeout_at(deadline.into(), self.cleanup_policy(topic)).await {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(e)) => {
+                    self.unread(topic, &e.to_string());
+                    None
                 }
-                None => (None, None),
-            },
-            _ => (None, None),
+                Err(_) => {
+                    self.unread(topic, "cleanup.policy: no answer in time");
+                    None
+                }
+            }
         };
+        let subject = async {
+            let Ok(Some(r)) = &self.registry else {
+                return (None, None);
+            };
+            let s = match tokio::time::timeout_at(deadline.into(), value_subject(r, topic)).await {
+                Ok(Some(s)) => s,
+                Ok(None) => return (None, None),
+                Err(_) => {
+                    self.unread(topic, "the registry's subjects: no answer in time");
+                    return (None, None);
+                }
+            };
+            let v = match tokio::time::timeout_at(deadline.into(), r.latest_version(&s)).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    self.unread(topic, &e.to_string());
+                    None
+                }
+                Err(_) => {
+                    self.unread(topic, &format!("subject {s}'s version: no answer in time"));
+                    None
+                }
+            };
+            (Some(s), v)
+        };
+        let (cleanup_policy, (subject, subject_version)) = tokio::join!(policy, subject);
         Ok(KafkaTableFacts {
             topic: topic.to_owned(),
             partitions,
@@ -695,10 +746,14 @@ impl KafkaSink {
             unreachable!("a transaction runs on a live writer")
         };
         let began = Instant::now();
-        let outcome = self
-            .transact_on(&w.producer, topic, messages, &key, &value)
-            .await;
-        let (what, e) = match outcome {
+        let outcome = match begin(&w.producer).await {
+            Ok(()) => self
+                .transact_on(&w.producer, topic, messages, &key, &value)
+                .await
+                .map_err(|f| (true, f)),
+            Err(f) => Err((false, f)),
+        };
+        let (begun, what, e) = match outcome {
             Ok(()) => {
                 w.markers.insert(table.clone(), record.clone());
                 *state = State::Live(w);
@@ -706,11 +761,11 @@ impl KafkaSink {
                 return Ok(false);
             }
             // Not a Kafka failure (a test's crash): the producer goes, its transaction open.
-            Err(Failure::Sink(e)) => {
-                self.failed(e.to_string(), false);
+            Err((begun, Failure::Sink(e))) => {
+                self.failed(e.to_string(), false, begun);
                 return Err(e);
             }
-            Err(Failure::Kafka(what, e)) => (what, e),
+            Err((begun, Failure::Kafka(what, e))) => (begun, what, e),
         };
         let reason = self.errors.reason(&format!("table {table}: {what}"), &e);
         // A fenced producer fails what it still has queued as `PurgeQueue`: its fatal error,
@@ -720,12 +775,13 @@ impl KafkaSink {
             Some((code, _)) => classify_code(Some(*code)),
             None => classify(&e),
         };
-        self.failed(reason.clone(), class == Class::Fenced);
+        // A transaction older than its timeout is aborted by the broker the same way as a fence
+        // (probe K4): that is no fence, the producer is rebuilt and the append retried.
+        let fenced = class == Class::Fenced && began.elapsed() < self.config.transaction_timeout;
+        self.failed(reason.clone(), fenced, begun);
         // The state stays `Idle` below, but for a fence.
         match class {
-            // A transaction older than its timeout is aborted by the broker the same way
-            // (probe K4): the producer is rebuilt and the append retried.
-            Class::Fenced if began.elapsed() < self.config.transaction_timeout => {
+            Class::Fenced if fenced => {
                 tracing::error!(pipeline = %self.config.pipeline_id, "{reason}: fenced by a newer producer");
                 *state = State::Fenced;
                 Ok(true)
@@ -734,7 +790,7 @@ impl KafkaSink {
                 // A producer with a fatal error can't abort. After an abort the producer is
                 // dropped too: its next transaction's first message was purged (measured, the
                 // broker's own size limit), and the next call's init starts clean.
-                if fatal.is_none() {
+                if fatal.is_none() && begun {
                     abort(&w.producer).await;
                 }
                 Err(permanent(reason))
@@ -809,6 +865,7 @@ impl KafkaSink {
         )
     }
 
+    /// A begun transaction's messages and marker record, then its commit.
     async fn transact_on(
         &self,
         producer: &FutureProducer<Errors>,
@@ -817,11 +874,6 @@ impl KafkaSink {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), Failure> {
-        let p = producer.clone();
-        blocking(move || p.begin_transaction())
-            .await
-            .map_err(Failure::Sink)?
-            .map_err(|e| Failure::Kafka("begin_transaction", e))?;
         let mut sent = Vec::with_capacity(messages.len() + 1);
         for m in &messages {
             sent.push(send(producer, topic, None, m.key.as_deref(), m.value.as_deref()).await?);
@@ -878,9 +930,10 @@ impl KafkaSink {
 }
 
 /// The subject of `topic`'s values, as the registry's strategy names it: `<topic>-value`, or the
-/// one subject `<topic>-<record>` that isn't the key's. `None` for the record strategy (the
-/// writer's record names it) or a subject list that can't be read.
-async fn value_subject(r: &SchemaRegistry, topic: &str) -> Option<String> {
+/// one subject `<topic>-<record>` that isn't the key's (`….Key`). `None` for the record strategy
+/// (the writer's record names it), a subject list that can't be read, or more than one candidate:
+/// topics `t` and `t-archive` both have subjects that start `t-`, so neither is guessed.
+pub(crate) async fn value_subject(r: &SchemaRegistry, topic: &str) -> Option<String> {
     match r.strategy() {
         SubjectStrategy::Topic => Some(format!("{topic}-value")),
         SubjectStrategy::Record => None,
@@ -941,6 +994,15 @@ async fn send(
             Err((e, _)) => return Err(Failure::Kafka("sending a message", e)),
         }
     }
+}
+
+/// Begins a transaction.
+async fn begin(producer: &FutureProducer<Errors>) -> Result<(), Failure> {
+    let p = producer.clone();
+    blocking(move || p.begin_transaction())
+        .await
+        .map_err(Failure::Sink)?
+        .map_err(|e| Failure::Kafka("begin_transaction", e))
 }
 
 /// Aborts the open transaction; a failure is logged (the producer goes on to the next).
@@ -1031,19 +1093,34 @@ impl Sink for KafkaSink {
         let Some(r) = self.marker_of(table).await? else {
             return Ok(None);
         };
+        // The topic's figures are best-effort: the marker's say where the table is and its
+        // version whatever the cluster or the registry answers.
+        let detail = match self.topic_page(&r.topic).await {
+            Ok(f) => Some(TableSinkFacts::Kafka(f)),
+            Err(e) => {
+                self.unread(&r.topic, &e.to_string());
+                None
+            }
+        };
         Ok(Some(TableFacts {
             location: Some(r.topic.clone()),
             version: r.sequence,
             files: None,
             bytes: None,
             rows: None,
-            detail: Some(TableSinkFacts::Kafka(self.topic_page(&r.topic).await?)),
+            detail,
         }))
     }
 
     fn detail(&self) -> Option<SinkDetail> {
-        self.writes
-            .then(|| SinkDetail::Kafka(self.detail.lock().expect("not poisoned").clone()))
+        self.writes.then(|| {
+            let mut d = self.detail.lock().expect("not poisoned").clone();
+            // The registry's last answer: a schema id the client kept asked it nothing.
+            if let Ok(Some(r)) = &self.registry {
+                d.registry = r.last_answer();
+            }
+            SinkDetail::Kafka(d)
+        })
     }
 
     async fn held_tables(&self) -> Result<Vec<TableRef>, SinkError> {

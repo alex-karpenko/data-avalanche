@@ -44,7 +44,7 @@ pub use sink::{
     KafkaTableFacts, ObjectSinkDetail, ObjectTableFacts, PartitionField, PartitionTransform,
     SchemaOp, Sink, SinkCapabilities, SinkDetail, SinkError, SinkIncident, SinkKind,
     SinkTableState, SnapshotStep, TableFacts, TableSinkFacts, TableSpec, TransformKind, TxnPin,
-    WriteMode,
+    WriteMode, kafka_transactional_id,
 };
 pub use source::{
     ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KafkaDetail,

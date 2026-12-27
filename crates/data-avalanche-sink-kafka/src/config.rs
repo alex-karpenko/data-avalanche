@@ -132,7 +132,7 @@ impl KafkaSinkConfig {
     /// The producer's `transactional.id`: one per pipeline, so that a new owner's
     /// `init_transactions` fences the old one's producer (probe K2).
     pub fn transactional_id(&self) -> String {
-        format!("data-avalanche-{}", self.pipeline_id)
+        data_avalanche_core::kafka_transactional_id(&self.pipeline_id)
     }
 
     /// The compacted topic that holds each table's marker record.

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -42,6 +43,16 @@ const MULTIPART_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many markers `held_tables` reads at once.
 const MARKER_READS: usize = 16;
+
+/// How long a table's facts may list its files beyond its marker.
+const FACTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The append sequence of a data file's name (`part-<sequence>-e<epoch>.<ext>`); `None` for a
+/// name the sink doesn't write.
+fn sequence_of(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("part-")?.split_once('-')?.0;
+    (digits.len() == 20).then(|| digits.parse().ok()).flatten()
+}
 
 fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
@@ -282,11 +293,17 @@ impl ObjectSink {
         Ok(())
     }
 
-    /// The table's files: its newest day's last (by sequence), and today's (UTC) count and
-    /// bytes. Two listings: the table's `dt=` folders, then the newest day's files (and today's, when
-    /// a later day is the newest). A file of an
-    /// older day written later (its events' day) isn't the newest: the Sink panel's last file is.
-    async fn files_of(&self, table: &TableRef) -> Result<ObjectTableFacts, SinkError> {
+    /// The table's committed files: those of an append up to `committed` (the marker's
+    /// sequence: what a reader keeps; a crashed or fenced attempt's file above it isn't one).
+    /// Its newest day's last (by sequence), and today's (UTC) count and bytes. Two listings: the
+    /// table's `dt=` folders, then the newest day's files (and today's, when a later day is the
+    /// newest). A file of an older day written later (its events' day) isn't the newest: the
+    /// Sink panel's last file is.
+    async fn files_of(
+        &self,
+        table: &TableRef,
+        committed: u64,
+    ) -> Result<ObjectTableFacts, SinkError> {
         let dir = table_dir(table);
         let listed = |e: object_store::Error| SinkError::Transient {
             reason: format!("listing {dir}: {e}"),
@@ -308,13 +325,17 @@ impl ObjectSink {
             .collect();
         let today = format!("dt={}", jiff::Timestamp::now().strftime("%Y-%m-%d"));
         let files_in = |day: String| {
-            let root = root.clone();
+            let folder = root.clone().join(day.as_str());
             async move {
-                let folder = root.clone().join(day.as_str());
                 let mut files: Vec<(String, u64)> = self
                     .store
                     .list(Some(&folder))
-                    .map_ok(|m| (m.location.filename().unwrap_or_default().to_owned(), m.size))
+                    .try_filter_map(|m| async move {
+                        let name = m.location.filename().unwrap_or_default();
+                        Ok(sequence_of(name)
+                            .is_some_and(|n| n <= committed)
+                            .then(|| (name.to_owned(), m.size)))
+                    })
                     .try_collect()
                     .await?;
                 files.sort();
@@ -665,13 +686,28 @@ impl Sink for ObjectSink {
         let Some((doc, _)) = self.marker_doc(table).await? else {
             return Ok(None);
         };
+        // The files are best-effort, within their own deadline: the marker's facts say where
+        // the table is and its sequence whatever the listing does.
+        let detail = match tokio::time::timeout(FACTS_TIMEOUT, self.files_of(table, doc.sequence))
+            .await
+        {
+            Ok(Ok(files)) => Some(TableSinkFacts::ObjectStore(files)),
+            Ok(Err(e)) => {
+                tracing::warn!(%table, "a table's facts leave its files out: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%table, "a table's facts leave its files out: no listing in {FACTS_TIMEOUT:?}");
+                None
+            }
+        };
         Ok(Some(TableFacts {
             location: Some(format!("{}{}/", self.config.location, table_dir(table))),
             version: doc.sequence,
             files: None,
             bytes: None,
             rows: None,
-            detail: Some(TableSinkFacts::ObjectStore(self.files_of(table).await?)),
+            detail,
         }))
     }
 
