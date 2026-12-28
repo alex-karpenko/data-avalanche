@@ -74,7 +74,8 @@ pub struct Options<'a> {
     /// `sink.type: kafka` on the test broker's PLAINTEXT listener, with these `sink.kafka`
     /// entries beyond `brokers` and `security_protocol`, each starting with `, ` (e.g.
     /// `, encoding: avro`): `Some("")` for the defaults. Its `sink.prefix` is
-    /// [`E2e::topic_prefix`], and its state is under the store's bucket, `<prefix>/state`.
+    /// [`E2e::topic_prefix`] ([`E2e::out_prefix`] with [`Options::kafka_source`], so it doesn't
+    /// read the topics it writes), and its state is under the store's bucket, `<prefix>/state`.
     pub kafka: Option<&'a str>,
     /// `source.type: kafka`: the pipeline reads the topics prefixed [`E2e::topic_prefix`] (the
     /// Debezium connector's topic prefix, a Kafka sink's `sink.prefix`), with these
@@ -401,7 +402,10 @@ pipelines:
             (_, Some(entries)) => format!(
                 "state: {{ bucket: {bucket}, prefix: {prefix}/state }}
     sink: {{ type: kafka, prefix: {topics}, kafka: {{ brokers: [\"{KAFKA}\"], security_protocol: plaintext{entries} }}{flush}{sink} }}",
-                topics = self.topic_prefix(),
+                topics = match o.kafka_source {
+                    Some(_) => self.out_prefix(),
+                    None => self.topic_prefix(),
+                },
             ),
             (Some(entries), None) => format!(
                 "sink: {{ type: object_store, bucket: {bucket}, prefix: {prefix}/lake, object_store: {{ {entries} }}{flush}{sink} }}"
@@ -430,6 +434,17 @@ pipelines:
     /// The table's topic, as the Kafka sink names it by default: `<prefix>.<schema>.<table>`.
     pub fn topic(&self, table: &str) -> String {
         format!("{}.{}.{table}", self.topic_prefix(), self.schema)
+    }
+
+    /// The Kafka sink's `sink.prefix` when the pipeline also reads Kafka
+    /// ([`Options::kafka_source`]): beside [`Self::topic_prefix`], which it reads.
+    pub fn out_prefix(&self) -> String {
+        format!("{}_out", self.topic_prefix())
+    }
+
+    /// The table's topic under [`Self::out_prefix`].
+    pub fn out_topic(&self, table: &str) -> String {
+        format!("{}.{}.{table}", self.out_prefix(), self.schema)
     }
 
     /// Starts the binary as node `n1`; `env` adds variables (a crash point).

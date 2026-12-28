@@ -4,15 +4,17 @@
 //! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
 //! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
 //! registry is down and back, and JSON read past a consumer group the broker denies.
+//! M21h: a Kafka source into our Kafka sink, as a changelog across a restart and as a mirror.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use data_avalanche_testkit::require_it;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::connect::{self, Converter};
 use crate::harness::{E2e, Options, Proc, eventually};
-use crate::topics::{RegistryDown, acls, count, raw};
+use crate::topics::{RegistryDown, acls, cleanup_policy, count, raw};
 
 /// The test broker's PLAINTEXT listener, as `source.kafka` entries.
 const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
@@ -414,5 +416,147 @@ async fn a_denied_consumer_group_doesn_t_stop_the_reads() {
         "--group",
         &group,
     ]);
+    e.cleanup().await;
+}
+
+/// A Kafka source into a Kafka changelog, restarted between two runs of changes: each change
+/// lands once, and each event's `source` block names the message it was read from (the topic
+/// read, not the one written, and its offset).
+#[tokio::test]
+async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
+    require_it!();
+    let test = "ksrc_k2k";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(PLAINTEXT),
+            kafka: Some(""),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    // The written topic's events as (`op`, `id`, `source`), in order; tombstones left out.
+    let written = || -> Vec<(String, i64, Value)> {
+        crate::topics::json(&e.out_topic("items"))
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let v = v?;
+                Some((
+                    v["op"].as_str().expect("an op").to_owned(),
+                    k["id"].as_i64().expect("an id"),
+                    v["source"].clone(),
+                ))
+            })
+            .collect()
+    };
+    eventually(
+        "the topic's rows written",
+        Duration::from_secs(60),
+        async || written().len() >= 3,
+    )
+    .await;
+    e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
+        .await;
+    eventually(
+        "the update and the delete",
+        Duration::from_secs(60),
+        async || written().len() >= 5,
+    )
+    .await;
+    assert!(p.terminate().await.success());
+    e.exec("INSERT INTO items VALUES (4, 'd')").await;
+    let p = e.start(&[]);
+    eventually(
+        "the insert after the restart",
+        Duration::from_secs(60),
+        async || written().len() >= 6,
+    )
+    .await;
+    let all = written();
+    assert_eq!(all.len(), 6, "nothing repeated: {all:?}");
+    let ops: Vec<_> = all.iter().map(|(op, id, _)| (op.as_str(), *id)).collect();
+    let mut copied = ops[..3].to_vec();
+    copied.sort();
+    assert_eq!(copied, [("r", 1), ("r", 2), ("r", 3)], "{ops:?}");
+    assert_eq!(ops[3..], [("u", 2), ("d", 3), ("c", 4)], "{ops:?}");
+    for (_, _, source) in &all {
+        assert_eq!(source["connector"], "kafka", "{source}");
+        assert_eq!(source["name"], e.out_prefix(), "{source}");
+        assert_eq!(source["db"], e.topic_prefix(), "{source}");
+        assert_eq!(source["schema"], e.schema, "{source}");
+        assert_eq!(source["table"], "items", "{source}");
+        assert_eq!(source["topic"], e.topic("items"), "{source}");
+        assert_eq!(source["partition"], 0, "{source}");
+    }
+    let offsets: Vec<_> = all
+        .iter()
+        .map(|(_, _, source)| source["offset"].as_i64().expect("an offset"))
+        .collect();
+    assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// A Kafka source into a Kafka mirror, reading Avro through the registry: the compacted topic
+/// written keeps each key's row, an update's new one and a delete's tombstone.
+#[tokio::test]
+async fn a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row() {
+    require_it!();
+    let test = "ksrc_k2km";
+    let avro = format!(
+        ", encoding: avro, schema_registry: {{ url: \"{}\" }}",
+        crate::topics::REGISTRY
+    );
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            sink: ", write_mode: mirror",
+            kafka_source: Some(&format!("{PLAINTEXT}{avro}")),
+            kafka: Some(""),
+            pipelines: &upstream(test, &avro, ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    // Each key's last `doc` in the written topic, `None` after a tombstone.
+    let docs = || -> BTreeMap<i64, Option<String>> {
+        crate::topics::json(&e.out_topic("items"))
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k["id"].as_i64().expect("an id"),
+                    v.map(|v| v["doc"].as_str().expect("a doc").to_owned()),
+                )
+            })
+            .collect()
+    };
+    let doc = |d: &str| Some(d.to_owned());
+    let want = BTreeMap::from([(1, doc("a")), (2, doc("b")), (3, doc("c"))]);
+    eventually("the rows mirrored", Duration::from_secs(60), async || {
+        docs() == want
+    })
+    .await;
+    e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
+        .await;
+    let want = BTreeMap::from([(1, doc("a")), (2, doc("changed")), (3, None)]);
+    eventually(
+        "the update and the delete",
+        Duration::from_secs(60),
+        async || docs() == want,
+    )
+    .await;
+    assert_eq!(cleanup_policy(&e.out_topic("items")).await, "compact");
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
     e.cleanup().await;
 }
