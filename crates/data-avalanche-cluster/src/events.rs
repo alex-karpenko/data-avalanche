@@ -326,7 +326,7 @@ impl StateWatch {
                 out.push(found(
                     "pipeline.recovered",
                     Info,
-                    format!("{name}: the retried call succeeds again"),
+                    format!("{name}: no call is retried any more"),
                 ));
                 self.degraded = false;
             }
