@@ -556,6 +556,10 @@ git commit -m "docs: a Kafka source into a Kafka sink; gap v1 §117"
 - **Task 2's `a_kafka_source_binds_its_own_connector` is `each_source_engine_binds_its_own_connector`:**
   its review found MySQL's and MariaDB's arms of `bind_source` untested in the sink's crate, so it
   covers all four engines (the connector, the version, and the binlog facts passed on).
+- **Task 3 also changes `crates/data-avalanche/tests/e2e/{topics.rs,kafka.rs}`** (its review):
+  `last` takes a topic, so the mirror test reads the written one with it. The two tests' waits
+  fail at the first halt, naming it (`without_a_halt`): without the fix both now fail in seconds,
+  `SINK_REJECTED` and `bind_source` in the message, not on a 60 s timeout.
 
 ## After the last task
 
