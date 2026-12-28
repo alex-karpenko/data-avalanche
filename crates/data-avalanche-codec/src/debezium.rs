@@ -24,15 +24,18 @@ pub enum Connector {
     Postgresql,
     Mysql,
     Mariadb,
+    /// Ours, not one of Debezium's: a Kafka source's (M21h).
+    Kafka,
 }
 
 impl Connector {
-    /// `postgresql`, `mysql` or `mariadb`.
+    /// `postgresql`, `mysql`, `mariadb` or `kafka`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Postgresql => "postgresql",
             Self::Mysql => "mysql",
             Self::Mariadb => "mariadb",
+            Self::Kafka => "kafka",
         }
     }
 
@@ -41,6 +44,7 @@ impl Connector {
             Self::Postgresql => "io.debezium.connector.postgresql.Source",
             Self::Mysql => "io.debezium.connector.mysql.Source",
             Self::Mariadb => "io.debezium.connector.mariadb.Source",
+            Self::Kafka => "io.data_avalanche.connector.kafka.Source",
         }
     }
 }
@@ -55,7 +59,9 @@ impl fmt::Display for Connector {
 /// event. `name` is Debezium's topic prefix (`topic.prefix`), so the topic is
 /// `<name>.<schema>.<table>`; `version` is the Debezium version the events claim. MySQL and
 /// MariaDB need `server_id` (`@@server_id`) and `binlog_base` (the binlog files' base name,
-/// `mysql-bin`); PostgreSQL needs neither.
+/// `mysql-bin`); a Kafka source needs `topics`, its topic template with `{prefix}` filled
+/// (`shop.{schema}.{table}`), which names the topic each event was read from; PostgreSQL needs
+/// none of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebeziumSource {
     pub connector: Connector,
@@ -63,6 +69,7 @@ pub struct DebeziumSource {
     pub version: String,
     pub server_id: Option<u64>,
     pub binlog_base: Option<String>,
+    pub topics: Option<String>,
 }
 
 /// A table's Debezium topic, `<name>.<schema>.<table>` (MySQL and MariaDB:
@@ -295,7 +302,8 @@ pub(crate) enum Scalar {
     Int(i64),
 }
 
-/// Where in the source's log an event is: PostgreSQL's change LSN, or MySQL's binlog place.
+/// Where in the source's log an event is: PostgreSQL's change LSN, MySQL's binlog place, or
+/// the Kafka message it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum At {
     Pg {
@@ -309,6 +317,11 @@ enum At {
         /// The event's `end_log_pos`, not Debezium's `pos` (normalized, D-M20b.9).
         pos: u64,
         row: u32,
+    },
+    Kafka {
+        topic: String,
+        partition: u32,
+        offset: u64,
     },
 }
 
@@ -543,13 +556,14 @@ fn batch_events<'a>(
             ts_micros: ts.value(row),
             snapshot: op == Op::Read,
             db: match source.connector {
-                Connector::Postgresql => {
+                // A Kafka source's is `broker/prefix`.
+                Connector::Postgresql | Connector::Kafka => {
                     let db = dbs.value(row);
                     db.split_once('/').map_or(db, |(_, name)| name).to_string()
                 }
                 Connector::Mysql | Connector::Mariadb => log.table.schema.clone(),
             },
-            at: at(source, seqs.value(row), txn)?,
+            at: at(source, &log.table, seqs.value(row), txn)?,
         };
         // An update that changes the key is, as Debezium writes it (measured, K7), a delete
         // under the old key (its tombstone after it), then a create under the new.
@@ -610,7 +624,12 @@ pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
 }
 
 /// The event's place, from its `_seq` and its transaction.
-fn at(source: &DebeziumSource, seq: &str, txn: Option<&LogTxn>) -> Result<At, CodecError> {
+fn at(
+    source: &DebeziumSource,
+    table: &TableRef,
+    seq: &str,
+    txn: Option<&LogTxn>,
+) -> Result<At, CodecError> {
     let seq = SourceSeq::parse_lineage(seq).map_err(|e| CodecError::Value {
         column: SEQ_COLUMN.to_string(),
         detail: e.to_string(),
@@ -646,6 +665,18 @@ fn at(source: &DebeziumSource, seq: &str, txn: Option<&LogTxn>) -> Result<At, Co
                 file: format!("{base}.{file_index:06}"),
                 pos: end_log_pos,
                 row: index,
+            })
+        }
+        (Connector::Kafka, SourceSeq::Kafka { partition, offset }) => {
+            let topics = source.topics.as_deref().ok_or_else(|| {
+                CodecError::Source("a kafka source needs its topic template".into())
+            })?;
+            Ok(At::Kafka {
+                topic: topics
+                    .replace("{schema}", &table.schema)
+                    .replace("{table}", &table.name),
+                partition,
+                offset,
             })
         }
         (connector, seq) => Err(CodecError::Source(format!(
@@ -731,6 +762,11 @@ impl Envelope<'_> {
                     (Fact::File, At::Binlog { file, .. }) => text(file),
                     (Fact::Pos, At::Binlog { pos, .. }) => Scalar::Int(*pos as i64),
                     (Fact::Row, At::Binlog { row, .. }) => Scalar::Int(i64::from(*row)),
+                    (Fact::Topic, At::Kafka { topic, .. }) => text(topic),
+                    (Fact::Partition, At::Kafka { partition, .. }) => {
+                        Scalar::Int(i64::from(*partition))
+                    }
+                    (Fact::Offset, At::Kafka { offset, .. }) => Scalar::Int(*offset as i64),
                     _ => Scalar::Null,
                 };
                 (f.name, v)
@@ -815,6 +851,9 @@ enum Fact {
     File,
     Pos,
     Row,
+    Topic,
+    Partition,
+    Offset,
     /// Optional, and not in the log (Q-M20b-1): `sequence`, `txId`, `xmin`, `origin`,
     /// `origin_lsn`, `thread`, `query`.
     Absent,
@@ -872,15 +911,26 @@ static BINLOG_SOURCE_TAIL: [SourceField; 8] = [
     field("query", Kind::String, true, Fact::Absent),
 ];
 
+/// A Kafka source's (ours, M21h): the table, then the message the event was read from.
+static KAFKA_SOURCE_TAIL: [SourceField; 5] = [
+    field("schema", Kind::String, false, Fact::Schema),
+    field("table", Kind::String, false, Fact::Table),
+    field("topic", Kind::String, false, Fact::Topic),
+    field("partition", Kind::Int32, false, Fact::Partition),
+    field("offset", Kind::Int64, false, Fact::Offset),
+];
+
 fn source_table(connector: Connector) -> impl Iterator<Item = &'static SourceField> {
     let tail: &'static [SourceField] = match connector {
         Connector::Postgresql => &PG_SOURCE_TAIL,
         Connector::Mysql | Connector::Mariadb => &BINLOG_SOURCE_TAIL,
+        Connector::Kafka => &KAFKA_SOURCE_TAIL,
     };
     SOURCE_HEAD.iter().chain(tail)
 }
 
-/// The `source` block's schema, `io.debezium.connector.<connector>.Source` version 1.
+/// The `source` block's schema, `io.debezium.connector.<connector>.Source` version 1 (a Kafka
+/// source's, ours: `io.data_avalanche.connector.kafka.Source`).
 fn source_schema(connector: Connector) -> ConnectSchema {
     let fields = source_table(connector)
         .map(|f| {
@@ -950,6 +1000,7 @@ mod tests {
             version: "3.8.0.Final".into(),
             server_id,
             binlog_base: server_id.map(|_| "mysql-bin".into()),
+            topics: None,
         };
         // PostgreSQL: `<name>.<schema>.<table>`.
         assert_eq!(

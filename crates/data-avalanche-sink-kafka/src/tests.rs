@@ -298,6 +298,7 @@ fn a_topic_name_is_the_prefix_schema_and_table_when_kafka_allows_it() {
             version: crate::DEBEZIUM_VERSION.into(),
             server_id: None,
             binlog_base: None,
+            topics: None,
         },
     );
     assert_eq!(s.topic(&items()).unwrap(), codec, "the codec's topic");

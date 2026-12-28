@@ -734,7 +734,7 @@ mod tests {
 
     use super::*;
     use crate::TABLE_KEY_FIELD;
-    use crate::debezium_json::tests::{event, full, log, pg, table};
+    use crate::debezium_json::tests::{event, full, kafka, kafka_log, log, pg, table};
 
     fn opts(tombstones: bool) -> DebeziumAvro {
         DebeziumAvro {
@@ -906,5 +906,35 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_kafka_source_s_block_names_its_message() {
+        let schemas = debezium_avro_schemas(&kafka_log(), &kafka(), false).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&schemas.value).unwrap();
+        let source = value["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "source")
+            .unwrap();
+        assert_eq!(source["type"]["name"], "Source");
+        assert_eq!(
+            source["type"]["namespace"],
+            "io.data_avalanche.connector.kafka"
+        );
+        let m = debezium_avro(&kafka_log(), &kafka(), &opts(true)).unwrap();
+        let v = values(&schemas.value, &m);
+        let source = v.column_by_name("source").unwrap().as_struct();
+        let text = |name: &str| source.column_by_name(name).unwrap().as_string::<i32>();
+        assert_eq!(text("connector").value(0), "kafka");
+        assert_eq!(text("db").value(0), "shop");
+        assert_eq!(text("topic").value(0), "shop.public.t");
+        let partition = source.column_by_name("partition").unwrap();
+        let partition = partition.as_primitive::<arrow_array::types::Int32Type>();
+        assert_eq!(partition.value(0), 2);
+        let offset = source.column_by_name("offset").unwrap();
+        let offset = offset.as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(offset.value(0), 41);
     }
 }

@@ -406,7 +406,28 @@ pub(crate) mod tests {
             version: "3.8.0.Final".into(),
             server_id: None,
             binlog_base: None,
+            topics: None,
         }
+    }
+
+    /// A Kafka source's (M21h): its topics `shop.{schema}.{table}`.
+    pub(crate) fn kafka() -> DebeziumSource {
+        DebeziumSource {
+            connector: Connector::Kafka,
+            version: "1.5.0".into(),
+            topics: Some("shop.{schema}.{table}".into()),
+            ..pg()
+        }
+    }
+
+    /// One insert of `t` (id 1) read from partition 2 at offset 41 of `shop.public.t`.
+    pub(crate) fn kafka_log() -> TableChangeLog {
+        let mut e = event(O::Insert, None, Some(full(1)));
+        e.change_seq = SourceSeq::Kafka {
+            partition: 2,
+            offset: 41,
+        };
+        log(table(&["id"]), vec![e], false)
     }
 
     fn opts(schemas: bool, tombstones: bool) -> DebeziumJson {
@@ -931,5 +952,70 @@ pub(crate) mod tests {
         assert_eq!(source["server_id"], 1);
         assert_eq!(source["db"], "public", "MySQL's db is the table's database");
         assert_eq!(source["gtid"], Value::Null, "a PostgreSQL txn isn't a GTID");
+    }
+
+    #[test]
+    fn a_kafka_source_names_the_message_each_event_was_read_from() {
+        let m = debezium_json(&kafka_log(), &kafka(), &opts(true, true)).unwrap();
+        let value = parse(&m[0].value).unwrap();
+        assert_eq!(
+            value["payload"]["source"],
+            json!({
+                "version": "1.5.0", "connector": "kafka", "name": "srv",
+                "ts_ms": COMMIT_TS.div_euclid(1000), "snapshot": "false", "db": "shop",
+                "sequence": null, "ts_us": COMMIT_TS, "ts_ns": COMMIT_TS * 1000,
+                "schema": "public", "table": "t", "topic": "shop.public.t",
+                "partition": 2, "offset": 41
+            })
+        );
+        let source = value["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["field"] == "source")
+            .unwrap();
+        assert_eq!(source["name"], "io.data_avalanche.connector.kafka.Source");
+        let tail: Vec<(&str, &str, bool)> = source["fields"].as_array().unwrap()[9..]
+            .iter()
+            .map(|f| {
+                (
+                    f["field"].as_str().unwrap(),
+                    f["type"].as_str().unwrap(),
+                    f["optional"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("schema", "string", false),
+                ("table", "string", false),
+                ("topic", "string", false),
+                ("partition", "int32", false),
+                ("offset", "int64", false),
+            ]
+        );
+
+        let source_error = |l: &TableChangeLog, s: &DebeziumSource| {
+            matches!(
+                debezium_json(l, s, &opts(true, true)),
+                Err(CodecError::Source(_))
+            )
+        };
+        let pg_log = log(
+            table(&["id"]),
+            vec![event(O::Insert, None, Some(full(1)))],
+            false,
+        );
+        assert!(source_error(&pg_log, &kafka()), "a PostgreSQL log");
+        assert!(
+            source_error(&kafka_log(), &pg()),
+            "a Kafka log, a PostgreSQL source"
+        );
+        let no_topics = DebeziumSource {
+            topics: None,
+            ..kafka()
+        };
+        assert!(source_error(&kafka_log(), &no_topics), "no topics");
     }
 }

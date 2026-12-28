@@ -1137,6 +1137,7 @@ impl Sink for KafkaSink {
             version: DEBEZIUM_VERSION.to_owned(),
             server_id: origin.server_id,
             binlog_base: origin.binlog_base.clone(),
+            topics: None,
         });
     }
 

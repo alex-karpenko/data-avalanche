@@ -69,6 +69,7 @@ fn golden(server: &str) -> Golden {
         version: "3.8.0.Final".into(),
         server_id: s.server_id,
         binlog_base: s.binlog_base,
+        topics: None,
     };
     let lines = |file: &str| -> Vec<Value> {
         read(file)
