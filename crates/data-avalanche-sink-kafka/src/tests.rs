@@ -1055,7 +1055,8 @@ async fn a_marker_record_over_the_limit_halts_the_table_and_writes_nothing() {
         matches!(&e, SinkError::Permanent { reason }
             if reason.contains("marker record")
                 && reason.contains("max_message_bytes")
-                && reason.contains(&markers_topic)),
+                && reason.contains(&markers_topic)
+                && reason.contains("a Kafka source with very many partitions")),
         "{e}"
     );
     assert!(!s.table_state(&items()).await.unwrap().exists, "no marker");

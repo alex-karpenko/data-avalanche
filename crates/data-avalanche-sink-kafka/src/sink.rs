@@ -737,7 +737,7 @@ impl KafkaSink {
         let limit = self.config.max_message_bytes;
         if (key.len() + value.len()) as u64 > limit {
             return Err(permanent(format!(
-                "table {table}: its marker record is {} bytes, over sink.kafka.max_message_bytes ({limit}), and it goes to the markers topic {}: raise the limit and the topic's max.message.bytes (a very wide schema?)",
+                "table {table}: its marker record is {} bytes, over sink.kafka.max_message_bytes ({limit}), and it goes to the markers topic {}: raise the limit and the topic's max.message.bytes (a very wide schema, or a Kafka source with very many partitions?)",
                 key.len() + value.len(),
                 self.config.markers_topic()
             )));
