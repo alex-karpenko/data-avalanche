@@ -5,13 +5,14 @@ sidebar:
   order: 7
 ---
 
-`source.type: kafka` (from 1.5) reads change topics, each topic a table, into any sink: the topics
-Debezium writes from a database data-avalanche has no source for, or another pipeline's
-[Kafka sink](/data-avalanche/configuration/kafka/). The source reads with
-`isolation.level=read_committed`, assigns its partitions itself (it never joins a consumer group's
-rebalancing: the pipeline's lease decides where it runs), and resumes from offsets the pipeline's
-own state keeps. Into a Delta mirror each change lands once: the offsets are exact positions and
-the MERGE replays idempotently.
+`source.type: kafka` (from 1.5) reads change topics, each topic a table, into any sink, Kafka
+included: the topics Debezium writes from a database data-avalanche has no source for, or another
+pipeline's [Kafka sink](/data-avalanche/configuration/kafka/). Into a
+[Kafka sink](#into-a-kafka-sink), give the sink a `prefix` of its own.
+The source reads with `isolation.level=read_committed`, assigns its partitions itself (it never
+joins a consumer group's rebalancing: the pipeline's lease decides where it runs), and resumes from
+offsets the pipeline's own state keeps. Into a Delta mirror each change lands once: the offsets are
+exact positions and the MERGE replays idempotently.
 
 The source is in the image's `kafka` feature, as the sink is; a binary built without it refuses a
 Kafka source at start.
@@ -79,6 +80,64 @@ markers topic, is never a table.
   (`POST /v1/pipelines/<id>/restart`) once its topics exist.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
+
+## Into a Kafka sink
+
+A Kafka source goes into a [Kafka sink](/data-avalanche/configuration/kafka/) in either write mode:
+to change the topics' encoding, say, or to keep an upsert topic of a changelog.
+
+```yaml
+config_version: 1
+globals:
+  cloud: aws
+  state:
+    bucket: example-cdc-state
+pipelines:
+  billing-rows:
+    id: billing-rows
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka-1.example.internal:9093", "kafka-2.example.internal:9093"]
+        sasl:
+          user: cdc
+          password: ${KAFKA_PASSWORD}
+        prefix: billing
+        encoding: avro
+        schema_registry:
+          url: https://schema-registry.example.internal:8081
+    tables:
+      include: [public.invoices, public.payments]
+      snapshots:
+        mode: initial
+    state:
+      bucket: example-cdc-state
+    sink:
+      type: kafka
+      write_mode: mirror
+      prefix: billing_rows
+      kafka:
+        brokers: ["kafka-1.example.internal:9093", "kafka-2.example.internal:9093"]
+        sasl:
+          user: cdc
+          password: ${KAFKA_PASSWORD}
+```
+
+This pipeline reads Debezium's `billing.public.invoices` and writes `billing_rows.public.invoices`,
+an upsert topic in JSON.
+
+**Give the sink topics of its own**, a `sink.prefix` (or a `sink.kafka.topic`) that isn't the
+source's. `sink.prefix` is the pipeline's id by default, so a pipeline with the id `billing` that
+reads the prefix `billing` on the same cluster would read what it writes, without end. The config
+refuses the same topics when the two `brokers` lists share a broker
+([V-169](/data-avalanche/reference/validation-rules/#v-169)). It compares the two topic templates with
+their prefixes filled, so two cases are yours to avoid: different templates that name one topic for a
+table (`topic: "billing.public.{table}"` here), and two lists with no broker in common that reach one
+cluster.
+
+In a changelog, each event's `source` block
+[names the message it was read from](/data-avalanche/configuration/kafka/#from-a-kafka-source). A
+mirror's messages are rows, without a `source`.
 
 ## What the topics hold
 

@@ -357,7 +357,7 @@ impl KafkaSink {
     }
 
     /// The `source` block's facts: what `bind_source` was told, under the sink's prefix.
-    fn debezium_source(&self, table: &TableRef) -> Result<DebeziumSource, SinkError> {
+    pub(crate) fn debezium_source(&self, table: &TableRef) -> Result<DebeziumSource, SinkError> {
         self.source
             .lock()
             .expect("not poisoned")
@@ -737,7 +737,7 @@ impl KafkaSink {
         let limit = self.config.max_message_bytes;
         if (key.len() + value.len()) as u64 > limit {
             return Err(permanent(format!(
-                "table {table}: its marker record is {} bytes, over sink.kafka.max_message_bytes ({limit}), and it goes to the markers topic {}: raise the limit and the topic's max.message.bytes (a very wide schema?)",
+                "table {table}: its marker record is {} bytes, over sink.kafka.max_message_bytes ({limit}), and it goes to the markers topic {}: raise the limit and the topic's max.message.bytes (a very wide schema, or a Kafka source with very many partitions?)",
                 key.len() + value.len(),
                 self.config.markers_topic()
             )));
@@ -1126,17 +1126,20 @@ impl Sink for KafkaSink {
     }
 
     fn bind_source(&self, origin: &SourceOrigin) {
-        let connector = match origin.engine {
-            SourceEngine::Postgres => Connector::Postgresql,
-            SourceEngine::Mysql => Connector::Mysql,
-            SourceEngine::Mariadb => Connector::Mariadb,
+        let (connector, version) = match origin.engine {
+            SourceEngine::Postgres => (Connector::Postgresql, DEBEZIUM_VERSION),
+            SourceEngine::Mysql => (Connector::Mysql, DEBEZIUM_VERSION),
+            SourceEngine::Mariadb => (Connector::Mariadb, DEBEZIUM_VERSION),
+            // No Debezium connector writes a Kafka source's events: the version is ours.
+            SourceEngine::Kafka => (Connector::Kafka, env!("CARGO_PKG_VERSION")),
         };
         *self.source.lock().expect("not poisoned") = Some(DebeziumSource {
             connector,
             name: self.config.prefix.clone(),
-            version: DEBEZIUM_VERSION.to_owned(),
+            version: version.to_owned(),
             server_id: origin.server_id,
             binlog_base: origin.binlog_base.clone(),
+            topics: origin.topics.clone(),
         });
     }
 

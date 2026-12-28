@@ -11,8 +11,8 @@ use crate::enums::*;
 use crate::leaf::Leaf;
 use crate::path::YamlPath;
 use crate::raw::*;
-use crate::resolved::KAFKA_MARKERS_SUFFIX;
-use crate::units::format_duration;
+use crate::resolved::{KAFKA_MARKERS_SUFFIX, KAFKA_SOURCE_TOPIC_DEFAULT, KAFKA_TOPIC_DEFAULT};
+use crate::units::{HostPort, format_duration};
 
 /// `delta.*` table properties a pipeline may pass through (V-093; decided at M1 planning,
 /// 2026-09-27). Tuning and statistics only; everything that changes the protocol, the write path,
@@ -63,6 +63,7 @@ pub(crate) fn check(raw: &RawConfig, merged: &[(String, RawPipeline)], ctx: &mut
     globals(g, ctx);
     for (name, p) in merged {
         pipeline(name, p, cloud, ctx);
+        kafka_topics(name, p, ctx);
     }
     kafka_markers(merged, ctx);
 }
@@ -77,7 +78,36 @@ fn shown_part<T>(leaf: &Leaf<T>, text: &str) -> String {
     }
 }
 
-/// A broker as V-155 compares it: the host lowercased (host names ignore case), without a
+/// A leaf's text, and the text a message shows for it. `None` while the leaf is set but not known
+/// yet (a `${VAR}` in the structural pass): a rule that compares it waits for the pass that
+/// resolves it, never judging a default in its place.
+fn known(ctx: &Ctx, leaf: &Leaf<String>) -> Option<(String, String)> {
+    let text = ctx.peek_text(leaf)?;
+    let shown = shown_part(leaf, &text);
+    Some((text, shown))
+}
+
+/// `sink.prefix`, by default the pipeline's id (its name without one), as [`known`] gives it.
+fn sink_prefix(name: &str, p: &RawPipeline, sink: &RawSink, ctx: &Ctx) -> Option<(String, String)> {
+    match (&sink.prefix, &p.id) {
+        (Some(l), _) | (None, Some(l)) => known(ctx, l),
+        (None, None) => Some((name.to_owned(), name.to_owned())),
+    }
+}
+
+/// The known brokers of a list by [`broker_key`], each with the text a message shows for it.
+fn known_brokers(brokers: &Option<Vec<Leaf<HostPort>>>, ctx: &Ctx) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for l in brokers.iter().flatten() {
+        if let Some(t) = ctx.peek_text(l) {
+            out.entry(broker_key(&t))
+                .or_insert_with(|| shown_part(l, &t));
+        }
+    }
+    out
+}
+
+/// A broker as V-155 and V-169 compare it: the host lowercased (host names ignore case), without a
 /// trailing dot.
 fn broker_key(b: &str) -> String {
     let (host, port) = b.rsplit_once(':').unwrap_or((b, ""));
@@ -100,34 +130,19 @@ fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
         if ctx.peek(&sink.kind) != Some(SinkType::Kafka) {
             continue;
         }
-        // (the text, the text a message shows for it). A markers topic, prefix or id that is
-        // set but not known yet (a `${VAR}` in the structural pass) leaves the pipeline out of
-        // the comparison: it is judged in the pass that resolves it, never on a default.
-        let known = |l: &Leaf<String>| ctx.peek_text(l).map(|t| (t.clone(), shown_part(l, &t)));
         let (topic, topic_shown) = if let Some(l) = &k.markers_topic {
-            let Some(t) = known(l) else { continue };
+            let Some(t) = known(ctx, l) else { continue };
             t
         } else {
-            let prefix = match (&sink.prefix, &p.id) {
-                (Some(l), _) | (None, Some(l)) => {
-                    let Some(t) = known(l) else { continue };
-                    t
-                }
-                (None, None) => (name.clone(), name.clone()),
+            let Some(prefix) = sink_prefix(name, p, sink, ctx) else {
+                continue;
             };
             (
                 format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.0),
                 format!("{}.{KAFKA_MARKERS_SUFFIX}", prefix.1),
             )
         };
-        let mut brokers: BTreeMap<String, String> = BTreeMap::new();
-        for l in k.brokers.iter().flatten() {
-            if let Some(t) = ctx.peek_text(l) {
-                brokers
-                    .entry(broker_key(&t))
-                    .or_insert_with(|| shown_part(l, &t));
-            }
-        }
+        let brokers = known_brokers(&k.brokers, ctx);
         let shared = seen.iter().find_map(|(other, t, _, b)| {
             (*t == topic)
                 .then(|| brokers.keys().find(|key| b.contains_key(*key)))
@@ -147,6 +162,92 @@ fn kafka_markers(merged: &[(String, RawPipeline)], ctx: &mut Ctx) {
             seen.push((name.as_str(), topic, topic_shown, brokers));
         }
     }
+}
+
+/// V-169: a Kafka pipeline doesn't write the topics it reads: it would read its own output and
+/// write it again, without end. The two templates are compared with their prefixes filled, when
+/// the two lists have a broker in common (compared as V-155 compares them).
+fn kafka_topics(name: &str, p: &RawPipeline, ctx: &mut Ctx) {
+    let (Some(source), Some(sink)) = (&p.source, &p.sink) else {
+        return;
+    };
+    let (Some(from), Some(to)) = (&source.kafka, &sink.kafka) else {
+        return;
+    };
+    if ctx.peek(&source.kind) != Some(SourceType::Kafka)
+        || ctx.peek(&sink.kind) != Some(SinkType::Kafka)
+    {
+        return;
+    }
+    let (Some(read), Some((written, shown))) = (
+        topics_read(from, ctx),
+        topics_written(name, p, sink, to, ctx),
+    ) else {
+        return;
+    };
+    let read_from = known_brokers(&from.brokers, ctx);
+    let shared = known_brokers(&to.brokers, ctx)
+        .into_iter()
+        .find(|(key, _)| read_from.contains_key(key));
+    let (true, Some((_, broker))) = (read == written, shared) else {
+        return;
+    };
+    let at = pipeline_at(name).key("sink");
+    let (at, leaf) = match (&to.topic, &sink.prefix) {
+        (None, Some(l)) => (at.key("prefix"), Some(l)),
+        (topic, _) => (at.key("kafka").key("topic"), topic.as_ref()),
+    };
+    ctx.error(
+        "V-169",
+        &at,
+        leaf.and_then(|l| l.loc()),
+        format!(
+            "the pipeline would read what it writes, without end: its sink's topics {shown:?} are its source's, on one cluster (both list broker {broker}): give the sink topics of its own (another sink.prefix, by default the pipeline's id, or sink.kafka.topic)"
+        ),
+    );
+}
+
+/// The source's topic template, its prefix filled. `None` while a part isn't known, or is
+/// missing (V-165's).
+fn topics_read(k: &RawSourceKafka, ctx: &Ctx) -> Option<String> {
+    let topic = match &k.topic {
+        Some(l) => known(ctx, l)?.0,
+        None => KAFKA_SOURCE_TOPIC_DEFAULT.to_owned(),
+    };
+    if !topic.contains("{prefix}") {
+        return Some(topic);
+    }
+    let (prefix, _) = known(ctx, k.prefix.as_ref()?)?;
+    Some(topic.replace("{prefix}", &prefix))
+}
+
+/// The sink's topic template, its prefix filled, and the text a message shows for it: a
+/// templated `sink.kafka.topic` as it is written, its `{prefix}` too. `None` while a part isn't
+/// known.
+fn topics_written(
+    name: &str,
+    p: &RawPipeline,
+    sink: &RawSink,
+    k: &RawKafka,
+    ctx: &Ctx,
+) -> Option<(String, String)> {
+    let (topic, shown) = match &k.topic {
+        Some(l) => known(ctx, l)?,
+        None => (
+            KAFKA_TOPIC_DEFAULT.to_owned(),
+            KAFKA_TOPIC_DEFAULT.to_owned(),
+        ),
+    };
+    if !topic.contains("{prefix}") {
+        return Some((topic, shown));
+    }
+    let (prefix, prefix_shown) = sink_prefix(name, p, sink, ctx)?;
+    let shown = if k.topic.as_ref().is_some_and(is_templated) {
+        shown
+    } else {
+        shown.replace("{prefix}", &prefix_shown)
+    };
+    Some((topic.replace("{prefix}", &prefix), shown))
 }
 
 fn globals(g: &RawGlobals, ctx: &mut Ctx) {

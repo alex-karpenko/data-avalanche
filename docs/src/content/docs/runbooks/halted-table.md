@@ -88,6 +88,9 @@ there, then copy it (step 3): the job writes the table anew, with the source's s
 
      Add `--producer.config` with the broker's security settings.
   5. Resume the pipeline (`POST /v1/pipelines/{id}/resume`), then copy the table (step 3 below).
+     From a Kafka source, after a truncate's halt, wait until the retention of the topic it reads
+     has passed the truncate: until then the copy halts at it again
+     ([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 
 ## 3. Copy the table again
 

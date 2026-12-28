@@ -91,8 +91,8 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
    │   needs (write mode, partition transforms); otherwise the pipeline is refused with the
    │   named capability (e.g. "Iceberg mirror mode requires a delete-capable commit action")
    ├── the source's server facts (`Preflight.origin`: engine, MySQL's `@@server_id` and binlog base
-   │   name) go to the sink (`bind_source`) before any table call that writes: the Kafka sink's
-   │   Debezium `source` block names them
+   │   name, a Kafka source's topic template) go to the sink (`bind_source`) before any table call
+   │   that writes: the Kafka sink's Debezium `source` block names them. Every source gives them
    ├── per resolved table (a table-scoped problem halts that table only; other tables run):
    │   a column whose logical type the sink can't represent → `SINK_REJECTED` (the sink's
    │   reason names the column and type); a partition column the table doesn't have →
@@ -987,7 +987,12 @@ For each TableChangeLog (after the fence and the changelog guard):
    writer: it reads the markers afresh.
 4. **Messages:** `debezium_json`, or with `encoding: avro` `debezium_avro`, or with
    `encoding: protobuf` `debezium_protobuf` (Hop 3c), the `source` block from the source's facts
-   (Phase 0, step 4). In Avro and Protobuf the log's key and value schemas are registered first
+   (Phase 0, step 4). An event read from Kafka, which no Debezium connector writes, carries a
+   block of our own, `io.data_avalanche.connector.kafka.Source`: connector `kafka`, `version` the
+   data-avalanche that wrote it, Debezium's common fields (`db` the source's topic prefix), then
+   `schema`, `table`, and the `topic`, `partition` and `offset` of the message it was read from. A
+   snapshot job's truncate, which no message carried, has a null `partition` and `offset`.
+   In Avro and Protobuf the log's key and value schemas are registered first
    (Protobuf's as `schemaType: PROTOBUF`), under the subjects `schema_registry.subject_strategy`
    names, each (subject, type, schema) once per process; every registry call comes before
    `begin_transaction`. A schema the registry refuses halts the table (`SINK_REJECTED`, the

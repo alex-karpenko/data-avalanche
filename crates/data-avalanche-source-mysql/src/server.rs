@@ -318,6 +318,7 @@ pub fn origin(flavour: Flavour, server_id: u64, binlog_base: Option<String>) -> 
         },
         server_id: Some(server_id),
         binlog_base,
+        topics: None,
     }
 }
 

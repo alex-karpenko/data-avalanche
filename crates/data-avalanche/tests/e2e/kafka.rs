@@ -235,11 +235,11 @@ async fn a_mirror_pipeline_keeps_an_upsert_topic() {
     let mut p = e.start(&[]);
     p.ready().await;
     eventually("the copy", Duration::from_secs(60), || async {
-        last(&e, "items").len() == 3
+        last(&e.topic("items")).len() == 3
     })
     .await;
     assert_eq!(
-        last(&e, "items"),
+        last(&e.topic("items")),
         BTreeMap::from([(1, row(1, "a")), (2, row(2, "b")), (3, row(3, "c"))])
     );
     e.streaming().await;
@@ -254,7 +254,7 @@ async fn a_mirror_pipeline_keeps_an_upsert_topic() {
         (30, row(30, "c")),
     ]);
     eventually("the changes", Duration::from_secs(60), || async {
-        last(&e, "items") == want
+        last(&e.topic("items")) == want
     })
     .await;
     let all = json(&e.topic("items"));
@@ -297,7 +297,7 @@ async fn a_truncate_halts_its_upsert_topic_s_table_alone() {
     e.exec("INSERT INTO items VALUES (1, 'a')").await;
     e.exec("INSERT INTO others VALUES (1, 'a')").await;
     eventually("both tables' rows", Duration::from_secs(60), || async {
-        last(&e, "items").len() == 1 && last(&e, "others").len() == 1
+        last(&e.topic("items")).len() == 1 && last(&e.topic("others")).len() == 1
     })
     .await;
     e.exec("TRUNCATE items").await;
@@ -319,7 +319,7 @@ async fn a_truncate_halts_its_upsert_topic_s_table_alone() {
     assert_eq!(h.reason.code(), "SINK_REJECTED", "{:?}", h.reason);
     assert_eq!(halts.tables.len(), 1, "items alone: {halts:?}");
     eventually("others goes on", Duration::from_secs(60), || async {
-        last(&e, "others").contains_key(&2)
+        last(&e.topic("others")).contains_key(&2)
     })
     .await;
     assert_eq!(
@@ -353,7 +353,7 @@ async fn a_truncate_halts_its_upsert_topic_s_table_alone() {
     .await;
     e.exec("INSERT INTO items VALUES (3, 'c')").await;
     eventually("items streams again", Duration::from_secs(60), || async {
-        last(&e, "items").contains_key(&3)
+        last(&e.topic("items")).contains_key(&3)
     })
     .await;
     assert!(p.terminate().await.success());

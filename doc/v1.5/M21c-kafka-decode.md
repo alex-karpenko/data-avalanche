@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Data Flow
 tags: [v1.5, implementation-plan, m21c, kafka-source, debezium, schema-registry, avro, protobuf, decode]
 resolves: [DA-SRC-42, DA-SRC-43]
@@ -437,7 +437,8 @@ With them, M21b's start refusal is lifted: a `source.type: kafka` pipeline runs.
   `source` block's order is past 1.5.0.
 - **D-M21c.13 — no `source` block passes through.** A Kafka source into a `debezium`-envelope
   Kafka sink writes no `source` block, as M21b left it (`origin: None`). Passing the upstream's
-  through is past 1.5.0.
+  through is past 1.5.0. *(Superseded by M21h's D-M21h.2: such an event carries a `source` block of
+  our own; the upstream's still doesn't pass through.)*
 - **D-M21c.14 — `Unchanged` in a replay needs no change** (M21a's note). An unchanged value in
   a replayed update keeps the replay's earlier image's value, within a chunk and across chunks.
   A key whose first replayed image is unchanged gets null, as the live stream's `carry_forward`

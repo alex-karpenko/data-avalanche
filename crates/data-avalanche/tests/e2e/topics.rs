@@ -223,8 +223,8 @@ pub fn events(e: &E2e, table: &str) -> Vec<(String, i64)> {
 
 /// An upsert topic as a compacting reader keeps it: each key's last value, `None` after a
 /// tombstone.
-pub fn last(e: &E2e, table: &str) -> BTreeMap<i64, Option<Value>> {
-    json(&e.topic(table))
+pub fn last(topic: &str) -> BTreeMap<i64, Option<Value>> {
+    json(topic)
         .into_iter()
         .map(|(k, v)| (k["id"].as_i64().expect("an id"), v))
         .collect()

@@ -43,6 +43,18 @@ impl TopicTemplate {
         Self { parts }
     }
 
+    /// The template as text, `{prefix}` filled and `{schema}` and `{table}` kept.
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => t.as_str(),
+                Part::Schema => "{schema}",
+                Part::Table => "{table}",
+            })
+            .collect()
+    }
+
     /// The topic of `table`.
     pub fn topic(&self, table: &TableRef) -> String {
         self.parts
@@ -112,6 +124,7 @@ mod tests {
         assert_eq!(t.tables("other.public.orders"), vec![]);
         assert_eq!(t.tables("shop.public.orders.x").len(), 2, "ambiguous");
         assert_eq!(t.tables("shop._data_avalanche_markers"), vec![]);
+        assert_eq!(t.text(), "shop.{schema}.{table}");
     }
 
     #[test]
@@ -125,5 +138,6 @@ mod tests {
             t.topic(&TableRef::new("sales", "orders")),
             "cdc-orders-sales"
         );
+        assert_eq!(t.text(), "cdc-{table}-{schema}");
     }
 }
