@@ -553,6 +553,9 @@ git commit -m "docs: a Kafka source into a Kafka sink; gap v1 §117"
 - **Task 1 also changes `crates/data-avalanche-sink-kafka/src/sink.rs`** (found in the pre-flight
   scan): `bind_source` builds a `DebeziumSource` too, and the Files list missed it, so the commit
   wouldn't have compiled. It gets `topics: None` there; Task 2 replaces that with the origin's.
+- **Task 2's `a_kafka_source_binds_its_own_connector` is `each_source_engine_binds_its_own_connector`:**
+  its review found MySQL's and MariaDB's arms of `bind_source` untested in the sink's crate, so it
+  covers all four engines (the connector, the version, and the binlog facts passed on).
 
 ## After the last task
 
