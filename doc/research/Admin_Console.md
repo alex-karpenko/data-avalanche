@@ -351,9 +351,15 @@ config, metric or event. Mockups 01, 05 and 06 are updated to it.
   change when a worker stops.
 - **The header loses the address too, and the Source panel gains it (D-M21i.5):** `Database shop at
   <host>:<port>`, or a Kafka source's brokers one a line, with Security, Topics, Group and
-  Registry, from the config, whether or not a worker runs the pipeline. Brokers and Registry take
-  the panel's whole width, under their label: beside it, at 1280 px, a broker's name broke at a
-  hyphen and the registry's URL inside its port.
+  Registry, from the config, whether or not a worker runs the pipeline.
+- **A long value has room, or is cut in a list only.** In the panels, the database's address, the
+  brokers, the registry and each topic's line take the whole width, under their label: beside it, at
+  1280 px, a broker's name broke at a hyphen, the registry's URL inside its port, and a long topic
+  name left its values 45 px. On the page, a table's name and its topic or folder wrap anywhere, and
+  its headings don't wrap. In the list, the Source and Sink columns are 12% and 21% of the table and
+  a name longer than its column is cut (whole in its `title`); the lag and snapshot cells wrap when
+  a row runs out of room. A list of names with a fixed widest width (32 characters) still scrolled
+  sideways with the sparklines drawn.
 
 The project's rules for the console (`CLAUDE.md`, "Console rules") come from these findings, each
 from why it happened:

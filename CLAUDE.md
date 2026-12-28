@@ -299,8 +299,9 @@ a source or a sink joins it.
 
 - **Never write a list of types by hand.** Filter choices, titles and labels come from
   `SOURCE_NAMES` and `SINK_NAMES` (`ui/src/model/facts.ts`), or from what is listed.
-- **A new source or sink type reaches every page in the milestone that adds it.** Give it a name
-  and a fixture (`SOURCES`, `SINKS` in `ui/src/model/fixtures.ts`): the type check asks for both.
+- **A new source or sink type reaches every page in the milestone that adds it.** Add it to
+  `SourceAt` or `SinkAt` (`ui/src/model/types.ts`); the type check then asks for its name and its
+  fixture (`SOURCES`, `SINKS` in `ui/src/model/fixtures.ts`).
 - **Lists name, panels detail.** A list, or a pipeline's header, shows a short name (`Kafka dbz`).
   Hosts, brokers, URLs and settings go in the pipeline page's Source and Sink panels.
 - **Source and sink are twins.** What one gets (a title, a filter, a column, its config shown

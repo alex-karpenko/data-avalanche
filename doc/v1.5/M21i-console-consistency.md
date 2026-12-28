@@ -81,8 +81,10 @@ mockups 05 and 06. No `doc/specs/` file describes the console's texts, so none i
    list shows the template. Pinned: `facts.test.ts` (Task 1).
 4. **A paused pipeline, or one not read yet:** its page still says where its source is, above the
    note that no worker runs it. Pinned: `kinds.test.ts`, `detail.test.ts` (Task 2).
-5. **A very long bucket and prefix:** cut with an ellipsis at 32 characters' width, whole in the
-   cell's `title`. By CSS, so seen in the browser (V4), not in jsdom.
+5. **A very long bucket and prefix:** cut with an ellipsis where its column ends, whole in the
+   cell's `title`, and no page scrolls sideways. By CSS, so seen in the browser, not in jsdom;
+   `e2e/pipelines.spec.ts` checks it. (Planned as a cut at 32 characters' width, which wasn't
+   enough: see "The whole-branch review" under Deviations.)
 
 ## Decisions and rulings
 
@@ -271,7 +273,8 @@ them; create `ui/src/kinds.test.ts`.
 - **V3:** in Chromium, on the built console with a mocked API and `kinds()`'s addresses: the
   pipeline list was 1822 px wide at 1440 px and at 1280 px, its lag, changes, commit, tables and
   snapshot columns off the screen; now it fits both. The pipeline's page was 31 px too wide; now it
-  fits.
+  fits. True only for the fixtures' short names, with no lag lines drawn: see "The whole-branch
+  review" under Deviations.
 - **V4:** the pages looked at, before and after (the list, a Kafka-to-Kafka page, a PostgreSQL
   page). Not seen: a name long enough to be cut (Review Focus 5), for Task 1's implementer.
 - **Not run:** the browser flows (`e2e/pipelines.spec.ts`), which need the test containers; the
@@ -296,6 +299,19 @@ them; create `ui/src/kinds.test.ts`.
   names a pipeline's header, not every header, since a table's page names its own location there.
   Added: mockups 01, 05 and 06 (a mockup wins over `Admin_Console.md`'s text), and the tracker's
   §110–§117, which still called merged milestones unmerged.
+
+- **The whole-branch review** (one fix wave, on `02489b4`). V3 holds only for the fixtures' short
+  names with no lag lines drawn: with the sparklines, one database named `commerce_production` made
+  the list 1356 px wide at 1280, and two long names 1439. Fixed: the Source and Sink columns take a
+  share of the table (12% and 21%; 19% cut `Object store lake/shop-files (parquet)` at 1280), with
+  cell padding 6 px, and the lag and snapshot cells wrap when a row runs out of room. On the page, a
+  long topic name left the Source panel's values 45 px, and a long table name into Kafka made the
+  page 1515 px (older than the branch): a database's and a topic's line are wide too, table and
+  topic cells wrap anywhere, the two columns can't be widened by their content, and the table's
+  headings stay on one line. The `<option>` scan missed `value='…'` and an `{#each}` over a literal
+  list. `CLAUDE.md`'s rule said the type check asks for a name and a fixture, which it does once
+  `types.ts` has the type. `e2e/pipelines.spec.ts` now checks both pages with names as long as real
+  ones; against a mock, without the columns' change its list is 156 px too wide.
 
 ## After the last task
 

@@ -167,7 +167,9 @@ reads `MySQL shop`), or a Kafka source's prefix (its topic template when it has 
 column names the sink and its bucket and prefix (`Delta lake/shop`, with the encoding for the object
 store: `Object store lake/shop (parquet)`), or a Kafka sink's prefix (its topic template when that
 has no `{prefix}`). Neither shows a host, a broker or a URL: the addresses are on the pipeline's
-page. A long name is cut, and hovering over it shows it whole.
+page. The two columns take the width the others leave: a name longer than its column is cut, and
+hovering over it shows it whole. When a row runs out of room, the lag and the snapshot's progress
+wrap onto more lines.
 
 The filters (by state, node, source type, sink type and name) and the sort (a column's heading) are
 kept in the page's address, so a link shows the same view and Back returns to it. The source and
@@ -201,6 +203,9 @@ when `lost`, orange when `unreserved`), the restart and confirmed LSNs, and the 
 the server and its server id, the position, the GTID mode, the row image (red unless `FULL`), how
 long the server keeps binlogs, and how far behind the stream reads. A Kafka source: its cluster, and
 each topic's partitions and lag, orange while an open transaction holds a partition back.
+
+In both panels, a database's address, the brokers, the registry and each topic of a Kafka source
+take the panel's whole width, under their label.
 
 The Sink panel's title names the sink's type (`Sink · Delta`, `Sink · Object store`, `Sink ·
 Kafka`). The panel says what the sink's config says, with no user, password or key: Delta's root,
