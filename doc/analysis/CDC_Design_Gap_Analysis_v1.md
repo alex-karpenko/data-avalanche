@@ -2300,7 +2300,8 @@ were approved and applied before the code. A Kafka source now starts, behind the
   scalar-keyed tombstone deletes that one column, or halts `TABLE_NOT_REPLICABLE` without a
   one-column identifier (a keyless table) (the whole-branch review).
 - **KS-P1 keeps the halt** (D-M21c.12, Oleksii, 2026-12-26, over ordering by Debezium's `source`
-  block in 1.5.0). **No `source` block passes through** to a `debezium` Kafka sink (D-M21c.13).
+  block in 1.5.0). **No `source` block passes through** to a `debezium` Kafka sink (D-M21c.13;
+  superseded by D-M21h.2, §117: a block of our own).
 - **The config** (D-M21c.15 and Task 4): `source.kafka.envelope`, `encoding`, `schema_registry`;
   the wiring behind the `kafka` feature, refused with one sentence without it.
 - **Closed here:** DA-SRC-42 ✅ (the decoders; no declared columns); DA-SRC-43 ✅ (KS-P1 answered
@@ -2518,7 +2519,9 @@ retries) is applied.
 M21h (`doc/v1.5/M21h-kafka-to-kafka.md`) is on its branch, not yet merged. The spec patches
 S-M21h.1 and S-M21h.2 (`doc/specs/Data-Flow.md`: Phase 0 step 4, every source gives its facts, a
 Kafka source its topic template; Phase 4's Kafka changelog, the block of an event read from
-Kafka) are applied.
+Kafka) are applied, and from the whole-branch review S-M21h.3
+(`doc/specs/Configuration_Specification.md` §13.4, V-169) and S-M21h.4 (Data-Flow, the same item
+of Phase 4: a job's truncate has no partition and offset).
 - **The finding (DA-SINK-26):** the manual-test run on PR #130 ran six Kafka-source pipelines.
   Five ran clean; `pg-billing-kafka-upsert` (Avro in, a Kafka mirror in JSON) halted all four
   tables at its first flush, `SINK_REJECTED`, "the Kafka sink wasn't told the source's server
@@ -2531,19 +2534,39 @@ Kafka) are applied.
   (D-M21h.1). The codec has a `source` block of our own, `io.data_avalanche.connector.kafka.Source`:
   Debezium's common fields (`db` the source's `prefix`), then `schema`, `table`, and the `topic`,
   `partition` and `offset` of the message the event was read from, in JSON, Avro and Protobuf
-  (D-M21h.2; Oleksii approved it with the plan). Passing the upstream's block through was
+  (D-M21h.2, which supersedes D-M21c.13; Oleksii approved it with the plan). Passing the upstream's block through was
   rejected: the change log keeps no per-event upstream facts, an upsert topic has none, and the
   event would claim a server the pipeline never read. The Kafka sink binds the connector with
   data-avalanche's own version as `version` (D-M21h.3). The PostgreSQL and MySQL messages are
-  unchanged (the Debezium golden files pass as they were). No config key, V-rule, route, halt
-  code, metric or persisted field changed.
+  unchanged (the Debezium golden files pass as they were). No config key, route, halt code, metric
+  or persisted field changed; the review added one V-rule, V-169.
+- **The whole-branch review** found two more, both fixed (Oleksii, 2026-12-28):
+  - *A pipeline could read what it writes.* `sink.prefix` is the pipeline's id by default, so a
+    source `prefix` of the same name on one cluster fed the pipeline its own output, without end;
+    before M21h its tables halted first. **V-169** (an error, D-M21h.6, S-M21h.3) refuses it: a
+    broker in both `brokers` lists, and the two topic templates, their prefixes filled, the same.
+    Lists with no broker in common can still reach one cluster, which the docs say.
+  - *A snapshot job's truncate named a message it never came from.* The pipeline makes that event,
+    and its `_seq` is the last message's committed for any table, so a consumer dropping duplicates
+    by (`topic`, `partition`, `offset`) could drop the truncate. `partition` and `offset` are now
+    optional in the block, null for that event alone (D-M21h.7, S-M21h.4).
 - **Tests:** the codec's `a_kafka_source_names_the_message_each_event_was_read_from` (JSON) and
   `a_kafka_source_s_block_names_its_message` (Avro, Protobuf); the sink's
   `each_source_engine_binds_its_own_connector`; the E2E
   `a_kafka_source_into_a_kafka_changelog_names_each_message` and
   `a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row`, which both pass, and without the fix
-  both fail with `SINK_REJECTED` naming `bind_source`.
-- **Docs:** the Kafka sink's page (Change events) and the Kafka source's.
+  both fail with `SINK_REJECTED` naming `bind_source`. From the review: V-169's cases
+  (`tests/rules/domain.rs`) and `v169_is_at_the_key_that_names_the_topics` and
+  `v169_waits_for_a_templated_leaf_and_hides_it`; the codec's
+  `a_job_s_truncate_names_no_message_and_a_read_one_its_own` (JSON) and
+  `a_job_s_truncate_names_no_message` (Avro, Protobuf); the sink's
+  `a_replay_from_kafka_positions_writes_each_message_once` (two partitions). The changelog E2E's
+  first run now ends in a crash after the append and before its checkpoint, so its messages are
+  read again: with the sink's guard keeping everything, it and the sink's test both fail on the
+  repeats.
+- **Docs:** the Kafka sink's page (From a Kafka source, Topics, a truncate) and the Kafka source's
+  (Into a Kafka sink), the halted table's runbook, and the two research docs that said such an event
+  has no `source` block.
 - **Carried past M21h:** a Kafka source's upstream facts (the upstream connector, its LSN or
   binlog place) aren't carried into the block (D-M21h.2): a later release may add them as optional
   fields, if a consumer needs them.
@@ -2823,7 +2846,7 @@ writer's correctness literally depends on.
 | DA-SINK-23 | 🆕 A crash can append a snapshot chunk's `r` rows, or a job's `T`, twice | 🟡 | ✅ | §91.1. Snapshot logs aren't guarded; candidate carrier: the chunk's cursor or the job id in `commitInfo`. Blocks 1.3.0. **✅ 2026-12-18 (§93):** the append records its snapshot step (`Truncate{job}` or `Chunk{run, rows_before, cursor}`) in `commitInfo`, the guard drops a covered one, and a roll-forward at load resumes after a chunk the table holds (M19c, #85). | — |
 | DA-SINK-24 | 🆕 A transient storage error in the Delta walk-back halts the table | 🟢 | ✅ | §91.1. Every `walk_back` error mapped to `Permanent`; also in `v1.2.1`. **✅ 2026-12-17 (§92):** a read error is transient (`sink_error`), an own marker that doesn't parse stays `Permanent`; released in 1.2.2 (M18f, #82, #83), forward-ported to `main`. | — |
 | DA-SINK-25 | 🆕 Kafka sink: a denied topic `Write` is retried without naming the authorization | 🟢 | ✅ | §115.1. librdkafka fails the transaction's messages as `PurgeQueue` (transient), so the append, or the start's marker-only transaction for a denied markers topic, retried for ever with no cause named. **✅ 2026-12-28 (§116):** M21g: after a purged delivery the sink asks `commit_transaction`, which answers with the transaction's own error (`TopicAuthorizationFailed`, probe V1) and never commits (D-M21g.3); the reason names it, the write stays a retry (D-M21g.2) shown as `degraded`. Not counted (a 1.5.0 row) | — |
-| DA-SINK-26 | 🆕 Kafka sink: a Kafka source's pipeline halts every table (`bind_source`) | 🟡 | ✅ | §117. Found in the manual-test run on PR #130: the Kafka source's preflight gave no origin, so every table of a Kafka-to-Kafka pipeline halted `SINK_REJECTED` at its first flush. **✅ 2026-12-28 (§117):** M21h: the Kafka source names its origin (D-M21h.1), events read from Kafka carry a `source` block of our own naming the message each was read from (D-M21h.2), and the Kafka sink binds it (D-M21h.3). A 1.5.0 row, not counted | — |
+| DA-SINK-26 | 🆕 Kafka sink: a Kafka source's pipeline halts every table (`bind_source`) | 🟡 | ✅ | §117. Found in the manual-test run on PR #130: the Kafka source's preflight gave no origin, so every table of a Kafka-to-Kafka pipeline halted `SINK_REJECTED` at its first flush. **✅ 2026-12-28 (§117):** M21h: the Kafka source names its origin (D-M21h.1), events read from Kafka carry a `source` block of our own naming the message each was read from (D-M21h.2), and the Kafka sink binds it (D-M21h.3); a pipeline that would read what it writes is refused (V-169, D-M21h.6), and a job's truncate names no message (D-M21h.7). A 1.5.0 row, not counted | — |
 
 ---
 

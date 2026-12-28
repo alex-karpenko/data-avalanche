@@ -49,9 +49,10 @@ message each was read from.
   unchanged: with the origin bound it has the name it needs.
 - **The E2E** (`crates/data-avalanche/tests/e2e/`): the harness's Kafka sink writes under
   `<prefix>_out` when the pipeline also reads Kafka, so it doesn't write the topics it reads; two
-  tests: a changelog (JSON in, JSON out, across a restart) and a mirror (Avro in, a JSON upsert
+  tests: a changelog (JSON in, JSON out, across a crash) and a mirror (Avro in, a JSON upsert
   topic out).
-- **No config key, V-rule, route, halt code, metric or persisted field changes.** `SourceOrigin`
+- **No config key, route, halt code, metric or persisted field changes**, and no V-rule but V-169,
+  which the whole-branch review added (D-M21h.6). `SourceOrigin`
   lives in memory only (the worker hands it to the sink at each start); `openapi.json` doesn't
   change. A 1.4 node never sees a Kafka source (1.4 can't read `source.type: kafka`).
 
@@ -77,7 +78,8 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   version 1; its fields, in order, Debezium's common nine (`version`, `connector`, `name`,
   `ts_ms`, `snapshot`, `db`, `sequence`, `ts_us`, `ts_ns`, as the other connectors declare them),
   then `schema` (string), `table` (string), `topic` (string), `partition` (int32), `offset`
-  (int64), all five required. `connector` is `kafka`; `name` the sink's `sink.prefix`; `db` the
+  (int64), all five required (`partition` and `offset` optional since the whole-branch review:
+  D-M21h.7). `connector` is `kafka`; `name` the sink's `sink.prefix`; `db` the
   source's `source.kafka.prefix` (`""` without one); `topic` the message's topic; `partition` and
   `offset` its place.
 - **`version`:** `CARGO_PKG_VERSION` of the sink crate for a Kafka source; `DEBEZIUM_VERSION`
@@ -105,8 +107,10 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
    `s["topic"] == e.topic("items")` beside `name == e.out_prefix()`.
 3. **A restart of the Kafka-to-Kafka pipeline writes each event once.** The source resumes from
    its offsets, the sink's guard skips what its markers cover; a replay must not repeat events
-   downstream. Pinned: the changelog E2E counts six events after a restart, and asserts the
-   offsets in its blocks strictly increase.
+   downstream. Pinned: the changelog E2E crashes after the pipeline's append and before its
+   checkpoint, counts six events after the restart, and asserts the offsets in its blocks strictly
+   increase; the sink's `a_replay_from_kafka_positions_writes_each_message_once` replays two
+   partitions.
 4. **A mirror from a Kafka source.** Its upserts name schemas by the sink's prefix only; a delete
    arrives as the upstream's `d` event (a changelog in) and must become a tombstone out. Pinned:
    the mirror E2E's last message per key, `3: None`, and `cleanup.policy` `compact`.
@@ -584,6 +588,23 @@ git commit -m "docs: a Kafka source into a Kafka sink; gap v1 §117"
   `last` takes a topic, so the mirror test reads the written one with it. The two tests' waits
   fail at the first halt, naming it (`without_a_halt`): without the fix both now fail in seconds,
   `SINK_REJECTED` and `bind_source` in the message, not on a 60 s timeout.
+
+- **From the whole-branch review (its fix wave):**
+  - V-169 (D-M21h.6), in `crates/data-avalanche-config/src/rules/cross.rs` beside V-155, whose
+    prefix and broker reading it shares; the reference pages regenerated.
+  - `partition` and `offset` optional, null for a job's truncate (D-M21h.7), in `debezium.rs`: a
+    `T` in a snapshot log. Only a job's truncate is in one: a replayed chunk carries rows alone, as
+    a truncate met in a replay halts its table.
+  - Task 3's changelog E2E replayed nothing: its first run ended with a drain, which checkpoints.
+    It now pauses the pipeline while the upstream writes the update and the delete, pauses the
+    upstream, and starts a process that crashes at its first commit
+    (`DATA_AVALANCHE_E2E_CRASH=sink_committed:1`), which only the resumed Kafka-to-Kafka pipeline
+    can make. The stored position is asserted unmoved, so the next start reads those messages again.
+  - The marker-size halt names a Kafka source's partitions beside a very wide schema
+    (`sink-kafka/src/sink.rs`).
+  - Task 4's docs: the `source` block's fields said one by one (the common ones don't mean what they
+    mean for a database), the warning about a sink that writes the topics its source reads, and the
+    recovery of a mirror whose Kafka source still holds a truncate.
 
 ## After the last task
 
