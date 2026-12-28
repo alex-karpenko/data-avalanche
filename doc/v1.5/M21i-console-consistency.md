@@ -217,7 +217,7 @@ them; create `ui/src/kinds.test.ts`.
 - [ ] **Step 4: Run** `npm run check`, `npm test`, `npm run build`; then, with the app built and
   the containers up (the main checkout's `test-infra/up.sh`), `DATA_AVALANCHE_IT=1 DATA_AVALANCHE_BROWSER=1 DATA_AVALANCHE_SKIP_GCS=1
   DATA_AVALANCHE_UI=required cargo test -p data-avalanche --features e2e-hooks --test e2e
-  console_app::`. Expected: all pass.
+  console_app:: -- --test-threads=1`. Expected: all pass.
 - [ ] **Step 5: Commit** `feat(ui): a pipeline's page says where its source is, as its sink's (DA-API-26)`.
 
 ### Task 3: The rules and the records
@@ -276,6 +276,21 @@ them; create `ui/src/kinds.test.ts`.
   page). Not seen: a name long enough to be cut (Review Focus 5), for Task 1's implementer.
 - **Not run:** the browser flows (`e2e/pipelines.spec.ts`), which need the test containers; the
   spec type-checks. Task 2 runs them. Task 3's texts aren't replayed.
+
+## Deviations during execution
+
+- **Task 1:** `detail.ts` and `Pipeline.svelte` changed at the call sites that `sinkName` and
+  `route`'s `long` left broken (not in the task's file list). From its review: the lists are held to
+  no URL at all (`://`), and a cut name to its whole `title`.
+- **Task 2:** Brokers and Registry take the panel's whole width, under their label
+  (`SourceLine.wide`), and one snippet draws both panels' lines: beside its label, at 1280 px, a
+  broker's name broke at a hyphen and the registry's URL inside its port. From its review: the kinds
+  test runs each page paused as well as not read yet, with the address above the note; it had only
+  the second, and its title claimed both.
+- **Task 2, the browser's flows:** Step 4's command lacked `--test-threads=1` (added). Run at once,
+  8 of 9 failed: each scenario starts its own Playwright, and all of them clear one
+  `ui/test-results`. One at a time, on `6b3c16e`: 9 of 9 pass, the Overview drawn in 325 ms of its
+  1000.
 
 ## After the last task
 
