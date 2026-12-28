@@ -194,12 +194,17 @@ export interface SourceLine {
   label: string;
   value: string;
   tone: Tone;
-  /** Its value takes the panel's whole width, under its label: a broker's name is long. */
+  /** Its value takes the panel's whole width, under its label: a broker's or a registry's
+   * address is long. */
   wide?: boolean;
 }
 
 function line(label: string, value: string, tone: Tone = 'normal'): SourceLine {
   return { label, value, tone };
+}
+
+function wide(label: string, value: string, tone?: Tone): SourceLine {
+  return { ...line(label, value, tone), wide: true };
 }
 
 const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
@@ -220,7 +225,7 @@ function topicLine(t: KafkaTopicDetail): SourceLine {
 function clientLines(f: SourceFacts | SinkFacts): SourceLine[] {
   const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
   return [
-    { ...line('Brokers', (f.brokers ?? []).join('\n') || '—'), wide: true },
+    wide('Brokers', (f.brokers ?? []).join('\n') || '—'),
     ...(security === '' ? [] : [line('Security', security)]),
   ];
 }
@@ -237,7 +242,7 @@ function sourceConfig(s: SourceAt): SourceLine[] {
     ...clientLines(f),
     line('Topics', [topics, format].filter((x) => x).join(' · ') || '—'),
     line('Group', f.group ?? "none: offsets are kept in the pipeline's state only"),
-    ...(f.registry == null ? [] : [line('Registry', `${f.registry.url} · ${f.registry.subject_strategy}`)]),
+    ...(f.registry == null ? [] : [wide('Registry', `${f.registry.url} · ${f.registry.subject_strategy}`)]),
   ];
 }
 
@@ -320,7 +325,7 @@ export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): Sourc
     if (f.registry != null) {
       const r = live?.sink === 'kafka' ? live.registry : null;
       out.push(
-        line(
+        wide(
           'Registry',
           `${f.registry.url} · ${f.registry.subject_strategy}${r === null ? '' : r.error === null ? ` · reached ${ago(at(r.at) ?? now, now)}` : ` · failed ${ago(at(r.at) ?? now, now)}: ${r.error}`}`,
           r !== null && r.error !== null ? 'orange' : 'normal',

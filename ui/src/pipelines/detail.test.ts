@@ -234,8 +234,8 @@ describe("a pipeline's page", () => {
       ['dbz.public.items', '1 partition · lag 1 · an open transaction holds back p0', 'orange'],
       ['dbz.public.new', '1 partition · not read yet', 'normal'],
     ]);
-    // The brokers alone take the panel's width.
-    expect(sourceLines(at, f).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers']);
+    // The brokers and the registry, whose addresses are long, take the panel's width.
+    expect(sourceLines(at, f).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers', 'Registry']);
     // A client that signs in no way has no Security line; a source without its facts has no lines.
     const open: SourceAt = { ...at, detail: { ...at.detail!, security_protocol: undefined, sasl_mechanism: null } };
     expect(sourceLines(open, null).map((l) => l.label)).toEqual(['Brokers', 'Topics', 'Group', 'Registry']);
@@ -287,7 +287,7 @@ describe("a pipeline's page", () => {
       ['Fenced', '2 min ago: the producer was fenced', 'red'],
       ['State', 's3://state/orders-pg/', 'normal'],
     ]);
-    expect(sinkLines(kafka, f, NOW).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers']);
+    expect(sinkLines(kafka, f, NOW).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers', 'Registry']);
     const files: SinkAt = {
       type: 'object_store',
       write_mode: 'changelog',
