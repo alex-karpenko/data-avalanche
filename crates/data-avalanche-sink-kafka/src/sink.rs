@@ -760,7 +760,7 @@ impl KafkaSink {
                 self.detail.lock().expect("not poisoned").committed += 1;
                 return Ok(false);
             }
-            // Not a Kafka failure (a test's crash, a purged transaction that committed): the
+            // Not a Kafka failure (a test's crash, a blocking call that didn't finish): the
             // producer goes, with whatever transaction it has open.
             Err((begun, Failure::Sink(e))) => {
                 self.failed(e.to_string(), false, begun);
