@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1, v1.5]
 ---
@@ -318,8 +318,9 @@ labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
   give in time (or a topic listed with an error) is left out with a warning in the log, and the
   table's location and version, the marker's, are shown whatever happens. "Version" is in the
   sink's words: Delta's version, the object store's file sequence, Kafka's marker sequence.
-- **The pages.** The route says where the data goes (`Kafka kafka:9092 shop.{schema}.{table}`,
-  `files lake/shop (parquet)`) and, for a Kafka source, its prefix at its first broker. The
+- **The pages.** As M21e built it, the route said where the data goes (`Kafka kafka:9092
+  shop.{schema}.{table}`, `files lake/shop (parquet)`) and, for a Kafka source, its prefix at its
+  first broker. M21i took the addresses out of the route (§4.8). The
   pipelines list splits it into Source and Sink columns. A pipeline's page has a Sink panel under
   the Source panel, and its tables a Topic or Folder column (a folder's names escaped as the sinks
   escape them, `~XX`). The Source panel adds PostgreSQL's
@@ -327,6 +328,61 @@ labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
   server id, GTID mode (MySQL only) and row image (red unless `FULL`); a Kafka source's cluster,
   brokers, group, registry and each topic's partitions and lag, orange while an open transaction
   holds a partition's last stable offset behind its high watermark.
+
+### 4.8 Sources and sinks shown alike, as M21i builds them (1.5.0)
+
+DA-API-26, from Oleksii's manual tests (2026-12-28). The decisions are Claude's calls
+(`doc/v1.5/M21i-console-consistency.md`), approved with the plan. Only `ui/` changed: no API,
+config, metric or event. Mockups 01, 05 and 06 are updated to it.
+
+- **A list shows a name, not an address (D-M21i.1).** `Kafka dbz` → `Kafka shop`. The first broker
+  with `+2` was rejected (still 45 characters), and so were the brokers on hover (the finding asks
+  for them in the panels only). Two pipelines on two clusters with one prefix look alike in these
+  columns; their ids tell them apart.
+- **Full type names (D-M21i.2).** `PostgreSQL`, `MySQL`, `Kafka`; `Delta`, `Iceberg`, `Object
+  store`, `Kafka`, from two tables, `SOURCE_NAMES` and `SINK_NAMES` (`ui/src/model/facts.ts`).
+  Titles, filters, lists and the Overview read them. Without the address there is room, and a
+  filter's words are then its column's words.
+- **A filter offers the types in use (D-M21i.3),** and the one the address asks for, in the name
+  table's order. A new type can't be missing, and Iceberg isn't offered when nothing uses it. The
+  sink filter is new (`?sink=`).
+- **A panel's title is the config's type (D-M21i.4).** A MariaDB source reads `Source · MySQL`
+  (`source.type: mysql`), as in the filter; its Server line says `MariaDB`. The title doesn't
+  change when a worker stops.
+- **The header loses the address too, and the Source panel gains it (D-M21i.5):** `Database shop at
+  <host>:<port>`, or a Kafka source's brokers one a line, with Security, Topics, Group and
+  Registry, from the config, whether or not a worker runs the pipeline.
+- **A long value has room, or is cut in a list only.** In the panels, the database's address, the
+  brokers, the registry and each topic's line take the whole width, under their label: beside it, at
+  1280 px, a broker's name broke at a hyphen, the registry's URL inside its port, and a long topic
+  name left its values 45 px. On the page, a table's name, its topic or folder and a topic's line
+  wrap at their joints (after `.`, `_`, `/` and `-`, by `<wbr>`, so that they copy as written), and
+  anywhere only in a part wider than its column; of the table's headings, `Delta v` alone is held on
+  one line. In the list, the Source and Sink columns are 12% and 21% of the table, not the room the
+  others leave, and a name longer than its column is cut (whole in its `title`). They have a floor
+  (14 and 23 characters' width): a narrower window scrolls sideways. A list of names with a fixed
+  widest width (32 characters) still scrolled sideways with the sparklines drawn.
+  **Known limit:** with a running snapshot, an `away` and an error note in the list together, and a
+  pod's name for the node (`data-avalanche-0`), the list is 1367 px wide at 1280 px, and the end of
+  the note is off the screen: one long word holds the note's column at 149 px. The fix is to move
+  the note out of a column of its own (under the state, or on a line of its own).
+- **A row's height doesn't follow its lag.** The value is beside the sparkline, or under it below
+  1440 px: by the window's width alone, never by the value's length (tables stay still while their
+  values tick). The snapshot's progress and a state's note still wrap.
+
+The project's rules for the console (`CLAUDE.md`, "Console rules") come from these findings, each
+from why it happened:
+
+- *No list of types written by hand:* the source filter's choices were written out, and `kafka`
+  wasn't added to them.
+- *A new type reaches every page in its milestone:* no list fixture had a Kafka source, so no test
+  saw the filter.
+- *Lists name, panels detail:* one route text served the list and the page, and it carried the
+  address.
+- *Source and sink are twins:* the Sink panel was added with its type in the title and its config
+  always shown; the older Source panel was left as it was, and there was no sink filter.
+- *Look at the page with real lengths:* the fixtures' and the manual setup's hosts were short
+  (`k1:9092`, `kafka:9092`), and jsdom has no layout.
 
 ## 5. Actions
 

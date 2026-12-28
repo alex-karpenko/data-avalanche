@@ -114,7 +114,7 @@ describe("a pipeline's page", () => {
     expect(t.querySelector('h2')?.textContent).toContain('orders-pg');
     expect(t.querySelector('h2 .chip')?.textContent).toBe('1 table halted');
     expect(t.querySelector('.where')?.textContent).toBe(
-      'PostgreSQL orders@pg-prod-replica → Delta lake/orders-pg · on n2 · away from owner n1 · lease epoch 2, expires in 8 s',
+      'PostgreSQL orders → Delta lake/orders-pg · on n2 · away from owner n1 · lease epoch 2, expires in 8 s',
     );
     expect([...t.querySelectorAll('tbody tr td:first-child a')].map((a) => a.textContent)).toEqual(['public.refunds', 'public.orders']);
     expect(t.textContent).toContain('da_orders · 14 tables');
@@ -307,7 +307,7 @@ describe("a pipeline's page", () => {
 
   it("shows a Sink panel from the sink's facts, and each table's folder", async () => {
     const t = await render({ sink: 'object_store', mode: 'changelog' });
-    expect([...t.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Snapshot']);
+    expect([...t.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source · PostgreSQL', 'Snapshot']);
     unmount(mounted!);
     const api = client();
     const page = new PipelinePage(api, 'orders-pg', liveFigures(), () => NOW);
@@ -327,7 +327,7 @@ describe("a pipeline's page", () => {
     mounted = mount(Pipeline, { target, props: { page, model, session: session('viewer'), api, now: NOW, stale: false, last: NOW, offline: false } });
     await tick();
     flushSync();
-    expect([...target.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source', 'Sink · Object store', 'Snapshot']);
+    expect([...target.querySelectorAll('aside h3')].map((h) => h.textContent)).toEqual(['Source · PostgreSQL', 'Sink · Object store', 'Snapshot']);
     const panel = [...target.querySelectorAll('aside section')][1];
     expect([...panel.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Location', 'Write mode', 'Files', 'Layout', 'Marker', 'State']);
     expect([...target.querySelectorAll('.cols table thead th')].map((h) => h.textContent)).toContain('Folder');

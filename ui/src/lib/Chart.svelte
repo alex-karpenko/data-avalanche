@@ -169,7 +169,7 @@
     <span>{label}</span>
     {#if at !== null}<span class="at">{at}</span>{:else if now !== null}<span class="at">now {now}</span>{/if}
   </figcaption>
-  <div class="labels" style:left="{left}px">
+  <div class="labels" style:margin-left="{left}px">
     {#each placed as m (m.key)}
       <button
         type="button"

@@ -2,7 +2,7 @@
 
 import { ago, bytes, duration, span } from '../lib/format';
 import { lagTarget, lagTargets, thresholds, walPast } from './attention';
-import { at, lagOf, sinkName, tablesOf, type Facts } from '../model/facts';
+import { at, lagOf, SINK_NAMES, SOURCE_NAMES, tablesOf, type Facts } from '../model/facts';
 
 /** A state's colour; `blue` is a snapshot job's running. */
 export type Tone = 'normal' | 'green' | 'blue' | 'orange' | 'red' | 'grey';
@@ -111,8 +111,6 @@ export interface Row {
   lastCommit: number | null;
 }
 
-const ENGINES = { postgres: 'PostgreSQL', mysql: 'MySQL', kafka: 'Kafka' } as const;
-
 /** Each pipeline's row, the worst first: halted or in error, lagging, unknown, the rest. */
 export function rows(f: Facts, now: number): Row[] {
   const tables = tablesOf(f);
@@ -124,8 +122,6 @@ export function rows(f: Facts, now: number): Row[] {
     const node = fig?.node ?? p.holder;
     const lag = lagOf(f, p.id);
     const job = f.jobs.find((j) => j.pipeline === p.id && j.status === 'running');
-    const detail = fig?.source?.detail;
-    const engine = detail ? ENGINES[detail.engine] : null;
     const down = node !== null ? f.unreachable[node] : undefined;
     let state: Row['state'];
     let rank = 3;
@@ -162,7 +158,7 @@ export function rows(f: Facts, now: number): Row[] {
     const commits = mine.map((t) => at(t.last_commit)).filter((t): t is number => t !== null);
     return {
       id: p.id,
-      what: `${engine ? `${engine} → ` : ''}${sinkName(p.sink.type)} · ${mine.length} ${mine.length === 1 ? 'table' : 'tables'}`,
+      what: `${SOURCE_NAMES[p.source.type]} → ${SINK_NAMES[p.sink.type]} · ${mine.length} ${mine.length === 1 ? 'table' : 'tables'}`,
       state,
       node,
       lag,

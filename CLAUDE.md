@@ -290,6 +290,28 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
 
 ---
 
+## Console rules (`ui/`)
+
+From the console bugs 1.5.0's manual tests found (M21i). `ui/src/kinds.test.ts` runs every type
+through the pipeline list, the Overview and a pipeline's page: its name in the filters, rows and
+panel titles, its address in the panels alone, and no `<option>` written out. A new page that shows
+a source or a sink joins it.
+
+- **Never write a list of types by hand.** Filter choices, titles and labels come from
+  `SOURCE_NAMES` and `SINK_NAMES` (`ui/src/model/facts.ts`), or from what is listed.
+- **A new source or sink type reaches every page in the milestone that adds it.** Add it to
+  `SourceAt` or `SinkAt` (`ui/src/model/types.ts`); the type check then asks for its name and its
+  fixture (`SOURCES`, `SINKS` in `ui/src/model/fixtures.ts`).
+- **Lists name, panels detail.** A list, or a pipeline's header, shows a short name (`Kafka dbz`).
+  Hosts, brokers, URLs and settings go in the pipeline page's Source and Sink panels.
+- **Source and sink are twins.** What one gets (a title, a filter, a column, its config shown
+  while no worker runs it), the other gets in the same change, or the plan says why not.
+- **Look at the page, with values as long as real ones** (three brokers with full host names, a
+  cloud database's endpoint), at 1280 px, before a `ui/` task is done: nothing cut mid-word, no
+  sideways scroll. jsdom has no layout, so no unit test sees it, and `kafka:9092` hides it.
+
+---
+
 ## Session startup checklist
 
 For **implementation work**:

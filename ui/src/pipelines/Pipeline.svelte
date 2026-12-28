@@ -8,14 +8,15 @@
   import { ACTIONS, ask, mayAct, noteBody, recordedAs, VERBS, type Target, type Verb } from '../lib/actions';
   import Chart from '../lib/Chart.svelte';
   import Dialog from '../lib/Dialog.svelte';
+  import Joints from '../lib/Joints.svelte';
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
-  import { at, reportsMergeCost, sinkName } from '../model/facts';
+  import { at, reportsMergeCost, SINK_NAMES, SOURCE_NAMES } from '../model/facts';
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
-  import { activity, codeLink, header, marks, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+  import { activity, codeLink, header, marks, retrying, sinkLines, snapshotPanel, sourceLines, tableLines, type SourceLine } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
 
@@ -41,7 +42,8 @@
   // What a copy does in the sink's words, and whether a job may truncate (DA-API-24).
   const sinkAt = $derived(page.detail?.sink ?? item?.sink);
   const words = $derived(sinkWords(sinkAt?.type, sinkAt?.write_mode));
-  const source = $derived(sourceLines(page.figures, thresholds(model.facts), (page.detail?.source ?? item?.source)?.detail));
+  const sourceAt = $derived(page.detail?.source ?? item?.source);
+  const source = $derived(sourceLines(sourceAt, page.figures, thresholds(model.facts)));
   const sink = $derived(sinkAt === undefined ? [] : sinkLines(sinkAt, page.figures, now));
   const located = $derived(tables.some((t) => t.sink !== null));
   const snap = $derived(snapshotPanel(page.jobs, now));
@@ -124,6 +126,16 @@
   const pick = (t: string) => (chosen = chosen.includes(t) ? chosen.filter((c) => c !== t) : [...chosen, t]);
 </script>
 
+<!-- What a panel says of its source or sink. -->
+{#snippet facts(lines: SourceLine[])}
+  <dl>
+    {#each lines as l (l.label)}
+      <dt class={{ wide: l.wide }}><Joints text={l.label} /></dt>
+      <dd class={[l.tone, { wide: l.wide }]}>{l.value}</dd>
+    {/each}
+  </dl>
+{/snippet}
+
 {#if page.missing}
   <h2>{id}</h2>
   <p role="alert">There is no pipeline {id} in the generation this node runs.</p>
@@ -185,16 +197,16 @@
         <thead>
           <tr>
             <th>Table</th><th>State</th>{#if located}<th>{sinkAt?.type === 'kafka' ? 'Topic' : 'Folder'}</th>{/if}<th class="tick w8">Changes/min</th>
-            <th class="tick w10">Last commit</th><th>{merges ? 'Delta v' : words.version === 'version' ? 'Version' : 'Sequence'}</th>
+            <th class="tick w10">Last commit</th><th class="version">{merges ? 'Delta v' : words.version === 'version' ? 'Version' : 'Sequence'}</th>
             {#if merges}<th>Files / MERGE</th>{/if}<th>Schema</th>
           </tr>
         </thead>
         <tbody>
           {#each tables as t (t.table)}
             <tr>
-              <td><a href={t.href}>{t.table}</a></td>
+              <td class="long"><a href={t.href}><Joints text={t.table} /></a></td>
               <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
-              {#if located}<td class="muted">{t.sink ?? '—'}</td>{/if}
+              {#if located}<td class="long muted"><Joints text={t.sink ?? '—'} /></td>{/if}
               <td class="tick">{t.changes ?? '—'}</td>
               <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
@@ -210,27 +222,22 @@
 
     <aside>
       <section class={['panel', { stale }]}>
-        <h3>Source</h3>
+        <h3>Source{sourceAt === undefined ? '' : ` · ${SOURCE_NAMES[sourceAt.type]}`}</h3>
+        {#if source.length > 0}{@render facts(source)}{/if}
         {#if page.figures !== null && page.figures.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
-        {:else if source.length === 0}
+        {:else if page.figures?.source?.detail == null}
           <p class="muted">
             Not read yet: the node that runs it reads the source's detail at each heartbeat
             (its heartbeat, 60 s by default).
           </p>
-        {:else}
-          <dl>
-            {#each source as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
-          </dl>
         {/if}
         {#if readAt !== null}<p class="muted">read {ago(readAt, now)}</p>{/if}
       </section>
       {#if sink.length > 0 && sinkAt !== undefined}
         <section class={['panel', { stale }]}>
-          <h3>Sink · {sinkName(sinkAt.type)}</h3>
-          <dl>
-            {#each sink as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
-          </dl>
+          <h3>Sink · {SINK_NAMES[sinkAt.type]}</h3>
+          {@render facts(sink)}
           {#if page.figures !== null && page.figures.source == null && sinkAt.type !== 'delta'}
             <p class="muted">No worker runs it now: the sink's own figures come from the node that runs it.</p>
           {/if}
@@ -351,7 +358,8 @@
   }
   .cols {
     display: grid;
-    grid-template-columns: 2fr 1fr;
+    /* A long value in either column wraps: it doesn't widen its column. */
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     gap: 12px;
   }
   table {
@@ -364,8 +372,17 @@
     padding: 4px 6px;
     border-bottom: 1px solid var(--border);
   }
+  /* A table's name and its topic or folder wrap rather than widen the page: at their joints
+     (`Joints`), and anywhere only in a part wider than the column. */
+  .long {
+    overflow-wrap: anywhere;
+  }
   .schema {
     color: var(--text-2);
+  }
+  /* `Delta v` isn't two words. The other headings may wrap, which leaves the names room. */
+  .version {
+    white-space: nowrap;
   }
   dl {
     display: grid;
@@ -378,6 +395,15 @@
   }
   dd {
     margin: 0;
+    overflow-wrap: anywhere;
+    /* A value of several lines: a cluster's brokers. */
+    white-space: pre-line;
+  }
+  .wide {
+    grid-column: 1 / -1;
+  }
+  /* A topic's name, as a wide line's label, has no space to break at: its joints (`Joints`). */
+  dt {
     overflow-wrap: anywhere;
   }
   dd.orange {

@@ -23,6 +23,7 @@
   import type { Session } from '../lib/session';
   import { PART_NAMES, type Model, type Part } from '../model/model.svelte';
   import Sparkline from '../overview/Sparkline.svelte';
+  import { endText, SINK_NAMES, SOURCE_NAMES, type End } from '../model/facts';
   import type { LagHistory } from './lag.svelte';
   import {
     counts,
@@ -32,6 +33,7 @@
     queryString,
     SHOWS,
     sortBy,
+    typesOffered,
     view,
     type Column,
     type ListQuery,
@@ -59,6 +61,8 @@
   const shown = $derived(view(all, q, flagged));
   const n = $derived(counts(all, flagged));
   const nodes = $derived((model.facts.cluster?.members ?? []).map((m) => m.node).sort());
+  const sources = $derived(typesOffered(SOURCE_NAMES, all.map((r) => r.source), q.source));
+  const sinks = $derived(typesOffered(SINK_NAMES, all.map((r) => r.sink), q.sink));
   const can = $derived(mayAct(session.role));
 
   let selected = $state<string[]>([]);
@@ -147,6 +151,10 @@
   ];
 </script>
 
+{#snippet end(e: End)}
+  <span class="end" title={endText(e)}>{e.kind} <span class="muted">{e.name}</span></span>
+{/snippet}
+
 <h2>Pipelines</h2>
 {#if stale}
   <p class="notice" role="status">{staleNotice(last, now)}</p>
@@ -172,7 +180,7 @@
 <div class="filters">
   <label>
     Node
-    <select value={q.node ?? ''} onchange={(e) => set({ node: e.currentTarget.value || null })}>
+    <select name="node" value={q.node ?? ''} onchange={(e) => set({ node: e.currentTarget.value || null })}>
       <option value="">any</option>
       {#each nodes as node (node)}<option value={node}>{node}</option>{/each}
     </select>
@@ -180,12 +188,23 @@
   <label>
     Source
     <select
+      name="source"
       value={q.source ?? ''}
       onchange={(e) => set({ source: (e.currentTarget.value || null) as ListQuery['source'] })}
     >
       <option value="">any</option>
-      <option value="postgres">PostgreSQL</option>
-      <option value="mysql">MySQL</option>
+      {#each sources as t (t)}<option value={t}>{SOURCE_NAMES[t]}</option>{/each}
+    </select>
+  </label>
+  <label>
+    Sink
+    <select
+      name="sink"
+      value={q.sink ?? ''}
+      onchange={(e) => set({ sink: (e.currentTarget.value || null) as ListQuery['sink'] })}
+    >
+      <option value="">any</option>
+      {#each sinks as t (t)}<option value={t}>{SINK_NAMES[t]}</option>{/each}
     </select>
   </label>
   <input
@@ -246,17 +265,17 @@
         {/if}
         <td><a class="open" href={href(r.id)}>{r.id}</a></td>
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
-        <td class="muted">{r.from}</td>
-        <td class="muted">{r.to}</td>
+        <td class="from">{@render end(r.from)}</td>
+        <td class="to">{@render end(r.to)}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
         <td class="lag tick">
-          <Sparkline points={r.points} target={r.target} />
-          {r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${span(r.target)}`}
+          <span class="spark"><Sparkline points={r.points} target={r.target} /></span>
+          <span class="now">{r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${span(r.target)}`}</span>
         </td>
         <td class="tick">{r.changes === null ? '—' : r.changes}</td>
         <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
         <td>{r.halted > 0 ? `${r.tables - r.halted} of ${r.tables}` : r.tables}</td>
-        <td>{r.snapshot ?? '—'}</td>
+        <td class="snapshot">{r.snapshot ?? '—'}</td>
         <td class="note muted">{r.state.note ?? ''}</td>
       </tr>
     {:else}
@@ -339,7 +358,7 @@
   th,
   td {
     text-align: left;
-    padding: 6px 8px;
+    padding: 6px;
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
@@ -353,6 +372,46 @@
   tbody tr:hover,
   tr.selected {
     background: var(--bg);
+  }
+  /* The two names have a set share of the table, and a longer one is cut; its title has it whole.
+     `contain` keeps a name from widening its column; `min-width` keeps the type and a few letters
+     in a narrow window, where the page then scrolls. */
+  .from {
+    width: 12%;
+  }
+  .to {
+    width: 21%;
+  }
+  /* When the row runs out of room the progress wraps, so that the names aren't squeezed. */
+  .snapshot {
+    white-space: normal;
+  }
+  /* The lag's value is beside its line or, in a narrower window, under it: by the window's width
+     alone, so a row's height never changes with the value. A row without a line keeps its place. */
+  .spark {
+    display: inline-block;
+    width: 120px;
+    height: 22px;
+    line-height: 22px;
+    vertical-align: middle;
+  }
+  @media (max-width: 1439px) {
+    .spark,
+    .now {
+      display: block;
+    }
+  }
+  .end {
+    display: block;
+    contain: inline-size;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .from .end {
+    min-width: 14ch;
+  }
+  .to .end {
+    min-width: 23ch;
   }
   .away {
     color: var(--orange);

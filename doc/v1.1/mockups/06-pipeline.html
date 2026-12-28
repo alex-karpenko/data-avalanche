@@ -259,7 +259,7 @@
   <div class="pane">
     <div style="display:flex;align-items:flex-start;gap:12px">
       <div style="flex:1"><div style="font-size:18px;font-weight:600">orders-pg <span class="chip c-halt" style="vertical-align:middle">1 table halted</span></div>
-        <div class="muted">PostgreSQL <code>orders@pg-prod-replica</code> → Delta <code>s3://lake/orders/</code> · on <span class="lnk">node-b</span> <span style="font-size:11px;color:#a85f00">away from owner node-a</span> · lease epoch 7, renews in 8 s · <span style="font-size:11px;color:#a85f00">restart pending: sink.prefix</span></div></div>
+        <div class="muted">PostgreSQL orders → Delta lake/orders · on <span class="lnk">node-b</span> <span style="font-size:11px;color:#a85f00">away from owner node-a</span> · lease epoch 7, renews in 8 s · <span style="font-size:11px;color:#a85f00">restart pending: sink.prefix</span></div></div>
       <div class="btns"><span class="btn">Flush</span><span class="btn">Pause</span><span class="btn primary">Restart</span><span class="btn">Snapshot…</span><span class="btn danger">Stop</span></div>
     </div>
 
@@ -300,8 +300,9 @@
         </table>
       </div>
       <div>
-        <h4>Source</h4>
-        <table><tr><td>Slot</td><td><code>da_orders</code> <span class="chip c-run">active</span></td></tr>
+        <h4>Source · PostgreSQL</h4>
+        <table><tr><td>Database</td><td><code>orders at pg-prod-replica:5432</code></td></tr>
+          <tr><td>Slot</td><td><code>da_orders</code> <span class="chip c-run">active</span></td></tr>
           <tr><td>WAL held</td><td>210 MB <div class="meter" style="margin-top:3px"><i style="width:7%"></i></div><span class="muted" style="font-size:11px">of max_slot_wal_keep_size 3 GB</span></td></tr>
           <tr><td>WAL status</td><td>reserved</td></tr><tr><td>Restart LSN</td><td><code>3/A41C0000</code></td></tr>
           <tr><td>Confirmed LSN</td><td><code>3/A41C2B10</code></td></tr><tr><td>Publication</td><td><code>da_orders</code> · 14 tables</td></tr></table>
@@ -329,7 +330,7 @@
   </div></div></div>
 
 <div class="mockup" style="margin-top:22px"><div class="mockup-header">orders-kafka: a Kafka source into a Kafka sink (M21e)</div><div class="mockup-body da" style="padding:18px">
-  <div class="muted">Kafka <code>dbz@kafka-1:9092</code> → Kafka <code>kafka-1:9092 shop.{schema}.{table}</code> · on <span class="lnk">node-a</span> · lease epoch 3, renews in 5 s</div>
+  <div class="muted">Kafka dbz → Kafka shop · on <span class="lnk">node-a</span> · lease epoch 3, renews in 5 s</div>
   <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:18px;margin-top:10px">
     <div>
       <h4>Tables · 2</h4>
@@ -339,16 +340,19 @@
       </table>
     </div>
     <div>
-      <h4>Source</h4>
-      <table><tr><td>Cluster</td><td><code>MkU3OEVBNTcwNTJENDM2Qk</code></td></tr>
-        <tr><td>Brokers</td><td><code>kafka-1:9092, kafka-2:9092</code> · sasl_ssl</td></tr>
+      <h4>Source · Kafka</h4>
+      <table><tr><td>Brokers</td><td><code>kafka-1:9092<br>kafka-2:9092</code></td></tr>
+        <tr><td>Security</td><td>sasl_ssl · scram-sha-512</td></tr>
+        <tr><td>Topics</td><td><code>dbz.{schema}.{table}</code> · debezium, avro</td></tr>
         <tr><td>Group</td><td><code>data-avalanche.orders-kafka</code></td></tr>
         <tr><td>Registry</td><td><code>https://registry:8081</code> · topic</td></tr>
+        <tr><td>Cluster</td><td><code>MkU3OEVBNTcwNTJENDM2Qk</code></td></tr>
         <tr><td><code>dbz.public.orders</code></td><td>3 partitions · lag 14</td></tr>
         <tr><td><code>dbz.public.items</code></td><td style="color:#a85f00">1 partition · lag 2 · an open transaction holds back p0</td></tr></table>
       <h4>Sink · Kafka</h4>
-      <table><tr><td>Brokers</td><td><code>kafka-1:9092</code> · sasl_ssl · scram-sha-512</td></tr>
-        <tr><td>Topics</td><td><code>{prefix}.{schema}.{table}</code> · changelog · avro, zstd</td></tr>
+      <table><tr><td>Brokers</td><td><code>kafka-1:9092</code></td></tr>
+        <tr><td>Security</td><td>sasl_ssl · scram-sha-512</td></tr>
+        <tr><td>Topics</td><td><code>shop.{schema}.{table}</code> · changelog · avro, zstd</td></tr>
         <tr><td>Markers</td><td><code>shop._data_avalanche_markers</code></td></tr>
         <tr><td>Transactional id</td><td><code>data-avalanche-orders-kafka</code></td></tr>
         <tr><td>Creates topics</td><td>6 partitions × 3 replicas</td></tr>

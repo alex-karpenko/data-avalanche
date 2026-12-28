@@ -16,6 +16,8 @@ import type {
   PipelineDetail,
   PipelineItem,
   SinkAt,
+  SinkFacts,
+  SourceAt,
   SourceFacts,
 } from '../model/types';
 import { DEFAULT_THRESHOLDS, shortJob, walPast, type Thresholds } from '../overview/attention';
@@ -89,7 +91,7 @@ export function header(
         ? { label: 'error', tone: 'red' }
         : { label: actual ?? 'unknown', tone: actual === 'running' ? 'green' : 'grey' };
   // A released lease has no holder to count down for (the cluster's status leaves it out).
-  if (fig === null && d?.holder?.released === true) return { state, route: route(p, true), where: 'lease released' };
+  if (fig === null && d?.holder?.released === true) return { state, route: route(p), where: 'lease released' };
   const node = fig?.node ?? d?.holder?.node ?? item?.holder ?? null;
   const parts = [node === null ? 'no node holds its lease' : `on ${node}`];
   if (node !== null && lease?.ring_owner != null && lease.ring_owner !== node) {
@@ -101,7 +103,7 @@ export function header(
     const left = ends === null ? '' : ends > now ? `, expires in ${duration((ends - now) / 1000)}` : `, expired ${duration((now - ends) / 1000)} ago`;
     parts.push(`lease epoch ${epoch}${left}`);
   }
-  return { state, route: route(p, true), where: parts.join(' · ') };
+  return { state, route: route(p), where: parts.join(' · ') };
 }
 
 export interface TableLine {
@@ -192,6 +194,17 @@ export interface SourceLine {
   label: string;
   value: string;
   tone: Tone;
+  /** Its value takes the panel's whole width, under its label: a broker's or a registry's
+   * address is long, and so is a database's or a topic's name. */
+  wide?: boolean;
+}
+
+function line(label: string, value: string, tone: Tone = 'normal'): SourceLine {
+  return { label, value, tone };
+}
+
+function wide(label: string, value: string, tone?: Tone): SourceLine {
+  return { ...line(label, value, tone), wide: true };
 }
 
 const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
@@ -199,22 +212,51 @@ const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
 /** A Kafka topic's partitions read: `3 partitions · lag 12`, and the ones a transaction holds back;
  * `no partitions` for a topic the cluster lists without any. */
 function topicLine(t: KafkaTopicDetail): SourceLine {
-  if (t.partitions.length === 0) return { label: t.topic, value: 'no partitions', tone: 'normal' };
+  if (t.partitions.length === 0) return wide(t.topic, 'no partitions');
   const lag = t.partitions.reduce((n, p) => n + (p.lag ?? 0), 0);
   const held = t.partitions.filter((p) => p.last_stable !== null && p.high_watermark !== null && p.last_stable < p.high_watermark);
   const unread = t.partitions.every((p) => p.position === null);
   const parts = [plural(t.partitions.length, 'partition'), unread ? 'not read yet' : `lag ${compact(lag)}`];
   if (held.length > 0) parts.push(`an open transaction holds back ${held.map((p) => `p${p.partition}`).join(', ')}`);
-  return { label: t.topic, value: parts.join(' · '), tone: held.length > 0 ? 'orange' : 'normal' };
+  return wide(t.topic, parts.join(' · '), held.length > 0 ? 'orange' : 'normal');
 }
 
-/** What the source keeps for the pipeline: PostgreSQL's slot and publication, MySQL's binlog, a
- * Kafka source's cluster and each topic's partitions. `facts` is what the source's config says. */
-export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS, facts?: SourceFacts): SourceLine[] {
+/** A Kafka client's brokers, each on a line of its own, and how it signs in: `sasl_ssl · scram-sha-512`. */
+function clientLines(f: SourceFacts | SinkFacts): SourceLine[] {
+  const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
+  return [
+    wide('Brokers', (f.brokers ?? []).join('\n') || '—'),
+    ...(security === '' ? [] : [line('Security', security)]),
+  ];
+}
+
+/** Where the source is, from its config: a database's name and address; a Kafka source's brokers,
+ * topics, group and registry. */
+function sourceConfig(s: SourceAt): SourceLine[] {
+  if (s.type !== 'kafka') return [wide('Database', `${s.db ?? '—'} at ${s.host ?? '—'}:${s.port}`)];
+  const f = s.detail;
+  if (f === undefined) return [];
+  const topics = f.topic?.replaceAll('{prefix}', f.prefix ?? '');
+  const format = [f.envelope, f.encoding].filter((x) => x !== undefined).join(', ');
+  return [
+    ...clientLines(f),
+    line('Topics', [topics, format].filter((x) => x).join(' · ') || '—'),
+    line('Group', f.group ?? "none: offsets are kept in the pipeline's state only"),
+    ...(f.registry == null ? [] : [wide('Registry', `${f.registry.url} · ${f.registry.subject_strategy}`)]),
+  ];
+}
+
+/** The Source panel: where the source is, by its config (whether or not a worker runs it), then
+ * what it keeps for the pipeline, from its live detail: PostgreSQL's slot and publication, MySQL's
+ * binlog, a Kafka source's cluster and each topic's partitions. */
+export function sourceLines(source: SourceAt | undefined, fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS): SourceLine[] {
+  return [...(source === undefined ? [] : sourceConfig(source)), ...sourceLive(fig, t)];
+}
+
+function sourceLive(fig: Figures | null, t: Thresholds): SourceLine[] {
   const s = fig?.source;
   const d = s?.detail;
   if (s === null || s === undefined || d === null || d === undefined) return [];
-  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
   if (d.engine === 'postgres') {
     const slot = d.slot ?? null;
     const held = slot?.wal_held_bytes ?? null;
@@ -246,14 +288,7 @@ export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHO
     ];
   }
   if (d.engine === 'kafka') {
-    const registry = facts?.registry;
-    return [
-      line('Cluster', d.cluster_id ?? '—'),
-      ...(facts?.brokers === undefined ? [] : [line('Brokers', [facts.brokers.join(', '), facts.security_protocol].filter((x) => x !== undefined).join(' · '))]),
-      line('Group', d.group ?? 'none: offsets are kept in the pipeline\'s state only'),
-      ...(registry == null ? [] : [line('Registry', `${registry.url} · ${registry.subject_strategy}`)]),
-      ...(d.topics ?? []).map(topicLine),
-    ];
+    return [line('Cluster', d.cluster_id ?? '—'), ...(d.topics ?? []).map(topicLine)];
   }
   const image = d.binlog_row_image ?? null;
   const server = d.server === undefined ? null : `${d.server === 'mariadb' ? 'MariaDB' : 'MySQL'}${d.server_id == null ? '' : ` · server id ${d.server_id}`}`;
@@ -272,15 +307,13 @@ export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHO
 export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): SourceLine[] {
   const f = sink.detail;
   if (f === undefined) return [];
-  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
   const mode = modeOf(sink);
   const live = fig?.sink?.detail ?? null;
   const out: SourceLine[] = [];
   if (sink.type === 'kafka') {
-    const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
     out.push(
-      line('Brokers', `${(f.brokers ?? []).join(', ')}${security === '' ? '' : ` · ${security}`}`),
-      line('Topics', `${f.topic ?? '—'} · ${mode === 'mirror' ? 'upsert' : 'changelog'} · ${f.encoding ?? '—'}, ${f.compression ?? '—'}`),
+      ...clientLines(f),
+      line('Topics', `${f.topic?.replaceAll('{prefix}', sink.prefix) ?? '—'} · ${mode === 'mirror' ? 'upsert' : 'changelog'} · ${f.encoding ?? '—'}, ${f.compression ?? '—'}`),
       line('Markers', f.markers_topic ?? '—'),
       line('Transactional id', f.transactional_id ?? '—'),
     );
@@ -292,7 +325,7 @@ export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): Sourc
     if (f.registry != null) {
       const r = live?.sink === 'kafka' ? live.registry : null;
       out.push(
-        line(
+        wide(
           'Registry',
           `${f.registry.url} · ${f.registry.subject_strategy}${r === null ? '' : r.error === null ? ` · reached ${ago(at(r.at) ?? now, now)}` : ` · failed ${ago(at(r.at) ?? now, now)}: ${r.error}`}`,
           r !== null && r.error !== null ? 'orange' : 'normal',

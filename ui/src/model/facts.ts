@@ -105,27 +105,19 @@ export function at(t: string | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
-const SHORT = {
-  postgres: 'PG',
-  mysql: 'MY',
-  delta: 'Δ',
-  iceberg: 'Iceberg',
-  object_store: 'files',
-  kafka: 'Kafka',
-} as const;
-const LONG = {
+/** Each source type's name, wherever the console shows or offers one. */
+export const SOURCE_NAMES: Record<SourceAt['type'], string> = {
   postgres: 'PostgreSQL',
   mysql: 'MySQL',
+  kafka: 'Kafka',
+};
+/** Each sink type's name, wherever the console shows or offers one. */
+export const SINK_NAMES: Record<SinkAt['type'], string> = {
   delta: 'Delta',
   iceberg: 'Iceberg',
   object_store: 'Object store',
   kafka: 'Kafka',
-} as const;
-
-/** A sink type's name: `Delta`, `Object store`. */
-export function sinkName(type: SinkAt['type']): string {
-  return LONG[type];
-}
+};
 
 /**
  * Whether a sink reports what its commits rewrite: Delta's MERGE (D-MS.15). Another sink only adds
@@ -138,40 +130,40 @@ export function reportsMergeCost(type: SinkAt['type'] | undefined): boolean {
 
 const trim = (s: string) => s.replace(/^\/+|\/+$/g, '');
 
-/** Where a pipeline reads: `PG shop@pg-prod`; a Kafka source its topics' prefix (else their
- * pattern) at its first broker, `Kafka dbz@kafka:9092`. */
-export function sourceRoute(s: SourceAt, long = false): string {
-  const n = long ? LONG : SHORT;
-  if (s.type !== 'kafka') return `${n[s.type]} ${s.db}@${s.host}`;
-  const d = s.detail;
-  if (d === undefined) return n.kafka;
-  const what = d.prefix ?? d.topic ?? '';
-  const broker = d.brokers?.[0];
-  return `${n.kafka} ${what}${broker === undefined ? '' : `@${broker}`}`;
+/** One end of a pipeline as a list shows it: what it is and its short name, never an address. */
+export interface End {
+  /** `PostgreSQL`, `Kafka`. */
+  kind: string;
+  /** `orders`, `dbz`, `lake/orders`. */
+  name: string;
 }
 
-/** Where a pipeline writes: `Δ lake/orders`; Kafka its first broker and topic template (the prefix
- * filled in), `Kafka kafka:9092 shop.{schema}.{table}`; the object store its encoding too. A node
- * before 1.5.0 sends no facts: the bucket and prefix, or Kafka's prefix, alone. */
-export function sinkRoute(s: SinkAt, long = false): string {
-  const n = long ? LONG : SHORT;
-  const d = s.detail;
+/** Where a pipeline reads: a database's name; a Kafka source's prefix, else its topic template. */
+export function sourceEnd(s: SourceAt): End {
+  const name = s.type === 'kafka' ? (s.detail?.prefix ?? s.detail?.topic) : s.db;
+  return { kind: SOURCE_NAMES[s.type], name: name ?? '' };
+}
+
+/** Where a pipeline writes: its bucket and prefix, with the object store's encoding; Kafka its
+ * prefix, else (a template without it) its topic template. */
+export function sinkEnd(s: SinkAt): End {
+  const kind = SINK_NAMES[s.type];
+  if (s.type === 'kafka') {
+    const topic = s.detail?.topic;
+    return { kind, name: topic === undefined || topic.includes('{prefix}') ? s.prefix : topic };
+  }
   const lake = [s.bucket ?? '', trim(s.prefix)].filter((x) => x !== '').join('/');
-  if (s.type === 'kafka' && d?.topic !== undefined) {
-    const broker = d.brokers?.[0];
-    return `${n.kafka}${broker === undefined ? '' : ` ${broker}`} ${d.topic.replaceAll('{prefix}', s.prefix)}`;
-  }
-  if (s.type === 'object_store' && d?.encoding != null) {
-    const where = long && d.location != null ? trim(d.location) : lake;
-    return `${n.object_store} ${where} (${d.encoding})`;
-  }
-  return `${n[s.type]} ${lake}`;
+  const encoding = s.type === 'object_store' ? s.detail?.encoding : null;
+  return { kind, name: encoding == null ? lake : `${lake} (${encoding})` };
 }
 
-/** Where a pipeline reads and writes: `PG orders@pg-prod → Δ lake/orders`, the engines' names
- * written out with `long`. */
-export function route(p: { source: SourceAt; sink: SinkAt }, long = false): string {
-  return `${sourceRoute(p.source, long)} → ${sinkRoute(p.sink, long)}`;
+/** An end in one text: `Kafka dbz`. */
+export const endText = (e: End) => `${e.kind} ${e.name}`.trimEnd();
+
+/** Where a pipeline reads and writes: `PostgreSQL orders → Delta lake/orders`. The addresses are
+ * in its page's Source and Sink panels. */
+export function route(p: { source: SourceAt; sink: SinkAt }): string {
+  return `${endText(sourceEnd(p.source))} → ${endText(sinkEnd(p.sink))}`;
 }
 
 /**

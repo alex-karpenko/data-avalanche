@@ -1,50 +1,43 @@
 import { describe, expect, it } from 'vitest';
-import { route, tableSegment, tableSink } from './facts';
-import { facts } from './fixtures';
+import { endText, route, sinkEnd, sourceEnd, tableSegment, tableSink } from './facts';
+import { facts, SINKS, SOURCES } from './fixtures';
 
 describe('a pipeline\'s route', () => {
-  it('names the source and the sink, short in a list and written out on its page', () => {
+  it('names the source and the sink, their addresses left to its page', () => {
     const [orders, billing] = facts().pipelines;
-    expect(route(orders)).toBe('PG orders@pg-prod-replica → Δ lake/orders-pg');
-    expect(route(billing)).toBe('MY billing@mysql-8 → Δ lake/billing-mysql');
-    expect(route(orders, true)).toBe('PostgreSQL orders@pg-prod-replica → Delta lake/orders-pg');
-    const events = { ...orders, sink: { type: 'kafka' as const, bucket: null, prefix: 'shop' } };
-    expect(route(events)).toBe('PG orders@pg-prod-replica → Kafka shop');
-    const files = { ...orders, sink: { ...orders.sink, type: 'object_store' as const } };
-    expect(route(files)).toBe('PG orders@pg-prod-replica → files lake/orders-pg');
-    expect(route(files, true)).toBe('PostgreSQL orders@pg-prod-replica → Object store lake/orders-pg');
+    expect(route(orders)).toBe('PostgreSQL orders → Delta lake/orders-pg');
+    expect(route(billing)).toBe('MySQL billing → Delta lake/billing-mysql');
+    // A node before 1.5.0 sends no facts.
+    expect(route({ ...orders, sink: { type: 'kafka', bucket: null, prefix: 'shop' } })).toBe('PostgreSQL orders → Kafka shop');
+    expect(route({ ...orders, sink: { ...orders.sink, type: 'object_store' } })).toBe('PostgreSQL orders → Object store lake/orders-pg');
   });
 
   it('writes the lake path without the prefix\'s slashes', () => {
     const p = facts().pipelines[0];
-    expect(route({ ...p, sink: { ...p.sink, prefix: '/orders/v2/' } })).toBe('PG orders@pg-prod-replica → Δ lake/orders/v2');
-    expect(route({ ...p, sink: { ...p.sink, prefix: '' } })).toBe('PG orders@pg-prod-replica → Δ lake');
+    expect(sinkEnd({ ...p.sink, prefix: '/orders/v2/' }).name).toBe('lake/orders/v2');
+    expect(sinkEnd({ ...p.sink, prefix: '' }).name).toBe('lake');
   });
 
-  it("names a Kafka source by its prefix at its first broker, and a sink by its facts", () => {
+  it("names Kafka by its prefix, else by the topic template that takes none; the object store with its encoding", () => {
+    expect(sourceEnd(SOURCES.kafka)).toEqual({ kind: 'Kafka', name: 'dbz' });
+    expect(sourceEnd({ ...SOURCES.kafka, detail: { topic: 'cdc-{table}', prefix: null } }).name).toBe('cdc-{table}');
+    expect(endText(sourceEnd({ ...SOURCES.kafka, detail: undefined }))).toBe('Kafka');
+    expect(sinkEnd(SINKS.kafka)).toEqual({ kind: 'Kafka', name: 'shop' });
+    expect(sinkEnd({ ...SINKS.kafka, detail: { state: 's3://s/', topic: 'cdc.{table}' } }).name).toBe('cdc.{table}');
+    expect(sinkEnd(SINKS.object_store).name).toBe('lake/shop-files (parquet)');
+  });
+});
+
+describe('a table in its sink', () => {
+  it('is its topic, or its folder with its names escaped as the sinks escape them', () => {
     const [orders, billing] = facts().pipelines;
-    const kafka = {
-      ...orders,
-      source: { type: 'kafka' as const, host: null, port: 0, db: null, detail: { brokers: ['k1:9092', 'k2:9092'], topic: '{prefix}.{schema}.{table}', prefix: 'dbz' } },
-    };
-    expect(route(kafka)).toBe('Kafka dbz@k1:9092 → Δ lake/orders-pg');
-    expect(route({ ...kafka, source: { ...kafka.source, detail: undefined } })).toBe('Kafka → Δ lake/orders-pg');
-    const events = {
-      ...orders,
-      sink: { type: 'kafka' as const, bucket: null, prefix: 'shop', detail: { state: 's3://s/', brokers: ['k1:9092'], topic: '{prefix}.{schema}.{table}' } },
-    };
-    expect(route(events, true)).toBe('PostgreSQL orders@pg-prod-replica → Kafka k1:9092 shop.{schema}.{table}');
-    const files = {
-      ...orders,
-      sink: { ...orders.sink, type: 'object_store' as const, detail: { state: 's3://s/', location: 's3://lake/orders-pg/', encoding: 'parquet' } },
-    };
-    expect(route(files)).toBe('PG orders@pg-prod-replica → files lake/orders-pg (parquet)');
-    expect(route(files, true)).toBe('PostgreSQL orders@pg-prod-replica → Object store s3://lake/orders-pg (parquet)');
+    const events = { ...orders, sink: SINKS.kafka };
+    const files = { ...orders, sink: SINKS.object_store };
     expect(tableSink(events, 'public.orders')).toBe('shop.public.orders');
     expect(tableSink(files, 'public.orders')).toBe('public/orders');
     expect(tableSink({ ...billing, sink: { ...billing.sink, detail: { state: 's3://s/' } } }, 'invoices')).toBe('billing/invoices');
     expect(tableSink(orders, 'public.orders')).toBeNull();
-    // A folder's names are escaped as the sinks escape them; a topic's aren't.
+    // A topic's name is never escaped.
     expect(tableSink(files, 'a/b.50%~x')).toBe('a~2Fb/50~25~7Ex');
     expect(tableSink(files, 'public.tab\tbed')).toBe('public/tab~09bed');
     const odd = { ...billing, source: { ...billing.source, db: '.pipeline-state' }, sink: { ...billing.sink, detail: { state: 's3://s/' } } };

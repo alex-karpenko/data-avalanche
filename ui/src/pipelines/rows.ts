@@ -4,8 +4,8 @@
 import { ago, duration } from '../lib/format';
 import { attention, shortJob } from '../overview/attention';
 import { rows, type Row } from '../overview/derive';
-import { at, sinkRoute, sourceRoute, tablesOf, type Facts } from '../model/facts';
-import type { Actual, Desired, Job, SourceAt } from '../model/types';
+import { at, SINK_NAMES, sinkEnd, SOURCE_NAMES, sourceEnd, tablesOf, type End, type Facts } from '../model/facts';
+import type { Actual, Desired, Job, SinkAt, SourceAt } from '../model/types';
 
 export type Show = 'all' | 'attention' | 'running' | 'halted' | 'paused' | 'stopped' | 'snapshot';
 export const SHOWS: { id: Show; label: string }[] = [
@@ -28,20 +28,25 @@ export interface ListQuery {
   show: Show;
   node: string | null;
   source: SourceAt['type'] | null;
+  sink: SinkAt['type'] | null;
   text: string;
   /** `null`: worst first. */
   sort: Column | null;
   desc: boolean;
 }
 
+/** `v` when it is one of the types `names` names, else `null`. */
+const typeOf = <T extends string>(names: Record<T, string>, v: string | null): T | null =>
+  v !== null && Object.hasOwn(names, v) ? (v as T) : null;
+
 export function parseQuery(q: URLSearchParams): ListQuery {
   const show = q.get('show');
   const sort = q.get('sort');
-  const source = q.get('source');
   return {
     show: SHOWS.some((s) => s.id === show) ? (show as Show) : 'all',
     node: q.get('node') || null,
-    source: source === 'postgres' || source === 'mysql' ? source : null,
+    source: typeOf(SOURCE_NAMES, q.get('source')),
+    sink: typeOf(SINK_NAMES, q.get('sink')),
     text: q.get('q') ?? '',
     sort: COLUMNS.includes(sort as Column) ? (sort as Column) : null,
     desc: q.has('desc'),
@@ -54,6 +59,7 @@ export function queryString(l: ListQuery): string {
   if (l.show !== 'all') q.set('show', l.show);
   if (l.node !== null) q.set('node', l.node);
   if (l.source !== null) q.set('source', l.source);
+  if (l.sink !== null) q.set('sink', l.sink);
   if (l.text !== '') q.set('q', l.text);
   if (l.sort !== null) q.set('sort', l.sort);
   if (l.sort !== null && l.desc) q.set('desc', '');
@@ -71,11 +77,12 @@ export interface ListRow extends Row {
   /** Its place worst first. */
   order: number;
   name: string;
-  /** Where it reads: `PG orders@pg-prod`. */
-  from: string;
-  /** Where it writes: `Δ lake/orders`, `Kafka kafka:9092 shop.{schema}.{table}`. */
-  to: string;
+  /** Where it reads: `PostgreSQL orders`. */
+  from: End;
+  /** Where it writes: `Delta lake/orders`, `Kafka shop`. */
+  to: End;
   source: SourceAt['type'];
+  sink: SinkAt['type'];
   desired: Desired;
   actual: Actual | null;
   /** Held by a node other than its ring owner. */
@@ -127,9 +134,10 @@ export function listRows(f: Facts, lines: Record<string, [number, number][]>, no
       points: lines[r.id] ?? r.points,
       order,
       name: p.name,
-      from: sourceRoute(p.source),
-      to: sinkRoute(p.sink),
+      from: sourceEnd(p.source),
+      to: sinkEnd(p.sink),
       source: p.source.type,
+      sink: p.sink.type,
       desired: p.desired_state,
       actual: fig?.actual ?? p.actual_state,
       away: r.node !== null && lease?.ring_owner != null && lease.ring_owner !== r.node,
@@ -170,6 +178,12 @@ function shows(r: ListRow, show: Show, flagged: Set<string>): boolean {
   }
 }
 
+/** The types a filter offers, in the order `names` names them: those `listed`, and the one the
+ * address asks for even when no pipeline has it. */
+export function typesOffered<T extends string>(names: Record<T, string>, listed: T[], asked: T | null): T[] {
+  return (Object.keys(names) as T[]).filter((t) => t === asked || listed.includes(t));
+}
+
 /** How many rows each filter shows. */
 export function counts(all: ListRow[], flagged: Set<string>): Record<Show, number> {
   return Object.fromEntries(SHOWS.map((s) => [s.id, all.filter((r) => shows(r, s.id, flagged)).length])) as Record<
@@ -195,6 +209,7 @@ export function view(all: ListRow[], l: ListQuery, flagged: Set<string>): ListRo
       shows(r, l.show, flagged) &&
       (l.node === null || r.node === l.node) &&
       (l.source === null || r.source === l.source) &&
+      (l.sink === null || r.sink === l.sink) &&
       (text === '' || r.id.toLowerCase().includes(text) || r.name.toLowerCase().includes(text)),
   );
   if (l.sort === null) return out;

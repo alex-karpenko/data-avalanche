@@ -261,10 +261,10 @@
       <div>
         <h4>Pipelines</h4>
         <table><tr><th>Pipeline</th><th>State</th><th>Node</th><th>Lag, last hour</th><th>Last commit</th></tr>
-          <tr><td><b>orders-pg</b><div class="muted">PG → Delta · 14 tables</div></td><td><span class="chip c-halt">1 halted</span></td><td>node-b</td><td><svg width="120" height="22"><polyline fill="none" stroke="var(--success)" stroke-width="1.5" points="0,18 10,17 20,18 30,16 40,17 50,15 60,17 70,16 80,18 90,17 100,16 110,17 120,16"/></svg> 21 s</td><td>8 s ago</td></tr>
+          <tr><td><b>orders-pg</b><div class="muted">PostgreSQL → Delta · 14 tables</div></td><td><span class="chip c-halt">1 halted</span></td><td>node-b</td><td><svg width="120" height="22"><polyline fill="none" stroke="var(--success)" stroke-width="1.5" points="0,18 10,17 20,18 30,16 40,17 50,15 60,17 70,16 80,18 90,17 100,16 110,17 120,16"/></svg> 21 s</td><td>8 s ago</td></tr>
           <tr><td><b>billing-mysql</b><div class="muted">MySQL → Delta · 6 tables</div></td><td><span class="chip c-warn">lagging</span></td><td>node-a</td><td><svg width="120" height="22"><line x1="0" x2="120" y1="12" y2="12" stroke="var(--text-tertiary)" stroke-dasharray="3 3"/><polyline fill="none" stroke="var(--warning)" stroke-width="1.5" points="0,18 10,18 20,17 30,18 40,17 50,16 60,14 70,12 80,10 90,8 100,6 110,4 120,3"/></svg> 4m 12s</td><td>3 min ago</td></tr>
-          <tr><td><b>inventory</b><div class="muted">PG → Delta · 3 tables</div></td><td><span class="chip c-pause">paused</span><div class="muted" style="font-size:11px">by Oleksii, 2 h ago</div></td><td>node-c</td><td class="muted">—</td><td>2 h ago</td></tr>
-          <tr><td><b>customers</b><div class="muted">PG → Delta · 2 tables</div></td><td><span class="chip c-run">snapshot 62%</span></td><td>node-a</td><td><svg width="120" height="22"><polyline fill="none" stroke="var(--success)" stroke-width="1.5" points="0,17 20,16 40,17 60,15 80,16 100,17 120,16"/></svg> 30 s</td><td>12 s ago</td></tr>
+          <tr><td><b>inventory</b><div class="muted">PostgreSQL → Delta · 3 tables</div></td><td><span class="chip c-pause">paused</span><div class="muted" style="font-size:11px">by Oleksii, 2 h ago</div></td><td>node-c</td><td class="muted">—</td><td>2 h ago</td></tr>
+          <tr><td><b>customers</b><div class="muted">PostgreSQL → Delta · 2 tables</div></td><td><span class="chip c-run">snapshot 62%</span></td><td>node-a</td><td><svg width="120" height="22"><polyline fill="none" stroke="var(--success)" stroke-width="1.5" points="0,17 20,16 40,17 60,15 80,16 100,17 120,16"/></svg> 30 s</td><td>12 s ago</td></tr>
         </table>
       </div>
       <div>
