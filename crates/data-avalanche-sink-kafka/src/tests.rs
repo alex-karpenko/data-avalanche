@@ -288,7 +288,7 @@ async fn the_value_subject_is_the_topic_s_one_record_subject_not_its_key_s() {
 }
 
 #[test]
-fn a_kafka_source_binds_its_own_connector() {
+fn each_source_engine_binds_its_own_connector() {
     let s = KafkaSink::new(config("out"));
     let e = s.debezium_source(&items()).unwrap_err();
     assert!(
@@ -312,14 +312,46 @@ fn a_kafka_source_binds_its_own_connector() {
             topics: Some("shop.{schema}.{table}".into()),
         }
     );
-    let pg = bound(config("out")).debezium_source(&items()).unwrap();
-    assert_eq!(
-        (pg.connector, pg.version.as_str()),
+    for (engine, connector, server_id, binlog_base) in [
         (
+            SourceEngine::Postgres,
             data_avalanche_codec::Connector::Postgresql,
-            crate::DEBEZIUM_VERSION
-        )
-    );
+            None,
+            None,
+        ),
+        (
+            SourceEngine::Mysql,
+            data_avalanche_codec::Connector::Mysql,
+            Some(7),
+            Some("mysql-bin"),
+        ),
+        (
+            SourceEngine::Mariadb,
+            data_avalanche_codec::Connector::Mariadb,
+            Some(8),
+            Some("mariadb-bin"),
+        ),
+    ] {
+        let s = KafkaSink::new(config("out"));
+        s.bind_source(&SourceOrigin {
+            engine,
+            server_id,
+            binlog_base: binlog_base.map(str::to_owned),
+            topics: None,
+        });
+        assert_eq!(
+            s.debezium_source(&items()).unwrap(),
+            data_avalanche_codec::DebeziumSource {
+                connector,
+                name: "out".into(),
+                version: crate::DEBEZIUM_VERSION.into(),
+                server_id,
+                binlog_base: binlog_base.map(str::to_owned),
+                topics: None,
+            },
+            "{engine:?}"
+        );
+    }
 }
 
 #[test]
