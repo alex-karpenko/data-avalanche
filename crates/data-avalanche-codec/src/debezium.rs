@@ -18,13 +18,14 @@ use data_avalanche_core::{
 use crate::CodecError;
 use crate::cell::{Cell, cell};
 
-/// The Debezium connector whose events the envelope emulates; its name is `source.connector`.
+/// The connector an event's `source` block names (`source.connector`): the Debezium connector
+/// whose events the envelope emulates, or ours for a source Debezium has none for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Connector {
     Postgresql,
     Mysql,
     Mariadb,
-    /// Ours, not one of Debezium's: a Kafka source's (M21h).
+    /// A Kafka source (M21h).
     Kafka,
 }
 
@@ -57,8 +58,9 @@ impl fmt::Display for Connector {
 
 /// The `source` block's facts the log doesn't carry (Q-M20b-1, decided B): per source, not per
 /// event. `name` is Debezium's topic prefix (`topic.prefix`), so the topic is
-/// `<name>.<schema>.<table>`; `version` is the Debezium version the events claim. MySQL and
-/// MariaDB need `server_id` (`@@server_id`) and `binlog_base` (the binlog files' base name,
+/// `<name>.<schema>.<table>`; `version` is the Debezium version the events claim, but for a
+/// Kafka source the data-avalanche version that wrote them (no Debezium connector does). MySQL
+/// and MariaDB need `server_id` (`@@server_id`) and `binlog_base` (the binlog files' base name,
 /// `mysql-bin`); a Kafka source needs `topics`, its topic template with `{prefix}` filled
 /// (`shop.{schema}.{table}`), which names the topic each event was read from; PostgreSQL needs
 /// none of these.

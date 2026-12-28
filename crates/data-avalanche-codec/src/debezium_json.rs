@@ -378,6 +378,16 @@ pub(crate) mod tests {
         events: Vec<CdcEvent>,
         truncate: bool,
     ) -> TableChangeLog {
+        log_from("127.0.0.1/shop", schema, events, truncate)
+    }
+
+    /// [`log`] with `source_db` as its `_source_db`.
+    fn log_from(
+        source_db: &str,
+        schema: TableSchema,
+        events: Vec<CdcEvent>,
+        truncate: bool,
+    ) -> TableChangeLog {
         let mut log = TableLog::new(schema);
         for e in &events {
             log.apply(e).unwrap();
@@ -388,7 +398,7 @@ pub(crate) mod tests {
         let at = SourcePosition::Pg(Lsn(1000));
         log.commit_txn(&at, &SourcePosition::Pg(Lsn(1001)), true);
         let lineage = Lineage {
-            source_db: "127.0.0.1/shop".into(),
+            source_db: source_db.into(),
             pipeline: "p1".into(),
         };
         let range = PositionRange {
@@ -422,12 +432,17 @@ pub(crate) mod tests {
 
     /// One insert of `t` (id 1) read from partition 2 at offset 41 of `shop.public.t`.
     pub(crate) fn kafka_log() -> TableChangeLog {
+        kafka_log_from("127.0.0.1/shop")
+    }
+
+    /// [`kafka_log`] with `source_db` as its `_source_db`.
+    fn kafka_log_from(source_db: &str) -> TableChangeLog {
         let mut e = event(O::Insert, None, Some(full(1)));
         e.change_seq = SourceSeq::Kafka {
             partition: 2,
             offset: 41,
         };
-        log(table(&["id"]), vec![e], false)
+        log_from(source_db, table(&["id"]), vec![e], false)
     }
 
     fn opts(schemas: bool, tombstones: bool) -> DebeziumJson {
@@ -968,6 +983,9 @@ pub(crate) mod tests {
                 "partition": 2, "offset": 41
             })
         );
+        // A source without a prefix: its `_source_db` is `broker/`.
+        let m = debezium_json(&kafka_log_from("127.0.0.1/"), &kafka(), &opts(false, true)).unwrap();
+        assert_eq!(parse(&m[0].value).unwrap()["source"]["db"], "");
         let source = value["schema"]["fields"]
             .as_array()
             .unwrap()
