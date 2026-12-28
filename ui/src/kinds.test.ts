@@ -75,6 +75,8 @@ describe('every source and sink type', () => {
         expect(row.textContent, p.id).toContain(SINK_NAMES[p.sink.type]);
       }
       expect(t.innerHTML).not.toContain(ADDRESS);
+      // Nor any URL: a sink's location is one.
+      expect(t.innerHTML).not.toContain('://');
       unmount(mounted!);
       mounted = undefined;
     }
