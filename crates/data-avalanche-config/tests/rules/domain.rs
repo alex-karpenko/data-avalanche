@@ -20,6 +20,16 @@ fn source_kafka(key: &str, value: Value) -> Value {
     kafka_delta().set(&format!("/pipelines/p/source/kafka/{key}"), value)
 }
 
+/// Kafka (Debezium's topics of prefix `prefix`) → Kafka, pipeline `p`, a broker in common.
+fn kafka_kafka(prefix: &str) -> Value {
+    pg_kafka()
+        .set(
+            "/pipelines/p/source",
+            kafka_delta()["pipelines"]["p"]["source"].clone(),
+        )
+        .set("/pipelines/p/source/kafka/prefix", json!(prefix))
+}
+
 /// A Kafka sink writing Avro, its registry at `http://registry:8081`.
 fn avro() -> Value {
     kafka("encoding", json!("avro")).set(
@@ -348,6 +358,64 @@ pub fn cases() -> Vec<Case> {
         }),
         case("V-168", Silent, "re_query on postgres", || {
             pg_delta().set("/pipelines/p/source/toast_strategy", json!("re_query"))
+        }),
+        case(
+            "V-169",
+            Error,
+            "the source's prefix the pipeline's id",
+            || kafka_kafka("p"),
+        ),
+        case("V-169", Error, "the source's prefix the sink's own", || {
+            kafka_kafka("shop").set("/pipelines/p/sink/prefix", json!("shop"))
+        }),
+        case(
+            "V-169",
+            Error,
+            "one topic, only the sink's template naming {prefix}",
+            || {
+                kafka_kafka("p")
+                    .del("/pipelines/p/source/kafka/prefix")
+                    .set(
+                        "/pipelines/p/source/kafka/topic",
+                        json!("p.{schema}.{table}"),
+                    )
+            },
+        ),
+        case(
+            "V-169",
+            Error,
+            "one topic, only the source's template naming {prefix}",
+            || {
+                kafka_kafka("shop").set(
+                    "/pipelines/p/sink/kafka/topic",
+                    json!("shop.{schema}.{table}"),
+                )
+            },
+        ),
+        case("V-169", Error, "a broker's host in capitals", || {
+            kafka_kafka("p").set("/pipelines/p/sink/kafka/brokers", json!(["KAFKA-1:9092"]))
+        }),
+        case("V-169", Error, "the shared broker last", || {
+            kafka_kafka("p").set(
+                "/pipelines/p/sink/kafka/brokers",
+                json!(["kafka-9:9092", "kafka-1:9092"]),
+            )
+        }),
+        case("V-169", Silent, "the source's prefix another", || {
+            kafka_kafka("shop")
+        }),
+        case("V-169", Silent, "a sink topic of its own", || {
+            kafka_kafka("p").set(
+                "/pipelines/p/sink/kafka/topic",
+                json!("{prefix}.out.{schema}.{table}"),
+            )
+        }),
+        case("V-169", Silent, "one topic, no broker in common", || {
+            kafka_kafka("p").set("/pipelines/p/sink/kafka/brokers", json!(["kafka-9:9092"]))
+        }),
+        case("V-169", Silent, "a database source", pg_kafka),
+        case("V-169", Silent, "a kafka source into delta", || {
+            source_kafka("prefix", json!("p"))
         }),
         case("V-117", Error, "a kafka include without a schema", || {
             kafka_delta().set("/pipelines/p/tables/include", json!(["orders"]))

@@ -1786,6 +1786,76 @@ fn v153_hides_the_reason_s_placeholder_for_a_templated_topic() {
     );
 }
 
+/// Pipeline `billing` from Kafka topics of prefix `source` into Kafka on broker `broker`, with
+/// these `sink` and `sink.kafka` lines (each with its indent and newline, or empty).
+fn kafka_to_kafka_yaml(source: &str, broker: &str, sink: &str, kafka: &str) -> String {
+    format!(
+        "config_version: 1\nglobals:\n  state: {{ bucket: app-state }}\npipelines:\n  billing:\n    id: billing\n    source:\n      type: kafka\n      kafka:\n        brokers: [\"k:9092\"]\n        security_protocol: plaintext\n        prefix: {source}\n    tables:\n      include: [public.orders]\n    sink:\n      type: kafka\n{sink}      kafka:\n        brokers: [{broker}]\n        security_protocol: plaintext\n{kafka}    state: {{ bucket: pipeline-state }}\n"
+    )
+}
+
+/// The one V-169 error of `yaml`: its path and its message.
+fn v169(yaml: &str, vars: &[(&str, &str)]) -> (String, String) {
+    let report = load_str(yaml, &env(vars), &fp_key()).unwrap_err();
+    let mut errors = report.errors.iter().filter(|d| d.rule == "V-169");
+    let d = errors.next().unwrap_or_else(|| panic!("{report:#?}"));
+    assert!(errors.next().is_none(), "{report:#?}");
+    (d.path.clone(), d.message.clone())
+}
+
+// V-169 is reported at the key that names the written topics: the sink's topic when set, else its
+// prefix, else the topic, which isn't there. The message names the topics and the broker.
+#[test]
+fn v169_is_at_the_key_that_names_the_topics() {
+    let topic = "        topic: \"billing.{schema}.{table}\"\n";
+    let prefix = "      prefix: billing\n";
+    for (sink, kafka, at) in [
+        ("", "", "sink.kafka.topic"),
+        (prefix, "", "sink.prefix"),
+        ("", topic, "sink.kafka.topic"),
+        ("      prefix: other\n", topic, "sink.kafka.topic"),
+    ] {
+        let yaml = kafka_to_kafka_yaml("billing", "\"k:9092\"", sink, kafka);
+        let (path, message) = v169(&yaml, &[]);
+        assert_eq!(path, format!("pipelines.billing.{at}"));
+        assert!(
+            message.contains("\"billing.{schema}.{table}\"") && message.contains("k:9092"),
+            "{message}"
+        );
+    }
+}
+
+// A `${VAR}` isn't known in the structural pass: V-169 waits for the pass that resolves it, never
+// judging the id the prefix would have defaulted to, and the message shows no resolved value.
+#[test]
+fn v169_waits_for_a_templated_leaf_and_hides_it() {
+    let yaml = kafka_to_kafka_yaml("billing", "\"${B}\"", "      prefix: \"${P}\"\n", "");
+    let (ok, errs) = diags(&yaml, &[("P", "shop"), ("B", "k:9092")], "V-169");
+    assert!(ok && errs.is_empty(), "{errs:?}");
+    let (ok, errs) = diags(&yaml, &[("P", "billing"), ("B", "other:9092")], "V-169");
+    assert!(ok && errs.is_empty(), "{errs:?}");
+    let (_, message) = v169(&yaml, &[("P", "billing"), ("B", "k:9092")]);
+    assert!(
+        message.contains("\"${P}.{schema}.{table}\"") && message.contains("${B}"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("billing.") && !message.contains("k:9092"),
+        "{message}"
+    );
+    // The sink's topic, and the source's prefix.
+    let topic = "        topic: \"${T}\"\n";
+    let yaml = kafka_to_kafka_yaml("\"${S}\"", "\"k:9092\"", "", topic);
+    let same = [("S", "crm"), ("T", "crm.{schema}.{table}")];
+    let (_, message) = v169(&yaml, &same);
+    assert!(
+        message.contains("\"${T}\"") && !message.contains("crm"),
+        "{message}"
+    );
+    let (ok, errs) = diags(&yaml, &[("S", "crm"), ("T", "{schema}.{table}")], "V-169");
+    assert!(ok && errs.is_empty(), "{errs:?}");
+}
+
 // A pipeline whose prefix isn't known yet (a `${VAR}` in the structural pass) never collides on
 // the id it would have defaulted to: V-155 judges it once resolved.
 #[test]

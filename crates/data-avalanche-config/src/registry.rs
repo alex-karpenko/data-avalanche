@@ -1396,6 +1396,14 @@ pub const RULES: &[RuleMeta] = &[
         r#"source.toast_strategy = re_query, when source.type = kafka"#,
         r#"Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4)."#,
     ),
+    rule(
+        "V-169",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"sink.kafka.topic, when source.type = kafka"#,
+        r#"A pipeline never writes the topics it reads: with a broker in both source.kafka.brokers and sink.kafka.brokers (compared as V-155 compares them), the two topic templates, each with its prefix filled (sink.prefix is the pipeline's id by default), differ. Lists with no broker in common may still reach one cluster, which the config can't tell: give the sink a prefix of its own there too."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1409,7 +1417,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 162);
+        assert_eq!(RULES.len(), 163);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"
