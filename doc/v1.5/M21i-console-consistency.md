@@ -291,6 +291,11 @@ them; create `ui/src/kinds.test.ts`.
   8 of 9 failed: each scenario starts its own Playwright, and all of them clear one
   `ui/test-results`. One at a time, on `6b3c16e`: 9 of 9 pass, the Overview drawn in 325 ms of its
   1000.
+- **Task 3:** two sentences of `CLAUDE.md`'s section differ from Step 1's text. The introduction
+  says what `kinds.test.ts` checks, since "the first four" was more than it does; the lists' rule
+  names a pipeline's header, not every header, since a table's page names its own location there.
+  Added: mockups 01, 05 and 06 (a mockup wins over `Admin_Console.md`'s text), and the tracker's
+  §110–§117, which still called merged milestones unmerged.
 
 ## After the last task
 
