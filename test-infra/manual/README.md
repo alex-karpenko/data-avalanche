@@ -3,8 +3,9 @@
 A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
 of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
 pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, three into change files
-beside them and four into Kafka, Debezium reading the same databases into the same Kafka, and a
-loader that never stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
+beside them and four into Kafka, Debezium reading the same databases into the same Kafka, seven
+pipelines reading those topics back into Delta, change files and Kafka, and a loader that never
+stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
 containers and the CI smoke deploy.
 
 ```sh
@@ -14,6 +15,7 @@ test-infra/manual/up.sh --image ghcr.io/alex-karpenko/data-avalanche:1.1.1
                                      # use that image instead, pulled if Docker hasn't it; no build
 test-infra/manual/up.sh --replicas 5 # five data-avalanche pods instead of three (with any of the above)
 test-infra/manual/up.sh --without-kafka  # no Kafka, registry, Connect, UI or Kafka pipelines
+                                         # (neither the Kafka sinks nor the Kafka sources)
 test-infra/manual/up.sh --stop-tests # stop the test suites' containers first (with any of the above)
 test-infra/manual/down.sh            # delete everything, stop k3s
 test-infra/manual/down.sh --keep-k3s # delete everything, leave k3s running
@@ -36,9 +38,10 @@ once the setup is down.
 Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20 minutes) and
 imports the servers' images into k3s; a later one with `--no-build` or `--image` takes a few
 minutes. `--image` takes `REPO:TAG` (no digest; no tag means `:latest`). `up.sh` is safe to run
-again: it applies what changed, rolls the data-avalanche pods onto a rebuilt image, and scales them
-to `--replicas` (3 when it's left out). `down.sh` deletes every server's data, the lakes and the
-cluster's state; the next `up.sh` starts from nothing.
+again: it applies what changed, reloads a changed `config.yaml` (no pod restarts for it), rolls the
+data-avalanche pods onto a rebuilt image, and scales them to `--replicas` (3 when it's left out).
+`down.sh` deletes every server's data, the lakes and the cluster's state; the next `up.sh` starts
+from nothing.
 
 ## What runs
 
@@ -54,6 +57,7 @@ cluster's state; the next `up.sh` starts from nothing.
 | Kafka | StatefulSet `kafka`, `kafka:9092` (PLAINTEXT), `:9093` (SASL_PLAINTEXT), `:9094` (SASL_SSL) | compose.yaml's `kafka` image, one KRaft node (`kafka.yaml`); SCRAM-SHA-512 user `avalanche`; a throwaway CA (Secret `kafka-tls`); no auto-created topics; logs kept 6 hours or 512 MiB a partition |
 | Schema registry | `schema-registry:8081` | compose.yaml's `schema-registry` image; plain HTTP, no authentication |
 | Debezium Connect | `connect:8083`, the Job `connectors` | `connect/Dockerfile`: Debezium 3.8 with Confluent's Avro and Protobuf converters |
+| The Kafka sources' start | the Job `kafka-sources` | restarts each Kafka-source pipeline once its four topics hold messages (below) |
 | The Kafka UI | `kafka-ui:8080` | kafbat's: topics, messages decoded through the registry, consumer groups, connectors |
 
 Every password is `avalanche`, as in the rest of test-infra; the servers' images and settings
@@ -100,6 +104,35 @@ as an upsert topic). The same row is then in both writers' topics:
 `pg-shop-kafka.public.orders` beside `dbz_pg_shop.public.orders`, and so on. Where the two are
 meant to differ is the docs' [Debezium compatibility](../../docs/src/content/docs/configuration/kafka.md#debezium-compatibility).
 
+**The Kafka-source pipelines.** Seven read those topics back (`source.type: kafka`, the docs'
+[Kafka source](../../docs/src/content/docs/configuration/kafka-source.md)): Debezium's three
+connectors' and three of the Kafka sinks', each into another sink, each copying its topics first
+(`snapshots: { mode: initial }`: read from their earliest message) and then streaming:
+
+| Pipeline | Reads | Into |
+|---|---|---|
+| `dbz-pg-shop-delta` | `dbz_pg_shop.public.*`: Debezium's JSON with schemas, PLAINTEXT | a Delta mirror, `lake/dbz-pg-shop/` (beside `lake/pg-shop/`); `offset_reset_action: re_snapshot` |
+| `dbz-my-billing-files` | `dbz_my_billing.billing.*`: Debezium's Avro, SASL_PLAINTEXT | change files in JSON arrays, `files/dbz-my-billing/`; its offsets committed to the group `da-manual.dbz-my-billing` |
+| `dbz-maria-inventory-delta` | `dbz_maria_inventory.inventory.*`: Debezium's Protobuf upsert topics (`envelope: upsert`), SASL_SSL | a Delta mirror, `lake/dbz-maria-inventory/` |
+| `pg-shop-kafka-history` | `pg-shop-kafka.public.*`: our Debezium JSON, PLAINTEXT | a Delta changelog (`write_mode: changelog`), `lake/pg-shop-kafka-history/`: every change a row; no consumer group (`commit_offsets: false`), a 15 s `heartbeat` |
+| `pg-billing-kafka-upsert` | `pg_billing.public.*`: our Avro, 3 partitions, the topic-record subjects, SASL_SSL | Kafka again: JSON upsert topics `pg_billing_upsert.public.*`, compacted, PLAINTEXT |
+| `dbz-pg-shop-kafka` | `dbz_pg_shop.public.*`: Debezium's JSON with schemas, PLAINTEXT | Kafka again: a Protobuf changelog, `dbz_pg_shop_proto.public.*`, SASL_PLAINTEXT; each event's `source` block names the topic, partition and offset it was read from |
+| `maria-inventory-kafka-files` | `maria_inventory.inventory.*`: our Protobuf upsert topics, 3 partitions, SASL_SSL | change files in CSV, `files/maria-inventory-kafka/` |
+
+So each encoding (JSON, Avro, Protobuf), both envelopes (Debezium's change events, upsert rows),
+both writers (Debezium, a Kafka sink) and each listener are read, into each kind of sink. A
+Debezium MySQL or MariaDB topic names its database where the template says `{schema}`:
+`dbz_my_billing.billing.invoices` is the table `billing.invoices`. `my_billing.all` isn't read: a
+Kafka source's topics name their tables (V-164). The other five commit their offsets to the
+groups `data-avalanche.<pipeline>`, which the Kafka UI shows with their lag.
+
+A Kafka source resolves its tables when it starts, and a topic without a message yet is no table.
+At a first `up.sh` its topics are made beside it (Connect's by the connectors' first snapshot, the
+Kafka sinks' at their pipelines' start), so the Job `kafka-sources` waits, for each pipeline, until
+it runs and each of its four topics holds a message, and restarts it (`POST …/restart`); `up.sh`
+waits for the Job. A later `up.sh` restarts them once again, which costs nothing: each resumes
+where it was.
+
 ```sh
 kubectl -n da-manual port-forward svc/kafka-ui 8081:8080         # the Kafka UI: http://localhost:8081/
 kubectl -n da-manual exec kafka-0 -- /opt/kafka/bin/kafka-console-consumer.sh \
@@ -115,7 +148,8 @@ its own connection: about half inserts, a third updates and the rest deletes, un
 and reconnects on its own when a server restarts.
 
 **The lakes grow fast.** Random updates rewrite about a whole table's file each flush, so the
-lakes grow with the tables: from 9 GB an hour at the start to 35 GB an hour after ten hours in
+lakes grow with the tables (eleven Delta mirrors with the Kafka sources, and a changelog that only
+appends): from 9 GB an hour at the start to 35 GB an hour after ten hours in
 M17d's first day run, whose tables outgrew the 20,000-row cap (the loader's deletes then aimed at
 random ids, many already gone; they now take the first row from one, so the cap holds); at a
 200,000-row cap they filled Docker's disk in three and a half hours and the node evicted every pod. data-avalanche leaves VACUUM to the lake's own
@@ -155,16 +189,38 @@ says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
   others, and move back when it returns.
 - **A storage outage:** `kubectl -n da-manual scale statefulset rustfs --replicas=0`, then `=1`.
 - **A config change:** edit the running config on the console's Config page, or change
-  `config.yaml` and run `up.sh --no-build`, wait about a minute for the mounted file to update,
-  then validate and reload from the Config page. A pod that restarts adopts the cluster's latest
-  config generation, not its file.
+  `config.yaml` and run `up.sh --no-build`: it upgrades the chart's release and reloads the config
+  once the mounted file has it (about a minute), and no pod restarts. A pod that does restart
+  adopts the cluster's latest config generation, not its file.
 - **A schema change:** `kubectl -n da-manual exec -it postgres-0 -- psql -U avalanche -d shop`,
   then for example `ALTER TABLE orders ADD COLUMN note text;`.
 - **Kafka lost:** `kubectl -n da-manual delete pod kafka-0`. The Kafka pipelines' appends fail and
   are retried; each comes back where its markers say, with nothing written twice to a
   `read_committed` consumer.
 - **The registry lost:** `kubectl -n da-manual scale deployment schema-registry --replicas=0`,
-  then `=1`. The Avro and Protobuf pipelines' flushes wait, then go on.
+  then `=1`. The Avro and Protobuf pipelines' flushes wait, then go on. The Kafka sources reading
+  Avro or Protobuf halt nothing: their streams end and reopen from the durable position once the
+  registry is back.
+- **One table by two roads:** `lake/pg-shop/` (PostgreSQL straight) beside `lake/dbz-pg-shop/`
+  (through Debezium and Kafka) hold the same rows a flush or two apart, and
+  `lake/pg-shop-kafka-history/` every change of them, in order (DuckDB, below).
+- **A schema change through Kafka:** add a column on PostgreSQL's `shop` (above). Debezium's next
+  message carries it, and `dbz-pg-shop-delta` adds it to its table (a `schema.applied` event); our
+  own `pg-shop-kafka` writes it, and `pg-shop-kafka-history` takes it the same way.
+- **Kafka to Kafka:** in the Kafka UI, a message of `dbz_pg_shop_proto.public.orders` beside the one
+  its `source` names in `dbz_pg_shop.public.orders`. A snapshot job of a `dbz-pg-shop-kafka` table
+  with `"truncate": true` writes a `t` whose `partition` and `offset` are null, then the topic's
+  events again, each under the place it had. Give `pg-billing-kafka-upsert`'s sink the brokers and
+  the prefix its source reads (`kafka:9094`, `pg_billing`) and the reload is refused (V-169).
+- **A key in two partitions:** `kubectl -n da-manual exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh
+  --bootstrap-server localhost:9092 --alter --topic dbz_pg_shop.public.customers --partitions 2`.
+  The source finds the partition at its next `heartbeat`; once Debezium writes a key it had in
+  partition 0 into partition 1, the mirror's table halts `TABLE_NOT_REPLICABLE` (their order is
+  unknown). The way out is the docs' [Keys](../../docs/src/content/docs/configuration/kafka-source.md#keys):
+  a topic that keeps each key in one partition, or the table in a changelog pipeline; here,
+  exclude it (`tables.exclude`, reload).
+- **Debezium stopped:** `kubectl -n da-manual scale deployment connect --replicas=0`, then `=1`.
+  The `dbz-` pipelines wait at their topics' ends, and go on when Debezium writes again.
 - **A schema change on a Kafka table:** add a column on MySQL's `billing` (above): a new version
   of the table's value schema in the registry, in ours (`my_billing.billing.<table>.Envelope`, the
   record strategy) and in Debezium's (`dbz_my_billing.billing.<table>-value`).
@@ -178,4 +234,6 @@ The lakes and the change files can be read from the host with DuckDB after a por
 RustFS (`kubectl -n da-manual port-forward svc/rustfs 9000:9000`); the change files' globs are in
 the docs' [object-store sink](../../docs/src/content/docs/configuration/sink.md#the-object-store-sink)
 section, for example `read_parquet('s3://lake/files/pg-shop/public/orders/dt=*/*.parquet',
-hive_partitioning = true, union_by_name = true)`.
+hive_partitioning = true, union_by_name = true)`; the Kafka sources' are
+`read_json('s3://lake/files/dbz-my-billing/billing/invoices/dt=*/*.json')` and
+`read_csv('s3://lake/files/maria-inventory-kafka/inventory/stock/dt=*/*.csv')`.

@@ -1,14 +1,20 @@
 # The manual-test setup's Kafka (README.md, "Kafka"), applied by up.sh into the da-manual namespace
 # beside manifests.yaml unless --without-kafka: one KRaft broker, the schema registry, Debezium
-# Connect with three connectors reading the same databases as the Kafka pipelines, and the Kafka UI.
+# Connect with three connectors reading the same databases as the Kafka pipelines, the Job that
+# starts the Kafka-source pipelines on their topics, and the Kafka UI.
 # up.sh fills @KAFKA_IMAGE@ and @REGISTRY_IMAGE@ from compose.yaml (the test suites' broker and
 # registry), and makes the Secret kafka-tls (a throwaway CA and the broker's certificate) once per
 # namespace. Everything is deleted with the namespace (down.sh).
 #
 # The broker's listeners, every one advertised as `kafka`:
-#   9092 PLAINTEXT        the registry, Connect, the UI, and pg-shop-kafka
-#   9093 SASL_PLAINTEXT   SCRAM-SHA-512, user avalanche: my-billing-kafka
-#   9094 SASL_SSL         SCRAM-SHA-512 over TLS (the Secret's CA): maria-inventory-kafka, pg-billing-kafka
+#   9092 PLAINTEXT        the registry, Connect, the UI, pg-shop-kafka, pg-billing-kafka-upsert's
+#                         sink, and the Kafka sources dbz-pg-shop-delta, pg-shop-kafka-history and
+#                         dbz-pg-shop-kafka
+#   9093 SASL_PLAINTEXT   SCRAM-SHA-512, user avalanche: my-billing-kafka, dbz-my-billing-files,
+#                         dbz-pg-shop-kafka's sink
+#   9094 SASL_SSL         SCRAM-SHA-512 over TLS (the Secret's CA): maria-inventory-kafka,
+#                         pg-billing-kafka, and the Kafka sources dbz-maria-inventory-delta,
+#                         pg-billing-kafka-upsert and maria-inventory-kafka-files
 # Topics are never auto-created: the pipelines create theirs, Connect creates Debezium's. A log is
 # kept 6 hours or 512 MiB a partition, whichever comes first.
 apiVersion: v1
@@ -265,6 +271,64 @@ spec:
           volumeMounts: [{ name: connectors, mountPath: /connectors }]
       volumes:
         - { name: connectors, configMap: { name: connectors } }
+---
+# The Kafka-source pipelines (config.yaml) resolve their tables when they start, and a topic
+# without a message yet is no table; at a first start their topics are Connect's and the Kafka
+# sinks', made at the same time. This Job waits, for each, until it runs and each of its four
+# topics holds a message, then restarts it (POST …/restart): it starts again with its tables. A
+# pipeline that had them already resumes where it was. up.sh deletes the Job before it applies, so
+# each up.sh runs it again, and waits for it once data-avalanche is up.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: kafka-sources }
+data:
+  # Each line: a pipeline, its topics' prefix, and its tables.
+  pipelines: |
+    dbz-pg-shop-delta dbz_pg_shop public.customers public.orders public.order_items public.reviews
+    dbz-my-billing-files dbz_my_billing billing.accounts billing.invoices billing.payments billing.ledger
+    dbz-maria-inventory-delta dbz_maria_inventory inventory.products inventory.warehouses inventory.stock inventory.movements
+    pg-shop-kafka-history pg-shop-kafka public.customers public.orders public.order_items public.reviews
+    pg-billing-kafka-upsert pg_billing public.accounts public.invoices public.payments public.ledger
+    dbz-pg-shop-kafka dbz_pg_shop public.customers public.orders public.order_items public.reviews
+    maria-inventory-kafka-files maria_inventory inventory.products inventory.warehouses inventory.stock inventory.movements
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: kafka-sources }
+spec:
+  backoffLimit: 30
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      containers:
+        - name: kafka-sources
+          image: da-manual-connect:dev
+          imagePullPolicy: Never
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              api=http://data-avalanche:8080/v1/pipelines
+              # A topic's messages: the sum of its partitions' end offsets.
+              held() {
+                /kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic "$1" </dev/null 2>/dev/null |
+                  awk -F: '{ n += $3 } END { print n + 0 }'
+              }
+              while read -r id prefix tables; do
+                until curl -sf -u admin:avalanche "$api/$id" | grep -q '"actual_state":"running"'; do
+                  sleep 5
+                done
+                for t in $tables; do
+                  until [ "$(held "$prefix.$t")" -gt 0 ]; do sleep 5; done
+                done
+                curl -sf -u admin:avalanche -X POST "$api/$id/restart" </dev/null >/dev/null
+                echo "$id restarted: its topics hold messages"
+              done < /kafka-sources/pipelines
+          volumeMounts: [{ name: kafka-sources, mountPath: /kafka-sources }]
+      volumes:
+        - { name: kafka-sources, configMap: { name: kafka-sources } }
 ---
 # The Kafka UI (kafbat): the topics, their messages decoded through the registry, consumer groups,
 # and Connect's connectors. Reached by port-forward, as the console is.

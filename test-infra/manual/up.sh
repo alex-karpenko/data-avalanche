@@ -2,8 +2,10 @@
 # Starts the manual-test setup (README.md): test-infra's k3s, the image built from this tree (or the
 # one --image names) and imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS,
 # the loader, Kafka with its registry, Debezium Connect and the Kafka UI (kafka.yaml), and the
-# chart's data-avalanche pods (3, or --replicas). Safe to run again: it applies what changed and
-# rolls the pods onto a rebuilt or another image. The test suites' containers must be stopped first
+# chart's data-avalanche pods (3, or --replicas), then restarts the Kafka-source pipelines once
+# their topics hold messages (kafka.yaml's Job kafka-sources). Safe to run again: it applies what
+# changed, reloads a changed config without restarting the pods, and rolls the pods onto a rebuilt
+# or another image. The test suites' containers must be stopped first
 # (the setup needs Docker's memory): it refuses while they run, or stops them with --stop-tests.
 #   test-infra/manual/up.sh                     build the image from the working tree
 #   test-infra/manual/up.sh --no-build          use the data-avalanche:k3s image already built
@@ -165,8 +167,9 @@ kafka_manifests() {
 config="$here/config.yaml"
 if [ "$kafka" = yes ]; then
   step "Kafka, the registry, Debezium Connect and its connectors, the Kafka UI"
-  # The connectors' Job runs again each time (a Job's pod template can't change); it PUTs configs.
-  kubectl -n "$ns" delete job connectors --ignore-not-found >/dev/null
+  # The Jobs run again each time (a Job's pod template can't change): the connectors' PUTs
+  # configs, kafka-sources restarts the Kafka-source pipelines once their topics hold messages.
+  kubectl -n "$ns" delete job connectors kafka-sources --ignore-not-found >/dev/null
   kafka_manifests | kubectl -n "$ns" apply -f -
   kubectl -n "$ns" rollout restart deployment/connect >/dev/null
   kubectl -n "$ns" rollout status statefulset/kafka --timeout=5m
@@ -187,6 +190,47 @@ helm upgrade --install data-avalanche "$repo/deploy/helm/data-avalanche" -n "$ns
   --set-string "image.repository=$da_repo" --set-string "image.tag=$da_tag" \
   --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' "$da_image")" \
   --wait --timeout 10m >/dev/null
+
+# A running cluster takes a changed config by a reload, not by the upgrade: its pods don't restart.
+# A pod's own file follows the ConfigMap within a minute or two, so the reload is asked again until
+# the cluster runs this config. After a first start there is nothing to do. The call is made
+# from the loader's pod, which has Python.
+step "the config, reloaded where the cluster runs another"
+kubectl -n "$ns" exec -i deployment/loader -- python -c '
+import base64, json, sys, time, urllib.error, urllib.request
+
+def post(route, body=b""):
+    r = urllib.request.Request(f"http://data-avalanche:8080/v1/config/{route}", data=body, method="POST")
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"admin:avalanche").decode())
+    if body:
+        r.add_header("Content-Type", "application/yaml")
+    try:
+        with urllib.request.urlopen(r, timeout=30) as a:
+            return a.status, a.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+    except OSError as e:
+        return 0, str(e)
+
+config, until = sys.stdin.buffer.read(), time.monotonic() + 240
+while True:
+    status, text = post("validate", config)
+    if status == 422:
+        sys.exit(f"the config is refused: {text}")
+    if status == 200 and not any(json.loads(text)["changes"].values()):
+        print("the cluster runs this config")
+        break
+    if time.monotonic() > until:
+        sys.exit(f"the cluster does not run this config after 4 minutes: {status} {text}")
+    if status == 200:
+        post("reload")
+    time.sleep(5)
+' < "$config"
+
+if [ "$kafka" = yes ]; then
+  step "the Kafka-source pipelines, restarted once their topics hold messages"
+  kubectl -n "$ns" wait --for=condition=complete job/kafka-sources --timeout=10m
+fi
 kubectl -n "$ns" get pods
 
 cat <<EOF
