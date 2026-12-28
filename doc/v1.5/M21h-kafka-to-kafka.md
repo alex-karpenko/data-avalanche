@@ -146,6 +146,23 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   writes. Only the harness changes: no config key, and the test cleanup's prefix match deletes
   the `_out` topics too.
 
+- **D-M21h.6 — V-169: a Kafka pipeline doesn't write the topics it reads (Oleksii, 2026-12-28,
+  after the whole-branch review).** `sink.prefix` is the pipeline's id by default, so a source
+  prefix of the same name on one cluster made the pipeline read its own output, without end;
+  before M21h its tables halted first. An error, when the lists share a broker (compared as V-155
+  does) and the two templates, prefixes filled, are the same. The docs warn too: lists with no
+  broker in common can still reach one cluster. This replaces "no V-rule changes" above. No 1.4
+  config is refused by it: 1.4 has no Kafka source.
+- **D-M21h.7 — A job's truncate has no place (Oleksii, 2026-12-28, after the whole-branch
+  review).** A snapshot job's `T` is made by the pipeline; its `_seq` is the last message's
+  committed for any table, so the block named a message the event never came from, and a consumer
+  dropping duplicates by (`topic`, `partition`, `offset`) could drop the truncate. `partition` and
+  `offset` are therefore optional (int32, int64), null for a job's truncate alone; every event read
+  from Kafka has both. This replaces "all five required" in the Global Constraints: `schema`,
+  `table` and `topic` stay required.
+- **D-M21h.2 supersedes M21c's D-M21c.13** ("a Kafka source into a `debezium` Kafka sink writes no
+  `source` block"); passing the upstream's block through stays rejected.
+
 ## Spec patches (approved 2026-12-28; applied in the spec commit after the plan's)
 
 `doc/specs/Data-Flow.md`. Each old text occurs once (V5).
@@ -171,6 +188,13 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   > data-avalanche that wrote it, Debezium's common fields (`db` the source's topic prefix), then
   > `schema`, `table`, and the `topic`, `partition` and `offset` of the message it was read from.
   > In Avro and Protobuf the log's key and value schemas are registered first
+
+**From the whole-branch review (approved by Oleksii 2026-12-28; applied in their own commit):**
+
+- **S-M21h.3 — Configuration, §13.4:** a V-169 row, "A pipeline never writes the topics it reads",
+  an error, and revision note 41.
+- **S-M21h.4 — Data-Flow, the same item 4:** after "the message it was read from.": "A snapshot
+  job's truncate, which no message carried, has a null `partition` and `offset`."
 
 ## File map
 
