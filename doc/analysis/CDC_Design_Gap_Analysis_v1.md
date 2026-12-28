@@ -2534,9 +2534,9 @@ of Phase 4: a job's truncate has no partition and offset).
   (D-M21h.1). The codec has a `source` block of our own, `io.data_avalanche.connector.kafka.Source`:
   Debezium's common fields (`db` the source's `prefix`), then `schema`, `table`, and the `topic`,
   `partition` and `offset` of the message the event was read from, in JSON, Avro and Protobuf
-  (D-M21h.2, which supersedes D-M21c.13; Oleksii approved it with the plan). Passing the upstream's block through was
-  rejected: the change log keeps no per-event upstream facts, an upsert topic has none, and the
-  event would claim a server the pipeline never read. The Kafka sink binds the connector with
+  (D-M21h.2, which supersedes D-M21c.13; Oleksii approved it with the plan). Passing the
+  upstream's block through was rejected: the change log keeps no per-event upstream facts, an
+  upsert topic has none, and the event would claim a server the pipeline never read. The Kafka sink binds the connector with
   data-avalanche's own version as `version` (D-M21h.3). The PostgreSQL and MySQL messages are
   unchanged (the Debezium golden files pass as they were). No config key, route, halt code, metric
   or persisted field changed; the review added one V-rule, V-169.
@@ -2565,8 +2565,8 @@ of Phase 4: a job's truncate has no partition and offset).
   read again: with the sink's guard keeping everything, it and the sink's test both fail on the
   repeats.
 - **Docs:** the Kafka sink's page (From a Kafka source, Topics, a truncate) and the Kafka source's
-  (Into a Kafka sink), the halted table's runbook, and the two research docs that said such an event
-  has no `source` block.
+  (Into a Kafka sink), the halted table's runbook, `Type_Mapping.md` (the block's fields) and
+  `Sources_and_Sinks_Expansion.md`, which said such an event has no `source` block.
 - **Carried past M21h:** a Kafka source's upstream facts (the upstream connector, its LSN or
   binlog place) aren't carried into the block (D-M21h.2): a later release may add them as optional
   fields, if a consumer needs them.
