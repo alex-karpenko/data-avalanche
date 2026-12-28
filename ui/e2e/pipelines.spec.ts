@@ -108,10 +108,25 @@ test("with names as long as real ones, neither the list nor the pipeline's page 
   await expect(source).toHaveAttribute('title', `PostgreSQL ${DB}`);
   expect(await source.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
   await fits(page);
+  // At this width the lag is under its line, and a row is as tall whatever the value: the live one
+  // is replaced, so the check doesn't depend on it.
+  const lag = await row.evaluate((tr) => {
+    const now = tr.querySelector('.now')!;
+    const heights = ['21 s / 60 s', '1h 12m / 60 s'].map((value) => {
+      now.textContent = value;
+      return tr.getBoundingClientRect().height;
+    });
+    const under = now.getBoundingClientRect().top >= tr.querySelector('.spark')!.getBoundingClientRect().bottom;
+    return { heights, under };
+  });
+  expect(lag.under).toBe(true);
+  expect(lag.heights[1]).toBe(lag.heights[0]);
   await row.locator('a.open').click();
   await expect(page.locator('aside')).toContainText(`${DB} at ${HOST}`);
   await expect(page.locator('figure.chart canvas')).toBeVisible();
   await fits(page);
+  // A re-read still in the route when the test ends doesn't fail it.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
 });
 
 test('an action on the pipelines selected', async ({ page }) => {

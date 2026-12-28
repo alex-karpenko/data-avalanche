@@ -269,8 +269,8 @@
         <td class="to">{@render end(r.to)}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
         <td class="lag tick">
-          <Sparkline points={r.points} target={r.target} />
-          {r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${span(r.target)}`}
+          <span class="spark"><Sparkline points={r.points} target={r.target} /></span>
+          <span class="now">{r.lag === null ? '—' : `${formatValue('seconds', r.lag)} / ${span(r.target)}`}</span>
         </td>
         <td class="tick">{r.changes === null ? '—' : r.changes}</td>
         <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
@@ -373,27 +373,45 @@
   tr.selected {
     background: var(--bg);
   }
-  /* The two names take what the other columns leave, and a long one is cut; its title has it
-     whole. `max-width: 0` keeps a name from widening the table: its column's width is its share. */
-  .from,
-  .to {
-    max-width: 0;
-  }
+  /* The two names have a set share of the table, and a longer one is cut; its title has it whole.
+     `contain` keeps a name from widening its column; `min-width` keeps the type and a few letters
+     in a narrow window, where the page then scrolls. */
   .from {
     width: 12%;
   }
   .to {
     width: 21%;
   }
-  /* When the row runs out of room these wrap, so that the names aren't squeezed. */
-  .lag,
+  /* When the row runs out of room the progress wraps, so that the names aren't squeezed. */
   .snapshot {
     white-space: normal;
   }
+  /* The lag's value is beside its line or, in a narrower window, under it: by the window's width
+     alone, so a row's height never changes with the value. A row without a line keeps its place. */
+  .spark {
+    display: inline-block;
+    width: 120px;
+    height: 22px;
+    line-height: 22px;
+    vertical-align: middle;
+  }
+  @media (max-width: 1439px) {
+    .spark,
+    .now {
+      display: block;
+    }
+  }
   .end {
     display: block;
+    contain: inline-size;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .from .end {
+    min-width: 14ch;
+  }
+  .to .end {
+    min-width: 23ch;
   }
   .away {
     color: var(--orange);

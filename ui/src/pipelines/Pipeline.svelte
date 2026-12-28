@@ -8,6 +8,7 @@
   import { ACTIONS, ask, mayAct, noteBody, recordedAs, VERBS, type Target, type Verb } from '../lib/actions';
   import Chart from '../lib/Chart.svelte';
   import Dialog from '../lib/Dialog.svelte';
+  import Joints from '../lib/Joints.svelte';
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
@@ -129,7 +130,7 @@
 {#snippet facts(lines: SourceLine[])}
   <dl>
     {#each lines as l (l.label)}
-      <dt class={{ wide: l.wide }}>{l.label}</dt>
+      <dt class={{ wide: l.wide }}><Joints text={l.label} /></dt>
       <dd class={[l.tone, { wide: l.wide }]}>{l.value}</dd>
     {/each}
   </dl>
@@ -196,16 +197,16 @@
         <thead>
           <tr>
             <th>Table</th><th>State</th>{#if located}<th>{sinkAt?.type === 'kafka' ? 'Topic' : 'Folder'}</th>{/if}<th class="tick w8">Changes/min</th>
-            <th class="tick w10">Last commit</th><th>{merges ? 'Delta v' : words.version === 'version' ? 'Version' : 'Sequence'}</th>
+            <th class="tick w10">Last commit</th><th class="version">{merges ? 'Delta v' : words.version === 'version' ? 'Version' : 'Sequence'}</th>
             {#if merges}<th>Files / MERGE</th>{/if}<th>Schema</th>
           </tr>
         </thead>
         <tbody>
           {#each tables as t (t.table)}
             <tr>
-              <td class="long"><a href={t.href}>{t.table}</a></td>
+              <td class="long"><a href={t.href}><Joints text={t.table} /></a></td>
               <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
-              {#if located}<td class="long muted">{t.sink ?? '—'}</td>{/if}
+              {#if located}<td class="long muted"><Joints text={t.sink ?? '—'} /></td>{/if}
               <td class="tick">{t.changes ?? '—'}</td>
               <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
@@ -371,15 +372,16 @@
     padding: 4px 6px;
     border-bottom: 1px solid var(--border);
   }
-  /* A table's name and its topic or folder break anywhere rather than widen the page. */
+  /* A table's name and its topic or folder wrap rather than widen the page: at their joints
+     (`Joints`), and anywhere only in a part wider than the column. */
   .long {
     overflow-wrap: anywhere;
   }
   .schema {
     color: var(--text-2);
   }
-  /* A heading stays on one line: the names under it are what give way. */
-  th {
+  /* `Delta v` isn't two words. The other headings may wrap, which leaves the names room. */
+  .version {
     white-space: nowrap;
   }
   dl {
@@ -400,7 +402,7 @@
   .wide {
     grid-column: 1 / -1;
   }
-  /* A topic's name, as a wide line's label, has no space to break at. */
+  /* A topic's name, as a wide line's label, has no space to break at: its joints (`Joints`). */
   dt {
     overflow-wrap: anywhere;
   }
