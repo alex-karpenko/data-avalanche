@@ -218,8 +218,10 @@ was pushed. All four tasks together changed 19 files.
   `npm run build` passed. The Overview's test was updated to the new line.
 - **V6, the docs:** `npm run build` in `docs/`, every internal link valid.
 - **V7, the gates and the spec patch:** `cargo fmt --all --check` and the three clippy runs (the
-  workspace, `e2e-hooks`, `--no-default-features`) clean. `cargo test --workspace`: 2,510 passed,
-  0 failed. The script applied S-M21g.1 to a copy of `Data-Flow.md`, its old text found once.
+  workspace, `e2e-hooks`, `--no-default-features`) clean. `cargo test --workspace`: 2,509 passed,
+  0 failed (first written 2,510; the implementers' run of Task 1 recorded 2,509). After the
+  whole-branch review's fix wave: 2,514 passed, 0 failed (its five new tests). The script applied
+  S-M21g.1 to a copy of `Data-Flow.md`, its old text found once.
 
 ## Tasks
 
@@ -464,7 +466,37 @@ was pushed. All four tasks together changed 19 files.
 
 ## Deviations found during execution
 
-(none yet)
+- **Task 4, Step 4 (a ruling):** `doc/v1.5/README.md`'s item 7 text landed with the plan commit
+  (`611af9c`); the task changed only the M21g row's status ("Executed …").
+- **The whole-branch review, fix wave 1** (0 Critical, 1 Important, 5 Minor; all fixed in M21g):
+  - **I-1, `degraded`'s two other writers** (ruled: fixed here rather than narrowing S-M21g.1,
+    the spec being the authority). The session's writer and a schema change's apply set and
+    cleared `degraded` without the guard: the writer's text outlived a session that ended by an
+    error (the writer aborted, the next session's writer knew nothing of it, so the text stayed
+    beside a reconnect, an error or a lost lease), the writer's recovery cleared a retry's text,
+    and an apply that halted after transient failures kept its text. `Retrying` moved to
+    `pipeline/src/status.rs` (generic over a borrowed or owned status sender, with `recovered`):
+    the session owns one for its writer (a clone of the sender, so its drop clears the writer's
+    text however the session ends), and `schema_change.rs`'s apply uses one. The texts are
+    unchanged.
+  - **The console's state filter** (ruled): `retrying` shows its notice only while the pipeline
+    is `starting` or `running` (its figures' `actual`, else the detail's `actual_state`).
+  - **M-3(ii)** (ruled): a purged transaction whose `commit_transaction` answers `Ok` (librdkafka
+    rules it out) is logged as an error and fails the append `Permanent` (`a purged transaction
+    committed: …`); `transaction_error` returns a `Result`. Its doc notes the up to
+    `CALL_TIMEOUT` wait while messages are still in flight (M-3(i)).
+  - **M-1, M-2:** tests for the retry loops ended by a permanent error, a lapsed lease and a
+    dropped future; `the_markers_topic_needs_write` asserts its sibling's texts and that nothing
+    was committed.
+  - **M-4, M-5:** the tracker's §115.1 count line, DA-SINK-25's and DA-OPS-17's rows in the domain
+    tables, §116's fix-wave entry; V7's count.
+- **Review Focus 1 and 2's pins** are now, beside the ones named there:
+  `session::tests::the_writers_degraded_is_its_own_and_ends_with_the_session` (the writer's
+  recovery leaves a retry's text; the session's end clears the writer's),
+  `worker::tests::a_writers_degraded_ends_with_its_session` (a lease lapsed mid-commit-retry),
+  `worker::tests::a_retry_that_ends_without_success_leaves_nothing_degraded` (a permanent error,
+  a lapsed lease, a dropped future) and
+  `session::tests::an_apply_halted_after_retries_leaves_nothing_degraded`.
 
 ## After the last task
 
