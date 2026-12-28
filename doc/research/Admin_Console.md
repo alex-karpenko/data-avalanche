@@ -333,7 +333,7 @@ labelled as one. The rest is Claude's (`doc/v1.5/M21e-console-facts.md`).
 
 DA-API-26, from Oleksii's manual tests (2026-12-28). The decisions are Claude's calls
 (`doc/v1.5/M21i-console-consistency.md`), approved with the plan. Only `ui/` changed: no API,
-config, metric or event.
+config, metric or event. Mockups 01, 05 and 06 are updated to it.
 
 - **A list shows a name, not an address (D-M21i.1).** `Kafka dbz` → `Kafka shop`. The first broker
   with `+2` was rejected (still 45 characters), and so were the brokers on hover (the finding asks
@@ -360,8 +360,8 @@ from why it happened:
 
 - *No list of types written by hand:* the source filter's choices were written out, and `kafka`
   wasn't added to them.
-- *A new type reaches every page in its milestone:* no fixture had a Kafka pipeline, so no test saw
-  the filter.
+- *A new type reaches every page in its milestone:* no list fixture had a Kafka source, so no test
+  saw the filter.
 - *Lists name, panels detail:* one route text served the list and the page, and it carried the
   address.
 - *Source and sink are twins:* the Sink panel was added with its type in the title and its config

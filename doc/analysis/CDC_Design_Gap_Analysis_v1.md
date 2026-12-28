@@ -2156,8 +2156,8 @@ Open (v1): 0. The 1.5.0 rows (DA-API-25, DA-OPS-16) aren't counted.
 
 ## 110. 1.5.0 M21a: source capabilities and the replayed snapshot (2026-12-26)
 
-M21a (`doc/v1.5/M21a-source-capabilities.md`) is the first milestone of 1.5.0. It is on its
-branch, not yet merged. Spec patches S-M21a.1–3 are approved and applied to `Data-Flow.md`
+M21a (`doc/v1.5/M21a-source-capabilities.md`) is the first milestone of 1.5.0. It was
+merged 2026-12-26 (#122). Spec patches S-M21a.1–3 are approved and applied to `Data-Flow.md`
 (Phase 0 step 4, Phase 1's "A source whose log is the table's history", On-Demand Snapshot step 2).
 - **`SourceCapabilities`** (D-M21a.1): each source declares how a snapshot reads (`Keyset` or
   `Replay`), whether it can `fetch_rows` and whether it may send an unchanged value. The start
@@ -2189,7 +2189,7 @@ Open (v1): 0. The 1.5.0 rows (DA-API-25, DA-OPS-16, DA-SRC-42) aren't counted.
 
 ## 111. 1.5.0 M21b: the Kafka source's consumer, offsets and positions (2026-12-26)
 
-M21b (`doc/v1.5/M21b-kafka-consumer.md`) is in PR #123, not yet merged. Spec patches S-M21b.1–6
+M21b (`doc/v1.5/M21b-kafka-consumer.md`) was merged 2026-12-26 (#123). Spec patches S-M21b.1–6
 (`Configuration_Specification.md` §9.2, §9.2.3, §11.2, §13; `Data-Flow.md` Phase 2c) were approved
 and applied before the code; S-M21b.7 (`Data-Flow.md` Phase 2c's Position and start checks as
 built) after the review's fix waves. Probe K8 (`prototypes/stream-capability/`) came first.
@@ -2275,7 +2275,7 @@ Open (v1): 0. The 1.5.0 rows (DA-API-25, DA-OPS-16, DA-SRC-42, DA-SRC-43) aren't
 
 ## 112. 1.5.0 M21c: the Kafka source's decoders and the registry (2026-12-27)
 
-M21c (`doc/v1.5/M21c-kafka-decode.md`) is on its branch, not yet merged. Spec patches S-M21c.1–4
+M21c (`doc/v1.5/M21c-kafka-decode.md`) was merged 2026-12-27 (#125). Spec patches S-M21c.1–4
 were approved and applied before the code. A Kafka source now starts, behind the `kafka` feature.
 - **Schemas come with the message or from the registry** (D-M21c.1, Oleksii, 2026-12-26, over also
   declaring columns): JSON carries its Connect schemas, Avro and Protobuf read the writer's by id.
@@ -2326,7 +2326,7 @@ Open (v1): 0. DA-SRC-42 and DA-SRC-43 are ✅; the 1.5.0 rows (DA-API-25, DA-OPS
 
 ## 113. 1.5.0 M21d: the Kafka source delivered (2026-12-27)
 
-M21d (`doc/v1.5/M21d-kafka-source-delivery.md`) is on its branch, not yet merged. Spec patches
+M21d (`doc/v1.5/M21d-kafka-source-delivery.md`) was merged 2026-12-27 (#126). Spec patches
 S-M21d.1-2 (Data-Flow Phase 2c) were approved and applied before the code; S-M21d.3 (Phase 2c)
 after the whole-branch review.
 - **DA-SRC-44 fixed** (D-M21d.3, Oleksii, 2026-12-27): the hold rule. A live message whose writer's
@@ -2378,7 +2378,7 @@ aren't counted.
 
 ## 114. 1.5.0 M21e: the console's sink and source facts (2026-12-27)
 
-M21e (`doc/v1.5/M21e-console-facts.md`) is on its branch, not yet merged. Spec patches S-M21e.1–3
+M21e (`doc/v1.5/M21e-console-facts.md`) was merged 2026-12-27 (#127). Spec patches S-M21e.1–3
 (System-Overview: the API's pipelines, live figures and table detail) were approved and applied
 before the code.
 - **DA-API-25 fixed** (Tasks 1–3, D-M21e.1–11; Oleksii, 2026-12-27: the sink's live status is the
@@ -2413,7 +2413,7 @@ counted.
 
 ## 115. 1.5.0 M21f: the user-facing documentation audit (2026-12-27)
 
-M21f (`doc/v1.5/M21f-docs-audit.md`) is on its branch, not yet merged. No spec patch: it changes
+M21f (`doc/v1.5/M21f-docs-audit.md`) was merged 2026-12-27 (#128). No spec patch: it changes
 no behaviour a spec describes.
 - **DA-OPS-16 fixed** (D-M21f.1–7): the audit listed 34 fact classes from the code (the halt
   codes, metric families, event kinds, routes, config keys and V-rules, the planners' type tables,
@@ -2472,7 +2472,7 @@ rows, not counted; so is DA-SRC-45 (🆕 🟥, §113.1).
 
 ## 116. 1.5.0 M21g: the retry's cause made visible (2026-12-28)
 
-M21g (`doc/v1.5/M21g-retry-visibility.md`) is on its branch, not yet merged. The spec patch
+M21g (`doc/v1.5/M21g-retry-visibility.md`) was merged 2026-12-28 (#129). The spec patch
 S-M21g.1 (`doc/specs/Data-Flow.md`, Error Paths & Recovery: what the status shows while anything
 retries) is applied.
 - **DA-OPS-17 fixed** (D-M21g.1, D-M21g.4, D-M21g.5): each of the worker's retry loops (`retry`,
@@ -2582,8 +2582,8 @@ M21i (`doc/v1.5/M21i-console-consistency.md`) is on its branch, not yet merged. 
   row with real host names.
 - **The causes:** M21e added the Sink panel with its own title and left the Source panel, and its
   test pinned `Source`; the filter's choices and the values the address accepted were written out by
-  hand, M21b added `kafka` to the type and not to them, and no fixture had a Kafka pipeline; the
-  filters date from when Delta was the only sink; one route text served the list and the page, and
+  hand, M21b added `kafka` to the type and not to them, and no list fixture had a Kafka source;
+  the filters date from when Delta was the only sink; one route text served the list and the page, and
   the test hosts were short.
 - **Found with them:** the Overview named a pipeline's source only while a worker ran it; a
   database's host, as long as a broker's, was in the lists too; the Source panel said nothing until
@@ -2607,8 +2607,8 @@ M21i (`doc/v1.5/M21i-console-consistency.md`) is on its branch, not yet merged. 
   a time, on `6b3c16e`. No test checks the lists' width or where a name is cut (jsdom has no
   layout): the rule "Look at the page" is for that.
 - **Rules:** `CLAUDE.md`, "Console rules (`ui/`)".
-- **Docs:** `console.md` (the Overview, Pipelines and a pipeline's page) and `Admin_Console.md`
-  §4.8.
+- **Docs:** `console.md` (the Overview, Pipelines and a pipeline's page), `Admin_Console.md`
+  §4.8 and the mockups 01, 05 and 06.
 ---
 
 ### Counts (by status)
