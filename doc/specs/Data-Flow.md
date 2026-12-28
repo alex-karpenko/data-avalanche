@@ -990,7 +990,8 @@ For each TableChangeLog (after the fence and the changelog guard):
    (Phase 0, step 4). An event read from Kafka, which no Debezium connector writes, carries a
    block of our own, `io.data_avalanche.connector.kafka.Source`: connector `kafka`, `version` the
    data-avalanche that wrote it, Debezium's common fields (`db` the source's topic prefix), then
-   `schema`, `table`, and the `topic`, `partition` and `offset` of the message it was read from.
+   `schema`, `table`, and the `topic`, `partition` and `offset` of the message it was read from. A
+   snapshot job's truncate, which no message carried, has a null `partition` and `offset`.
    In Avro and Protobuf the log's key and value schemas are registered first
    (Protobuf's as `schemaType: PROTOBUF`), under the subjects `schema_registry.subject_strategy`
    names, each (subject, type, schema) once per process; every registry call comes before

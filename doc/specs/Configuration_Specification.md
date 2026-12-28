@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-28
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -1556,6 +1556,7 @@ errors.
 | V-160 | `sink.kafka.schema_registry.subject_strategy` with tables sharing a topic | With encoding avro or protobuf and a topic template without {schema} or {table}, subject_strategy is record or topic_record: under topic (the default) every table's schemas would be versions of one subject. | error | pipeline |
 | V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
 | V-168 | `source.toast_strategy = re_query`, when `source.type = kafka` | Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4). | error | pipeline |
+| V-169 | `sink.kafka.topic`, when `source.type = kafka` | A pipeline never writes the topics it reads: with a broker in both `source.kafka.brokers` and `sink.kafka.brokers` (compared as V-155 compares them), the two topic templates, each with its prefix filled (`sink.prefix` is the pipeline's id by default), differ. Lists with no broker in common may still reach one cluster, which the config can't tell: give the sink a prefix of its own there too. | error | pipeline |
 
 ### 13.5 Catalog authentication (the 9 rules from `Catalog_Auth_Research.md`)
 
@@ -1940,6 +1941,8 @@ Every deviation, so nothing is silent:
 40. **M21c planning (2026-12-26, S-M21c.1–2)** — `source.kafka.envelope`, `encoding` and
     `schema_registry` (§9.2.3): the Kafka source's messages decoded; V-148, V-156, V-157 and
     V-158 extended to the source.
+41. **M21h's whole-branch review (2026-12-28, S-M21h.3)** — a Kafka source into a Kafka sink on one
+    cluster doesn't write the topics it reads (**V-169**).
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from
