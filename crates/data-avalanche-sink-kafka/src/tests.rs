@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use data_avalanche_core::position::Lsn;
+use data_avalanche_core::position::{KafkaOffsets, Lsn, PartitionOffset};
 use data_avalanche_core::{
     CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, CommitMarker, CommitOutcome,
     EvolveOutcome, Op, PositionRange, Row, SchemaChange, SchemaDelta, Sink, SinkDetail, SinkError,
@@ -82,6 +82,7 @@ fn bound(config: KafkaSinkConfig) -> KafkaSink {
         engine: SourceEngine::Postgres,
         server_id: None,
         binlog_base: None,
+        topics: None,
     });
     s
 }
@@ -287,6 +288,73 @@ async fn the_value_subject_is_the_topic_s_one_record_subject_not_its_key_s() {
 }
 
 #[test]
+fn each_source_engine_binds_its_own_connector() {
+    let s = KafkaSink::new(config("out"));
+    let e = s.debezium_source(&items()).unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("bind_source")),
+        "told nothing: {e}"
+    );
+    s.bind_source(&SourceOrigin {
+        engine: SourceEngine::Kafka,
+        server_id: None,
+        binlog_base: None,
+        topics: Some("shop.{schema}.{table}".into()),
+    });
+    assert_eq!(
+        s.debezium_source(&items()).unwrap(),
+        data_avalanche_codec::DebeziumSource {
+            connector: data_avalanche_codec::Connector::Kafka,
+            name: "out".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            server_id: None,
+            binlog_base: None,
+            topics: Some("shop.{schema}.{table}".into()),
+        }
+    );
+    for (engine, connector, server_id, binlog_base) in [
+        (
+            SourceEngine::Postgres,
+            data_avalanche_codec::Connector::Postgresql,
+            None,
+            None,
+        ),
+        (
+            SourceEngine::Mysql,
+            data_avalanche_codec::Connector::Mysql,
+            Some(7),
+            Some("mysql-bin"),
+        ),
+        (
+            SourceEngine::Mariadb,
+            data_avalanche_codec::Connector::Mariadb,
+            Some(8),
+            Some("mariadb-bin"),
+        ),
+    ] {
+        let s = KafkaSink::new(config("out"));
+        s.bind_source(&SourceOrigin {
+            engine,
+            server_id,
+            binlog_base: binlog_base.map(str::to_owned),
+            topics: None,
+        });
+        assert_eq!(
+            s.debezium_source(&items()).unwrap(),
+            data_avalanche_codec::DebeziumSource {
+                connector,
+                name: "out".into(),
+                version: crate::DEBEZIUM_VERSION.into(),
+                server_id,
+                binlog_base: binlog_base.map(str::to_owned),
+                topics: None,
+            },
+            "{engine:?}"
+        );
+    }
+}
+
+#[test]
 fn a_topic_name_is_the_prefix_schema_and_table_when_kafka_allows_it() {
     let s = KafkaSink::new(config("shop"));
     assert_eq!(s.topic(&items()).unwrap(), "shop.public.items");
@@ -298,6 +366,7 @@ fn a_topic_name_is_the_prefix_schema_and_table_when_kafka_allows_it() {
             version: crate::DEBEZIUM_VERSION.into(),
             server_id: None,
             binlog_base: None,
+            topics: None,
         },
     );
     assert_eq!(s.topic(&items()).unwrap(), codec, "the codec's topic");
@@ -557,6 +626,115 @@ async fn a_cancelled_append_before_its_commit_writes_once_on_replay() {
         CommitOutcome::Committed { version: 1, .. }
     ));
     assert_eq!(ops(&prefix), ["c 1", "c 2"]);
+}
+
+/// The position that has read partitions 0 and 1 of the topic up to these offsets.
+fn offsets(zero: u64, one: u64) -> KafkaOffsets {
+    let mut at = KafkaOffsets::new();
+    for (partition, next) in [(0, zero), (1, one)] {
+        let fingerprint = None;
+        at.set(READ, partition, PartitionOffset { next, fingerprint });
+    }
+    at
+}
+
+/// The topic the Kafka source's events are read from.
+const READ: &str = "shop.public.items";
+
+/// A log from `start` of inserts read from Kafka, each `(partition, offset, id)` a message and,
+/// as the Kafka source delivers it, a transaction whose identity is its partition's next offset.
+fn kafka_log(start: KafkaOffsets, messages: &[(u32, u64, i64)]) -> TableChangeLog {
+    let mut tl = TableLog::new(schema(false, true));
+    let mut end = start.clone();
+    for (partition, offset, id) in messages {
+        let after = PartitionOffset::after(*offset, None);
+        let mut txn = KafkaOffsets::new();
+        txn.set(READ, *partition, after);
+        let txn = SourcePosition::Kafka(txn);
+        tl.apply(&CdcEvent {
+            op: Op::Insert,
+            table: items(),
+            before: None,
+            after: Some(Row(vec![
+                ("id".into(), C::Int64(*id)),
+                ("doc".into(), C::Text("a".into())),
+            ])),
+            source_pos: txn.clone(),
+            change_seq: SourceSeq::Kafka {
+                partition: *partition,
+                offset: *offset,
+            },
+            xid: 0,
+            commit_ts_micros: 1_700_000_000_000_000,
+        })
+        .unwrap();
+        end.set(READ, *partition, after);
+        tl.commit_txn(&txn, &SourcePosition::Kafka(end.clone()), true);
+    }
+    let lineage = Lineage {
+        source_db: "broker/shop".into(),
+        pipeline: "p".into(),
+    };
+    let range = PositionRange {
+        start: SourcePosition::Kafka(start),
+        end: SourcePosition::Kafka(end.clone()),
+        last_change: SourcePosition::Kafka(end),
+    };
+    tl.flush(&lineage, range, None)
+}
+
+/// The guard over Kafka positions: offsets are ordered within a partition only. After a crash
+/// between an append and its checkpoint, a message read again is dropped by its own partition's
+/// offset, and one of the other partition past the marker is kept, its offset lower or not.
+#[tokio::test]
+async fn a_replay_from_kafka_positions_writes_each_message_once() {
+    require_it!();
+    let prefix = unique("kafkaguard");
+    let sink = || {
+        let s = KafkaSink::new(config(&prefix));
+        s.bind_source(&SourceOrigin {
+            engine: SourceEngine::Kafka,
+            server_id: None,
+            binlog_base: None,
+            topics: Some("shop.{schema}.{table}".into()),
+        });
+        s
+    };
+    let first = sink();
+    first.ensure_table(&spec(true)).await.unwrap();
+    let l = kafka_log(offsets(9, 0), &[(0, 9, 1), (1, 0, 2)]);
+    append(&first, l, 1).await.unwrap();
+    // The restart, from the checkpoint before that append: both messages again, then the next of
+    // each partition.
+    let again = sink();
+    let replay = || {
+        let messages = [(1, 0, 2), (1, 1, 3), (0, 9, 1), (0, 10, 4)];
+        kafka_log(offsets(9, 0), &messages)
+    };
+    append(&again, replay(), 2).await.unwrap();
+    let written = || -> Vec<(i64, i64, i64)> {
+        messages(&plain(), &format!("{prefix}.public.items"))
+            .into_iter()
+            .map(|(_, v)| {
+                let p = &v.expect("no tombstone")["payload"];
+                let n = |v: &Value| v.as_i64().expect("a number");
+                let source = &p["source"];
+                (
+                    n(&source["partition"]),
+                    n(&source["offset"]),
+                    n(&p["after"]["id"]),
+                )
+            })
+            .collect()
+    };
+    let once = [(0, 9, 1), (1, 0, 2), (1, 1, 3), (0, 10, 4)];
+    assert_eq!(written(), once);
+    // Read again whole, it is covered.
+    assert_eq!(
+        append(&again, replay(), 2).await.unwrap(),
+        CommitOutcome::SkippedCovered
+    );
+    assert_eq!(written(), once);
 }
 
 #[tokio::test]
@@ -986,7 +1164,8 @@ async fn a_marker_record_over_the_limit_halts_the_table_and_writes_nothing() {
         matches!(&e, SinkError::Permanent { reason }
             if reason.contains("marker record")
                 && reason.contains("max_message_bytes")
-                && reason.contains(&markers_topic)),
+                && reason.contains(&markers_topic)
+                && reason.contains("a Kafka source with very many partitions")),
         "{e}"
     );
     assert!(!s.table_state(&items()).await.unwrap().exists, "no marker");

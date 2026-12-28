@@ -18,8 +18,8 @@ pub use data_avalanche_core::KAFKA_MARKERS_SUFFIX as MARKERS_SUFFIX;
 /// The default topic template: one topic per table, Debezium's name (D-M20c.15).
 pub const TOPIC_DEFAULT: &str = "{prefix}.{schema}.{table}";
 
-/// The Debezium release the envelope claims (`source.version`): the one its golden tests were
-/// captured from (M20b, K7).
+/// The Debezium release a database source's envelope claims (`source.version`): the one its
+/// golden tests were captured from (M20b, K7).
 pub const DEBEZIUM_VERSION: &str = "3.8.0.Final";
 
 /// `sink.kafka.compression`, the producer's `compression.type`.

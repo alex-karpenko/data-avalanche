@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert, kafka-source]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19, DA-SRC-42]
@@ -796,6 +796,20 @@ null (Debezium declares them optional). The golden comparison normalizes these o
 the envelope's `ts_*`, `source.version`, `sequence`, `txId`, `xmin`, and MySQL's `thread`, `query`
 and `pos` (our `end_log_pos` isn't Debezium's `pos`, measured).
 
+**The `source` block of an event read from Kafka (M21h, 1.5.0; D-M21h.2, a decision).** No Debezium
+connector reads from Kafka, so the `kafka` connector's block is our own,
+`io.data_avalanche.connector.kafka.Source` version 1: Debezium's nine common fields (`version`,
+`connector`, `name`, `ts_ms`, `snapshot`, `db`, `sequence`, `ts_us`, `ts_ns`), then `schema`,
+`table` and `topic` (required strings), `partition` (an optional int32) and `offset` (an optional
+int64). `db` is the source's `source.kafka.prefix` (empty without one), from `_source_db`; `topic`
+is the source's topic template (`DebeziumSource.topics`) filled with the table's names; `partition`
+and `offset` come from the event's `_seq`. They are null for one event only, a snapshot job's
+truncate (a `T` in a snapshot log): the pipeline makes it, and its `_seq` is the last message's
+committed for any table (D-M21h.7). `ts_*` are `_ts`: the upstream event's commit time, or the
+message's timestamp when the event has none (an upsert topic's row); a job's truncate has the time
+the job made it. `snapshot` is `"incremental"`
+for an `r`, which only the upstream's snapshot rows are: a replay keeps each event's op.
+
 **Two notes for consumers.**
 - **A key-only before-image has nulls where Debezium has fallbacks.** For a default-identity
   delete, or the old row of a key change, Debezium writes the nullable columns as null and a
@@ -856,7 +870,8 @@ each fact's source named:
 - **`DebeziumSource.version`.** The probe and the unit tests claim `"3.8.0.Final"`, the Debezium
   release the envelope is checked against (K7's golden files; the golden comparison takes the
   captured `source.version`, D-M20b.9). That is the version to claim until the envelope is
-  checked against another release: a recommendation, not a measurement.
+  checked against another release: a recommendation, not a measurement. The `kafka` connector's
+  events match no Debezium release: its `version` is the data-avalanche that wrote them (D-M21h.3).
 
 ### Upsert topics: the unwrapped record (M20f, 1.4.0; probe K13)
 

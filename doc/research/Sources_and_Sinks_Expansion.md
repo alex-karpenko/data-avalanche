@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -400,8 +400,11 @@ sink:
   halts the table, and the refused id is kept, not asked again; one that can't answer ends the
   stream `Transient`, reopened from the durable position. A received message is kept until it is
   decoded (cancel safe). The halt's text is the registry error's own.
-- **KS-P1 keeps the halt; no `source` block passes through** (D-M21c.12, D-M21c.13): a Kafka
-  source into a `debezium` Kafka sink writes no `source` block.
+- **KS-P1 keeps the halt** (D-M21c.12).
+- **A Kafka source into a `debezium` Kafka sink writes a `source` block of our own** (D-M21h.2,
+  1.5.0 M21h, which supersedes D-M21c.13's "no `source` block"):
+  `io.data_avalanche.connector.kafka.Source`, naming the topic, partition and offset each event was
+  read from. The upstream's block still doesn't pass through.
 - **The wiring** (D-M21c.15): the binary depends on `data-avalanche-source-kafka` behind its
   `kafka` feature; without it, a Kafka source is refused at start with one sentence, as the sink is.
 - **Carried past 1.5.0:** the `source` block's order, a truncate applied in a replay, the

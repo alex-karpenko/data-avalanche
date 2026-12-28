@@ -791,6 +791,7 @@ fn debezium_source() -> DebeziumSource {
         version: "0".into(),
         server_id: None,
         binlog_base: None,
+        topics: None,
     }
 }
 

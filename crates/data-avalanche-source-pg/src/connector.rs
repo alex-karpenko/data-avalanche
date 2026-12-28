@@ -194,6 +194,7 @@ impl PgConnector {
                 engine: SourceEngine::Postgres,
                 server_id: None,
                 binlog_base: None,
+                topics: None,
             }),
         })
     }

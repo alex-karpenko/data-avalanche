@@ -71,6 +71,7 @@ fn ours(server: &str) -> Vec<ChangeMessage> {
         version,
         server_id: src.server_id,
         binlog_base: src.binlog_base.clone(),
+        topics: None,
     };
     debezium_json(
         &log,
@@ -840,6 +841,7 @@ fn protobuf_ours(server: &str) -> Vec<ChangeMessage> {
         version: "3.8.0.Final".into(),
         server_id: src.server_id,
         binlog_base: src.binlog_base.clone(),
+        topics: None,
     };
     let texts = debezium_protobuf_schemas(&log, &source, false).unwrap();
     let key = texts

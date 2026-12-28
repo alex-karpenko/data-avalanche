@@ -122,6 +122,11 @@ tables in one topic, and each key then carries `__dbz__physicalTableIdentifier`,
 topic needs `schema_registry.subject_strategy` `record` or `topic_record` (V-160). A table's
 topic never changes: a template that now names another topic halts the table.
 
+A pipeline that also reads Kafka must not write the topics it reads: give its sink a `prefix` of
+its own. The config refuses the same topic template on a shared broker
+([V-169](/data-avalanche/reference/validation-rules/#v-169)), which doesn't catch every case
+([Into a Kafka sink](/data-avalanche/configuration/kafka-source/#into-a-kafka-sink)).
+
 With `create_topics` (the default) the sink creates a missing topic, with `partitions`,
 `replication_factor` (the broker's defaults when unset) and `topic_config`. With `false` a
 missing table topic halts its table, and a missing markers topic halts every table. Messages are
@@ -149,7 +154,8 @@ snapshot job, or accept the events repeated since the checkpoint.
 In changelog mode each change is a Debezium 3.8 change event. The key is `<topic>.Key`, the
 table's primary key columns. The value is `<topic>.Envelope`: `before` and `after` (the row as it
 was and as it is), `source` (the connector's block: the PostgreSQL LSN, or the MySQL binlog file,
-offset and GTID; `ts_ms` the commit time), `op`, and `ts_ms`, the time the message was written.
+offset and GTID; `ts_ms` the commit time; for a Kafka source, a block of
+[data-avalanche's own](#from-a-kafka-source)), `op`, and `ts_ms`, the time the message was written.
 
 | `op` | The change |
 |---|---|
@@ -168,6 +174,33 @@ offset and GTID; `ts_ms` the commit time), `op`, and `ts_ms`, the time the messa
 - PostgreSQL leaves an unchanged TOAST value out of an update. Its column then holds Debezium's
   placeholder `__debezium_unavailable_value`, in the column type's form. `REPLICA IDENTITY FULL`,
   or `source.toast_strategy: re_query`, avoids it.
+
+### From a Kafka source
+
+No Debezium connector reads from Kafka, so the `source` block of an event read from a
+[Kafka source](/data-avalanche/configuration/kafka-source/) (1.5) is data-avalanche's own,
+`io.data_avalanche.connector.kafka.Source`. It names the message the event was read from, not the
+database behind it:
+
+| Field | Value |
+|---|---|
+| `connector`, `version` | `kafka`, and the data-avalanche version that wrote the event |
+| `name` | `sink.prefix`, as for the other connectors |
+| `db` | the source's `prefix`; empty when it has none |
+| `ts_ms`, `ts_us`, `ts_ns` | the upstream event's commit time (its own `source.ts_us` or `ts_ms`); from an upsert topic, or an event without one, the message's timestamp |
+| `snapshot` | `incremental` for a row of the upstream's snapshot (`op` `r`), else `false` |
+| `sequence` | null |
+| `schema`, `table` | the table |
+| `topic`, `partition`, `offset` | the message the event was read from |
+
+- **A snapshot job reads the topic again**, so its events repeat the `topic`, `partition` and
+  `offset` of the ones already written. Each keeps its `op`: an update read again is a `u`, and its
+  `snapshot` is `false`.
+- **The truncate a job writes first** (`"truncate": true`) comes from no message: its `partition`
+  and `offset` are null, and its `ts_ms` is the time the job made it. A truncate read from the topic
+  has all three from its message.
+- **Two events can name one message**: an update that changes a key column the upstream's own key
+  doesn't have (`tables.primary_key` names it) is read as one `u` and written as a `d` and a `c`.
 
 ## Encodings and the schema registry
 
@@ -224,7 +257,10 @@ pipeline keeps its producer). If the create fails because the topic exists, set 
 `kafka-configs.sh --alter` (`cleanup.policy=compact`). Then resume the pipeline and copy the table
 with a snapshot job without truncate. On a topic tables share, that clears every table on it: copy
 each of them. The commands are in
-[a halted table](/data-avalanche/runbooks/halted-table/#start-a-table-afresh).
+[a halted table](/data-avalanche/runbooks/halted-table/#start-a-table-afresh). From a Kafka source
+whose topic still holds the truncate, the job meets it again and halts the table: copy it once
+that topic's retention has passed the truncate
+([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 
 A table keeps the write mode it was created with: a pipeline whose `write_mode` differs from its
 table's halts the table (`SINK_REJECTED`). Write to another `sink.prefix` instead.

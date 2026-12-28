@@ -11,8 +11,9 @@ use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, Snapsho
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
-    Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceError,
-    SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef, TableSchema,
+    Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceEngine,
+    SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef,
+    TableSchema,
 };
 use data_avalanche_testkit::require_it;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
@@ -438,6 +439,16 @@ async fn the_preflight_names_the_cluster_and_resolve_finds_the_template_s_topics
     assert!(
         matches!(&pre.server, Some(ServerIdentity::Kafka { cluster_id }) if !cluster_id.is_empty()),
         "{pre:?}"
+    );
+    // The Kafka sink's `source` block: the engine and the topics (M21h).
+    assert_eq!(
+        pre.origin,
+        Some(SourceOrigin {
+            engine: SourceEngine::Kafka,
+            server_id: None,
+            binlog_base: None,
+            topics: Some(format!("{prefix}.{{schema}}.{{table}}")),
+        }),
     );
     let r = c.resolve_tables().await.unwrap();
     let names: Vec<String> = r.tables.iter().map(|t| t.table().to_string()).collect();

@@ -406,6 +406,7 @@ fn debezium_source(g: &Golden) -> DebeziumSource {
         version,
         server_id: g.source.server_id,
         binlog_base: g.source.binlog_base.clone(),
+        topics: None,
     }
 }
 
