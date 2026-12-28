@@ -314,7 +314,7 @@ pub(crate) mod tests {
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
         CdcEvent, ColumnSchema, ColumnValue as C, ColumnValueType as V, Op as O, PositionRange,
-        Row, SourcePosition, SourceSeq, TableRef, TableSchema,
+        Row, SnapshotStep, SourcePosition, SourceSeq, TableRef, TableSchema,
     };
     use std::sync::Arc;
 
@@ -378,22 +378,23 @@ pub(crate) mod tests {
         events: Vec<CdcEvent>,
         truncate: bool,
     ) -> TableChangeLog {
+        let truncate = truncate.then_some(SourceSeq::Pg(Lsn(95)));
         log_from("127.0.0.1/shop", schema, events, truncate)
     }
 
-    /// [`log`] with `source_db` as its `_source_db`.
+    /// [`log`] with `source_db` as its `_source_db`, and `truncate` its truncate's `_seq`.
     fn log_from(
         source_db: &str,
         schema: TableSchema,
         events: Vec<CdcEvent>,
-        truncate: bool,
+        truncate: Option<SourceSeq>,
     ) -> TableChangeLog {
         let mut log = TableLog::new(schema);
         for e in &events {
             log.apply(e).unwrap();
         }
-        if truncate {
-            log.truncate(SourceSeq::Pg(Lsn(95)), COMMIT_TS);
+        if let Some(seq) = truncate {
+            log.truncate(seq, COMMIT_TS);
         }
         let at = SourcePosition::Pg(Lsn(1000));
         log.commit_txn(&at, &SourcePosition::Pg(Lsn(1001)), true);
@@ -430,7 +431,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// One insert of `t` (id 1) read from partition 2 at offset 41 of `shop.public.t`.
+    /// The message at offset 41 of partition 2.
+    const KAFKA_SEQ: SourceSeq = SourceSeq::Kafka {
+        partition: 2,
+        offset: 41,
+    };
+
+    /// One insert of `t` (id 1) read from [`KAFKA_SEQ`] of `shop.public.t`.
     pub(crate) fn kafka_log() -> TableChangeLog {
         kafka_log_from("127.0.0.1/shop")
     }
@@ -438,11 +445,23 @@ pub(crate) mod tests {
     /// [`kafka_log`] with `source_db` as its `_source_db`.
     fn kafka_log_from(source_db: &str) -> TableChangeLog {
         let mut e = event(O::Insert, None, Some(full(1)));
-        e.change_seq = SourceSeq::Kafka {
-            partition: 2,
-            offset: 41,
-        };
-        log_from(source_db, table(&["id"]), vec![e], false)
+        e.change_seq = KAFKA_SEQ;
+        log_from(source_db, table(&["id"]), vec![e], None)
+    }
+
+    /// A truncate of `t` read from [`KAFKA_SEQ`] of `shop.public.t`.
+    pub(crate) fn kafka_truncate() -> TableChangeLog {
+        log_from("127.0.0.1/shop", table(&["id"]), vec![], Some(KAFKA_SEQ))
+    }
+
+    /// A snapshot job's truncate of `t`, as the pipeline makes it: its `_seq` the last message
+    /// committed for any table.
+    pub(crate) fn kafka_job_truncate() -> TableChangeLog {
+        TableChangeLog {
+            snapshot: true,
+            step: Some(SnapshotStep::Truncate { job: "j".into() }),
+            ..kafka_truncate()
+        }
     }
 
     fn opts(schemas: bool, tombstones: bool) -> DebeziumJson {
@@ -1009,8 +1028,8 @@ pub(crate) mod tests {
                 ("schema", "string", false),
                 ("table", "string", false),
                 ("topic", "string", false),
-                ("partition", "int32", false),
-                ("offset", "int64", false),
+                ("partition", "int32", true),
+                ("offset", "int64", true),
             ]
         );
 
@@ -1035,5 +1054,45 @@ pub(crate) mod tests {
             ..kafka()
         };
         assert!(source_error(&kafka_log(), &no_topics), "no topics");
+    }
+
+    #[test]
+    fn a_job_s_truncate_names_no_message_and_a_read_one_its_own() {
+        for (log, partition, offset) in [
+            (kafka_job_truncate(), Value::Null, Value::Null),
+            (kafka_truncate(), json!(2), json!(41)),
+        ] {
+            log.validate().unwrap();
+            let m = debezium_json(&log, &kafka(), &opts(false, true)).unwrap();
+            assert_eq!(m.len(), 1);
+            let value = parse(&m[0].value).unwrap();
+            assert_eq!(value["op"], "t");
+            assert_eq!(
+                value["source"],
+                json!({
+                    "version": "1.5.0", "connector": "kafka", "name": "srv",
+                    "ts_ms": COMMIT_TS.div_euclid(1000), "snapshot": "false", "db": "shop",
+                    "sequence": null, "ts_us": COMMIT_TS, "ts_ns": COMMIT_TS * 1000,
+                    "schema": "public", "table": "t", "topic": "shop.public.t",
+                    "partition": partition, "offset": offset
+                })
+            );
+        }
+        // A snapshot job's rows are the topic's messages, read again: each names its own.
+        let chunk = TableChangeLog {
+            snapshot: true,
+            step: Some(SnapshotStep::Chunk {
+                run: "r".into(),
+                rows_before: 0,
+                cursor: "{}".into(),
+            }),
+            ..kafka_log()
+        };
+        let m = debezium_json(&chunk, &kafka(), &opts(false, true)).unwrap();
+        let source = &parse(&m[0].value).unwrap()["source"];
+        assert_eq!(
+            (&source["partition"], &source["offset"]),
+            (&json!(2), &json!(41))
+        );
     }
 }

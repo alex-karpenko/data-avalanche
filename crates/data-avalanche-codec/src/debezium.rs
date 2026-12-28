@@ -322,8 +322,9 @@ enum At {
     },
     Kafka {
         topic: String,
-        partition: u32,
-        offset: u64,
+        /// The message's partition and offset; `None` for a snapshot job's truncate, which no
+        /// message carried (D-M21h.7).
+        message: Option<(u32, u64)>,
     },
 }
 
@@ -554,6 +555,8 @@ fn batch_events<'a>(
         };
         let after = matches!(op, Op::Create | Op::Update | Op::Read).then_some(row_values);
         let txn = txns.next_event();
+        // Only a job's truncate is in a snapshot log: a replayed chunk holds rows alone.
+        let made = log.snapshot && op == Op::Truncate;
         let facts = SourceFacts {
             ts_micros: ts.value(row),
             snapshot: op == Op::Read,
@@ -565,7 +568,7 @@ fn batch_events<'a>(
                 }
                 Connector::Mysql | Connector::Mariadb => log.table.schema.clone(),
             },
-            at: at(source, &log.table, seqs.value(row), txn)?,
+            at: at(source, &log.table, seqs.value(row), txn, made)?,
         };
         // An update that changes the key is, as Debezium writes it (measured, K7), a delete
         // under the old key (its tombstone after it), then a create under the new.
@@ -625,12 +628,15 @@ pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
     }
 }
 
-/// The event's place, from its `_seq` and its transaction.
+/// The event's place, from its `_seq` and its transaction. `made`: the pipeline made the event (a
+/// snapshot job's truncate), whose Kafka `_seq` is then the last message's committed for any table,
+/// not its own.
 fn at(
     source: &DebeziumSource,
     table: &TableRef,
     seq: &str,
     txn: Option<&LogTxn>,
+    made: bool,
 ) -> Result<At, CodecError> {
     let seq = SourceSeq::parse_lineage(seq).map_err(|e| CodecError::Value {
         column: SEQ_COLUMN.to_string(),
@@ -677,8 +683,7 @@ fn at(
                 topic: topics
                     .replace("{schema}", &table.schema)
                     .replace("{table}", &table.name),
-                partition,
-                offset,
+                message: (!made).then_some((partition, offset)),
             })
         }
         (connector, seq) => Err(CodecError::Source(format!(
@@ -765,10 +770,20 @@ impl Envelope<'_> {
                     (Fact::Pos, At::Binlog { pos, .. }) => Scalar::Int(*pos as i64),
                     (Fact::Row, At::Binlog { row, .. }) => Scalar::Int(i64::from(*row)),
                     (Fact::Topic, At::Kafka { topic, .. }) => text(topic),
-                    (Fact::Partition, At::Kafka { partition, .. }) => {
-                        Scalar::Int(i64::from(*partition))
-                    }
-                    (Fact::Offset, At::Kafka { offset, .. }) => Scalar::Int(*offset as i64),
+                    (
+                        Fact::Partition,
+                        At::Kafka {
+                            message: Some((partition, _)),
+                            ..
+                        },
+                    ) => Scalar::Int(i64::from(*partition)),
+                    (
+                        Fact::Offset,
+                        At::Kafka {
+                            message: Some((_, offset)),
+                            ..
+                        },
+                    ) => Scalar::Int(*offset as i64),
                     _ => Scalar::Null,
                 };
                 (f.name, v)
@@ -913,13 +928,14 @@ static BINLOG_SOURCE_TAIL: [SourceField; 8] = [
     field("query", Kind::String, true, Fact::Absent),
 ];
 
-/// A Kafka source's (ours, M21h): the table, then the message the event was read from.
+/// A Kafka source's (ours, M21h): the table, then the message the event was read from. No message
+/// carried a snapshot job's truncate, so its `partition` and `offset` are null (D-M21h.7).
 static KAFKA_SOURCE_TAIL: [SourceField; 5] = [
     field("schema", Kind::String, false, Fact::Schema),
     field("table", Kind::String, false, Fact::Table),
     field("topic", Kind::String, false, Fact::Topic),
-    field("partition", Kind::Int32, false, Fact::Partition),
-    field("offset", Kind::Int64, false, Fact::Offset),
+    field("partition", Kind::Int32, true, Fact::Partition),
+    field("offset", Kind::Int64, true, Fact::Offset),
 ];
 
 fn source_table(connector: Connector) -> impl Iterator<Item = &'static SourceField> {

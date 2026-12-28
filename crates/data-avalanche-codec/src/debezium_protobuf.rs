@@ -721,7 +721,9 @@ mod tests {
 
     use super::*;
     use crate::TABLE_KEY_FIELD;
-    use crate::debezium_json::tests::{event, full, kafka, kafka_log, log, pg, table};
+    use crate::debezium_json::tests::{
+        event, full, kafka, kafka_job_truncate, kafka_log, kafka_truncate, log, pg, table,
+    };
 
     fn opts(tombstones: bool) -> DebeziumProtobuf {
         DebeziumProtobuf {
@@ -1089,5 +1091,28 @@ mod tests {
         assert_eq!(source["topic"], "shop.public.t");
         assert_eq!(source["partition"], 2);
         assert_eq!(source["offset"], 41);
+    }
+
+    #[test]
+    fn a_job_s_truncate_names_no_message() {
+        for (log, partition, offset) in [
+            (kafka_job_truncate(), Value::Null, Value::Null),
+            (kafka_truncate(), json!(2), json!(41)),
+        ] {
+            let schemas = debezium_protobuf_schemas(&log, &kafka(), false).unwrap();
+            assert!(
+                schemas.value.contains("optional int32 partition = ")
+                    && schemas.value.contains("optional int64 offset = "),
+                "{}",
+                schemas.value
+            );
+            let m = debezium_protobuf(&log, &kafka(), &opts(true)).unwrap();
+            let source = &envelopes(&schemas, &m)[0]["source"];
+            assert_eq!(source["topic"], "shop.public.t");
+            assert_eq!(
+                (&source["partition"], &source["offset"]),
+                (&partition, &offset)
+            );
+        }
     }
 }
