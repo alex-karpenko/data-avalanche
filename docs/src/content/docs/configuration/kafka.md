@@ -168,6 +168,12 @@ offset and GTID; `ts_ms` the commit time), `op`, and `ts_ms`, the time the messa
 - PostgreSQL leaves an unchanged TOAST value out of an update. Its column then holds Debezium's
   placeholder `__debezium_unavailable_value`, in the column type's form. `REPLICA IDENTITY FULL`,
   or `source.toast_strategy: re_query`, avoids it.
+- From a [Kafka source](/data-avalanche/configuration/kafka-source/) (1.5) no Debezium connector
+  wrote the events, so the `source` block is data-avalanche's own,
+  `io.data_avalanche.connector.kafka.Source`: `connector` is `kafka`, `version` the
+  data-avalanche version that wrote it, `db` the source's `prefix`, and after `schema` and `table`
+  come the `topic`, `partition` and `offset` of the message each event was read from. Debezium's
+  common fields (`ts_ms`, `snapshot`, …) mean what they mean for the other connectors.
 
 ## Encodings and the schema registry
 

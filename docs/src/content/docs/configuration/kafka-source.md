@@ -5,13 +5,14 @@ sidebar:
   order: 7
 ---
 
-`source.type: kafka` (from 1.5) reads change topics, each topic a table, into any sink: the topics
-Debezium writes from a database data-avalanche has no source for, or another pipeline's
-[Kafka sink](/data-avalanche/configuration/kafka/). The source reads with
-`isolation.level=read_committed`, assigns its partitions itself (it never joins a consumer group's
-rebalancing: the pipeline's lease decides where it runs), and resumes from offsets the pipeline's
-own state keeps. Into a Delta mirror each change lands once: the offsets are exact positions and
-the MERGE replays idempotently.
+`source.type: kafka` (from 1.5) reads change topics, each topic a table, into any sink, Kafka
+included: the topics Debezium writes from a database data-avalanche has no source for, or another
+pipeline's [Kafka sink](/data-avalanche/configuration/kafka/). Into a Kafka sink, each change
+event's `source` block [names the message it was read from](/data-avalanche/configuration/kafka/#change-events).
+The source reads with `isolation.level=read_committed`, assigns its partitions itself (it never
+joins a consumer group's rebalancing: the pipeline's lease decides where it runs), and resumes from
+offsets the pipeline's own state keeps. Into a Delta mirror each change lands once: the offsets are
+exact positions and the MERGE replays idempotently.
 
 The source is in the image's `kafka` feature, as the sink is; a binary built without it refuses a
 Kafka source at start.
