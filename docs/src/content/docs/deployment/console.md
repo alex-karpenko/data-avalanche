@@ -47,8 +47,8 @@ The **Overview** answers "is anything wrong?":
   `failed_jobs_within`), and the WAL the PostgreSQL slots hold;
 - **Needs attention**: what is wrong now, red first, then orange, then yellow, the newest first,
   each with a link to where it's dealt with;
-- every pipeline, the worst first, with its state, node, lag over the last hour against the target,
-  and last commit;
+- every pipeline, the worst first, with its source's and sink's types and how many tables it has,
+  its state, node, lag over the last hour against the target, and last commit;
 - the newest events.
 
 What needs attention, at the default thresholds (the foot of the page states the ones in force):
@@ -157,19 +157,27 @@ The sign-in page follows the choice too. Clearing the site's data returns to Aut
 
 ### The pipelines
 
-**Pipelines** lists every pipeline, the worst first: its state, its source and its sink (a column each), the node that runs
-it (`away` when that isn't its owner on the ring, after a failover), its lag over 6 hours against
-its target, its changes a minute, its last commit, its tables (how many are halted), and its
-snapshot (the running job's progress and ETA, else the last job's outcome). The filters (by state,
-node, source and name) and the sort (a column's heading) are kept in the page's address, so a link
-shows the same view and Back returns to it. A click anywhere on a row opens it; ↑ and ↓ move
-between rows and Enter opens one.
+**Pipelines** lists every pipeline, the worst first: its state, its source and its sink (a column
+each), the node that runs it (`away` when that isn't its owner on the ring, after a failover), its
+lag over 6 hours against its target, its changes a minute, its last commit, its tables (how many are
+halted), and its snapshot (the running job's progress and ETA, else the last job's outcome).
 
-A pipeline's page has its source and sink (where the data goes: `Kafka kafka:9092
-shop.{schema}.{table}`, `Object store s3://lake/shop (parquet)`), its node and lease, and its lag
-over 6 hours with the events that marked it (actions, halts, failovers, snapshot jobs) drawn on the
-chart, its snapshot jobs, and what happened to it. Hovering an event on the chart highlights it in
-the list below, and the reverse. Under its header it says why it retries, when it does:
+The Source column names the engine and the database (`PostgreSQL shop`), or a Kafka source's prefix
+(its topic template when it has no prefix). The Sink column names the sink and its bucket and prefix
+(`Delta lake/shop`, with the encoding for the object store: `Object store lake/shop (parquet)`), or
+a Kafka sink's prefix (its topic template when that has no `{prefix}`). Neither shows a host, a
+broker or a URL: the addresses are on the pipeline's page. A long name is cut, and hovering over it
+shows it whole.
+
+The filters (by state, node, source type, sink type and name) and the sort (a column's heading) are
+kept in the page's address, so a link shows the same view and Back returns to it. The source and
+sink filters offer the types the pipelines have, and the one the address asks for. A click anywhere
+on a row opens it; ↑ and ↓ move between rows and Enter opens one.
+
+A pipeline's page names its source and sink in its header as the list does, without their addresses
+(`Kafka dbz → Kafka shop`), with its node and lease. It has its lag over 6 hours with the events
+that marked it (actions, halts, failovers, snapshot jobs) drawn on the chart, its snapshot jobs, and
+what happened to it. Hovering an event on the chart highlights it in the list below, and the reverse. Under its header it says why it retries, when it does:
 `Reconnecting to the source: …` while its stream reconnects, `Retrying: …` while a call fails and
 is retried (a commit, a state write, or a call of its start).
 
@@ -178,22 +186,31 @@ sink's word: `Sequence` for the object store and Kafka, its file sequence and it
 files rewritten by the last MERGE (Delta's only: another sink rewrites no files, so the column is
 left out) and last schema change.
 
-The Source panel says what the source keeps for the pipeline. PostgreSQL: the slot, the WAL it
-holds against `max_slot_wal_keep_size`, the slot's WAL status (red when `lost`, orange when
-`unreserved`), the restart and confirmed LSNs, and the publication. MySQL: the server and its
-server id, the position, the GTID mode, the row image (red unless `FULL`), how long the server
-keeps binlogs, and how far behind the stream reads. A Kafka source: its cluster, brokers, consumer
-group and registry, and each topic's partitions and lag, orange while an open transaction holds a
-partition back.
+The Source panel's title names the source's type: `Source · PostgreSQL`, `Source · MySQL` (a
+MariaDB source too) or `Source · Kafka`. It says first where the source is, from the config, whether
+or not a worker runs it:
 
-The Sink panel says what the sink's config says, with no user, password or key: Delta's root,
+- PostgreSQL, MySQL and MariaDB: the database and its address (`shop at <host>:<port>`).
+- Kafka: the brokers, one a line; the security protocol and SASL mechanism; the topics, with
+  `{prefix}` filled in, their envelope and encoding; the consumer group, or that offsets are kept in
+  the pipeline's state only; and the schema registry with its subject strategy, when one is set.
+
+Under that comes what the source keeps for the pipeline, as the node that runs it last read it.
+PostgreSQL: the slot, the WAL it holds against `max_slot_wal_keep_size`, the slot's WAL status (red
+when `lost`, orange when `unreserved`), the restart and confirmed LSNs, and the publication. MySQL:
+the server and its server id, the position, the GTID mode, the row image (red unless `FULL`), how
+long the server keeps binlogs, and how far behind the stream reads. A Kafka source: its cluster, and
+each topic's partitions and lag, orange while an open transaction holds a partition back.
+
+The Sink panel's title names the sink's type (`Sink · Delta`, `Sink · Object store`, `Sink ·
+Kafka`). The panel says what the sink's config says, with no user, password or key: Delta's root,
 partitioned tables and checkpoint interval; the object store's location, encoding, layout and
-marker; Kafka's brokers and SASL mechanism, topics, markers topic, `transactional.id` and registry;
-and, for every sink, where the pipeline's state lives. Then come the sink's own figures since its
-worker started. Kafka: its transactions committed and aborted, its last failure, or its fence in
-red (a transaction the broker aborted for its timeout is a failure, not a fence), and when the
-registry last answered a request (a schema id the worker already holds asks it nothing). The
-object store: the last file it wrote.
+marker; Kafka's brokers, one a line, its security protocol and SASL mechanism, its topics (with
+`{prefix}` filled in), markers topic, `transactional.id` and registry; and, for every sink, where
+the pipeline's state lives. Then come the sink's own figures since its worker started. Kafka: its
+transactions committed and aborted, its last failure, or its fence in red (a transaction the broker
+aborted for its timeout is a failure, not a fence), and when the registry last answered a request (a
+schema id the worker already holds asks it nothing). The object store: the last file it wrote.
 
 A table of a Kafka or object-store sink has a panel of its own: a topic's partitions with their
 offsets, its messages (`up to 54 k (offsets)`: a transaction's commit marker, and an aborted
