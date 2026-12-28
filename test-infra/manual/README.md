@@ -38,9 +38,10 @@ once the setup is down.
 Needs Docker, `kubectl` and `helm`. The first `up.sh` builds the image (about 20 minutes) and
 imports the servers' images into k3s; a later one with `--no-build` or `--image` takes a few
 minutes. `--image` takes `REPO:TAG` (no digest; no tag means `:latest`). `up.sh` is safe to run
-again: it applies what changed, rolls the data-avalanche pods onto a rebuilt image, and scales them
-to `--replicas` (3 when it's left out). `down.sh` deletes every server's data, the lakes and the
-cluster's state; the next `up.sh` starts from nothing.
+again: it applies what changed, reloads a changed `config.yaml` (no pod restarts for it), rolls the
+data-avalanche pods onto a rebuilt image, and scales them to `--replicas` (3 when it's left out).
+`down.sh` deletes every server's data, the lakes and the cluster's state; the next `up.sh` starts
+from nothing.
 
 ## What runs
 
@@ -188,9 +189,9 @@ says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
   others, and move back when it returns.
 - **A storage outage:** `kubectl -n da-manual scale statefulset rustfs --replicas=0`, then `=1`.
 - **A config change:** edit the running config on the console's Config page, or change
-  `config.yaml` and run `up.sh --no-build`, wait about a minute for the mounted file to update,
-  then validate and reload from the Config page. A pod that restarts adopts the cluster's latest
-  config generation, not its file.
+  `config.yaml` and run `up.sh --no-build`: it upgrades the chart's release and reloads the config
+  once the mounted file has it (about a minute), and no pod restarts. A pod that does restart
+  adopts the cluster's latest config generation, not its file.
 - **A schema change:** `kubectl -n da-manual exec -it postgres-0 -- psql -U avalanche -d shop`,
   then for example `ALTER TABLE orders ADD COLUMN note text;`.
 - **Kafka lost:** `kubectl -n da-manual delete pod kafka-0`. The Kafka pipelines' appends fail and
