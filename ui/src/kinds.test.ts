@@ -11,6 +11,7 @@ import { SINK_NAMES, SOURCE_NAMES } from './model/facts';
 import { ADDRESS, facts, kinds, NOW } from './model/fixtures';
 import { Model } from './model/model.svelte';
 import Overview from './overview/Overview.svelte';
+import { liveFigures } from './pipelines/fixtures';
 import { LagHistory } from './pipelines/lag.svelte';
 import List from './pipelines/List.svelte';
 import { PipelinePage } from './pipelines/page.svelte';
@@ -87,17 +88,38 @@ describe('every source and sink type', () => {
   });
 
   it("is in its panels' titles on a pipeline's page, its address in the panel alone, whether or not a worker runs it", () => {
+    const states = [
+      { figures: () => null, note: 'Not read yet' },
+      { figures: () => ({ ...liveFigures(), source: null, worker: null }), note: 'No worker runs it now' },
+    ];
     for (const p of kinds()) {
-      const page = new PipelinePage(api, p.id, null, () => NOW);
-      const t = show(Pipeline, { page, model: model(), session, api, now: NOW, stale: false, last: NOW, offline: false });
-      const [source, sink] = t.querySelectorAll('aside section');
-      expect(source.querySelector('h3')?.textContent).toBe(`Source · ${SOURCE_NAMES[p.source.type]}`);
-      expect(sink.querySelector('h3')?.textContent).toBe(`Sink · ${SINK_NAMES[p.sink.type]}`);
-      for (const a of p.source.detail?.brokers ?? [p.source.host!]) expect(source.textContent, p.id).toContain(a);
-      for (const a of p.sink.detail?.brokers ?? [p.sink.detail!.location!]) expect(sink.textContent, p.id).toContain(a);
-      expect(t.querySelector('.where')?.textContent).not.toContain(ADDRESS);
-      unmount(mounted!);
-      mounted = undefined;
+      for (const state of states) {
+        const why = `${p.id}, ${state.note}`;
+        const page = new PipelinePage(api, p.id, state.figures(), () => NOW);
+        const t = show(Pipeline, { page, model: model(), session, api, now: NOW, stale: false, last: NOW, offline: false });
+        const [source, sink] = t.querySelectorAll('aside section');
+        expect(source.querySelector('h3')?.textContent).toBe(`Source · ${SOURCE_NAMES[p.source.type]}`);
+        expect(sink.querySelector('h3')?.textContent).toBe(`Sink · ${SINK_NAMES[p.sink.type]}`);
+        expect(source.textContent, why).toContain(state.note);
+        const ends = [
+          { panel: source, brokers: p.source.detail?.brokers, address: p.source.host },
+          { panel: sink, brokers: p.sink.detail?.brokers, address: p.sink.detail?.location },
+        ];
+        for (const { panel, brokers, address } of ends) {
+          const text = panel.textContent!;
+          // The panel's note, when it has one, is under the address, not in its place.
+          const note = text.indexOf(state.note);
+          for (const a of brokers ?? [address!]) {
+            expect(text, why).toContain(a);
+            if (note >= 0) expect(text.indexOf(a), why).toBeLessThan(note);
+          }
+          // A cluster's brokers have the panel's width, each on a line of its own.
+          expect(panel.querySelector('dd.wide')?.textContent?.split('\n'), why).toEqual(brokers);
+        }
+        expect(t.querySelector('.where')?.textContent).not.toContain(ADDRESS);
+        unmount(mounted!);
+        mounted = undefined;
+      }
     }
   });
 });

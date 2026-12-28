@@ -15,7 +15,7 @@
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
-  import { activity, codeLink, header, marks, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+  import { activity, codeLink, header, marks, retrying, sinkLines, snapshotPanel, sourceLines, tableLines, type SourceLine } from './detail';
   import { SPAN_S } from './lag.svelte';
   import { PAGE_PARTS, PART_NAMES, type PipelinePage } from './page.svelte';
 
@@ -125,6 +125,16 @@
   const pick = (t: string) => (chosen = chosen.includes(t) ? chosen.filter((c) => c !== t) : [...chosen, t]);
 </script>
 
+<!-- What a panel says of its source or sink. -->
+{#snippet facts(lines: SourceLine[])}
+  <dl>
+    {#each lines as l (l.label)}
+      <dt class={{ wide: l.wide }}>{l.label}</dt>
+      <dd class={[l.tone, { wide: l.wide }]}>{l.value}</dd>
+    {/each}
+  </dl>
+{/snippet}
+
 {#if page.missing}
   <h2>{id}</h2>
   <p role="alert">There is no pipeline {id} in the generation this node runs.</p>
@@ -212,11 +222,7 @@
     <aside>
       <section class={['panel', { stale }]}>
         <h3>Source{sourceAt === undefined ? '' : ` · ${SOURCE_NAMES[sourceAt.type]}`}</h3>
-        {#if source.length > 0}
-          <dl>
-            {#each source as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
-          </dl>
-        {/if}
+        {#if source.length > 0}{@render facts(source)}{/if}
         {#if page.figures !== null && page.figures.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
         {:else if page.figures?.source?.detail == null}
@@ -230,9 +236,7 @@
       {#if sink.length > 0 && sinkAt !== undefined}
         <section class={['panel', { stale }]}>
           <h3>Sink · {SINK_NAMES[sinkAt.type]}</h3>
-          <dl>
-            {#each sink as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
-          </dl>
+          {@render facts(sink)}
           {#if page.figures !== null && page.figures.source == null && sinkAt.type !== 'delta'}
             <p class="muted">No worker runs it now: the sink's own figures come from the node that runs it.</p>
           {/if}
@@ -383,6 +387,9 @@
     overflow-wrap: anywhere;
     /* A value of several lines: a cluster's brokers. */
     white-space: pre-line;
+  }
+  .wide {
+    grid-column: 1 / -1;
   }
   dd.orange {
     color: var(--orange);

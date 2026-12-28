@@ -194,6 +194,12 @@ export interface SourceLine {
   label: string;
   value: string;
   tone: Tone;
+  /** Its value takes the panel's whole width, under its label: a broker's name is long. */
+  wide?: boolean;
+}
+
+function line(label: string, value: string, tone: Tone = 'normal'): SourceLine {
+  return { label, value, tone };
 }
 
 const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
@@ -214,22 +220,22 @@ function topicLine(t: KafkaTopicDetail): SourceLine {
 function clientLines(f: SourceFacts | SinkFacts): SourceLine[] {
   const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
   return [
-    { label: 'Brokers', value: (f.brokers ?? []).join('\n') || '—', tone: 'normal' },
-    ...(security === '' ? [] : [{ label: 'Security', value: security, tone: 'normal' as const }]),
+    { ...line('Brokers', (f.brokers ?? []).join('\n') || '—'), wide: true },
+    ...(security === '' ? [] : [line('Security', security)]),
   ];
 }
 
 /** Where the source is, from its config: a database's name and address; a Kafka source's brokers,
  * topics, group and registry. */
 function sourceConfig(s: SourceAt): SourceLine[] {
-  const line = (label: string, value: string) => ({ label, value, tone: 'normal' as const });
   if (s.type !== 'kafka') return [line('Database', `${s.db ?? '—'} at ${s.host ?? '—'}:${s.port}`)];
   const f = s.detail;
   if (f === undefined) return [];
   const topics = f.topic?.replaceAll('{prefix}', f.prefix ?? '');
+  const format = [f.envelope, f.encoding].filter((x) => x !== undefined).join(', ');
   return [
     ...clientLines(f),
-    line('Topics', [topics, [f.envelope, f.encoding].filter((x) => x !== undefined).join(', ')].filter((x) => x).join(' · ') || '—'),
+    line('Topics', [topics, format].filter((x) => x).join(' · ') || '—'),
     line('Group', f.group ?? "none: offsets are kept in the pipeline's state only"),
     ...(f.registry == null ? [] : [line('Registry', `${f.registry.url} · ${f.registry.subject_strategy}`)]),
   ];
@@ -246,7 +252,6 @@ function sourceLive(fig: Figures | null, t: Thresholds): SourceLine[] {
   const s = fig?.source;
   const d = s?.detail;
   if (s === null || s === undefined || d === null || d === undefined) return [];
-  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
   if (d.engine === 'postgres') {
     const slot = d.slot ?? null;
     const held = slot?.wal_held_bytes ?? null;
@@ -297,7 +302,6 @@ function sourceLive(fig: Figures | null, t: Thresholds): SourceLine[] {
 export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): SourceLine[] {
   const f = sink.detail;
   if (f === undefined) return [];
-  const line = (label: string, value: string, tone: Tone = 'normal') => ({ label, value, tone });
   const mode = modeOf(sink);
   const live = fig?.sink?.detail ?? null;
   const out: SourceLine[] = [];
