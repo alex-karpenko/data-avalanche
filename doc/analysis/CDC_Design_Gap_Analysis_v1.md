@@ -2481,7 +2481,8 @@ retries) is applied.
   and sink calls show their error too, with the pipeline `starting`. `status.json` already carried
   `degraded`, so no field, route or schema changed and a 1.4 node reads what a 1.5 node writes.
   The `pipeline.degraded` and `pipeline.recovered` events read `a call fails and is retried: ...`
-  and `the retried call succeeds again`. The console's pipeline page shows `Retrying: ...` (or
+  and `no call is retried any more` (wave 2: the first text was false when a retry ended in an
+  error). The console's pipeline page shows `Retrying: ...` (or
   `Reconnecting to the source: ...`, from `/live`) under its header, and the Overview says `<id> is
   retrying`.
 - **DA-SINK-25 fixed** (D-M21g.2, D-M21g.3; probe V1): after a denied `Write` the delivery fails
@@ -2501,6 +2502,10 @@ retries) is applied.
   transient failures leaves nothing degraded. The console shows its notice only while the
   pipeline is `starting` or `running`. A purged transaction that commits after all (librdkafka
   rules it out) fails the append `Permanent` and is logged as an error, never a quiet retry.
+- **The review's second fix wave:** `pipeline.recovered` also fires when a retry ends without
+  success (an error, a permanent end), so its text is now `no call is retried any more`; the
+  purged-but-committed failure's reason names its table and the client's last error, and its log
+  its pipeline.
 - **Docs:** the Kafka page's Permissions, `events.md`, `console.md` and the runbook section `A
   pipeline that retries`.
 - **Carried past M21g:** a stream's reconnect in `status.json` (it says `running`; `/live` and the

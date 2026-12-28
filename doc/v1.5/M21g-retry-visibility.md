@@ -490,6 +490,16 @@ was pushed. All four tasks together changed 19 files.
     was committed.
   - **M-4, M-5:** the tracker's §115.1 count line, DA-SINK-25's and DA-OPS-17's rows in the domain
     tables, §116's fix-wave entry; V7's count.
+- **The whole-branch review, fix wave 2** (2 findings, both fixed):
+  - **O-1, `pipeline.recovered`'s text** (ruled; the Global Constraints line above is the plan's
+    original): the event also fires when a retry's guard drops on an error or a permanent end,
+    just before `pipeline.error` or `pipeline.retrying`, so `the retried call succeeds again`
+    could be false. The text is `{name}: no call is retried any more`, true in both cases;
+    `events.md` says so.
+  - **N-1, the purged transaction that committed:** its reason lacked the `table <table>: `
+    prefix and the client's last error, and its log the pipeline. `transaction_error` now returns
+    `Failure::PurgedCommitted`, and `transact` builds the reason (`self.errors.reason`) and logs it
+    with the pipeline. Still `Permanent` and logged as an error.
 - **Review Focus 1 and 2's pins** are now, beside the ones named there:
   `session::tests::the_writers_degraded_is_its_own_and_ends_with_the_session` (the writer's
   recovery leaves a retry's text; the session's end clears the writer's),
