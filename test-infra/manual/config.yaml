@@ -3,10 +3,11 @@
 # and inventory, each into its own Delta lake under the RustFS bucket `lake`, at the product's
 # defaults (a 30 s flush). Three more read each server's shop into change files
 # (`sink.type: object_store`) under `lake/files/`, one encoding each: Parquet, JSON lines (zstd)
-# and Avro. The console is on, signed in with `basic` (user admin, password
-# avalanche); its session key comes from the Secret up.sh makes. Change it and reload
-# (`POST /v1/config/reload`, or the console's Config page) to try a config change; a fresh `up.sh`
-# after `down.sh` starts from this file again.
+# and Avro. Four more write into Kafka, and six read Kafka (`source.type: kafka`): Debezium's
+# topics and the Kafka sinks', into Delta, change files and Kafka again. The console is on, signed
+# in with `basic` (user admin, password avalanche); its session key comes from the Secret up.sh
+# makes. Change it and reload (`POST /v1/config/reload`, or the console's Config page) to try a
+# config change; a fresh `up.sh` after `down.sh` starts from this file again.
 config_version: 1
 globals:
   cloud: aws
@@ -299,4 +300,119 @@ pipelines:
         markers_topic: pg_billing._data_avalanche_markers_jdbc
         topic_config: { retention.ms: "21600000" }
         schema_registry: { url: "http://schema-registry:8081", subject_strategy: topic_record }
+  # Six Kafka sources (`source.type: kafka`), each reading topics of the broker above into another
+  # sink: Debezium's three connectors' topics (kafka.yaml) and three of the Kafka sinks' above. A
+  # Kafka source has no host, port, db or database credentials (V-162), and resolves its tables
+  # when it starts: a topic without a message yet is no table. The Job kafka-sources (kafka.yaml)
+  # restarts each of the six once its topics hold messages, so each starts with its four tables.
+  # Debezium's JSON with schemas (the connector dbz-pg-shop) into a Delta mirror, PLAINTEXT: the
+  # rows of lake/pg-shop by Debezium's road. Offsets the topics no longer hold (retention, a topic
+  # created again) read the topics again from their start instead of halting.
+  dbz-pg-shop-delta:
+    id: dbz-pg-shop-delta
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9092"]
+        security_protocol: plaintext
+        prefix: dbz_pg_shop
+        offset_reset_action: re_snapshot
+    tables: { include: ['public.*'] }
+    sink: { bucket: lake, prefix: lake/dbz-pg-shop }
+  # Debezium's Avro (dbz-my-billing, its subjects by topic) over SASL_PLAINTEXT, into change files
+  # of JSON arrays. Debezium's MySQL topics name the database where the template says {schema}:
+  # dbz_my_billing.billing.invoices is the table billing.invoices. Its offsets committed to a
+  # consumer group of its own name.
+  dbz-my-billing-files:
+    id: dbz-my-billing-files
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9093"]
+        security_protocol: sasl_plaintext
+        sasl: { user: avalanche, password: avalanche }
+        prefix: dbz_my_billing
+        encoding: avro
+        schema_registry: { url: "http://schema-registry:8081" }
+        group_id: da-manual.dbz-my-billing
+    tables: { include: ['billing.*'] }
+    sink:
+      type: object_store
+      bucket: lake
+      prefix: files/dbz-my-billing
+      object_store: { encoding: jsona }
+  # Debezium's Protobuf upsert topics (dbz-maria-inventory, ExtractNewRecordState: a row an upsert,
+  # a tombstone a delete) over SASL_SSL (the default) with the setup's CA, into a Delta mirror.
+  dbz-maria-inventory-delta:
+    id: dbz-maria-inventory-delta
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9094"]
+        sasl: { user: avalanche, password: avalanche }
+        tls: { ca: /etc/kafka-tls/ca.crt }
+        prefix: dbz_maria_inventory
+        envelope: upsert
+        encoding: protobuf
+        schema_registry: { url: "http://schema-registry:8081" }
+    tables: { include: ['inventory.*'] }
+    sink: { bucket: lake, prefix: lake/dbz-maria-inventory }
+  # pg-shop-kafka's changelog topics (our Debezium JSON) into a Delta changelog: every change a row,
+  # in source order, the history of lake/pg-shop's tables. No consumer group (commit_offsets:
+  # false), and new partitions looked for every 15 s.
+  pg-shop-kafka-history:
+    id: pg-shop-kafka-history
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9092"]
+        security_protocol: plaintext
+        prefix: pg-shop-kafka
+        commit_offsets: false
+        heartbeat: 15s
+    tables: { include: ['public.*'] }
+    sink: { write_mode: changelog, bucket: lake, prefix: lake/pg-shop-kafka-history }
+  # pg-billing-kafka's Avro changelog (its subjects by topic and record, three partitions, no
+  # tombstones) over SASL_SSL, into Kafka again: a mirror's upsert topics in JSON,
+  # pg_billing_upsert.public.<table>, compacted, PLAINTEXT. Kafka to Kafka, re-encoded and keyed.
+  pg-billing-kafka-upsert:
+    id: pg-billing-kafka-upsert
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9094"]
+        sasl: { user: avalanche, password: avalanche }
+        tls: { ca: /etc/kafka-tls/ca.crt }
+        prefix: pg_billing
+        encoding: avro
+        schema_registry: { url: "http://schema-registry:8081", subject_strategy: topic_record }
+    tables: { include: ['public.*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      write_mode: mirror
+      prefix: pg_billing_upsert
+      kafka:
+        brokers: ["kafka:9092"]
+        security_protocol: plaintext
+  # maria-inventory-kafka's upsert topics (our mirror: Protobuf, three partitions, compacted) over
+  # SASL_SSL, into change files in CSV: each row an upsert, each tombstone a delete.
+  maria-inventory-kafka-files:
+    id: maria-inventory-kafka-files
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9094"]
+        sasl: { user: avalanche, password: avalanche }
+        tls: { ca: /etc/kafka-tls/ca.crt }
+        prefix: maria_inventory
+        envelope: upsert
+        encoding: protobuf
+        schema_registry: { url: "http://schema-registry:8081" }
+    tables: { include: ['inventory.*'] }
+    sink:
+      type: object_store
+      bucket: lake
+      prefix: files/maria-inventory-kafka
+      object_store: { encoding: csv }
   # <<< kafka

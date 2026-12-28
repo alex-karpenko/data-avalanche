@@ -2,7 +2,8 @@
 # Starts the manual-test setup (README.md): test-infra's k3s, the image built from this tree (or the
 # one --image names) and imported, and in the namespace da-manual PostgreSQL, MySQL, MariaDB, RustFS,
 # the loader, Kafka with its registry, Debezium Connect and the Kafka UI (kafka.yaml), and the
-# chart's data-avalanche pods (3, or --replicas). Safe to run again: it applies what changed and
+# chart's data-avalanche pods (3, or --replicas), then restarts the Kafka-source pipelines once
+# their topics hold messages (kafka.yaml's Job kafka-sources). Safe to run again: it applies what changed and
 # rolls the pods onto a rebuilt or another image. The test suites' containers must be stopped first
 # (the setup needs Docker's memory): it refuses while they run, or stops them with --stop-tests.
 #   test-infra/manual/up.sh                     build the image from the working tree
@@ -165,8 +166,9 @@ kafka_manifests() {
 config="$here/config.yaml"
 if [ "$kafka" = yes ]; then
   step "Kafka, the registry, Debezium Connect and its connectors, the Kafka UI"
-  # The connectors' Job runs again each time (a Job's pod template can't change); it PUTs configs.
-  kubectl -n "$ns" delete job connectors --ignore-not-found >/dev/null
+  # The Jobs run again each time (a Job's pod template can't change): the connectors' PUTs
+  # configs, kafka-sources restarts the Kafka-source pipelines once their topics hold messages.
+  kubectl -n "$ns" delete job connectors kafka-sources --ignore-not-found >/dev/null
   kafka_manifests | kubectl -n "$ns" apply -f -
   kubectl -n "$ns" rollout restart deployment/connect >/dev/null
   kubectl -n "$ns" rollout status statefulset/kafka --timeout=5m
@@ -187,6 +189,10 @@ helm upgrade --install data-avalanche "$repo/deploy/helm/data-avalanche" -n "$ns
   --set-string "image.repository=$da_repo" --set-string "image.tag=$da_tag" \
   --set-string "podAnnotations.da-manual/image=$(docker image inspect -f '{{.Id}}' "$da_image")" \
   --wait --timeout 10m >/dev/null
+if [ "$kafka" = yes ]; then
+  step "the Kafka-source pipelines, restarted once their topics hold messages"
+  kubectl -n "$ns" wait --for=condition=complete job/kafka-sources --timeout=10m
+fi
 kubectl -n "$ns" get pods
 
 cat <<EOF
