@@ -63,8 +63,8 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   MySQL's `@@server_id` and binlog base name) go to the sink (`bind_source`) … the Kafka sink's
   Debezium `source` block names them") and Phase 4's Kafka changelog item 4 ("the `source` block
   from the source's facts"). Neither says what a source without a database gives, nor what the
-  block of an event read from Kafka holds: **patched** by S-M21h.1 and S-M21h.2 (below), for
-  approval with the plan.
+  block of an event read from Kafka holds: **patched** by S-M21h.1 and S-M21h.2 (below), approved
+  by Oleksii 2026-12-28 with the plan.
 - `doc/research/Sources_and_Sinks_Expansion.md` §7 (the Kafka source "into any sink");
   `doc/v1.4/M20b-*.md` (Q-M20b-1, decided B: the block's per-source facts); `doc/v1.5/M21b-*.md`
   (`SourceSeq::Kafka`, the `_source_db` of a Kafka source).
@@ -120,7 +120,8 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   needs no origin, fixes only half: a changelog's events need a `source` block, and only the
   source knows the topic template. `Preflight.origin` stays an `Option` (a test source may give
   none); every real source now gives one.
-- **D-M21h.2 — A `source` block of our own for events read from Kafka (Claude, for approval).**
+- **D-M21h.2 — A `source` block of our own for events read from Kafka (Claude; approved by
+  Oleksii 2026-12-28 with the plan).**
   No Debezium connector writes such events, so no Debezium block fits. Two other ways were
   weighed:
   - *Pass the upstream's block through* (a Debezium topic's `source.connector`, `lsn`, …): the
@@ -145,7 +146,7 @@ test-infra's broker and registry (`DATA_AVALANCHE_IT`); every other test is herm
   writes. Only the harness changes: no config key, and the test cleanup's prefix match deletes
   the `_out` topics too.
 
-## Spec patches (for approval with the plan; applied in the spec commit after the plan's)
+## Spec patches (approved 2026-12-28; applied in the spec commit after the plan's)
 
 `doc/specs/Data-Flow.md`. Each old text occurs once (V5).
 
