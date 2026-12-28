@@ -4,7 +4,7 @@
 
 import { ago, bytes, clock, duration, plural } from '../lib/format';
 import { compact } from '../lib/series';
-import { at, sinkName, tablesOf, type Facts } from '../model/facts';
+import { at, SINK_NAMES, tablesOf, type Facts } from '../model/facts';
 import { SITE } from '../model/site';
 import { NO_TRUNCATE, sinkWords, type SinkWords } from '../model/sinks';
 import type { Column, TableDetail, TableJob, WriteMode } from '../model/types';
@@ -47,7 +47,7 @@ export function seedDetail(f: Facts, pipeline: string, table: string): TableDeta
 
 /** The name of the table's sink: `Delta` (a node before 1.3.0 says none), `Object store`. */
 export function sinkOf(d: TableDetail): string {
-  return sinkName(d.sink_type ?? 'delta');
+  return SINK_NAMES[d.sink_type ?? 'delta'];
 }
 
 /** The words for the table in its sink, in its pipeline's `mode` (DA-API-24). */

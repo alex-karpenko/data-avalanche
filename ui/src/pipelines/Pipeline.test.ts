@@ -114,7 +114,7 @@ describe("a pipeline's page", () => {
     expect(t.querySelector('h2')?.textContent).toContain('orders-pg');
     expect(t.querySelector('h2 .chip')?.textContent).toBe('1 table halted');
     expect(t.querySelector('.where')?.textContent).toBe(
-      'PostgreSQL orders@pg-prod-replica → Delta lake/orders-pg · on n2 · away from owner n1 · lease epoch 2, expires in 8 s',
+      'PostgreSQL orders → Delta lake/orders-pg · on n2 · away from owner n1 · lease epoch 2, expires in 8 s',
     );
     expect([...t.querySelectorAll('tbody tr td:first-child a')].map((a) => a.textContent)).toEqual(['public.refunds', 'public.orders']);
     expect(t.textContent).toContain('da_orders · 14 tables');

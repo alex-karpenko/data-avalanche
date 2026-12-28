@@ -1,0 +1,89 @@
+// Every source type and every sink type, on every page that shows or offers one: a type added to
+// `SourceAt` or `SinkAt` needs its fixture (`model/fixtures.ts`, by the type check) and is then
+// held to the same rules as the others.
+
+import { flushSync, mount, unmount, type Component } from 'svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Client } from './lib/api';
+import { Router } from './lib/router.svelte';
+import type { Session } from './lib/session';
+import { SINK_NAMES, SOURCE_NAMES } from './model/facts';
+import { ADDRESS, facts, kinds, NOW } from './model/fixtures';
+import { Model } from './model/model.svelte';
+import Overview from './overview/Overview.svelte';
+import { LagHistory } from './pipelines/lag.svelte';
+import List from './pipelines/List.svelte';
+
+let mounted: ReturnType<typeof mount> | undefined;
+afterEach(() => {
+  if (mounted !== undefined) unmount(mounted);
+  mounted = undefined;
+});
+
+const api: Client = { get: async <T,>() => ({ series: [] }) as T, send: async <T,>() => ({}) as T };
+const session: Session = { name: 'Oleksii', role: 'viewer', auth: 'basic', expires: null, signed_in: null, csrf: 't' };
+
+function model(): Model {
+  const m = new Model(api);
+  m.facts = { ...facts(), pipelines: kinds(), figures: {}, tables: [], jobs: [] };
+  return m;
+}
+
+function show<P extends Record<string, unknown>>(page: Component<P>, props: P): HTMLElement {
+  const target = document.createElement('div');
+  document.body.replaceChildren(target);
+  mounted = mount(page, { target, props });
+  flushSync();
+  return target;
+}
+
+function list(path = '/ui/pipelines') {
+  history.replaceState(null, '', path);
+  const router = new Router();
+  const t = show(List, { model: model(), lag: new LagHistory(api, null, () => NOW), session, api, router, now: NOW, stale: false, last: NOW, offline: false });
+  return { t, router };
+}
+
+const listed = (t: HTMLElement) => [...t.querySelectorAll('a.open')].map((a) => a.textContent);
+
+describe('every source and sink type', () => {
+  it('is offered by the pipeline list\'s filters, by its name, and filters the list', () => {
+    const { t, router } = list();
+    for (const [filter, names] of [['source', SOURCE_NAMES], ['sink', SINK_NAMES]] as const) {
+      const select = () => t.querySelector<HTMLSelectElement>(`select[name="${filter}"]`)!;
+      expect([...select().options].map((o) => [o.value, o.textContent])).toEqual([['', 'any'], ...Object.entries(names)]);
+      for (const type of Object.keys(names)) {
+        select().value = type;
+        select().dispatchEvent(new Event('change', { bubbles: true }));
+        flushSync();
+        expect(router.path).toBe(`/ui/pipelines?${filter}=${type}`);
+        expect(listed(t).sort()).toEqual(kinds().filter((p) => p[filter].type === type).map((p) => p.id).sort());
+      }
+      router.replace('/ui/pipelines');
+      flushSync();
+    }
+  });
+
+  it('is named in every list, and its address in none', () => {
+    const overview = () => show(Overview, { model: model(), now: NOW, stale: false, last: NOW });
+    for (const render of [() => list().t, overview]) {
+      const t = render();
+      const rows = [...t.querySelectorAll('tbody tr')];
+      for (const p of kinds()) {
+        const row = rows.find((r) => r.querySelector(`a[href="/ui/pipelines/${p.id}"]`))!;
+        expect(row.textContent, p.id).toContain(SOURCE_NAMES[p.source.type]);
+        expect(row.textContent, p.id).toContain(SINK_NAMES[p.sink.type]);
+      }
+      expect(t.innerHTML).not.toContain(ADDRESS);
+      unmount(mounted!);
+      mounted = undefined;
+    }
+  });
+});
+
+it("no page writes a filter's choices out: they come from what is listed, or from a table of names", () => {
+  const pages = import.meta.glob<string>('./**/*.svelte', { query: '?raw', import: 'default', eager: true });
+  expect(Object.keys(pages).length).toBeGreaterThan(10);
+  const written = Object.entries(pages).flatMap(([f, text]) => [...text.matchAll(/<option\s+value="[^"{]+"/g)].map((m) => `${f}: ${m[0]}`));
+  expect(written).toEqual([]);
+});

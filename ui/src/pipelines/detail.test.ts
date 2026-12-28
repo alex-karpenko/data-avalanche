@@ -42,10 +42,10 @@ describe("a pipeline's page", () => {
     expect(codeLink('WAL_SOURCE_CHANGED')).toBe('https://alex-karpenko.github.io/data-avalanche/reference/halt-codes/#wal_source_changed');
   });
 
-  it("heads with its state, its route written out, its node, away from its owner, and its lease", () => {
+  it("heads with its state, its route, its node, away from its owner, and its lease", () => {
     expect(header(detail(), undefined, liveFigures(), lease(), NOW)).toEqual({
       state: { label: '1 table halted', tone: 'red' },
-      route: 'PostgreSQL orders@pg-prod-replica → Delta lake/orders-pg',
+      route: 'PostgreSQL orders → Delta lake/orders-pg',
       where: 'on n2 · away from owner n1 · lease epoch 2, expires in 8 s',
     });
   });
@@ -74,7 +74,7 @@ describe("a pipeline's page", () => {
     const item = { ...facts().pipelines[3], holder: null };
     expect(header(null, item, null, undefined, NOW)).toEqual({
       state: { label: 'running', tone: 'green' },
-      route: 'PostgreSQL crm@pg-crm → Delta lake/customers',
+      route: 'PostgreSQL crm → Delta lake/customers',
       where: 'no node holds its lease',
     });
     expect(header(null, undefined, null, undefined, NOW)).toBeNull();

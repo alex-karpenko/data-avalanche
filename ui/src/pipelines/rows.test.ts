@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SOURCE_NAMES } from '../model/facts';
 import { facts, NOW } from '../model/fixtures';
 import {
   counts,
@@ -8,12 +9,13 @@ import {
   pipelineOf,
   queryString,
   sortBy,
+  typesOffered,
   view,
   type ListQuery,
 } from './rows';
 
 const all = () => listRows(facts(), {}, NOW);
-const base: ListQuery = { show: 'all', node: null, source: null, text: '', sort: null, desc: false };
+const base: ListQuery = { show: 'all', node: null, source: null, sink: null, text: '', sort: null, desc: false };
 
 describe("the pipeline list's rows", () => {
   it('are a pipeline each, worst first, with what a person scans for', () => {
@@ -21,8 +23,8 @@ describe("the pipeline list's rows", () => {
     expect(rows.map((r) => r.id)).toEqual(['orders-pg', 'billing-mysql', 'customers', 'inventory']);
     const [orders, billing, customers, inventory] = rows;
     expect(orders).toMatchObject({
-      from: 'PG orders@pg-prod-replica',
-      to: 'Δ lake/orders-pg',
+      from: { kind: 'PostgreSQL', name: 'orders' },
+      to: { kind: 'Delta', name: 'lake/orders-pg' },
       node: 'n2',
       away: true,
       changes: 1840,
@@ -59,15 +61,22 @@ describe("the pipeline list's rows", () => {
     });
   });
 
-  it('are filtered by state, node, source and name, worst first unless a column sorts them', () => {
+  it('are filtered by state, node, source, sink and name, worst first unless a column sorts them', () => {
     const flagged = needingAttention(facts(), NOW);
     const ids = (q: Partial<ListQuery>) => view(all(), { ...base, ...q }, flagged).map((r) => r.id);
     expect(ids({ show: 'attention' })).toEqual(['orders-pg', 'billing-mysql', 'inventory']);
     expect(ids({ node: 'n1' })).toEqual(['billing-mysql', 'customers']);
     expect(ids({ source: 'mysql' })).toEqual(['billing-mysql']);
+    expect(ids({ sink: 'delta' })).toHaveLength(4);
+    expect(ids({ sink: 'kafka' })).toEqual([]);
     expect(ids({ text: 'ORD' })).toEqual(['orders-pg']);
     expect(ids({ sort: 'lag', desc: true })).toEqual(['billing-mysql', 'orders-pg', 'customers', 'inventory']);
     expect(ids({ sort: 'pipeline' })).toEqual(['billing-mysql', 'customers', 'inventory', 'orders-pg']);
+  });
+
+  it('are offered by the types listed, and by the one the address asks for', () => {
+    expect(typesOffered(SOURCE_NAMES, ['mysql', 'postgres', 'mysql'], null)).toEqual(['postgres', 'mysql']);
+    expect(typesOffered(SOURCE_NAMES, ['mysql'], 'kafka')).toEqual(['mysql', 'kafka']);
   });
 
   it('are sorted by a column biggest first when it is a number, the other way on a second click', () => {
@@ -77,11 +86,11 @@ describe("the pipeline list's rows", () => {
   });
 
   it('keep their view in the address, read back as written', () => {
-    const q: ListQuery = { show: 'halted', node: 'n2', source: 'postgres', text: 'ord', sort: 'lag', desc: true };
-    expect(queryString(q)).toBe('?show=halted&node=n2&source=postgres&q=ord&sort=lag&desc');
+    const q: ListQuery = { show: 'halted', node: 'n2', source: 'kafka', sink: 'object_store', text: 'ord', sort: 'lag', desc: true };
+    expect(queryString(q)).toBe('?show=halted&node=n2&source=kafka&sink=object_store&q=ord&sort=lag&desc');
     expect(parseQuery(new URLSearchParams(queryString(q)))).toEqual(q);
     expect(queryString(base)).toBe('');
-    expect(parseQuery(new URLSearchParams('show=nonsense&sort=nope&source=oracle'))).toEqual(base);
+    expect(parseQuery(new URLSearchParams('show=nonsense&sort=nope&source=oracle&sink=toString'))).toEqual(base);
   });
 
   it('find the pipeline a "Needs attention" line links to', () => {

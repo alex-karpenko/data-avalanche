@@ -27,7 +27,7 @@ describe("the Overview's", () => {
     expect(rows(facts(), NOW).map((r) => [r.id, r.what, r.state.label, r.state.note, r.node, r.lag, r.lastCommit])).toEqual([
       ['orders-pg', 'PostgreSQL → Delta · 2 tables', '1 halted', null, 'n2', 21, NOW - 8_000],
       ['billing-mysql', 'MySQL → Delta · 1 table', 'lagging', null, 'n1', 252, NOW - 180_000],
-      ['customers', 'Delta · 1 table', 'snapshot 62%', null, 'n1', null, NOW - 12_000],
+      ['customers', 'PostgreSQL → Delta · 1 table', 'snapshot 62%', null, 'n1', null, NOW - 12_000],
       ['inventory', 'PostgreSQL → Delta · 1 table', 'paused', 'by Oleksii, 2 h ago', 'n3', null, NOW - 7_200_000],
     ]);
   });

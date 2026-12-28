@@ -11,7 +11,7 @@
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
-  import { at, reportsMergeCost, sinkName } from '../model/facts';
+  import { at, reportsMergeCost, SINK_NAMES } from '../model/facts';
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
@@ -227,7 +227,7 @@
       </section>
       {#if sink.length > 0 && sinkAt !== undefined}
         <section class={['panel', { stale }]}>
-          <h3>Sink · {sinkName(sinkAt.type)}</h3>
+          <h3>Sink · {SINK_NAMES[sinkAt.type]}</h3>
           <dl>
             {#each sink as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
           </dl>

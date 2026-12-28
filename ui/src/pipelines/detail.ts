@@ -89,7 +89,7 @@ export function header(
         ? { label: 'error', tone: 'red' }
         : { label: actual ?? 'unknown', tone: actual === 'running' ? 'green' : 'grey' };
   // A released lease has no holder to count down for (the cluster's status leaves it out).
-  if (fig === null && d?.holder?.released === true) return { state, route: route(p, true), where: 'lease released' };
+  if (fig === null && d?.holder?.released === true) return { state, route: route(p), where: 'lease released' };
   const node = fig?.node ?? d?.holder?.node ?? item?.holder ?? null;
   const parts = [node === null ? 'no node holds its lease' : `on ${node}`];
   if (node !== null && lease?.ring_owner != null && lease.ring_owner !== node) {
@@ -101,7 +101,7 @@ export function header(
     const left = ends === null ? '' : ends > now ? `, expires in ${duration((ends - now) / 1000)}` : `, expired ${duration((now - ends) / 1000)} ago`;
     parts.push(`lease epoch ${epoch}${left}`);
   }
-  return { state, route: route(p, true), where: parts.join(' · ') };
+  return { state, route: route(p), where: parts.join(' · ') };
 }
 
 export interface TableLine {

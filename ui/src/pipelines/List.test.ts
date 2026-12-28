@@ -92,8 +92,8 @@ describe('the pipeline list', () => {
     expect(ids(t)).toEqual(['orders-pg', 'billing-mysql', 'customers', 'inventory']);
     const first = t.querySelector('tbody tr')!;
     const cells = [...first.querySelectorAll('td')].map((c) => c.textContent);
-    expect(cells).toContain('PG orders@pg-prod-replica');
-    expect(cells).toContain('Δ lake/orders-pg');
+    expect(cells).toContain('PostgreSQL orders');
+    expect(cells).toContain('Delta lake/orders-pg');
     expect(first.textContent).toContain('n2 away');
     expect(first.textContent).toContain('21 s / 60 s');
     expect(first.textContent).toContain('1 of 2');

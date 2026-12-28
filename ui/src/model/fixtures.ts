@@ -1,7 +1,7 @@
 // The tests' cluster: mockup 01's, in the API's shapes.
 
 import type { Facts } from './facts';
-import type { Actual, ClusterStatus, Desired, EventItem, Figures, Job, JobTable, NodeFigures, PipelineItem, SourceAt, TableItem } from './types';
+import type { Actual, ClusterStatus, Desired, EventItem, Figures, Job, JobTable, NodeFigures, PipelineItem, SinkAt, SourceAt, TableItem } from './types';
 
 export const NOW = Date.UTC(2026, 10, 25, 14, 2, 0);
 const MIN = 60_000;
@@ -77,6 +77,38 @@ const line = (f: (ago: number) => number): [number, number][] =>
   Array.from({ length: 13 }, (_, i) => 60 - i * 5).map((ago) => [(NOW - ago * MIN) / 1000, f(ago)]);
 
 const pg = (db: string, host: string): SourceAt => ({ type: 'postgres', host, port: 5432, db });
+
+/** Three brokers, named as a real cluster names them. */
+const BROKERS = [1, 2, 3].map((n) => `kafka-broker-${n}.streaming.prod.example.internal:9092`);
+const registry = { url: 'https://schema-registry.streaming.prod.example.internal:8081/', subject_strategy: 'topic' as const };
+const secured = { brokers: BROKERS, security_protocol: 'sasl_ssl', sasl_mechanism: 'scram-sha-512' };
+const topic = '{prefix}.{schema}.{table}';
+
+/** A source of every type, its addresses as long as real ones. A type added to `SourceAt` needs its
+ * own here (`npm run check`), and `kinds.test.ts` then holds every page to it. */
+export const SOURCES: Record<SourceAt['type'], SourceAt> = {
+  postgres: { ...pg('shop', 'shop-prod.cluster-c1xyzabcdefg.eu-west-1.rds.example.internal'), detail: { publication: 'da_shop', slot: 'da_shop' } },
+  mysql: { type: 'mysql', host: 'billing-prod.c1xyzabcdefg.eu-west-1.rds.example.internal', port: 3306, db: 'billing', detail: { replication_type: 'gtid', server_id: 7 } },
+  kafka: { type: 'kafka', host: null, port: 0, db: null, detail: { ...secured, topic, prefix: 'dbz', group: null, envelope: 'debezium', encoding: 'avro', registry } },
+};
+
+/** A sink of every type, as `SOURCES`. */
+export const SINKS: Record<SinkAt['type'], SinkAt> = {
+  delta: { type: 'delta', bucket: 'lake', prefix: 'shop', detail: { state: 's3://lake/shop/.pipeline-state/', location: 's3://lake/shop/' } },
+  iceberg: { type: 'iceberg', bucket: 'lake', prefix: 'shop-iceberg', detail: { state: 's3://lake/shop-iceberg/.pipeline-state/', location: 's3://lake/shop-iceberg/' } },
+  object_store: { type: 'object_store', write_mode: 'changelog', bucket: 'lake', prefix: 'shop-files', detail: { state: 's3://lake/shop-files/.pipeline-state/', location: 's3://lake/shop-files/', encoding: 'parquet', compression: 'zstd' } },
+  kafka: { type: 'kafka', write_mode: 'changelog', bucket: null, prefix: 'shop', detail: { ...secured, state: 's3://state/shop/', topic, markers_topic: 'shop.__da_markers', transactional_id: 'da-shop', encoding: 'avro', compression: 'zstd', registry } },
+};
+
+/** What every address in `SOURCES` and `SINKS` has in it. */
+export const ADDRESS = 'example.internal';
+
+/** A pipeline from every source type into every sink type: `postgres-delta`, `kafka-kafka`. */
+export function kinds(): PipelineItem[] {
+  return Object.values(SOURCES).flatMap((source) =>
+    Object.values(SINKS).map((sink) => ({ ...item(`${source.type}-${sink.type}`, 'running', 'running', 'n1', source), sink })),
+  );
+}
 
 function item(id: string, desired: Desired, actual: Actual, holder: string, source: SourceAt): PipelineItem {
   return {
