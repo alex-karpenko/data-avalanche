@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::connect::{self, Converter};
 use crate::harness::{E2e, Options, Proc, eventually};
-use crate::topics::{RegistryDown, acls, cleanup_policy, count, raw};
+use crate::topics::{RegistryDown, acls, cleanup_policy, count, last, raw};
 
 /// The test broker's PLAINTEXT listener, as `source.kafka` entries.
 const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
@@ -51,6 +51,20 @@ async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
     let (code, body) = p.ask(&e.test, "restart").await;
     assert_eq!(code, 202, "{body}");
     p
+}
+
+/// [`eventually`] for at most 60 s, failing at once, with its reason, if a table halts.
+async fn without_a_halt<F, Fut>(e: &E2e, what: &str, cond: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    eventually(what, Duration::from_secs(60), async || {
+        let halts = e.halts().await.tables;
+        assert!(halts.is_empty(), "halted before {what}: {halts:?}");
+        cond().await
+    })
+    .await;
 }
 
 /// Debezium's JSON with its schemas (`schemas.enable`) into a Delta mirror: its snapshot's `r`
@@ -454,28 +468,22 @@ async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
             })
             .collect()
     };
-    eventually(
-        "the topic's rows written",
-        Duration::from_secs(60),
-        async || written().len() >= 3,
-    )
+    without_a_halt(&e, "the topic's rows written", async || {
+        written().len() >= 3
+    })
     .await;
     e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
         .await;
-    eventually(
-        "the update and the delete",
-        Duration::from_secs(60),
-        async || written().len() >= 5,
-    )
+    without_a_halt(&e, "the update and the delete", async || {
+        written().len() >= 5
+    })
     .await;
     assert!(p.terminate().await.success());
     e.exec("INSERT INTO items VALUES (4, 'd')").await;
     let p = e.start(&[]);
-    eventually(
-        "the insert after the restart",
-        Duration::from_secs(60),
-        async || written().len() >= 6,
-    )
+    without_a_halt(&e, "the insert after the restart", async || {
+        written().len() >= 6
+    })
     .await;
     let all = written();
     assert_eq!(all.len(), 6, "nothing repeated: {all:?}");
@@ -530,31 +538,18 @@ async fn a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row() {
     let p = started_after_the_topic(&e, "items").await;
     // Each key's last `doc` in the written topic, `None` after a tombstone.
     let docs = || -> BTreeMap<i64, Option<String>> {
-        crate::topics::json(&e.out_topic("items"))
+        last(&e.out_topic("items"))
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    k["id"].as_i64().expect("an id"),
-                    v.map(|v| v["doc"].as_str().expect("a doc").to_owned()),
-                )
-            })
+            .map(|(id, v)| (id, v.map(|v| v["doc"].as_str().expect("a doc").to_owned())))
             .collect()
     };
     let doc = |d: &str| Some(d.to_owned());
     let want = BTreeMap::from([(1, doc("a")), (2, doc("b")), (3, doc("c"))]);
-    eventually("the rows mirrored", Duration::from_secs(60), async || {
-        docs() == want
-    })
-    .await;
+    without_a_halt(&e, "the rows mirrored", async || docs() == want).await;
     e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
         .await;
     let want = BTreeMap::from([(1, doc("a")), (2, doc("changed")), (3, None)]);
-    eventually(
-        "the update and the delete",
-        Duration::from_secs(60),
-        async || docs() == want,
-    )
-    .await;
+    without_a_halt(&e, "the update and the delete", async || docs() == want).await;
     assert_eq!(cleanup_policy(&e.out_topic("items")).await, "compact");
     assert!(e.halts().await.tables.is_empty(), "no halt");
     assert!(p.terminate().await.success());

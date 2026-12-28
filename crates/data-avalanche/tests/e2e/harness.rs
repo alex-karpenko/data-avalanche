@@ -418,6 +418,8 @@ pipelines:
 
     /// The Kafka sink's `sink.prefix` ([`Options::kafka`]), Debezium's topic prefix: the test's
     /// own, `e2e_<test>_<12 hex digits>`, since a topic's name can't hold the store prefix's `/`.
+    /// With [`Options::kafka_source`] it is the prefix the pipeline reads (the upstream writer's),
+    /// and its own sink's is [`Self::out_prefix`].
     pub fn topic_prefix(&self) -> String {
         let run: String = self
             .prefix
@@ -432,6 +434,7 @@ pipelines:
     }
 
     /// The table's topic, as the Kafka sink names it by default: `<prefix>.<schema>.<table>`.
+    /// With [`Options::kafka_source`], the topic read; the one written is [`Self::out_topic`].
     pub fn topic(&self, table: &str) -> String {
         format!("{}.{}.{table}", self.topic_prefix(), self.schema)
     }
