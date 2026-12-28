@@ -3,7 +3,7 @@
 # and inventory, each into its own Delta lake under the RustFS bucket `lake`, at the product's
 # defaults (a 30 s flush). Three more read each server's shop into change files
 # (`sink.type: object_store`) under `lake/files/`, one encoding each: Parquet, JSON lines (zstd)
-# and Avro. Four more write into Kafka, and six read Kafka (`source.type: kafka`): Debezium's
+# and Avro. Four more write into Kafka, and seven read Kafka (`source.type: kafka`): Debezium's
 # topics and the Kafka sinks', into Delta, change files and Kafka again. The console is on, signed
 # in with `basic` (user admin, password avalanche); its session key comes from the Secret up.sh
 # makes. Change it and reload (`POST /v1/config/reload`, or the console's Config page) to try a
@@ -300,11 +300,11 @@ pipelines:
         markers_topic: pg_billing._data_avalanche_markers_jdbc
         topic_config: { retention.ms: "21600000" }
         schema_registry: { url: "http://schema-registry:8081", subject_strategy: topic_record }
-  # Six Kafka sources (`source.type: kafka`), each reading topics of the broker above into another
+  # Seven Kafka sources (`source.type: kafka`), each reading topics of the broker above into another
   # sink: Debezium's three connectors' topics (kafka.yaml) and three of the Kafka sinks' above. A
   # Kafka source has no host, port, db or database credentials (V-162), and resolves its tables
   # when it starts: a topic without a message yet is no table. The Job kafka-sources (kafka.yaml)
-  # restarts each of the six once its topics hold messages, so each starts with its four tables.
+  # restarts each of the seven once its topics hold messages, so each starts with its four tables.
   # Debezium's JSON with schemas (the connector dbz-pg-shop) into a Delta mirror, PLAINTEXT: the
   # rows of lake/pg-shop by Debezium's road. Offsets the topics no longer hold (retention, a topic
   # created again) read the topics again from their start instead of halting.
@@ -395,6 +395,30 @@ pipelines:
       kafka:
         brokers: ["kafka:9092"]
         security_protocol: plaintext
+  # Debezium's JSON (dbz-pg-shop) into Kafka again, as a changelog in Protobuf over SASL_PLAINTEXT:
+  # dbz_pg_shop_proto.public.<table>. Each event's `source` block is data-avalanche's own, naming
+  # the topic, partition and offset the event was read from. The sink's prefix must not be the
+  # source's, or the pipeline would read what it writes: V-169 refuses that on a broker both lists
+  # name, but not here, where each list names another listener. A Protobuf prefix is a name (V-159).
+  dbz-pg-shop-kafka:
+    id: dbz-pg-shop-kafka
+    source:
+      type: kafka
+      kafka:
+        brokers: ["kafka:9092"]
+        security_protocol: plaintext
+        prefix: dbz_pg_shop
+    tables: { include: ['public.*'] }
+    state: { bucket: lake }
+    sink:
+      type: kafka
+      prefix: dbz_pg_shop_proto
+      kafka:
+        brokers: ["kafka:9093"]
+        security_protocol: sasl_plaintext
+        sasl: { user: avalanche, password: avalanche }
+        encoding: protobuf
+        schema_registry: { url: "http://schema-registry:8081" }
   # maria-inventory-kafka's upsert topics (our mirror: Protobuf, three partitions, compacted) over
   # SASL_SSL, into change files in CSV: each row an upsert, each tombstone a delete.
   maria-inventory-kafka-files:

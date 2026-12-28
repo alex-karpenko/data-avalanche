@@ -8,8 +8,10 @@
 #
 # The broker's listeners, every one advertised as `kafka`:
 #   9092 PLAINTEXT        the registry, Connect, the UI, pg-shop-kafka, pg-billing-kafka-upsert's
-#                         sink, and the Kafka sources dbz-pg-shop-delta and pg-shop-kafka-history
-#   9093 SASL_PLAINTEXT   SCRAM-SHA-512, user avalanche: my-billing-kafka, dbz-my-billing-files
+#                         sink, and the Kafka sources dbz-pg-shop-delta, pg-shop-kafka-history and
+#                         dbz-pg-shop-kafka
+#   9093 SASL_PLAINTEXT   SCRAM-SHA-512, user avalanche: my-billing-kafka, dbz-my-billing-files,
+#                         dbz-pg-shop-kafka's sink
 #   9094 SASL_SSL         SCRAM-SHA-512 over TLS (the Secret's CA): maria-inventory-kafka,
 #                         pg-billing-kafka, and the Kafka sources dbz-maria-inventory-delta,
 #                         pg-billing-kafka-upsert and maria-inventory-kafka-files
@@ -287,6 +289,7 @@ data:
     dbz-maria-inventory-delta dbz_maria_inventory inventory.products inventory.warehouses inventory.stock inventory.movements
     pg-shop-kafka-history pg-shop-kafka public.customers public.orders public.order_items public.reviews
     pg-billing-kafka-upsert pg_billing public.accounts public.invoices public.payments public.ledger
+    dbz-pg-shop-kafka dbz_pg_shop public.customers public.orders public.order_items public.reviews
     maria-inventory-kafka-files maria_inventory inventory.products inventory.warehouses inventory.stock inventory.movements
 ---
 apiVersion: batch/v1

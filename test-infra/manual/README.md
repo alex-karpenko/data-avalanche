@@ -3,7 +3,7 @@
 A whole data-avalanche cluster to try by hand through the web console: three pods (or `--replicas`)
 of the Helm chart on test-infra's k3s, the image built from the working tree (or `--image`), nine
 pipelines from PostgreSQL, MySQL and MariaDB into Delta lakes on RustFS, three into change files
-beside them and four into Kafka, Debezium reading the same databases into the same Kafka, six
+beside them and four into Kafka, Debezium reading the same databases into the same Kafka, seven
 pipelines reading those topics back into Delta, change files and Kafka, and a loader that never
 stops writing. Everything lives in the namespace `da-manual`, apart from the test suites'
 containers and the CI smoke deploy.
@@ -103,7 +103,7 @@ as an upsert topic). The same row is then in both writers' topics:
 `pg-shop-kafka.public.orders` beside `dbz_pg_shop.public.orders`, and so on. Where the two are
 meant to differ is the docs' [Debezium compatibility](../../docs/src/content/docs/configuration/kafka.md#debezium-compatibility).
 
-**The Kafka-source pipelines.** Six read those topics back (`source.type: kafka`, the docs'
+**The Kafka-source pipelines.** Seven read those topics back (`source.type: kafka`, the docs'
 [Kafka source](../../docs/src/content/docs/configuration/kafka-source.md)): Debezium's three
 connectors' and three of the Kafka sinks', each into another sink, each copying its topics first
 (`snapshots: { mode: initial }`: read from their earliest message) and then streaming:
@@ -115,13 +115,14 @@ connectors' and three of the Kafka sinks', each into another sink, each copying 
 | `dbz-maria-inventory-delta` | `dbz_maria_inventory.inventory.*`: Debezium's Protobuf upsert topics (`envelope: upsert`), SASL_SSL | a Delta mirror, `lake/dbz-maria-inventory/` |
 | `pg-shop-kafka-history` | `pg-shop-kafka.public.*`: our Debezium JSON, PLAINTEXT | a Delta changelog (`write_mode: changelog`), `lake/pg-shop-kafka-history/`: every change a row; no consumer group (`commit_offsets: false`), a 15 s `heartbeat` |
 | `pg-billing-kafka-upsert` | `pg_billing.public.*`: our Avro, 3 partitions, the topic-record subjects, SASL_SSL | Kafka again: JSON upsert topics `pg_billing_upsert.public.*`, compacted, PLAINTEXT |
+| `dbz-pg-shop-kafka` | `dbz_pg_shop.public.*`: Debezium's JSON with schemas, PLAINTEXT | Kafka again: a Protobuf changelog, `dbz_pg_shop_proto.public.*`, SASL_PLAINTEXT; each event's `source` block names the topic, partition and offset it was read from |
 | `maria-inventory-kafka-files` | `maria_inventory.inventory.*`: our Protobuf upsert topics, 3 partitions, SASL_SSL | change files in CSV, `files/maria-inventory-kafka/` |
 
 So each encoding (JSON, Avro, Protobuf), both envelopes (Debezium's change events, upsert rows),
 both writers (Debezium, a Kafka sink) and each listener are read, into each kind of sink. A
 Debezium MySQL or MariaDB topic names its database where the template says `{schema}`:
 `dbz_my_billing.billing.invoices` is the table `billing.invoices`. `my_billing.all` isn't read: a
-Kafka source's topics name their tables (V-164). The other four commit their offsets to the
+Kafka source's topics name their tables (V-164). The other five commit their offsets to the
 groups `data-avalanche.<pipeline>`, which the Kafka UI shows with their lag.
 
 A Kafka source resolves its tables when it starts, and a topic without a message yet is no table.
@@ -205,6 +206,11 @@ says so; recreate the setup (`down.sh --keep-k3s`, then `up.sh`).
 - **A schema change through Kafka:** add a column on PostgreSQL's `shop` (above). Debezium's next
   message carries it, and `dbz-pg-shop-delta` adds it to its table (a `schema.applied` event); our
   own `pg-shop-kafka` writes it, and `pg-shop-kafka-history` takes it the same way.
+- **Kafka to Kafka:** in the Kafka UI, a message of `dbz_pg_shop_proto.public.orders` beside the one
+  its `source` names in `dbz_pg_shop.public.orders`. A snapshot job of a `dbz-pg-shop-kafka` table
+  with `"truncate": true` writes a `t` whose `partition` and `offset` are null, then the topic's
+  events again, each under the place it had. Give `pg-billing-kafka-upsert`'s sink the brokers and
+  the prefix its source reads (`kafka:9094`, `pg_billing`) and the reload is refused (V-169).
 - **A key in two partitions:** `kubectl -n da-manual exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh
   --bootstrap-server localhost:9092 --alter --topic dbz_pg_shop.public.customers --partitions 2`.
   The source finds the partition at its next `heartbeat`; once Debezium writes a key it had in
