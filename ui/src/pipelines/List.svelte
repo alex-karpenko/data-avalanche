@@ -265,8 +265,8 @@
         {/if}
         <td><a class="open" href={href(r.id)}>{r.id}</a></td>
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
-        <td>{@render end(r.from)}</td>
-        <td>{@render end(r.to)}</td>
+        <td class="from">{@render end(r.from)}</td>
+        <td class="to">{@render end(r.to)}</td>
         <td>{r.node ?? '—'}{#if r.away}{' '}<span class="away" title="held away from its ring owner">away</span>{/if}</td>
         <td class="lag tick">
           <Sparkline points={r.points} target={r.target} />
@@ -275,7 +275,7 @@
         <td class="tick">{r.changes === null ? '—' : r.changes}</td>
         <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
         <td>{r.halted > 0 ? `${r.tables - r.halted} of ${r.tables}` : r.tables}</td>
-        <td>{r.snapshot ?? '—'}</td>
+        <td class="snapshot">{r.snapshot ?? '—'}</td>
         <td class="note muted">{r.state.note ?? ''}</td>
       </tr>
     {:else}
@@ -358,7 +358,7 @@
   th,
   td {
     text-align: left;
-    padding: 6px 8px;
+    padding: 6px;
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
@@ -373,13 +373,27 @@
   tr.selected {
     background: var(--bg);
   }
-  /* A long name is cut; its title has it whole. */
+  /* The two names take what the other columns leave, and a long one is cut; its title has it
+     whole. `max-width: 0` keeps a name from widening the table: its column's width is its share. */
+  .from,
+  .to {
+    max-width: 0;
+  }
+  .from {
+    width: 12%;
+  }
+  .to {
+    width: 21%;
+  }
+  /* When the row runs out of room these wrap, so that the names aren't squeezed. */
+  .lag,
+  .snapshot {
+    white-space: normal;
+  }
   .end {
-    display: inline-block;
-    max-width: 32ch;
+    display: block;
     overflow: hidden;
     text-overflow: ellipsis;
-    vertical-align: bottom;
   }
   .away {
     color: var(--orange);

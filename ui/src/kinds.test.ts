@@ -102,10 +102,11 @@ describe('every source and sink type', () => {
         expect(sink.querySelector('h3')?.textContent).toBe(`Sink · ${SINK_NAMES[p.sink.type]}`);
         expect(source.textContent, why).toContain(state.note);
         const ends = [
-          { panel: source, brokers: p.source.detail?.brokers, address: p.source.host },
-          { panel: sink, brokers: p.sink.detail?.brokers, address: p.sink.detail?.location },
+          // What has the panel's width: a cluster's brokers, or a database's name and address.
+          { panel: source, brokers: p.source.detail?.brokers, address: p.source.host, wide: p.source.detail?.brokers ?? [`${p.source.db} at ${p.source.host}:${p.source.port}`] },
+          { panel: sink, brokers: p.sink.detail?.brokers, address: p.sink.detail?.location, wide: p.sink.detail?.brokers },
         ];
-        for (const { panel, brokers, address } of ends) {
+        for (const { panel, brokers, address, wide } of ends) {
           const text = panel.textContent!;
           // The panel's note, when it has one, is under the address, not in its place.
           const note = text.indexOf(state.note);
@@ -113,8 +114,8 @@ describe('every source and sink type', () => {
             expect(text, why).toContain(a);
             if (note >= 0) expect(text.indexOf(a), why).toBeLessThan(note);
           }
-          // A cluster's brokers have the panel's width, each on a line of its own.
-          expect(panel.querySelector('dd.wide')?.textContent?.split('\n'), why).toEqual(brokers);
+          // A broker has a line of its own.
+          expect(panel.querySelector('dd.wide')?.textContent?.split('\n'), why).toEqual(wide);
         }
         expect(t.querySelector('.where')?.textContent).not.toContain(ADDRESS);
         unmount(mounted!);
@@ -124,9 +125,18 @@ describe('every source and sink type', () => {
   });
 });
 
+/** A filter's choice written out: an `<option>` with a literal value, or an `{#each}` over a
+ * literal list of strings. */
+const WRITTEN = /<option\s+value=(?:"[^"{]+"|'[^'{]+')|\{#each\s+\[\s*["'`]/g;
+const writtenOut = (text: string) => [...text.matchAll(WRITTEN)].map((m) => m[0]);
+
 it("no page writes a filter's choices out: they come from what is listed, or from a table of names", () => {
+  // The forms the scan must see, and the page's own that it mustn't.
+  for (const text of ['<option value="postgres">', "<option value='postgres'>", "{#each ['postgres', 'mysql'] as t}", '{#each ["postgres"] as const as t}']) {
+    expect(writtenOut(text), text).toHaveLength(1);
+  }
+  expect(writtenOut('<option value="">any</option><option value={t}>{#each nodes as node}')).toEqual([]);
   const pages = import.meta.glob<string>('./**/*.svelte', { query: '?raw', import: 'default', eager: true });
   expect(Object.keys(pages).length).toBeGreaterThan(10);
-  const written = Object.entries(pages).flatMap(([f, text]) => [...text.matchAll(/<option\s+value="[^"{]+"/g)].map((m) => `${f}: ${m[0]}`));
-  expect(written).toEqual([]);
+  expect(Object.entries(pages).flatMap(([f, text]) => writtenOut(text).map((m) => `${f}: ${m}`))).toEqual([]);
 });

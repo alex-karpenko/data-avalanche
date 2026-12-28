@@ -144,7 +144,7 @@ describe("a pipeline's page", () => {
   });
 
   it('says where the source is before a worker reads it: the database and its address', () => {
-    expect(sourceLines(facts().pipelines[0].source, null)).toEqual([{ label: 'Database', value: 'orders at pg-prod-replica:5432', tone: 'normal' }]);
+    expect(sourceLines(facts().pipelines[0].source, null)).toEqual([{ label: 'Database', value: 'orders at pg-prod-replica:5432', tone: 'normal', wide: true }]);
     expect(sourceLines(facts().pipelines[0].source, liveFigures()).map((l) => l.label).slice(0, 2)).toEqual(['Database', 'Slot']);
   });
 
@@ -234,8 +234,8 @@ describe("a pipeline's page", () => {
       ['dbz.public.items', '1 partition · lag 1 · an open transaction holds back p0', 'orange'],
       ['dbz.public.new', '1 partition · not read yet', 'normal'],
     ]);
-    // The brokers and the registry, whose addresses are long, take the panel's width.
-    expect(sourceLines(at, f).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers', 'Registry']);
+    // The brokers, the registry and the topics, whose names are long, take the panel's width.
+    expect(sourceLines(at, f).filter((l) => l.wide).map((l) => l.label)).toEqual(['Brokers', 'Registry', 'dbz.public.orders', 'dbz.public.items', 'dbz.public.new']);
     // A client that signs in no way has no Security line; a source without its facts has no lines.
     const open: SourceAt = { ...at, detail: { ...at.detail!, security_protocol: undefined, sasl_mechanism: null } };
     expect(sourceLines(open, null).map((l) => l.label)).toEqual(['Brokers', 'Topics', 'Group', 'Registry']);
@@ -334,7 +334,7 @@ describe("a pipeline's page", () => {
   it("says a Kafka source's topic without partitions has none, not that they aren't read", () => {
     const f = liveFigures();
     f.source = { detail: { engine: 'kafka', cluster_id: null, group: null, topics: [{ topic: 'dbz.public.empty', table: 'public.empty', partitions: [] }] } };
-    expect(sourceLines(undefined, f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal' });
+    expect(sourceLines(undefined, f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal', wide: true });
   });
 
   it('shows the running job with its progress, and the three ended last', () => {

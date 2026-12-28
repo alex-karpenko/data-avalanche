@@ -203,9 +203,9 @@
         <tbody>
           {#each tables as t (t.table)}
             <tr>
-              <td><a href={t.href}>{t.table}</a></td>
+              <td class="long"><a href={t.href}>{t.table}</a></td>
               <td><span class="chip {t.state.tone}">{t.state.label}</span></td>
-              {#if located}<td class="muted">{t.sink ?? '—'}</td>{/if}
+              {#if located}<td class="long muted">{t.sink ?? '—'}</td>{/if}
               <td class="tick">{t.changes ?? '—'}</td>
               <td class="tick">{t.lastCommit === null ? '—' : ago(t.lastCommit, now)}</td>
               <td>{t.version ?? '—'}</td>
@@ -357,7 +357,8 @@
   }
   .cols {
     display: grid;
-    grid-template-columns: 2fr 1fr;
+    /* A long value in either column wraps: it doesn't widen its column. */
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     gap: 12px;
   }
   table {
@@ -370,8 +371,16 @@
     padding: 4px 6px;
     border-bottom: 1px solid var(--border);
   }
+  /* A table's name and its topic or folder break anywhere rather than widen the page. */
+  .long {
+    overflow-wrap: anywhere;
+  }
   .schema {
     color: var(--text-2);
+  }
+  /* A heading stays on one line: the names under it are what give way. */
+  th {
+    white-space: nowrap;
   }
   dl {
     display: grid;
@@ -390,6 +399,10 @@
   }
   .wide {
     grid-column: 1 / -1;
+  }
+  /* A topic's name, as a wide line's label, has no space to break at. */
+  dt {
+    overflow-wrap: anywhere;
   }
   dd.orange {
     color: var(--orange);

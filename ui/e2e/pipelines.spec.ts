@@ -32,6 +32,7 @@ test('the list keeps its filters in the address, opens a row from the keyboard, 
   await expect(row).toBeVisible();
   await page.selectOption('select[name="sink"]', '');
   await expect(row.locator('.chip')).toHaveText('running', { timeout: 15_000 });
+  await fits(page);
   await page.click('.chips >> text=Paused');
   await expect(page).toHaveURL(/\/ui\/pipelines\?show=paused$/);
   await expect(page.locator('tbody')).toContainText('No pipeline shown');
@@ -71,6 +72,46 @@ test("a pipeline's page: its tables, source and lag chart; paused and resumed th
   await expect(page.locator('h2 .chip')).toHaveText('running', { timeout: 15_000 });
   // The server recorded the resume, by whom (the activity's line is the server's event).
   await expect(page.locator('.activity')).toContainText(new RegExp(`resume ${pipeline}\\s*· ${user} \\(admin\\)`), { timeout: 15_000 });
+});
+
+// The test servers' names are short; these are as long as real ones. Only the config's are
+// lengthened: the live stream sends figures, so the names stay.
+const DB = 'commerce_production_orders_replica';
+const HOST = 'commerce-production.cluster-c1xyzabcdefg.eu-west-1.rds.amazonaws.com';
+const BUCKET = 'acme-analytics-lakehouse-production-eu-west-1';
+const PREFIX = 'teams/commerce/replicas/shop';
+
+interface Ends {
+  source: { db: string | null; host: string | null };
+  sink: { bucket: string | null; prefix: string };
+}
+
+const lengthen = (p: Ends) => {
+  Object.assign(p.source, { db: DB, host: HOST });
+  Object.assign(p.sink, { bucket: BUCKET, prefix: PREFIX });
+};
+
+test("with names as long as real ones, neither the list nor the pipeline's page scrolls sideways", async ({ page }) => {
+  await page.route(
+    (url) => url.pathname === '/v1/pipelines' || url.pathname === `/v1/pipelines/${pipeline}`,
+    async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      for (const p of (json.pipelines ?? [json]) as Ends[]) lengthen(p);
+      await route.fulfill({ response, json });
+    },
+  );
+  await signedIn(page, '/ui/pipelines');
+  const row = page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${pipeline}"]`) });
+  await expect(row.locator('.chip')).toHaveText('running', { timeout: 15_000 });
+  const source = row.locator('.end').first();
+  await expect(source).toHaveAttribute('title', `PostgreSQL ${DB}`);
+  expect(await source.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
+  await fits(page);
+  await row.locator('a.open').click();
+  await expect(page.locator('aside')).toContainText(`${DB} at ${HOST}`);
+  await expect(page.locator('figure.chart canvas')).toBeVisible();
+  await fits(page);
 });
 
 test('an action on the pipelines selected', async ({ page }) => {

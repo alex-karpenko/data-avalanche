@@ -195,7 +195,7 @@ export interface SourceLine {
   value: string;
   tone: Tone;
   /** Its value takes the panel's whole width, under its label: a broker's or a registry's
-   * address is long. */
+   * address is long, and so is a database's or a topic's name. */
   wide?: boolean;
 }
 
@@ -212,13 +212,13 @@ const LOST: Record<string, Tone> = { lost: 'red', unreserved: 'orange' };
 /** A Kafka topic's partitions read: `3 partitions · lag 12`, and the ones a transaction holds back;
  * `no partitions` for a topic the cluster lists without any. */
 function topicLine(t: KafkaTopicDetail): SourceLine {
-  if (t.partitions.length === 0) return { label: t.topic, value: 'no partitions', tone: 'normal' };
+  if (t.partitions.length === 0) return wide(t.topic, 'no partitions');
   const lag = t.partitions.reduce((n, p) => n + (p.lag ?? 0), 0);
   const held = t.partitions.filter((p) => p.last_stable !== null && p.high_watermark !== null && p.last_stable < p.high_watermark);
   const unread = t.partitions.every((p) => p.position === null);
   const parts = [plural(t.partitions.length, 'partition'), unread ? 'not read yet' : `lag ${compact(lag)}`];
   if (held.length > 0) parts.push(`an open transaction holds back ${held.map((p) => `p${p.partition}`).join(', ')}`);
-  return { label: t.topic, value: parts.join(' · '), tone: held.length > 0 ? 'orange' : 'normal' };
+  return wide(t.topic, parts.join(' · '), held.length > 0 ? 'orange' : 'normal');
 }
 
 /** A Kafka client's brokers, each on a line of its own, and how it signs in: `sasl_ssl · scram-sha-512`. */
@@ -233,7 +233,7 @@ function clientLines(f: SourceFacts | SinkFacts): SourceLine[] {
 /** Where the source is, from its config: a database's name and address; a Kafka source's brokers,
  * topics, group and registry. */
 function sourceConfig(s: SourceAt): SourceLine[] {
-  if (s.type !== 'kafka') return [line('Database', `${s.db ?? '—'} at ${s.host ?? '—'}:${s.port}`)];
+  if (s.type !== 'kafka') return [wide('Database', `${s.db ?? '—'} at ${s.host ?? '—'}:${s.port}`)];
   const f = s.detail;
   if (f === undefined) return [];
   const topics = f.topic?.replaceAll('{prefix}', f.prefix ?? '');
