@@ -550,7 +550,9 @@ git commit -m "docs: a Kafka source into a Kafka sink; gap v1 §117"
 
 ## Deviations found during execution
 
-None yet.
+- **Task 1 also changes `crates/data-avalanche-sink-kafka/src/sink.rs`** (found in the pre-flight
+  scan): `bind_source` builds a `DebeziumSource` too, and the Files list missed it, so the commit
+  wouldn't have compiled. It gets `topics: None` there; Task 2 replaces that with the origin's.
 
 ## After the last task
 
