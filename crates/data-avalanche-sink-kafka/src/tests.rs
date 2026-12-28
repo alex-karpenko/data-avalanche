@@ -82,6 +82,7 @@ fn bound(config: KafkaSinkConfig) -> KafkaSink {
         engine: SourceEngine::Postgres,
         server_id: None,
         binlog_base: None,
+        topics: None,
     });
     s
 }
@@ -283,6 +284,41 @@ async fn the_value_subject_is_the_topic_s_one_record_subject_not_its_key_s() {
         crate::sink::value_subject(&r, "t").await,
         Some("t-value".into()),
         "the topic strategy asks nothing"
+    );
+}
+
+#[test]
+fn a_kafka_source_binds_its_own_connector() {
+    let s = KafkaSink::new(config("out"));
+    let e = s.debezium_source(&items()).unwrap_err();
+    assert!(
+        matches!(&e, SinkError::Permanent { reason } if reason.contains("bind_source")),
+        "told nothing: {e}"
+    );
+    s.bind_source(&SourceOrigin {
+        engine: SourceEngine::Kafka,
+        server_id: None,
+        binlog_base: None,
+        topics: Some("shop.{schema}.{table}".into()),
+    });
+    assert_eq!(
+        s.debezium_source(&items()).unwrap(),
+        data_avalanche_codec::DebeziumSource {
+            connector: data_avalanche_codec::Connector::Kafka,
+            name: "out".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            server_id: None,
+            binlog_base: None,
+            topics: Some("shop.{schema}.{table}".into()),
+        }
+    );
+    let pg = bound(config("out")).debezium_source(&items()).unwrap();
+    assert_eq!(
+        (pg.connector, pg.version.as_str()),
+        (
+            data_avalanche_codec::Connector::Postgresql,
+            crate::DEBEZIUM_VERSION
+        )
     );
 }
 

@@ -94,17 +94,23 @@ pub enum SourceEngine {
     Postgres,
     Mysql,
     Mariadb,
+    /// A Kafka source: change topics of a broker, not a database.
+    Kafka,
 }
 
 /// The facts about the server a source reads that an event envelope names and the change log
-/// doesn't carry (Q-M20b-1, decided B): the engine, and for MySQL and MariaDB the server's
-/// `@@server_id` and its binlog files' base name (`mysql-bin`, from `@@log_bin_basename`).
+/// doesn't carry (Q-M20b-1, decided B): the engine, for MySQL and MariaDB the server's
+/// `@@server_id` and its binlog files' base name (`mysql-bin`, from `@@log_bin_basename`), and
+/// for a Kafka source the topics it reads.
 /// Read by the preflight; [`Sink::bind_source`](crate::Sink::bind_source) passes it on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceOrigin {
     pub engine: SourceEngine,
     pub server_id: Option<u64>,
     pub binlog_base: Option<String>,
+    /// A Kafka source's topic template with `{prefix}` filled (`shop.{schema}.{table}`); `None`
+    /// from every other source.
+    pub topics: Option<String>,
 }
 
 /// The tracked table set at start (channel A): the configured include/exclude globs resolved

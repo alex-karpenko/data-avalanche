@@ -64,6 +64,7 @@ fn sink(pipeline: &str) -> KafkaSink {
         engine: SourceEngine::Postgres,
         server_id: None,
         binlog_base: None,
+        topics: None,
     });
     s
 }

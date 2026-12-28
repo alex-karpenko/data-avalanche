@@ -1751,6 +1751,7 @@ mod tests {
             engine: data_avalanche_core::SourceEngine::Mysql,
             server_id: Some(7),
             binlog_base: Some("mysql-bin".into()),
+            topics: None,
         };
         w.source.set_origin(Some(origin.clone()));
         w.source.load(&t("a"), rows(1..=2));

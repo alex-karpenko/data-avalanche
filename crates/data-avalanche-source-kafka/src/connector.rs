@@ -15,8 +15,8 @@ use data_avalanche_core::{
     ChangeStream, Checkpoint, Chunk, KafkaDetail, KafkaPartitionDetail, KafkaTopicDetail,
     KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables, RetainedLog, Row,
     SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason,
-    SourceCapabilities, SourceConnector, SourceDetail, SourceError, SourcePosition, StartPlan,
-    TableRef, TableSchema,
+    SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin,
+    SourcePosition, StartPlan, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
 use rdkafka::Message;
@@ -602,7 +602,13 @@ impl SourceConnector for KafkaConnector {
             },
             warnings,
             server,
-            origin: None,
+            // The Kafka sink's `source` block names each event's topic, partition and offset.
+            origin: Some(SourceOrigin {
+                engine: SourceEngine::Kafka,
+                server_id: None,
+                binlog_base: None,
+                topics: Some(self.template.text()),
+            }),
         })
     }
 
