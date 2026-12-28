@@ -313,6 +313,12 @@ them; create `ui/src/kinds.test.ts`.
   `types.ts` has the type. `e2e/pipelines.spec.ts` now checks both pages with names as long as real
   ones; against a mock, without the columns' change its list is 156 px too wide.
 
+- **The second wave** (on `07be5bc`, the re-review's minors). The lag's value wraps by the window's
+  width (under its sparkline below 1440 px), not by its own length, which moved rows from 35 to
+  54 px; the name columns have a floor (14 and 23 characters' width; a narrower window scrolls);
+  table, folder and topic names break at their joints (`lib/Joints.svelte`); of the Tables
+  headings only `Delta v` is held on one line, the rest having squeezed the names at 1024 px.
+
 ## After the last task
 
 Pause (CLAUDE.md step 4). The whole-branch review and its fix waves run when Oleksii asks; then the

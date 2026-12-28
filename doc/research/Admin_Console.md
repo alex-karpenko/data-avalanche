@@ -355,11 +355,16 @@ config, metric or event. Mockups 01, 05 and 06 are updated to it.
 - **A long value has room, or is cut in a list only.** In the panels, the database's address, the
   brokers, the registry and each topic's line take the whole width, under their label: beside it, at
   1280 px, a broker's name broke at a hyphen, the registry's URL inside its port, and a long topic
-  name left its values 45 px. On the page, a table's name and its topic or folder wrap anywhere, and
-  its headings don't wrap. In the list, the Source and Sink columns are 12% and 21% of the table and
-  a name longer than its column is cut (whole in its `title`); the lag and snapshot cells wrap when
-  a row runs out of room. A list of names with a fixed widest width (32 characters) still scrolled
-  sideways with the sparklines drawn.
+  name left its values 45 px. On the page, a table's name, its topic or folder and a topic's line
+  wrap at their joints (after `.`, `_`, `/` and `-`, by `<wbr>`, so that they copy as written), and
+  anywhere only in a part wider than its column; of the table's headings, `Delta v` alone is held on
+  one line. In the list, the Source and Sink columns are 12% and 21% of the table, not the room the
+  others leave, and a name longer than its column is cut (whole in its `title`). They have a floor
+  (14 and 23 characters' width): a narrower window scrolls sideways. A list of names with a fixed
+  widest width (32 characters) still scrolled sideways with the sparklines drawn.
+- **A row's height doesn't follow its lag.** The value is beside the sparkline, or under it below
+  1440 px: by the window's width alone, never by the value's length (tables stay still while their
+  values tick). The snapshot's progress and a state's note still wrap.
 
 The project's rules for the console (`CLAUDE.md`, "Console rules") come from these findings, each
 from why it happened:

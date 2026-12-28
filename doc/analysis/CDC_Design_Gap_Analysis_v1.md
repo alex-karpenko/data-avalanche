@@ -2604,14 +2604,17 @@ M21i (`doc/v1.5/M21i-console-consistency.md`) is on its branch, not yet merged. 
   `List.svelte`, `derive.ts`, `detail.ts` and `Pipeline.svelte` pin the texts. The browser flow
   (`ui/e2e/pipelines.spec.ts`) checks the list's two names, the sink filter, the two titles and no
   sideways scroll on the list and on a pipeline's page, also with names as long as real ones; the
-  nine `console_app` browser scenarios passed, run one at a time, on `6b3c16e` (before the review's
-  changes and its new test). jsdom has no layout, so no unit test sees a width: the browser test
-  holds the long names, and the rule "Look at the page" the rest.
+  nine `console_app` browser scenarios passed, run one at a time, on `07be5bc` (9 of 9, the
+  long-names test on a real node included), and on the second wave's code. jsdom has no layout, so
+  no unit test sees a width: the browser test holds the long names, and the rule "Look at the page"
+  the rest.
 - **The whole-branch review** (one fix wave): with the sparklines drawn, long database, bucket and
   prefix names still made the list wider than 1280 px; a long topic name squeezed the Source panel,
   and a long table name into Kafka widened a pipeline's page (older than M21i); a database's address
   broke beside its label; the `<option>` scan missed two forms; `CLAUDE.md` overstated what the type
-  check asks for. All fixed: the plan's Deviations, `Admin_Console.md` §4.8.
+  check asks for. All fixed: the plan's Deviations, `Admin_Console.md` §4.8. A second wave, from the
+  re-review: a row's height followed its lag's length, a narrow window squeezed the names to two
+  letters, and long names broke mid-word.
 - **Rules:** `CLAUDE.md`, "Console rules (`ui/`)".
 - **Docs:** `console.md` (the Overview, Pipelines and a pipeline's page), `Admin_Console.md`
   §4.8 and the mockups 01, 05 and 06.

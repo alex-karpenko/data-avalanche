@@ -167,9 +167,10 @@ reads `MySQL shop`), or a Kafka source's prefix (its topic template when it has 
 column names the sink and its bucket and prefix (`Delta lake/shop`, with the encoding for the object
 store: `Object store lake/shop (parquet)`), or a Kafka sink's prefix (its topic template when that
 has no `{prefix}`). Neither shows a host, a broker or a URL: the addresses are on the pipeline's
-page. The two columns take the width the others leave: a name longer than its column is cut, and
-hovering over it shows it whole. When a row runs out of room, the lag and the snapshot's progress
-wrap onto more lines.
+page. Each of the two columns has a set share of the table, and a longer name is cut: hovering over
+it shows it whole. In a narrow window they keep the type and some of the name, and the page scrolls
+sideways. The lag's value is beside its line in a wide window and under it in one narrower than
+1440 px, and the snapshot's progress wraps when a row runs out of room.
 
 The filters (by state, node, source type, sink type and name) and the sort (a column's heading) are
 kept in the page's address, so a link shows the same view and Back returns to it. The source and
