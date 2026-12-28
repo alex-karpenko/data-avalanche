@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
-import type { Figures, SinkAt } from '../model/types';
+import type { Figures, SinkAt, SourceAt } from '../model/types';
 import { activity, codeLink, header, marks, position, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
 
@@ -118,7 +118,7 @@ describe("a pipeline's page", () => {
   });
 
   it("shows PostgreSQL's slot, WAL held against its limit, its WAL status, the restart and confirmed LSNs and the publication", () => {
-    expect(sourceLines(liveFigures()).map((l) => [l.label, l.value, l.tone])).toEqual([
+    expect(sourceLines(undefined, liveFigures()).map((l) => [l.label, l.value, l.tone])).toEqual([
       ['Slot', 'da_orders active', 'normal'],
       ['WAL held', '210 MB of max_slot_wal_keep_size 3 GB', 'normal'],
       ['WAL status', 'reserved', 'normal'],
@@ -129,7 +129,7 @@ describe("a pipeline's page", () => {
     const f = liveFigures();
     f.source!.detail!.slot = { name: 'da_orders', active: false, confirmed_flush: null, wal_held_bytes: 2 * 1024 ** 3, wal_status: 'unreserved' };
     f.source!.detail!.publication = null;
-    expect(sourceLines(f).map((l) => [l.value, l.tone])).toEqual([
+    expect(sourceLines(undefined, f).map((l) => [l.value, l.tone])).toEqual([
       ['da_orders inactive', 'orange'],
       ['2 GB of max_slot_wal_keep_size 3 GB', 'orange'],
       ['unreserved', 'orange'],
@@ -138,20 +138,25 @@ describe("a pipeline's page", () => {
       ['none by its name', 'red'],
     ]);
     f.source!.detail!.slot!.wal_status = 'lost';
-    expect(sourceLines(f)[2]).toEqual({ label: 'WAL status', value: 'lost: the slot is invalidated, the pipeline must start afresh', tone: 'red' });
+    expect(sourceLines(undefined, f)[2]).toEqual({ label: 'WAL status', value: 'lost: the slot is invalidated, the pipeline must start afresh', tone: 'red' });
     f.source!.detail!.slot = null;
-    expect(sourceLines(f).map((l) => l.label)).toEqual(['Slot', 'WAL held', 'Confirmed LSN', 'Publication']);
+    expect(sourceLines(undefined, f).map((l) => l.label)).toEqual(['Slot', 'WAL held', 'Confirmed LSN', 'Publication']);
+  });
+
+  it('says where the source is before a worker reads it: the database and its address', () => {
+    expect(sourceLines(facts().pipelines[0].source, null)).toEqual([{ label: 'Database', value: 'orders at pg-prod-replica:5432', tone: 'normal' }]);
+    expect(sourceLines(facts().pipelines[0].source, liveFigures()).map((l) => l.label).slice(0, 2)).toEqual(['Database', 'Slot']);
   });
 
   it("shows MySQL's position, how long it keeps binlogs, and how far behind it reads; nothing without a worker", () => {
     const f = liveFigures();
     f.source = { detail: { engine: 'mysql', head: 'mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77', binlog_expire_seconds: 604_800 }, behind_seconds: 3.2 };
-    expect(sourceLines(f).map((l) => [l.label, l.value])).toEqual([
+    expect(sourceLines(undefined, f).map((l) => [l.label, l.value])).toEqual([
       ['Position', '3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77'],
       ['Binlogs kept', '7d 0h'],
       ['Behind', '3 s'],
     ]);
-    expect(sourceLines({ ...f, source: null })).toEqual([]);
+    expect(sourceLines(undefined, { ...f, source: null })).toEqual([]);
     expect(position('binlog:mysql-bin.000042:1337')).toBe('mysql-bin.000042:1337');
   });
 
@@ -161,7 +166,7 @@ describe("a pipeline's page", () => {
       detail: { engine: 'mysql', head: 'mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77', binlog_expire_seconds: null, server: 'mysql', gtid_mode: 'ON', binlog_row_image: 'FULL', server_id: 7 },
       behind_seconds: null,
     };
-    expect(sourceLines(f).map((l) => [l.label, l.value, l.tone])).toEqual([
+    expect(sourceLines(undefined, f).map((l) => [l.label, l.value, l.tone])).toEqual([
       ['Server', 'MySQL · server id 7', 'normal'],
       ['Position', '3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77', 'normal'],
       ['GTID mode', 'ON', 'normal'],
@@ -170,7 +175,7 @@ describe("a pipeline's page", () => {
       ['Behind', '—', 'normal'],
     ]);
     Object.assign(f.source.detail!, { server: 'mariadb', gtid_mode: null, binlog_row_image: 'MINIMAL', head: 'mariadb-gtid:0-1-77' });
-    expect(sourceLines(f).map((l) => [l.label, l.value, l.tone])).toEqual([
+    expect(sourceLines(undefined, f).map((l) => [l.label, l.value, l.tone])).toEqual([
       ['Server', 'MariaDB · server id 7', 'normal'],
       ['Position', '0-1-77', 'normal'],
       ['Row image', 'MINIMAL: FULL is required', 'red'],
@@ -201,12 +206,30 @@ describe("a pipeline's page", () => {
         ],
       },
     };
-    const facts = { brokers: ['k1:9092', 'k2:9092'], security_protocol: 'sasl_ssl', registry: { url: 'https://registry:8081', subject_strategy: 'topic' as const } };
-    expect(sourceLines(f, undefined, facts).map((l) => [l.label, l.value, l.tone])).toEqual([
-      ['Cluster', 'MkU3OEVBNTcwNTJENDM2Qk', 'normal'],
-      ['Brokers', 'k1:9092, k2:9092 · sasl_ssl', 'normal'],
+    const at: SourceAt = {
+      type: 'kafka',
+      host: null,
+      port: 0,
+      db: null,
+      detail: {
+        brokers: ['k1:9092', 'k2:9092'],
+        security_protocol: 'sasl_ssl',
+        sasl_mechanism: 'scram-sha-512',
+        topic: '{prefix}.{schema}.{table}',
+        prefix: 'dbz',
+        group: null,
+        envelope: 'debezium',
+        encoding: 'avro',
+        registry: { url: 'https://registry:8081', subject_strategy: 'topic' },
+      },
+    };
+    expect(sourceLines(at, f).map((l) => [l.label, l.value, l.tone])).toEqual([
+      ['Brokers', 'k1:9092\nk2:9092', 'normal'],
+      ['Security', 'sasl_ssl · scram-sha-512', 'normal'],
+      ['Topics', 'dbz.{schema}.{table} · debezium, avro', 'normal'],
       ['Group', "none: offsets are kept in the pipeline's state only", 'normal'],
       ['Registry', 'https://registry:8081 · topic', 'normal'],
+      ['Cluster', 'MkU3OEVBNTcwNTJENDM2Qk', 'normal'],
       ['dbz.public.orders', '2 partitions · lag 14', 'normal'],
       ['dbz.public.items', '1 partition · lag 1 · an open transaction holds back p0', 'orange'],
       ['dbz.public.new', '1 partition · not read yet', 'normal'],
@@ -247,8 +270,9 @@ describe("a pipeline's page", () => {
       },
     };
     expect(sinkLines(kafka, f, NOW).map((l) => [l.label, l.value, l.tone])).toEqual([
-      ['Brokers', 'k1:9092 · sasl_ssl · scram-sha-512', 'normal'],
-      ['Topics', '{prefix}.{schema}.{table} · changelog · avro, zstd', 'normal'],
+      ['Brokers', 'k1:9092', 'normal'],
+      ['Security', 'sasl_ssl · scram-sha-512', 'normal'],
+      ['Topics', 'shop.{schema}.{table} · changelog · avro, zstd', 'normal'],
       ['Markers', 'shop._data_avalanche_markers', 'normal'],
       ['Transactional id', 'data-avalanche-orders-pg', 'normal'],
       ['Creates topics', '6 partitions × 3 replicas', 'normal'],
@@ -303,7 +327,7 @@ describe("a pipeline's page", () => {
   it("says a Kafka source's topic without partitions has none, not that they aren't read", () => {
     const f = liveFigures();
     f.source = { detail: { engine: 'kafka', cluster_id: null, group: null, topics: [{ topic: 'dbz.public.empty', table: 'public.empty', partitions: [] }] } };
-    expect(sourceLines(f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal' });
+    expect(sourceLines(undefined, f).at(-1)).toEqual({ label: 'dbz.public.empty', value: 'no partitions', tone: 'normal' });
   });
 
   it('shows the running job with its progress, and the three ended last', () => {

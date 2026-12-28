@@ -11,7 +11,7 @@
   import { ago } from '../lib/format';
   import { failingNotice, failures, staleNotice, type PartRead } from '../lib/notices';
   import type { Session } from '../lib/session';
-  import { at, reportsMergeCost, SINK_NAMES } from '../model/facts';
+  import { at, reportsMergeCost, SINK_NAMES, SOURCE_NAMES } from '../model/facts';
   import { NO_TRUNCATE, sinkWords } from '../model/sinks';
   import { CLUSTER_REREAD_MS, PART_NAMES as MODEL_PART_NAMES, type Model } from '../model/model.svelte';
   import { lagTarget, thresholds } from '../overview/attention';
@@ -41,7 +41,8 @@
   // What a copy does in the sink's words, and whether a job may truncate (DA-API-24).
   const sinkAt = $derived(page.detail?.sink ?? item?.sink);
   const words = $derived(sinkWords(sinkAt?.type, sinkAt?.write_mode));
-  const source = $derived(sourceLines(page.figures, thresholds(model.facts), (page.detail?.source ?? item?.source)?.detail));
+  const sourceAt = $derived(page.detail?.source ?? item?.source);
+  const source = $derived(sourceLines(sourceAt, page.figures, thresholds(model.facts)));
   const sink = $derived(sinkAt === undefined ? [] : sinkLines(sinkAt, page.figures, now));
   const located = $derived(tables.some((t) => t.sink !== null));
   const snap = $derived(snapshotPanel(page.jobs, now));
@@ -210,18 +211,19 @@
 
     <aside>
       <section class={['panel', { stale }]}>
-        <h3>Source</h3>
+        <h3>Source{sourceAt === undefined ? '' : ` · ${SOURCE_NAMES[sourceAt.type]}`}</h3>
+        {#if source.length > 0}
+          <dl>
+            {#each source as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
+          </dl>
+        {/if}
         {#if page.figures !== null && page.figures.source == null}
           <p class="muted">No worker runs it now: the source's detail comes from the node that runs it.</p>
-        {:else if source.length === 0}
+        {:else if page.figures?.source?.detail == null}
           <p class="muted">
             Not read yet: the node that runs it reads the source's detail at each heartbeat
             (its heartbeat, 60 s by default).
           </p>
-        {:else}
-          <dl>
-            {#each source as s (s.label)}<dt>{s.label}</dt><dd class={s.tone}>{s.value}</dd>{/each}
-          </dl>
         {/if}
         {#if readAt !== null}<p class="muted">read {ago(readAt, now)}</p>{/if}
       </section>
@@ -379,6 +381,8 @@
   dd {
     margin: 0;
     overflow-wrap: anywhere;
+    /* A value of several lines: a cluster's brokers. */
+    white-space: pre-line;
   }
   dd.orange {
     color: var(--orange);

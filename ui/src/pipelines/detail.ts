@@ -16,6 +16,8 @@ import type {
   PipelineDetail,
   PipelineItem,
   SinkAt,
+  SinkFacts,
+  SourceAt,
   SourceFacts,
 } from '../model/types';
 import { DEFAULT_THRESHOLDS, shortJob, walPast, type Thresholds } from '../overview/attention';
@@ -208,9 +210,39 @@ function topicLine(t: KafkaTopicDetail): SourceLine {
   return { label: t.topic, value: parts.join(' · '), tone: held.length > 0 ? 'orange' : 'normal' };
 }
 
-/** What the source keeps for the pipeline: PostgreSQL's slot and publication, MySQL's binlog, a
- * Kafka source's cluster and each topic's partitions. `facts` is what the source's config says. */
-export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS, facts?: SourceFacts): SourceLine[] {
+/** A Kafka client's brokers, each on a line of its own, and how it signs in: `sasl_ssl · scram-sha-512`. */
+function clientLines(f: SourceFacts | SinkFacts): SourceLine[] {
+  const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
+  return [
+    { label: 'Brokers', value: (f.brokers ?? []).join('\n') || '—', tone: 'normal' },
+    ...(security === '' ? [] : [{ label: 'Security', value: security, tone: 'normal' as const }]),
+  ];
+}
+
+/** Where the source is, from its config: a database's name and address; a Kafka source's brokers,
+ * topics, group and registry. */
+function sourceConfig(s: SourceAt): SourceLine[] {
+  const line = (label: string, value: string) => ({ label, value, tone: 'normal' as const });
+  if (s.type !== 'kafka') return [line('Database', `${s.db ?? '—'} at ${s.host ?? '—'}:${s.port}`)];
+  const f = s.detail;
+  if (f === undefined) return [];
+  const topics = f.topic?.replaceAll('{prefix}', f.prefix ?? '');
+  return [
+    ...clientLines(f),
+    line('Topics', [topics, [f.envelope, f.encoding].filter((x) => x !== undefined).join(', ')].filter((x) => x).join(' · ') || '—'),
+    line('Group', f.group ?? "none: offsets are kept in the pipeline's state only"),
+    ...(f.registry == null ? [] : [line('Registry', `${f.registry.url} · ${f.registry.subject_strategy}`)]),
+  ];
+}
+
+/** The Source panel: where the source is, by its config (whether or not a worker runs it), then
+ * what it keeps for the pipeline, from its live detail: PostgreSQL's slot and publication, MySQL's
+ * binlog, a Kafka source's cluster and each topic's partitions. */
+export function sourceLines(source: SourceAt | undefined, fig: Figures | null, t: Thresholds = DEFAULT_THRESHOLDS): SourceLine[] {
+  return [...(source === undefined ? [] : sourceConfig(source)), ...sourceLive(fig, t)];
+}
+
+function sourceLive(fig: Figures | null, t: Thresholds): SourceLine[] {
   const s = fig?.source;
   const d = s?.detail;
   if (s === null || s === undefined || d === null || d === undefined) return [];
@@ -246,14 +278,7 @@ export function sourceLines(fig: Figures | null, t: Thresholds = DEFAULT_THRESHO
     ];
   }
   if (d.engine === 'kafka') {
-    const registry = facts?.registry;
-    return [
-      line('Cluster', d.cluster_id ?? '—'),
-      ...(facts?.brokers === undefined ? [] : [line('Brokers', [facts.brokers.join(', '), facts.security_protocol].filter((x) => x !== undefined).join(' · '))]),
-      line('Group', d.group ?? 'none: offsets are kept in the pipeline\'s state only'),
-      ...(registry == null ? [] : [line('Registry', `${registry.url} · ${registry.subject_strategy}`)]),
-      ...(d.topics ?? []).map(topicLine),
-    ];
+    return [line('Cluster', d.cluster_id ?? '—'), ...(d.topics ?? []).map(topicLine)];
   }
   const image = d.binlog_row_image ?? null;
   const server = d.server === undefined ? null : `${d.server === 'mariadb' ? 'MariaDB' : 'MySQL'}${d.server_id == null ? '' : ` · server id ${d.server_id}`}`;
@@ -277,10 +302,9 @@ export function sinkLines(sink: SinkAt, fig: Figures | null, now: number): Sourc
   const live = fig?.sink?.detail ?? null;
   const out: SourceLine[] = [];
   if (sink.type === 'kafka') {
-    const security = [f.security_protocol, f.sasl_mechanism].filter((x) => x != null).join(' · ');
     out.push(
-      line('Brokers', `${(f.brokers ?? []).join(', ')}${security === '' ? '' : ` · ${security}`}`),
-      line('Topics', `${f.topic ?? '—'} · ${mode === 'mirror' ? 'upsert' : 'changelog'} · ${f.encoding ?? '—'}, ${f.compression ?? '—'}`),
+      ...clientLines(f),
+      line('Topics', `${f.topic?.replaceAll('{prefix}', sink.prefix) ?? '—'} · ${mode === 'mirror' ? 'upsert' : 'changelog'} · ${f.encoding ?? '—'}, ${f.compression ?? '—'}`),
       line('Markers', f.markers_topic ?? '—'),
       line('Transactional id', f.transactional_id ?? '—'),
     );

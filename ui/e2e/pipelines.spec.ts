@@ -12,6 +12,10 @@ async function signedIn(page: Page, path: string): Promise<void> {
   await expect(page.locator('.conn')).toHaveText('live', { timeout: 15_000 });
 }
 
+/** The page doesn't scroll sideways. */
+const fits = (page: Page) =>
+  expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
 const dialog = (page: Page) => page.locator('[role="dialog"]');
 
 test('the list keeps its filters in the address, opens a row from the keyboard, and Back keeps them', async ({
@@ -20,9 +24,13 @@ test('the list keeps its filters in the address, opens a row from the keyboard, 
   await signedIn(page, '/ui/pipelines');
   await expect(page.locator('h2')).toHaveText('Pipelines');
   const row = page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${pipeline}"]`) });
-  // The list's Source and Sink cells (the first two muted ones): `PG <name>@<host>` and `Δ <location>`.
-  await expect(row.locator('td.muted').nth(0)).toContainText('PG ');
-  await expect(row.locator('td.muted').nth(1)).toHaveText(/^Δ /);
+  // Its source and sink, named without their addresses.
+  await expect(row.locator('.end').nth(0)).toHaveText(/^PostgreSQL \S+$/);
+  await expect(row.locator('.end').nth(1)).toHaveText(/^Delta /);
+  await page.selectOption('select[name="sink"]', 'delta');
+  await expect(page).toHaveURL(/\/ui\/pipelines\?sink=delta$/);
+  await expect(row).toBeVisible();
+  await page.selectOption('select[name="sink"]', '');
   await expect(row.locator('.chip')).toHaveText('running', { timeout: 15_000 });
   await page.click('.chips >> text=Paused');
   await expect(page).toHaveURL(/\/ui\/pipelines\?show=paused$/);
@@ -48,6 +56,9 @@ test("a pipeline's page: its tables, source and lag chart; paused and resumed th
   await expect(page.locator('aside')).toContainText(/Slot|Not read yet/);
   // uPlot draws under the console's Content-Security-Policy.
   await expect(page.locator('figure.chart canvas')).toBeVisible();
+  await fits(page);
+  await expect(page.locator('aside h3').nth(0)).toHaveText('Source · PostgreSQL');
+  await expect(page.locator('aside h3').nth(1)).toHaveText('Sink · Delta');
   await page.click('.actions >> text=Pause');
   await expect(dialog(page)).toContainText(`Recorded as: paused by ${user} (admin)`);
   await page.fill('[role="dialog"] textarea', 'maintenance window');
