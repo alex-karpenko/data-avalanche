@@ -318,6 +318,10 @@ them; create `ui/src/kinds.test.ts`.
   54 px; the name columns have a floor (14 and 23 characters' width; a narrower window scrolls);
   table, folder and topic names break at their joints (`lib/Joints.svelte`); of the Tables
   headings only `Delta v` is held on one line, the rest having squeezed the names at 1024 px.
+- **Known limit, left as it is:** a list with a running snapshot, an `away` and an error note at once,
+  and node names as long as a pod's (`data-avalanche-0`), is 1367 px wide at 1280 px. The name
+  columns' floor caused it; without the floor the names were squeezed instead. The fix moves the
+  note, a layout change of its own (`Admin_Console.md` §4.8).
 
 ## After the last task
 

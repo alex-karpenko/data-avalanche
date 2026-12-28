@@ -362,6 +362,10 @@ config, metric or event. Mockups 01, 05 and 06 are updated to it.
   others leave, and a name longer than its column is cut (whole in its `title`). They have a floor
   (14 and 23 characters' width): a narrower window scrolls sideways. A list of names with a fixed
   widest width (32 characters) still scrolled sideways with the sparklines drawn.
+  **Known limit:** with a running snapshot, an `away` and an error note in the list together, and a
+  pod's name for the node (`data-avalanche-0`), the list is 1367 px wide at 1280 px, and the end of
+  the note is off the screen: one long word holds the note's column at 149 px. The fix is to move
+  the note out of a column of its own (under the state, or on a line of its own).
 - **A row's height doesn't follow its lag.** The value is beside the sparkline, or under it below
   1440 px: by the window's width alone, never by the value's length (tables stay still while their
   values tick). The snapshot's progress and a state's note still wrap.
