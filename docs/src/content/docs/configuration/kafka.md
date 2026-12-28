@@ -123,9 +123,9 @@ topic needs `schema_registry.subject_strategy` `record` or `topic_record` (V-160
 topic never changes: a template that now names another topic halts the table.
 
 A pipeline that also reads Kafka must not write the topics it reads: give its sink a `prefix` of
-its own. The config refuses the same topics on a shared broker
-([V-169](/data-avalanche/reference/validation-rules/#v-169)), and can't see one cluster behind two
-lists without one ([Into a Kafka sink](/data-avalanche/configuration/kafka-source/#into-a-kafka-sink)).
+its own. The config refuses the same topic template on a shared broker
+([V-169](/data-avalanche/reference/validation-rules/#v-169)), which doesn't catch every case
+([Into a Kafka sink](/data-avalanche/configuration/kafka-source/#into-a-kafka-sink)).
 
 With `create_topics` (the default) the sink creates a missing topic, with `partitions`,
 `replication_factor` (the broker's defaults when unset) and `topic_config`. With `false` a
@@ -197,7 +197,8 @@ database behind it:
   `offset` of the ones already written. Each keeps its `op`: an update read again is a `u`, and its
   `snapshot` is `false`.
 - **The truncate a job writes first** (`"truncate": true`) comes from no message: its `partition`
-  and `offset` are null. A truncate read from the topic has both.
+  and `offset` are null, and its `ts_ms` is the time the job made it. A truncate read from the topic
+  has all three from its message.
 - **Two events can name one message**: an update that changes a key column the upstream's own key
   doesn't have (`tables.primary_key` names it) is read as one `u` and written as a `d` and a `c`.
 

@@ -130,8 +130,10 @@ an upsert topic in JSON.
 source's. `sink.prefix` is the pipeline's id by default, so a pipeline with the id `billing` that
 reads the prefix `billing` on the same cluster would read what it writes, without end. The config
 refuses the same topics when the two `brokers` lists share a broker
-([V-169](/data-avalanche/reference/validation-rules/#v-169)). Two lists with none in common can still
-reach one cluster, which the config can't tell.
+([V-169](/data-avalanche/reference/validation-rules/#v-169)). It compares the two topic templates with
+their prefixes filled, so two cases are yours to avoid: different templates that name one topic for a
+table (`topic: "billing.public.{table}"` here), and two lists with no broker in common that reach one
+cluster.
 
 In a changelog, each event's `source` block
 [names the message it was read from](/data-avalanche/configuration/kafka/#from-a-kafka-source). A

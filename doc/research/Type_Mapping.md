@@ -806,7 +806,8 @@ is the source's topic template (`DebeziumSource.topics`) filled with the table's
 and `offset` come from the event's `_seq`. They are null for one event only, a snapshot job's
 truncate (a `T` in a snapshot log): the pipeline makes it, and its `_seq` is the last message's
 committed for any table (D-M21h.7). `ts_*` are `_ts`: the upstream event's commit time, or the
-message's timestamp when the event has none (an upsert topic's row). `snapshot` is `"incremental"`
+message's timestamp when the event has none (an upsert topic's row); a job's truncate has the time
+the job made it. `snapshot` is `"incremental"`
 for an `r`, which only the upstream's snapshot rows are: a replay keeps each event's op.
 
 **Two notes for consumers.**

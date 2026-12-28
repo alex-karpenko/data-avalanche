@@ -2536,10 +2536,11 @@ of Phase 4: a job's truncate has no partition and offset).
   `partition` and `offset` of the message the event was read from, in JSON, Avro and Protobuf
   (D-M21h.2, which supersedes D-M21c.13; Oleksii approved it with the plan). Passing the
   upstream's block through was rejected: the change log keeps no per-event upstream facts, an
-  upsert topic has none, and the event would claim a server the pipeline never read. The Kafka sink binds the connector with
-  data-avalanche's own version as `version` (D-M21h.3). The PostgreSQL and MySQL messages are
-  unchanged (the Debezium golden files pass as they were). No config key, route, halt code, metric
-  or persisted field changed; the review added one V-rule, V-169.
+  upsert topic has none, and the event would claim a server the pipeline never read. The Kafka
+  sink binds the connector with data-avalanche's own version as `version` (D-M21h.3). The
+  PostgreSQL and MySQL messages are unchanged (the Debezium golden files pass as they were). No
+  config key, route, halt code, metric or persisted field changed; the review added one V-rule,
+  V-169.
 - **The whole-branch review** found two more, both fixed (Oleksii, 2026-12-28):
   - *A pipeline could read what it writes.* `sink.prefix` is the pipeline's id by default, so a
     source `prefix` of the same name on one cluster fed the pipeline its own output, without end;

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-28
 domain: Data Flow
 tags: [v1.5, implementation-plan, m21c, kafka-source, debezium, schema-registry, avro, protobuf, decode]
 resolves: [DA-SRC-42, DA-SRC-43]
