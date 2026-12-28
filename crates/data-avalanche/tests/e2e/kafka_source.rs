@@ -4,7 +4,7 @@
 //! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
 //! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
 //! registry is down and back, and JSON read past a consumer group the broker denies.
-//! M21h: a Kafka source into our Kafka sink, as a changelog across a restart and as a mirror.
+//! M21h: a Kafka source into our Kafka sink, as a changelog across a crash and as a mirror.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -433,9 +433,9 @@ async fn a_denied_consumer_group_doesn_t_stop_the_reads() {
     e.cleanup().await;
 }
 
-/// A Kafka source into a Kafka changelog, restarted between two runs of changes: each change
-/// lands once, and each event's `source` block names the message it was read from (the topic
-/// read, not the one written, and its offset).
+/// A Kafka source into a Kafka changelog, crashing after an append and before its checkpoint:
+/// the restart reads those messages again, and each change lands once. Each event's `source`
+/// block names the message it was read from (the topic read, not the one written, and its offset).
 #[tokio::test]
 async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
     require_it!();
@@ -472,16 +472,43 @@ async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
         written().len() >= 3
     })
     .await;
+    // Both pipelines are in one process and a crash point counts every pipeline's commits, so the
+    // process that crashes has the upstream paused: its first commit is this pipeline's, of the
+    // changes the upstream wrote while this one was paused.
+    let up = format!("{test}_up");
+    assert_eq!(p.ask(&e.test, "pause").await.0, 202);
+    p.shows(&e.test, "paused").await;
     e.exec("UPDATE items SET doc = 'changed' WHERE id = 2; DELETE FROM items WHERE id = 3;")
         .await;
-    without_a_halt(&e, "the update and the delete", async || {
-        written().len() >= 5
-    })
+    let read = e.topic("items");
+    without_a_halt(
+        &e,
+        "the update, the delete and its tombstone in the topic read",
+        async || raw(&read).len() >= 6,
+    )
     .await;
+    assert_eq!(p.ask(&up, "pause").await.0, 202);
+    p.shows(&up, "paused").await;
     assert!(p.terminate().await.success());
+    assert_eq!(written().len(), 3, "the changes aren't written yet");
+    let position = async || {
+        let doc = e.docs().position().await.expect("the position reads");
+        doc.expect("a position").doc.position
+    };
+    let checkpoint = position().await;
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    p.ready().await;
+    assert_eq!(p.ask(&e.test, "resume").await.0, 202);
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    let landed = written().len();
+    assert!(landed > 3, "this pipeline's append landed: {landed}");
+    assert_eq!(position().await, checkpoint, "and its checkpoint didn't");
+    let mut p = e.start(&[]);
+    p.ready().await;
+    assert_eq!(p.ask(&up, "resume").await.0, 202);
     e.exec("INSERT INTO items VALUES (4, 'd')").await;
-    let p = e.start(&[]);
-    without_a_halt(&e, "the insert after the restart", async || {
+    without_a_halt(&e, "the insert after the crash", async || {
         written().len() >= 6
     })
     .await;
