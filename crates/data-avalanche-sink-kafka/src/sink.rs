@@ -766,6 +766,19 @@ impl KafkaSink {
                 self.failed(e.to_string(), false, begun);
                 return Err(e);
             }
+            // Librdkafka rules this out: the marker would cover a message never written. Loud,
+            // and `Permanent`, so it never passes as a quiet retry.
+            Err((begun, Failure::PurgedCommitted(e))) => {
+                let reason = self.errors.reason(
+                    &format!(
+                        "table {table}: a purged transaction committed: a message it purged is missing behind its marker"
+                    ),
+                    &e,
+                );
+                tracing::error!(pipeline = %self.config.pipeline_id, "{reason}");
+                self.failed(reason.clone(), false, begun);
+                return Err(permanent(reason));
+            }
             Err((begun, Failure::Kafka(what, e))) => (begun, what, e, None),
             Err((begun, Failure::Purged(e, cause))) => (begun, "delivering a message", e, cause),
         };
@@ -980,6 +993,8 @@ enum Failure {
     /// A message the open transaction purged (`PurgeQueue`), and the transaction's own error when
     /// it names one ([`transaction_error`]): the purge alone doesn't say why (DA-SINK-25).
     Purged(KafkaError, Option<String>),
+    /// A purged transaction that committed anyway ([`transaction_error`]): `Permanent`, loud.
+    PurgedCommitted(KafkaError),
 }
 
 /// What failed the open transaction once one of its messages (`purged`) was purged:
@@ -994,22 +1009,16 @@ enum Failure {
 /// up to `CALL_TIMEOUT` (30 s).
 ///
 /// # Errors
-/// [`Failure::Sink`], `Permanent`, if the transaction committed after all, which librdkafka rules
-/// out: its marker would cover a message never written. Logged as an error; it must never pass
-/// as a quiet retry.
+/// [`Failure::PurgedCommitted`] if the transaction committed after all, which librdkafka rules
+/// out: its marker would cover a message never written. `transact` makes it `Permanent` and logs
+/// it as an error; it must never pass as a quiet retry.
 async fn transaction_error(
     producer: &FutureProducer<Errors>,
     purged: &KafkaError,
 ) -> Result<Option<String>, Failure> {
     let p = producer.clone();
     match blocking(move || p.commit_transaction(CALL_TIMEOUT)).await {
-        Ok(Ok(())) => {
-            let reason = format!(
-                "a purged transaction committed: a message it purged ({purged}) is missing behind its marker"
-            );
-            tracing::error!("{reason}");
-            Err(Failure::Sink(permanent(reason)))
-        }
+        Ok(Ok(())) => Err(Failure::PurgedCommitted(purged.clone())),
         Ok(Err(KafkaError::Transaction(t))) if t.code() != RDKafkaErrorCode::Inconsistent => {
             Ok(Some(format!("{:?}: {}", t.code(), t.string())))
         }
