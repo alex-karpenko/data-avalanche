@@ -41,7 +41,7 @@ describe('needs attention', () => {
       'orange billing-mysql lag 4m 12s: and rising (target 60 s)',
       'orange Snapshot f9a8b7c6 of billing-mysql failed: the source connection was lost',
       'orange Slot da_inventory holds 3.2 GB of WAL: 80% of max_slot_wal_keep_size · pipeline inventory',
-      "orange orders-pg can't commit: a commit failed: 503 from the store",
+      'orange orders-pg is retrying: a commit failed: 503 from the store',
     ]);
   });
 

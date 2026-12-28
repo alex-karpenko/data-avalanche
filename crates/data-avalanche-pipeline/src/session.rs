@@ -28,7 +28,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use self::snapshot::Snapshots;
 use crate::schema_change::{Evolver, Planned, soft_dropped};
 use crate::settings::Settings;
-use crate::status::Streak;
+use crate::status::{Retrying, Streak};
 use crate::watchdog::Watchdog;
 use crate::writer::{self, Job, WriterCtx, WriterEvent};
 use crate::{
@@ -199,6 +199,10 @@ pub(crate) struct Session<'c> {
     jobs: UnboundedSender<Job>,
     events: UnboundedReceiver<WriterEvent>,
     writer: WriterTask,
+    /// The writer's failing commit or state write, shown as `degraded` (its `Degraded` events).
+    /// The session's drop clears it, however the session ends: an error aborts the writer, and
+    /// the next session's writer knows nothing of it (DA-OPS-17).
+    writer_degraded: Retrying<watch::Sender<WorkerStatus>>,
     /// `buffer_capacity_rows`: rows handed to the writer and not yet durable.
     permits: Arc<Semaphore>,
     /// Flushes waiting for room in the buffer, in order. The stream isn't read meanwhile.
@@ -410,6 +414,7 @@ impl<'c> Session<'c> {
             // completion this session's state shows durable, is over.
             st.snapshots = snaps.progress().collect();
         });
+        let writer_degraded = Retrying::new(core.status.clone());
         Ok(Ok(Self {
             core,
             acc,
@@ -419,6 +424,7 @@ impl<'c> Session<'c> {
             jobs,
             events,
             writer: WriterTask(writer),
+            writer_degraded,
             permits: Arc::new(Semaphore::new(rows)),
             queued: VecDeque::new(),
             submitted: checkpoint,
@@ -482,7 +488,8 @@ impl<'c> Session<'c> {
                         st.halted.insert(h.table, h.reason);
                     }
                 }),
-                WriterEvent::Degraded(why) => self.core.update(|st| st.degraded = why),
+                WriterEvent::Degraded(Some(why)) => self.writer_degraded.failed(&why),
+                WriterEvent::Degraded(None) => self.writer_degraded.recovered(),
                 WriterEvent::Committed(c) => self.core.update(|st| st.committed(&c)),
                 WriterEvent::Durable(cp) => {
                     // A completion durable now ends its snapshot, as in the loop.
@@ -660,6 +667,15 @@ impl<'c> Session<'c> {
         }
     }
 
+    /// The writer's `Degraded`: a failed attempt shows its error, a success clears it if it is
+    /// still the one shown (a retry's shown since stays).
+    fn writer_degraded(&mut self, why: Option<String>) {
+        match why {
+            Some(why) => self.writer_degraded.failed(&why),
+            None => self.writer_degraded.recovered(),
+        }
+    }
+
     async fn writer_event(&mut self, ev: Option<WriterEvent>) -> Result<Option<End>, WorkerError> {
         match ev {
             None => Err(protocol("the sink writer ended".into())),
@@ -679,7 +695,7 @@ impl<'c> Session<'c> {
                 Ok(None)
             }
             Some(WriterEvent::Degraded(why)) => {
-                self.core.update(|st| st.degraded = why);
+                self.writer_degraded(why);
                 Ok(None)
             }
             Some(WriterEvent::Committed(c)) => {
@@ -1515,7 +1531,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use data_avalanche_core::position::Lsn;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SinkDetail, SinkError,
+        ColumnSchema, ColumnValue, ColumnValueType as V, Row, SchemaChange, SinkDetail, SinkError,
     };
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
@@ -2976,6 +2992,72 @@ mod tests {
             .fail(SinkOp::Evolve, Some(&t("a")), 1, || SinkError::Permanent {
                 reason: "evolved".into(),
             });
+    }
+
+    /// DA-OPS-17: the writer's recovery clears only its own `degraded` (a retry's shown since
+    /// stays), and the session's end clears the writer's, however it ends: the next session's
+    /// writer knows nothing of it.
+    #[tokio::test]
+    async fn the_writers_degraded_is_its_own_and_ends_with_the_session() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let p = pipeline("", "flush: { seconds: 3600 }", "");
+        let (mut core, _control, status) = w.core(&p, &["a"]);
+        let mut s = Session::open(&mut core).await.unwrap().unwrap();
+        let writer = |why: Option<&str>| Some(WriterEvent::Degraded(why.map(str::to_owned)));
+        let shown = || status.borrow().degraded.clone();
+        s.writer_event(writer(Some("table public.a: throttled")))
+            .await
+            .unwrap();
+        assert_eq!(shown().as_deref(), Some("table public.a: throttled"));
+        s.core
+            .update(|st| st.degraded = Some("transient sink failure: a retry's".into()));
+        s.writer_event(writer(None)).await.unwrap();
+        assert_eq!(
+            shown().as_deref(),
+            Some("transient sink failure: a retry's"),
+            "the writer's recovery leaves a retry's text"
+        );
+        s.core.update(|st| st.degraded = None);
+        s.writer_event(writer(Some("table public.a: throttled")))
+            .await
+            .unwrap();
+        drop(s);
+        assert_eq!(shown(), None, "the session's end clears the writer's");
+    }
+
+    /// DA-OPS-17: a schema change's apply that fails transiently, then permanently, halts the
+    /// table and leaves nothing degraded.
+    #[tokio::test]
+    async fn an_apply_halted_after_retries_leaves_nothing_degraded() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let p = pipeline("", "flush: { seconds: 3600 }", "");
+        let (core, _control, status) = w.core(&p, &["a"]);
+        w.sink
+            .fail(SinkOp::Evolve, Some(&t("a")), 2, || SinkError::Transient {
+                reason: "throttled".into(),
+            });
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (rx, at_halt) = (status.clone(), seen.clone());
+        w.sink.fail(SinkOp::Evolve, Some(&t("a")), 1, move || {
+            *at_halt.lock().unwrap() = rx.borrow().degraded.clone();
+            SinkError::Permanent {
+                reason: "refused".into(),
+            }
+        });
+        let note = SchemaChange::AddColumn(ColumnSchema::new("note", V::Text, "text"));
+        let outcome = core.evolver().evolve(&t("a"), vec![note]).await.unwrap();
+        assert!(
+            matches!(outcome, Err(HaltReason::SinkRejected { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("table public.a: throttled"),
+            "shown while retried"
+        );
+        assert_eq!(status.borrow().degraded, None, "cleared by the halt");
     }
 
     #[tokio::test]

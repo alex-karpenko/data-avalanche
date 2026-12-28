@@ -235,6 +235,22 @@ describe("a pipeline's page", () => {
     expect(t.querySelector('.code')).toBeNull();
   });
 
+  it('says why it retries, under its header, and nothing once it no longer does', async () => {
+    const t = await render();
+    expect(t.querySelector('.retrying')).toBeNull();
+    t.page.figures = { ...liveFigures(), actual: 'starting', worker: { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' } };
+    await settle();
+    expect(t.querySelector('.retrying')?.textContent).toBe('Retrying: transient sink failure: Topic authorization failed');
+    expect(t.querySelector('.retrying')?.getAttribute('role')).toBe('status');
+    t.page.figures = liveFigures();
+    await settle();
+    expect(t.querySelector('.retrying')).toBeNull();
+    // In error, the text its last status kept is no retry.
+    t.page.figures = { ...liveFigures(), actual: 'error', worker: { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' } };
+    await settle();
+    expect(t.querySelector('.retrying')).toBeNull();
+  });
+
   it('says when the generation has no such pipeline', async () => {
     const t = await render({ missing: true });
     expect(t.querySelector('[role="alert"]')?.textContent).toBe('There is no pipeline orders-pg in the generation this node runs.');

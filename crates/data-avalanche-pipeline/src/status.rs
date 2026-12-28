@@ -1,6 +1,7 @@
 //! What a running worker shows and takes: its status, the commands it obeys, why it ended, and
 //! the timings its retries use.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
@@ -123,7 +124,8 @@ pub struct WorkerStatus {
     /// How far the stream reads behind the source's newest change, read every heartbeat (MySQL
     /// and MariaDB, `data_avalanche_binlog_lag_seconds`).
     pub source_behind: Option<Duration>,
-    /// Sink commits or state writes are failing and being retried (the last error).
+    /// A call that fails and is retried, by its last error: a commit, a state write, or a
+    /// start's source or sink call (DA-OPS-17).
     pub degraded: Option<String>,
     pub halted: BTreeMap<TableRef, HaltReason>,
     pub snapshots: BTreeMap<TableRef, SnapshotProgress>,
@@ -364,6 +366,59 @@ impl WorkerStatus {
             self.warnings.remove(0);
             self.warnings_dropped += 1;
         }
+    }
+}
+
+/// A failing call's last error, shown as the worker's `degraded` from its first failure until it
+/// ends, however it ends (DA-OPS-17): a retry loop's (`retry`, `write_retry`, `sink_retry`, a
+/// schema change's apply), or the session's writer's. [`Self::failed`] overwrites whatever is
+/// shown: the last error wins. [`Self::recovered`], and the drop, clear only this one's own
+/// text: the writer's, or another call's shown since, stays.
+///
+/// `S` is the status sender, borrowed by a retry loop, owned (a clone) by a session, whose drop
+/// clears its writer's text however the session ends.
+pub(crate) struct Retrying<S: Borrow<watch::Sender<WorkerStatus>>> {
+    status: S,
+    shown: Option<String>,
+}
+
+impl<S: Borrow<watch::Sender<WorkerStatus>>> Retrying<S> {
+    pub fn new(status: S) -> Self {
+        Self {
+            status,
+            shown: None,
+        }
+    }
+
+    fn sender(&self) -> &watch::Sender<WorkerStatus> {
+        Borrow::borrow(&self.status)
+    }
+
+    /// Shows `error` as `degraded`, in place of whatever is shown.
+    pub fn failed(&mut self, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        self.sender()
+            .send_modify(|st| st.degraded = Some(text.clone()));
+        self.shown = Some(text);
+    }
+
+    /// The call went through: `degraded` is cleared if it still shows this one's text.
+    pub fn recovered(&mut self) {
+        if let Some(text) = self.shown.take() {
+            self.sender().send_if_modified(|st| {
+                let own = st.degraded.as_deref() == Some(text.as_str());
+                if own {
+                    st.degraded = None;
+                }
+                own
+            });
+        }
+    }
+}
+
+impl<S: Borrow<watch::Sender<WorkerStatus>>> Drop for Retrying<S> {
+    fn drop(&mut self) {
+        self.recovered();
     }
 }
 

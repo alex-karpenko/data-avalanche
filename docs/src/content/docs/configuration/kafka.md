@@ -86,12 +86,17 @@ resource. Each follows from a call the sink makes and Kafka's authorization of i
   a new pipeline.
 - `DescribeConfigs` on the markers topic: every start fails after 30 s with `no cleanup.policy`,
   which doesn't name the authorization.
-- `Write` on a table's topic: its appends fail with `delivering a message: … Purged in queue`,
-  which doesn't name the authorization either.
+- `Write` on a table's topic: its appends fail with `the transaction failed with
+  TopicAuthorizationFailed: … Topic authorization failed`, and commit nothing.
+- `Write` on the markers topic: every transaction writes a marker record, so every one fails the
+  same way: a new table's at the start, any table's append.
 
-All but the first are retried: a start keeps the pipeline `starting`, and a failing append shows
-it degraded (`pipeline.degraded`). For a denied `Read` or group `Describe`, the node's log also
-carries librdkafka's warning naming the authorization.
+All but the first are retried until the ACL is granted, and the pipeline then goes on by itself.
+Meanwhile its status carries the last error as `degraded` (the `pipeline.degraded` event, and the
+console's pipeline page): a start keeps the pipeline `starting`, a failing append keeps it
+`running` with nothing committed ([A pipeline that retries](/data-avalanche/runbooks/halted-table/#a-pipeline-that-retries)).
+For a denied `Read` or group `Describe`, the node's log also carries librdkafka's warning naming
+the authorization.
 
 | Resource | Operations | For |
 |---|---|---|

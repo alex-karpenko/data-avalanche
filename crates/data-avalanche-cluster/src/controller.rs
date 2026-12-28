@@ -2587,6 +2587,33 @@ mod tests {
         status_doc_until(&docs, "stopped", |d| d.actual == ActualState::Stopped).await;
     }
 
+    /// DA-OPS-17: a start that retries a sink call is `starting` in `status.json`, its
+    /// `degraded` the call's last error, which every node's API answers; once the call goes
+    /// through, `running` with nothing degraded.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_retries_writes_why_into_its_status() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        f.sink
+            .fail(SinkOp::EnsureTable, None, 3_000, || SinkError::Transient {
+                reason: "Topic authorization failed (test)".into(),
+            });
+        let mut n = node("n1", &store, &docs, &f);
+        let starting = status_doc_until(&docs, "starting, degraded", |d| {
+            d.actual == ActualState::Starting && d.degraded.is_some()
+        })
+        .await;
+        assert_eq!(
+            starting.doc.degraded.as_deref(),
+            Some("transient sink failure: Topic authorization failed (test)")
+        );
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        let running =
+            status_doc_until(&docs, "running", |d| d.actual == ActualState::Running).await;
+        assert_eq!(running.doc.degraded, None);
+    }
+
     fn changed() -> SourceError {
         SourceError::SourceChanged(
             "BINLOG_SOURCE_CHANGED: binlog position f:4 was recorded on server 1, and the stream reaches server 2; binlog_purge_action is re_snapshot, so the pipeline starts again to recover from this server's position".into(),

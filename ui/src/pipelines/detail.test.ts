@@ -1,13 +1,43 @@
 import { describe, expect, it } from 'vitest';
 import { stamp } from '../lib/format';
 import { event, facts, iso, NOW, table } from '../model/fixtures';
-import type { SinkAt } from '../model/types';
-import { activity, codeLink, header, marks, position, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
+import type { Figures, SinkAt } from '../model/types';
+import { activity, codeLink, header, marks, position, retrying, sinkLines, snapshotPanel, sourceLines, tableLines } from './detail';
 import { detail, events, jobs, liveFigures } from './fixtures';
 
 const lease = () => facts().cluster!.pipelines[0];
 
 describe("a pipeline's page", () => {
+  it('says why it retries: a reconnect first, then a failing call, from its figures before its status', () => {
+    const fig = liveFigures();
+    expect(retrying(fig, detail())).toBeNull();
+    fig.worker = { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' };
+    expect(retrying(fig, detail())).toBe('Retrying: transient sink failure: Topic authorization failed');
+    fig.worker.reconnecting = 'transient source error: connection refused';
+    expect(retrying(fig, detail())).toBe('Reconnecting to the source: transient source error: connection refused');
+    // A worker's figures win over the status: it no longer retries.
+    fig.worker = { lag_seconds: 1, degraded: null };
+    expect(retrying(fig, detail({ degraded: 'transient source error: x' }))).toBeNull();
+    // No worker's figures (the owner not asked yet): the status says it.
+    expect(retrying(null, detail({ degraded: 'transient source error: x' }))).toBe('Retrying: transient source error: x');
+    expect(retrying(null, null)).toBeNull();
+  });
+
+  it('says it retries only while it is starting or running, its figures\' state before its status\'s', () => {
+    const failing = { lag_seconds: null, degraded: 'transient sink failure: Topic authorization failed' };
+    const fig = (actual: Figures['actual']): Figures => ({ ...liveFigures(), actual, worker: failing });
+    expect(retrying(fig('starting'), detail())).toBe('Retrying: transient sink failure: Topic authorization failed');
+    for (const actual of ['error', 'paused', 'stopped'] as const) {
+      expect(retrying(fig(actual), detail()), actual).toBeNull();
+      expect(retrying(null, detail({ actual_state: actual, degraded: 'transient source error: x' })), actual).toBeNull();
+    }
+    // The figures' state wins: a status still `running` doesn't show a stopped worker's text.
+    expect(retrying(fig('error'), detail({ actual_state: 'running' }))).toBeNull();
+    expect(retrying(null, detail({ actual_state: 'starting', degraded: 'transient source error: x' }))).toBe(
+      'Retrying: transient source error: x',
+    );
+  });
+
   it("links a halt code to its entry in the reference, anchored by the code in lower case", () => {
     expect(codeLink('WAL_SOURCE_CHANGED')).toBe('https://alex-karpenko.github.io/data-avalanche/reference/halt-codes/#wal_source_changed');
   });
