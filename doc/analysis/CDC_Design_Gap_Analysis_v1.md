@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-29
+updated: 2026-12-30
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -2621,6 +2621,26 @@ M21i (`doc/v1.5/M21i-console-consistency.md`), merged 2026-12-28 (#132). No spec
 - **Rules:** `CLAUDE.md`, "Console rules (`ui/`)".
 - **Docs:** `console.md` (the Overview, Pipelines and a pipeline's page), `Admin_Console.md`
   §4.8 and the mockups 01, 05 and 06.
+
+## 119. 1.5.0 released (2026-12-30)
+
+`v1.5.0` is tagged on `6f91ad8` (#135's squash commit); `release.yml` run 52615094520 published the
+images (`1.5.0`, `1.5` and `latest`, amd64 and arm64), the chart and the GitHub release on
+2026-12-29 (`doc/v1.5/v1.5.0-release.md`). The release found no gap in the product. The upgrade from
+1.4.0 and the rollback were run on Kubernetes under writes, the first time a release did so: no row
+missing or doubled, no pipeline in `error` (PostgreSQL and MySQL pipelines). Two test faults
+were fixed: the E2E harness took its nodes' ports from the range the system gives out (#135), and
+CI's port reservation didn't wait for a closed connection (#136).
+
+Left for the next release's refresh: `svelte` 5.63.1 and the test setup's `amazon/aws-cli` 2.44.10,
+released between the bump and the tag. The 6 open Dependabot alerts are the prototypes'.
+
+Carried past 1.5.0: DA-SRC-45 (a Kafka topic created after the start is read from the next start),
+DA-SINK-22 (waits for delta-rs's `domainMetadata`), and what `doc/v1.5/README.md` lists under
+"Carried, not planned".
+
+Open (v1): 0, unchanged.
+
 ---
 
 ### Counts (by status)
