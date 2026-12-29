@@ -321,7 +321,8 @@ them; create `ui/src/kinds.test.ts`.
 - **Known limit, left as it is:** a list with a running snapshot, an `away` and an error note at once,
   and node names as long as a pod's (`data-avalanche-0`), is 1367 px wide at 1280 px. The name
   columns' floor caused it; without the floor the names were squeezed instead. The fix moves the
-  note, a layout change of its own (`Admin_Console.md` §4.8).
+  note, a layout change of its own (`Admin_Console.md` §4.8). **Fixed 2026-12-29,** after M21i, in a
+  PR of its own: the note has its own line under the row.
 
 ## After the last task
 

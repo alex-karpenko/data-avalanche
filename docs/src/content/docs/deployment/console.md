@@ -160,7 +160,9 @@ The sign-in page follows the choice too. Clearing the site's data returns to Aut
 **Pipelines** lists every pipeline, the worst first: its state, its source and its sink (a column
 each), the node that runs it (`away` when that isn't its owner on the ring, after a failover), its
 lag over 6 hours against its target, its changes a minute, its last commit, its tables (how many are
-halted), and its snapshot (the running job's progress and ETA, else the last job's outcome).
+halted), and its snapshot (the running job's progress and ETA, else the last job's outcome). A state
+that needs a reason has it on a line under the row: the error, who paused or stopped the pipeline
+and when, or which node can't be reached.
 
 The Source column names the source's type and the database (`PostgreSQL shop`; a MariaDB source
 reads `MySQL shop`), or a Kafka source's prefix (its topic template when it has no prefix). The Sink
@@ -169,8 +171,9 @@ store: `Object store lake/shop (parquet)`), or a Kafka sink's prefix (its topic 
 has no `{prefix}`). Neither shows a host, a broker or a URL: the addresses are on the pipeline's
 page. Each of the two columns has a set share of the table, and a longer name is cut: hovering over
 it shows it whole. In a narrow window they keep the type and some of the name, and the page scrolls
-sideways. The lag's value is beside its line in a wide window and under it in one narrower than
-1440 px, and the snapshot's progress wraps when a row runs out of room.
+sideways. The lag's value is beside its line, and `away` beside its node, in a wide window; in one
+narrower than 1440 px they are under them. A long pipeline id wraps in a window narrower than
+1600 px, and the snapshot's progress wraps when a row runs out of room.
 
 The filters (by state, node, source type, sink type and name) and the sort (a column's heading) are
 kept in the page's address, so a link shows the same view and Back returns to it. The source and

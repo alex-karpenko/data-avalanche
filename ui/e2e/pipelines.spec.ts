@@ -129,6 +129,57 @@ test("with names as long as real ones, neither the list nor the pipeline's page 
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 });
 
+test('a busy list fits: long ids, an away, a running snapshot and a note at once, with nodes named as pods', async ({ page }) => {
+  // The page's own reads get two more pipelines, held by pods: one paused, by a long name, and one
+  // copying. The live stream has no figures for them, so they stay as they are here.
+  const [paused, copying] = ['commerce-orders-postgres-to-lakehouse', 'billing_invoices_mysql_prod_to_kafka'];
+  const actor = 'oleksii.karpenko@platform.eu-west-1.example.internal';
+  const at = new Date().toISOString();
+  const add = (path: string, more: (json: any) => void) =>
+    page.route(
+      (url) => url.pathname === path,
+      async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        more(json);
+        await route.fulfill({ response, json });
+      },
+    );
+  await add('/v1/pipelines', (json) => {
+    for (const p of json.pipelines as Ends[]) lengthen(p);
+    const of = (id: string, state: string) => ({ ...json.pipelines[0], id, name: id, desired_state: state, actual_state: state, holder: 'data-avalanche-0' });
+    json.pipelines.push(of(paused, 'paused'), of(copying, 'running'));
+  });
+  await add('/v1/cluster/status', (json) => {
+    for (const id of [paused, copying]) json.pipelines.push({ ...json.pipelines[0], id, holder: 'data-avalanche-0', ring_owner: 'data-avalanche-1' });
+  });
+  await add('/v1/snapshots', (json) =>
+    json.jobs.push({ job_id: `${copying}~019ab5d07c3a7d5e8f0a1b2c6e1d2c3b`, pipeline: copying, status: 'running', tables: [], rows_done: 41, estimate: 100, rate: null, eta_seconds: 1320, requested_at: at, requested_by: actor, requested_role: 'operator', note: null, retry_of: null, truncate: false, cancel: null, finished_at: null, error: null }),
+  );
+  await add('/v1/events', (json) =>
+    json.events.unshift({ key: `${at}-pause`, at, kind: 'action.pipeline.pause', node: 'data-avalanche-0', severity: 'info', pipeline: paused, text: `pause ${paused}`, actor: { name: actor, role: 'operator' }, outcome: 'accepted' }),
+  );
+  await signedIn(page, '/ui/pipelines');
+  const row = (id: string) => page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${id}"]`) });
+  await expect(row(paused).locator('.away')).toBeVisible();
+  await expect(row(copying)).toContainText('41% · ETA');
+  const note = page.locator('tbody tr', { hasText: `by ${actor}` });
+  await expect(note).toBeVisible();
+  // In a system font as wide as Linux's too, and in a wider window.
+  for (const font of ['system-ui', 'Verdana, "DejaVu Sans", sans-serif']) {
+    await page.evaluate((f) => (document.body.style.fontFamily = f), font);
+    for (const width of [1280, 1440]) {
+      await page.setViewportSize({ width, height: 720 });
+      await fits(page);
+    }
+  }
+  // The note has a line of its own, and a click on it opens the pipeline.
+  expect(await note.locator('a').count()).toBe(0);
+  await note.getByText(actor).click();
+  await expect(page).toHaveURL(new RegExp(`/ui/pipelines/${paused}$`));
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 test('an action on the pipelines selected', async ({ page }) => {
   await signedIn(page, '/ui/pipelines');
   await page.check(`input[aria-label="Select ${pipeline}"]`);

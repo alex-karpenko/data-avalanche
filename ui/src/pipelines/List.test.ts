@@ -110,6 +110,33 @@ describe('the pipeline list', () => {
     expect(row.textContent).toContain('21 s / 15 s');
   });
 
+  it("has a state's note on a line of its own under its row, which opens the pipeline too", () => {
+    const why = 'connecting to pg-prod-replica:5432: connection refused';
+    for (const role of ['operator', 'viewer'] as const) {
+      const { t, router } = render({
+        role,
+        prepare: (m) => {
+          m.facts.tables = m.facts.tables.filter((x) => x.halt === null);
+          Object.assign(m.facts.figures['orders-pg'], { actual: 'error', error: why, tables: [] });
+        },
+      });
+      const row = t.querySelector('a.open[href="/ui/pipelines/orders-pg"]')!.closest('tr')!;
+      const columns = t.querySelectorAll('thead th').length;
+      expect(row.querySelectorAll('td')).toHaveLength(columns);
+      expect(row.textContent).not.toContain(why);
+      const note = row.nextElementSibling as HTMLElement;
+      expect(note.textContent?.trim()).toBe(why);
+      // It spans the table: no column is as wide as its words.
+      expect([...note.querySelectorAll('td')].reduce((n, td) => n + td.colSpan, 0)).toBe(columns);
+      // Only the pipelines that have a note have the line: orders-pg, and inventory, paused.
+      expect([...t.querySelectorAll('tr.why')].map((r) => r.textContent?.trim())).toEqual([why, 'by Oleksii, 2 h ago']);
+      note.querySelector<HTMLElement>('td:last-child')!.click();
+      expect(router.path).toBe('/ui/pipelines/orders-pg');
+      unmount(mounted!);
+      mounted = undefined;
+    }
+  });
+
   it('shows the view its address names, and changes the address in place', () => {
     const { t, router } = render({ path: '/ui/pipelines?show=attention&sort=pipeline' });
     expect(ids(t)).toEqual(['billing-mysql', 'inventory', 'orders-pg']);
