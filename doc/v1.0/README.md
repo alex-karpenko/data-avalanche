@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-27
+updated: 2026-12-30
 domain: Architecture
 tags: [v1, implementation-plan, index, conventions]
 ---
@@ -119,7 +119,9 @@ checklist, in order:
 5. **One PR** carries the refresh, the verification notes, the consistency fixes and the bump.
 6. **After the merge, tag `v<version>`.** `release.yml` re-runs `cargo xtask audit --check` and
    refuses a tag that fails it. It doesn't re-run the dependency check: a dependency released
-   between the refresh and the tag waits for the next release.
+   between the refresh and the tag waits for the next release. The workflow writes
+   only GitHub's list of merged PRs: put the release's notes (its index's "release notes" section)
+   above it by hand.
 
 ## Commit conventions for implementation work
 
