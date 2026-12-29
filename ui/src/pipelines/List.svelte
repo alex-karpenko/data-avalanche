@@ -16,6 +16,7 @@
   } from '../lib/actions';
   import Dialog from '../lib/Dialog.svelte';
   import { ago, span } from '../lib/format';
+  import Joints from '../lib/Joints.svelte';
   import { rowsNav } from '../lib/lists';
   import { failingNotice, failures, staleNotice } from '../lib/notices';
   import type { Router } from '../lib/router.svelte';
@@ -147,7 +148,6 @@
     { column: 'commit', label: 'Last commit', width: 'w10' },
     { column: null, label: 'Tables' },
     { column: null, label: 'Snapshot' },
-    { column: null, label: '' },
   ];
 </script>
 
@@ -259,11 +259,12 @@
   </thead>
   <tbody>
     {#each shown as r (r.id)}
-      <tr class={{ selected: selected.includes(r.id) }}>
+      {const noted = $derived(r.state.note !== null)}
+      <tr class={{ selected: selected.includes(r.id), noted }}>
         {#if can}
           <td><input type="checkbox" aria-label="Select {r.id}" checked={selected.includes(r.id)} onchange={() => toggle(r.id)} /></td>
         {/if}
-        <td><a class="open" href={href(r.id)}>{r.id}</a></td>
+        <td><a class={['open', { long: r.id.length > 20 }]} href={href(r.id)}><Joints text={r.id} /></a></td>
         <td><span class="chip {r.state.tone}">{r.state.label}</span></td>
         <td class="from">{@render end(r.from)}</td>
         <td class="to">{@render end(r.to)}</td>
@@ -276,8 +277,14 @@
         <td class="tick">{r.lastCommit === null ? '—' : ago(r.lastCommit, now)}</td>
         <td>{r.halted > 0 ? `${r.tables - r.halted} of ${r.tables}` : r.tables}</td>
         <td class="snapshot">{r.snapshot ?? '—'}</td>
-        <td class="note muted">{r.state.note ?? ''}</td>
       </tr>
+      {#if noted}
+        <!-- The state's note, from under the state to the table's edge: more of the row above. -->
+        <tr class={['why', { selected: selected.includes(r.id) }]}>
+          <td colspan={can ? 2 : 1}></td>
+          <td colspan={headings.length - 1}><div class="note muted">{r.state.note}</div></td>
+        </tr>
+      {/if}
     {:else}
       <tr><td colspan={headings.length + (can ? 1 : 0)} class="muted">No pipeline shown: change the filters.</td></tr>
     {/each}
@@ -370,8 +377,16 @@
     cursor: pointer;
   }
   tbody tr:hover,
+  tbody tr:hover + .why,
+  tbody tr:has(+ .why:hover),
   tr.selected {
     background: var(--bg);
+  }
+  .noted td {
+    border-bottom: none;
+  }
+  .why td {
+    padding-top: 0;
   }
   /* The two names have a set share of the table, and a longer one is cut; its title has it whole.
      `contain` keeps a name from widening its column; `min-width` keeps the type and a few letters
@@ -386,6 +401,10 @@
   .snapshot {
     white-space: normal;
   }
+  /* A `<wbr>` breaks a line even where `nowrap` holds it. */
+  .open :global(wbr) {
+    display: none;
+  }
   /* The lag's value is beside its line or, in a narrower window, under it: by the window's width
      alone, so a row's height never changes with the value. A row without a line keeps its place. */
   .spark {
@@ -399,6 +418,15 @@
     .spark,
     .now {
       display: block;
+    }
+    /* A row has two lines here, so a long id may take both; a usual one keeps to one. */
+    .open.long {
+      display: inline-block;
+      min-width: 17ch;
+      white-space: normal;
+    }
+    .open.long :global(wbr) {
+      display: inline;
     }
   }
   .end {
@@ -416,8 +444,12 @@
   .away {
     color: var(--orange);
   }
+  /* An error's text has a host's whole name in it: `contain` keeps it from widening the columns it
+     spans, so a row's columns are the same with a note as without. */
   .note {
+    contain: inline-size;
     white-space: normal;
+    overflow-wrap: anywhere;
   }
   .stale {
     opacity: 0.55;

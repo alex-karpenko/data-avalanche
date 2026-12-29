@@ -38,4 +38,29 @@ describe("a list's rows", () => {
     links[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
     expect(document.activeElement).toBe(links[1]);
   });
+
+  it("take a row with no link of its own as more of the row above it", () => {
+    const table = list(['a', 'b', 'c']);
+    const [a, b] = table.querySelectorAll('tbody tr');
+    for (const tr of [a, b]) tr.insertAdjacentHTML('afterend', '<tr class="more"><td colspan="3">why</td></tr>');
+    const went: string[] = [];
+    rowsNav((to) => went.push(to))(table);
+    table.querySelectorAll<HTMLElement>('.more td')[1].click();
+    expect(went).toEqual(['/ui/tables/b']);
+    const links = table.querySelectorAll<HTMLAnchorElement>('a.open');
+    links[0].focus();
+    links[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(document.activeElement).toBe(links[1]);
+    links[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    expect(document.activeElement).toBe(links[0]);
+  });
+
+  it('do nothing on a click in a list with no row to open', () => {
+    const table = document.createElement('table');
+    table.innerHTML = '<tbody><tr><td>No table shown</td></tr></tbody>';
+    const went: string[] = [];
+    rowsNav((to) => went.push(to))(table);
+    table.querySelector('td')!.click();
+    expect(went).toEqual([]);
+  });
 });

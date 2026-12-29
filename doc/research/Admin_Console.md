@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-29
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1, v1.5]
 ---
@@ -362,10 +362,16 @@ config, metric or event. Mockups 01, 05 and 06 are updated to it.
   others leave, and a name longer than its column is cut (whole in its `title`). They have a floor
   (14 and 23 characters' width): a narrower window scrolls sideways. A list of names with a fixed
   widest width (32 characters) still scrolled sideways with the sparklines drawn.
-  **Known limit:** with a running snapshot, an `away` and an error note in the list together, and a
-  pod's name for the node (`data-avalanche-0`), the list is 1367 px wide at 1280 px, and the end of
-  the note is off the screen: one long word holds the note's column at 149 px. The fix is to move
-  the note out of a column of its own (under the state, or on a line of its own).
+- **A state's note has a line of its own (2026-12-29),** under its pipeline's row, from the state to
+  the table's edge; a click on it opens the pipeline, and ↑ and ↓ pass it. In a column of its own
+  (the mockup's last) its longest word widened the table: an error with a database's whole host
+  name made the list 1533 px wide at 1280 px and 1601 px at 1440 px, with nodes named as pods. The
+  columns are now as wide with notes as without. Under the state, in its cell, was the other choice:
+  an error would wrap there over many lines.
+- **A long pipeline id wraps in a narrow window (2026-12-29):** below 1440 px, where the lag's value
+  is under its line and a row has two lines anyway, an id over 20 characters wraps at its joints;
+  held on one line, ids of 36 characters made the list 1371 px wide at 1280 px. From 1440 px on, it
+  stays on one line.
 - **A row's height doesn't follow its lag.** The value is beside the sparkline, or under it below
   1440 px: by the window's width alone, never by the value's length (tables stay still while their
   values tick). The snapshot's progress and a state's note still wrap.
