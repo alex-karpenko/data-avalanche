@@ -4,7 +4,7 @@
 //! says what is newest, [`check`] compares them, and [`Report::lines`] is what the command prints.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -486,12 +486,50 @@ fn docker_run_images(text: &str) -> Vec<String> {
 
 fn images(root: &Path, items: &mut Vec<Item>) -> Result<(), String> {
     let compose = "test-infra/compose.yaml";
-    for line in read(root, compose)?.lines() {
-        if let Some(item) = compose_image(line).and_then(|r| image_item(&r, compose)) {
+    let text = read(root, compose)?;
+    let built = built_images(&text).map_err(|e| format!("{compose}: {e}"))?;
+    for line in text.lines() {
+        if let Some(item) = compose_image(line)
+            .filter(|r| !built.contains_key(r))
+            .and_then(|r| image_item(&r, compose))
+        {
             items.push(item);
         }
     }
-    let docker = "deploy/docker/Dockerfile";
+    dockerfile_images(root, "deploy/docker/Dockerfile", items)?;
+    // An image built here is on no registry: what it is built from is.
+    for context in built.values() {
+        let context = context.trim_start_matches("./");
+        dockerfile_images(root, &format!("test-infra/{context}/Dockerfile"), items)?;
+    }
+    Ok(())
+}
+
+/// The images the compose file builds itself (a service with `build`), each with its context.
+fn built_images(compose: &str) -> Result<BTreeMap<String, String>, String> {
+    #[derive(Deserialize)]
+    struct Compose {
+        services: BTreeMap<String, Service>,
+    }
+    #[derive(Deserialize)]
+    struct Service {
+        image: Option<String>,
+        build: Option<Build>,
+    }
+    #[derive(Deserialize)]
+    struct Build {
+        context: String,
+    }
+    let compose: Compose = serde_saphyr::from_str(compose).map_err(|e| e.to_string())?;
+    Ok(compose
+        .services
+        .into_values()
+        .filter_map(|s| Some((s.image?, s.build?.context)))
+        .collect())
+}
+
+/// The images `docker`, a Dockerfile, names: its `# syntax` frontend and each `FROM`.
+fn dockerfile_images(root: &Path, docker: &str, items: &mut Vec<Item>) -> Result<(), String> {
     for line in read(root, docker)?.lines() {
         if let Some(item) = syntax_frontend(line).and_then(|r| image_item(&r, docker)) {
             items.push(item);
@@ -775,6 +813,19 @@ impl Live {
                     .into_iter()
                     .flatten()
                     .filter_map(|t| t.as_str().map(String::from)),
+            );
+        } else if first == "quay.io" {
+            // The active tags, the newest first; the registry's own list is the oldest first.
+            let repo = &name["quay.io/".len()..];
+            let json = self.json(&format!(
+                "https://quay.io/api/v1/repository/{repo}/tag/?limit=100&onlyActiveTags=true"
+            ))?;
+            tags.extend(
+                json["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["name"].as_str().map(String::from)),
             );
         } else if first.contains('.') || first.contains(':') {
             return Err(format!("no lookup for the registry {first}"));
@@ -1114,6 +1165,49 @@ mod tests {
                 "prom/prometheus:v3.16.0",
                 "ghcr.io/yannh/kubeconform:v0.8.0",
                 "rhysd/actionlint:1.7.12",
+            ]
+        );
+    }
+
+    /// An image the compose file builds is on no registry (`UNKNOWN` failed the release's check):
+    /// its Dockerfile's base is inventoried instead.
+    #[test]
+    fn an_image_built_here_is_inventoried_by_its_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "test-infra/compose.yaml",
+            "services:\n  kafka:\n    image: apache/kafka:4.4.0\n  connect:\n    \
+             build: { context: ./manual/connect, args: { V: \"1\" } }\n    image: ours-connect:3.8.0\n",
+        );
+        write(
+            "test-infra/manual/connect/Dockerfile",
+            "FROM quay.io/debezium/connect:3.8.0.Final\nARG V=1\n",
+        );
+        write(
+            "deploy/docker/Dockerfile",
+            "FROM rust:1.100.1-trixie AS build\n",
+        );
+        let mut items = Vec::new();
+        images(dir.path(), &mut items).unwrap();
+        let found: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.current.as_str(), i.pinned_in.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("apache/kafka", "4.4.0", "test-infra/compose.yaml"),
+                ("rust", "1.100.1-trixie", "deploy/docker/Dockerfile"),
+                (
+                    "quay.io/debezium/connect",
+                    "3.8.0.Final",
+                    "test-infra/manual/connect/Dockerfile"
+                ),
             ]
         );
     }
