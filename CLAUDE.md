@@ -5,8 +5,9 @@
 ## What this project is
 
 A **Rust-based Change Data Capture (CDC) system** that replicates row-level changes from
-PostgreSQL and MySQL into **lakehouse tables on cloud object storage** (S3, GCS, Azure Blob), or
-into Kafka topics. The target is **pluggable per pipeline** (`sink.type`, required, no default):
+PostgreSQL, MySQL and MariaDB, or the changes in Kafka topics (`source.type: kafka`, from 1.5.0),
+into **lakehouse tables on cloud object storage** (S3, GCS, Azure Blob), or into Kafka topics. The
+target is **pluggable per pipeline** (`sink.type`, required, no default):
 
 - **Delta Lake** via `delta-rs` — the v1 mirror sink (MERGE commits deletes + upserts atomically);
   from 1.3.0 also **changelog mode** (`sink.write_mode: changelog`: every change appended, in
@@ -53,8 +54,8 @@ what is where. What the tree doesn't say:
   acceptance runs (`--test load`); `crates/data-avalanche-api/openapi.json` is checked in.
 - `xtask/`: `cargo xtask docs | deps | audit | bench | chaos | soak`. `dependency-exceptions.yaml`
   and `.cargo/audit.toml` are the release gates' holds.
-- `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Kafka and
-  its schema registry, Jaeger),
+- `test-infra/`: `compose.yaml` (every source server the tests use, RustFS, Azurite, Kafka, its
+  schema registry and Debezium Connect, Jaeger),
   `up.sh`/`down.sh`, `k3s.sh`, `manual/`. `.github/workflows/`: `ci.yml` (PRs), `cache.yml`
   (main: the Rust build cache `ci.yml` restores), `cloud.yml` (real clouds), `weekly.yml` (older
   servers), `docs.yml`, `release.yml` (tags `v*`).
@@ -147,8 +148,15 @@ checkbox, release note) is never proof: verify against the compiled crate or a r
 - **PostgreSQL:** logical replication via `pgoutput`, WAL/LSN, replication slots, publications
 - **MySQL:** binlog / GTID-set, row-based replication (`binlog_row_image = FULL`); MariaDB via the
   MySQL path — **in v1** (D-V1.5; GTID dialect proven, S-MY9)
-- **Client crates (proven 2026-09-26, `prototypes/source-capability/`):** PG `pgwire-replication =0.5.0`
-  is transport-only — **the pgoutput decoder is ours**; MySQL/MariaDB `mysql_async =0.37.1` binlog stream
+- **Kafka (`rdkafka`, 1.5.0):** a topic is a table: Debezium's envelope or upsert topics, in JSON with
+  its schemas, Avro or Protobuf (`data-avalanche-codec` decodes, the registry client is shared with
+  the sink in `data-avalanche-kafka`). We assign the partitions (its consumer group only shows
+  lag tools the offsets), the pipeline's state keeps the offsets, reads are `read_committed`. It has
+  no keyset snapshot and can't fetch rows (`SourceCapabilities`): a snapshot replays the topic
+  inside the stream
+- **Client crates (proven 2026-09-26, `prototypes/source-capability/`):** PG `pgwire-replication`
+  (`=0.6.0`; the probes ran 0.5.0) is transport-only — **the pgoutput decoder is ours**;
+  MySQL/MariaDB `mysql_async =0.37.1` binlog stream
   (+ own MariaDB `GTID_EVENT` decode, + payload guard DA-SRC-12). Install one rustls `CryptoProvider`
   at process start (two providers are linked — DA-DEP-5).
 
@@ -193,7 +201,7 @@ checkbox, release note) is never proof: verify against the compiled crate or a r
 
 ### Type mapping chain
 ```
-DB wire format → ColumnValue (decode) → Arrow + logical tag (accumulate) → sink schema (Hop 3a Iceberg / 3b Delta)
+DB wire format → ColumnValue (decode) → Arrow + logical tag (accumulate) → sink schema (Hop 3a Iceberg / 3b Delta / 3c files and Kafka messages)
 ```
 Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIGINT UNSIGNED` →
 `decimal(20,0)`; Delta has no `uuid`/`time` (→ string); Iceberg `timestamp` = no tz but Delta
@@ -278,8 +286,8 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   `test-infra/up.sh`), `DATA_AVALANCHE_GCS_BUCKET` + `GOOGLE_SERVICE_ACCOUNT_PATH` (real GCS),
   `DATA_AVALANCHE_SKIP_GCS`, `DATA_AVALANCHE_CLOUD=s3|azure` (real clouds). The E2E suite and its
   neighbours add `E2E_SOURCE`, `MYSQL`, `PG_PORT`, `PG_REPLICA` / `PG_SYNC_REPLICA`, `E2E_STORE`,
-  `LOAD`, `BROWSER`, `K3S` (all `DATA_AVALANCHE_`-prefixed). `DATA_AVALANCHE_UI=required` makes a
-  build fail without `ui/dist` (run `npm run build` in `ui/` first). E2E runs share the test
+  `E2E_CONNECT`, `LOAD`, `BROWSER`, `K3S` (all `DATA_AVALANCHE_`-prefixed).
+  `DATA_AVALANCHE_UI=required` makes a build fail without `ui/dist` (run `npm run build` in `ui/` first). E2E runs share the test
   servers: never run two at once. Plain `cargo test` stays hermetic.
 - **Credentials and keys.** Never print, search for or record credentials, or the path to a key
   file, in docs, code or output. When a command needs Oleksii's credentials, ask him to run it with

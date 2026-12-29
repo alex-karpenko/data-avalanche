@@ -2574,7 +2574,7 @@ of Phase 4: a job's truncate has no partition and offset).
 
 ## 118. 1.5.0 M21i: the console's sources and sinks shown alike (2026-12-28)
 
-M21i (`doc/v1.5/M21i-console-consistency.md`) is on its branch, not yet merged. No spec patch: no
+M21i (`doc/v1.5/M21i-console-consistency.md`), merged 2026-12-28 (#132). No spec patch: no
 `doc/specs/` file describes the console's texts. Only `ui/`, docs and rules changed.
 - **The findings (DA-API-26),** from the manual tests (Oleksii, 2026-12-28): the Sink panel's title
   named its type and the Source panel's didn't; the pipeline list's source filter had no Kafka;
