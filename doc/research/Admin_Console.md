@@ -368,10 +368,12 @@ config, metric or event. Mockups 01, 05 and 06 are updated to it.
   name made the list 1533 px wide at 1280 px and 1601 px at 1440 px, with nodes named as pods. The
   columns are now as wide with notes as without. Under the state, in its cell, was the other choice:
   an error would wrap there over many lines.
-- **A long pipeline id wraps in a narrow window (2026-12-29):** below 1440 px, where the lag's value
-  is under its line and a row has two lines anyway, an id over 20 characters wraps at its joints;
-  held on one line, ids of 36 characters made the list 1371 px wide at 1280 px. From 1440 px on, it
-  stays on one line.
+- **A long pipeline id wraps in a narrow window (2026-12-29):** an id over 20 characters wraps at its
+  joints. Held on one line, ids of 36 characters made the list 1371 px wide at 1280 px. It wraps below
+  1600 px, not 1440: a Linux system font (DejaVu Sans; Verdana is as wide) is wider than macOS's,
+  and there the list was 50 px too wide at 1280 px in CI, and 1518 px at 1440 px on Verdana. For the
+  same reason `away` is under the node's name below 1440 px, and the lag's heading may wrap; the
+  other headings hold their columns still while the values tick.
 - **A row's height doesn't follow its lag.** The value is beside the sparkline, or under it below
   1440 px: by the window's width alone, never by the value's length (tables stay still while their
   values tick). The snapshot's progress and a state's note still wrap.

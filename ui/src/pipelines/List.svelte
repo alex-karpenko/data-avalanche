@@ -405,7 +405,8 @@
   .open :global(wbr) {
     display: none;
   }
-  /* The lag's value is beside its line or, in a narrower window, under it: by the window's width
+  /* The lag's value is beside its line or, in a narrower window, under it, as `away` is under its
+     node: by the window's width
      alone, so a row's height never changes with the value. A row without a line keeps its place. */
   .spark {
     display: inline-block;
@@ -416,10 +417,19 @@
   }
   @media (max-width: 1439px) {
     .spark,
-    .now {
+    .now,
+    .away {
       display: block;
     }
-    /* A row has two lines here, so a long id may take both; a usual one keeps to one. */
+    /* The lag's heading alone may wrap: its line holds the column. The other headings hold theirs
+       while the values tick. */
+    th.ws14 {
+      white-space: normal;
+    }
+  }
+  /* A long id takes two lines, a usual one keeps to one. In a system font as wide as Linux's
+     (DejaVu Sans) a long id on one line is too much at 1440 px as well. */
+  @media (max-width: 1599px) {
     .open.long {
       display: inline-block;
       min-width: 17ch;

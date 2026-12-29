@@ -165,7 +165,14 @@ test('a busy list fits: long ids, an away, a running snapshot and a note at once
   await expect(row(copying)).toContainText('41% · ETA');
   const note = page.locator('tbody tr', { hasText: `by ${actor}` });
   await expect(note).toBeVisible();
-  await fits(page);
+  // In a system font as wide as Linux's too, and in a wider window.
+  for (const font of ['system-ui', 'Verdana, "DejaVu Sans", sans-serif']) {
+    await page.evaluate((f) => (document.body.style.fontFamily = f), font);
+    for (const width of [1280, 1440]) {
+      await page.setViewportSize({ width, height: 720 });
+      await fits(page);
+    }
+  }
   // The note has a line of its own, and a click on it opens the pipeline.
   expect(await note.locator('a').count()).toBe(0);
   await note.getByText(actor).click();

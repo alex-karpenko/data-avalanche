@@ -2617,7 +2617,7 @@ M21i (`doc/v1.5/M21i-console-consistency.md`) is on its branch, not yet merged. 
   letters, and long names broke mid-word. Known limit: a busy list with Kubernetes-length node names
   still scrolls sideways at 1280 px (`Admin_Console.md` §4.8). **Fixed 2026-12-29,** in a PR of its
   own: a state's note has its own line under the pipeline's row, and no longer widens the list; a
-  pipeline's id over 20 characters wraps below 1440 px.
+  pipeline's id over 20 characters wraps below 1600 px, and `away` is under its node below 1440 px.
 - **Rules:** `CLAUDE.md`, "Console rules (`ui/`)".
 - **Docs:** `console.md` (the Overview, Pipelines and a pipeline's page), `Admin_Console.md`
   §4.8 and the mockups 01, 05 and 06.

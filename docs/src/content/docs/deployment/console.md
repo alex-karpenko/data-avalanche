@@ -171,9 +171,9 @@ store: `Object store lake/shop (parquet)`), or a Kafka sink's prefix (its topic 
 has no `{prefix}`). Neither shows a host, a broker or a URL: the addresses are on the pipeline's
 page. Each of the two columns has a set share of the table, and a longer name is cut: hovering over
 it shows it whole. In a narrow window they keep the type and some of the name, and the page scrolls
-sideways. The lag's value is beside its line in a wide window and under it in one narrower than
-1440 px, where a long pipeline id wraps too, and the snapshot's progress wraps when a row runs out
-of room.
+sideways. The lag's value is beside its line, and `away` beside its node, in a wide window; in one
+narrower than 1440 px they are under them. A long pipeline id wraps in a window narrower than
+1600 px, and the snapshot's progress wraps when a row runs out of room.
 
 The filters (by state, node, source type, sink type and name) and the sort (a column's heading) are
 kept in the page's address, so a link shows the same view and Back returns to it. The source and
