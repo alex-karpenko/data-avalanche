@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use data_avalanche_testkit::endpoints::RUSTFS_URL;
 
-use crate::harness::{Db, E2e, Options, Store, eventually};
+use crate::harness::{Db, E2e, Options, Store, eventually, free_port};
 use crate::nodes::Cluster;
 use crate::proxy::Proxy;
 use crate::report::{knob, record};
@@ -33,15 +33,6 @@ fn options() -> Options<'static> {
         defaults: true,
         ..Options::default()
     }
-}
-
-/// A port nothing listens on.
-fn dead_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("its address")
-        .port()
 }
 
 /// The node reaches RustFS through a proxy, which refuses every connection for `outage` under
@@ -71,7 +62,7 @@ async fn storage_outage(test: &str, outage: Duration) -> Option<(u64, u64)> {
     let writer = w.start(&e);
     tokio::time::sleep(AROUND).await;
     let before = e.lease().await.expect("a lease").doc.owner_epoch;
-    proxy.switch(dead_port());
+    proxy.switch(free_port());
     tokio::time::sleep(outage).await;
     proxy.switch(rustfs);
     let back = Instant::now();

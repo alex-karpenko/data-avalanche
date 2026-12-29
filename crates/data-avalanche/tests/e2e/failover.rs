@@ -16,7 +16,7 @@ use data_avalanche_core::SourcePosition;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_testkit::require_it;
 
-use crate::harness::{E2e, Options, eventually};
+use crate::harness::{E2e, Options, eventually, free_port};
 use crate::proxy::Proxy;
 use crate::source::{Db, Source};
 
@@ -332,12 +332,7 @@ async fn a_promotion_the_failover_slot_followed_continues_the_stream() {
         caught_up,
     )
     .await;
-    let nowhere = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .expect("a port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    address.switch(nowhere);
+    address.switch(free_port());
     eventually(
         "the copy still holds the checkpoint once cut off",
         Duration::from_secs(60),
