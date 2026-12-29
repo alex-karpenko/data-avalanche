@@ -763,6 +763,60 @@ async fn the_slot_s_stale_reader_is_ended() {
         .expect("drop the other role");
 }
 
+/// DA-SRC-28: only a walsender is a reader. A plain session of the pipeline's own role that holds
+/// the slot is left alone: here one that creates it and waits for an open transaction, as one that
+/// drops the slot by hand, or advances it, holds it while it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_session_that_holds_the_slot_is_not_ended() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(&a, "stream_plain", "CREATE TABLE a (id int PRIMARY KEY);").await;
+    let c = connector(&pipeline(&n, &["*"], "", ""));
+    let open = admin().await;
+    open.batch_execute(&format!("BEGIN; INSERT INTO {}.a VALUES (1)", n.schema))
+        .await
+        .unwrap();
+    let holder = admin().await;
+    let slot = n.slot.clone();
+    let creating = tokio::spawn(async move {
+        holder
+            .execute(
+                "SELECT pg_create_logical_replication_slot($1, 'pgoutput')",
+                &[&slot],
+            )
+            .await
+    });
+    let held = async || -> bool {
+        a.query_one(
+            "SELECT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1 AND active)",
+            &[&n.slot],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !held().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing holds the slot"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        !c.end_other_reader().await.unwrap(),
+        "a plain session is no reader"
+    );
+    assert!(held().await, "the session still holds the slot");
+    open.batch_execute("COMMIT").await.unwrap();
+    creating
+        .await
+        .unwrap()
+        .expect("the session goes on to its end");
+    cleanup(&a, &n).await;
+}
+
 /// A publication named with capitals is created quoted (`"It_Mixed_Pub"`), so the stream asks
 /// for it quoted: pgoutput would fold `It_Mixed_Pub` to `it_mixed_pub` and stream nothing.
 #[tokio::test(flavor = "multi_thread")]

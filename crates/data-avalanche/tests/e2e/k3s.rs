@@ -242,5 +242,18 @@ async fn three_pods_run_a_pipeline_and_a_deleted_pod_hands_it_off() {
         ],
     );
     drop(release);
+    // `helm uninstall --wait` returns once the StatefulSet is gone, its pods perhaps still leaving:
+    // one takes the pipeline over from the others, and its slot, while the cleanup drops them.
+    run(
+        "kubectl",
+        &[
+            "wait",
+            "--for=delete",
+            "pod",
+            "-l",
+            &format!("app.kubernetes.io/instance={RELEASE}"),
+            "--timeout=120s",
+        ],
+    );
     e.cleanup().await;
 }
