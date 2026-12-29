@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
@@ -45,19 +46,35 @@ where
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a free port")
-        .port()
+/// A free TCP port on loopback: a node's API port, or one nothing listens on.
+pub fn free_port() -> u16 {
+    next_port(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
 
 /// A free UDP port on loopback: a node's gossip port.
 pub fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("a free UDP port")
-        .port()
+    next_port(|port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
+}
+
+/// The next port `free` takes, each given once: a node binds it only later, and again at each
+/// restart. So it is below the ports the system gives out itself (Linux from 32768, macOS from
+/// 49152), or any other program could be given it in between.
+fn next_port(free: impl Fn(u16) -> bool) -> u16 {
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    // Another run starts elsewhere: a node a killed run left may still hold its ports.
+    let next = NEXT.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        AtomicU32::new(now.map_or(0, |t| t.subsec_micros() % u32::from(COUNT)))
+    });
+    (0..COUNT)
+        .map(|_| {
+            let n = next.fetch_add(1, Ordering::Relaxed) % u32::from(COUNT);
+            FIRST + u16::try_from(n).expect("below COUNT")
+        })
+        .find(|port| free(*port))
+        .expect("a free port")
 }
 
 /// What a test sets beyond the defaults (YAML flow entries, each starting with `, `).
@@ -1807,6 +1824,20 @@ mod tests {
             })
         })
         .await;
+    }
+
+    #[test]
+    fn a_node_s_port_is_never_one_the_system_gives_out() {
+        let ports: Vec<u16> = (0..200)
+            .flat_map(|_| [free_port(), free_udp_port()])
+            .collect();
+        // Linux gives out 32768 and up, macOS 49152 and up.
+        assert!(
+            ports.iter().all(|p| (1024..32_768).contains(p)),
+            "{ports:?}"
+        );
+        let distinct: std::collections::BTreeSet<_> = ports.iter().collect();
+        assert_eq!(distinct.len(), ports.len(), "a port given twice: {ports:?}");
     }
 
     #[test]

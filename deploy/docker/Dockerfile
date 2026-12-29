@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci
 COPY ui/ ./
 RUN npm run build
 
-FROM rust:1.100.1-trixie AS build
+FROM rust:1.101.0-trixie AS build
 # The Kafka sink's librdkafka is built from source by cmake (the image has perl, make and g++
 # for its vendored OpenSSL already).
 RUN apt-get update \
