@@ -1070,8 +1070,9 @@ impl PgConnector {
 
     /// Ends the walsender that holds the slot when it runs as the pipeline's own role, and waits up
     /// to 5 s for it to exit (`pg_terminate_backend(pid, timeout)`, PostgreSQL 14+): a role may
-    /// end its own sessions without a grant. `false` when no session of the role holds the slot,
-    /// or it didn't exit in time (DA-SRC-28).
+    /// end its own sessions without a grant. A plain session that holds the slot (one that drops it
+    /// by hand, say) is no reader and is left alone. `false` when no walsender of the role holds the
+    /// slot, or it didn't exit in time (DA-SRC-28).
     pub async fn end_other_reader(&self) -> Result<bool, SourceError> {
         let client = self.conn.client().await?;
         let row = self
@@ -1082,7 +1083,8 @@ impl PgConnector {
                     "SELECT pg_catalog.pg_terminate_backend(a.pid, 5000)
                        FROM pg_catalog.pg_replication_slots s
                        JOIN pg_catalog.pg_stat_activity a ON a.pid = s.active_pid
-                      WHERE s.slot_name = $1 AND a.usename = current_user",
+                      WHERE s.slot_name = $1 AND a.usename = current_user
+                        AND a.backend_type = 'walsender'",
                     &[&self.slot_name()],
                 ),
             )
