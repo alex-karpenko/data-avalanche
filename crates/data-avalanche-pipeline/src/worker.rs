@@ -1321,11 +1321,13 @@ async fn phase_0(
                     Err(e) => return Err(e),
                 }
             }
-            if is_asked {
-                // A copy halted in an earlier run: the job's start clears it.
-                if recorded.contains(&table) {
-                    cleared.insert(table.clone());
-                }
+            // A copy halted in an earlier run: the job's start clears it.
+            if is_asked && recorded.contains(&table) {
+                cleared.insert(table.clone());
+            }
+            // One running starts over after a gap: rows before its cursor may have changed, and
+            // another server's log isn't the one a replay's cursor counts in (DA-SNAP-27).
+            if is_asked || gap {
                 requests.push(table.clone());
             }
             copies.insert(table, schema);
@@ -4860,14 +4862,19 @@ mod tests {
     async fn job_cut_halfway(tracked: bool) -> (World, Pipeline) {
         let w = even_rows(true);
         let p = mysql("mode: never, chunk_size: 2");
+        cut_job_halfway(&w, &p, tracked).await;
+        (w, p)
+    }
+
+    /// [`job_cut_halfway`] in the world `w`.
+    async fn cut_job_halfway(w: &World, p: &Pipeline, tracked: bool) {
         if tracked {
-            run_before(&w, &p).await;
+            run_before(w, p).await;
         }
         w.source.outside_config(&t("a"));
-        run_before(&w, &p).await;
-        asked_before(&w, &["a"]).await;
-        cut_halfway(&w, &p).await;
-        (w, p)
+        run_before(w, p).await;
+        asked_before(w, &["a"]).await;
+        cut_halfway(w, p).await;
     }
 
     /// DA-SNAP-27: a job's copy of a table outside the config starts over when the config takes
@@ -4888,6 +4895,87 @@ mod tests {
             let (w, p) = job_cut_halfway(tracked).await;
             assert_eq!(copied(&w, &p).await, [2, 4, 6, 8, 10, 12], "{tracked}");
         }
+    }
+
+    /// DA-SNAP-27: a copy a job runs of a table outside the config starts over too when the start
+    /// follows a gap (another server, a lost position): row 1, written behind its cursor, is
+    /// copied. The job goes on.
+    #[tokio::test]
+    async fn a_job_s_copy_of_a_table_left_out_starts_over_after_a_gap() {
+        let system = |system_identifier| ServerIdentity::Postgres {
+            system_identifier,
+            timeline: 1,
+        };
+        for (tracked, lost) in [(false, false), (true, false), (false, true), (true, true)] {
+            let w = even_rows(false);
+            w.source.set_server(Some(system(1)));
+            let p = mode("mode: never, chunk_size: 2");
+            cut_job_halfway(&w, &p, tracked).await;
+            match lost {
+                true => w.source.lose_at_prepare(),
+                false => w.source.set_server(Some(system(2))),
+            }
+            let got = copied(&w, &p).await;
+            let case = format!("tracked: {tracked}, lost: {lost}");
+            assert_eq!(got, [1, 2, 4, 6, 8, 10, 12], "{case}");
+            let job = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
+            assert_eq!(job.tables[0].status, JobTableStatus::Running, "{case}");
+        }
+    }
+
+    /// The same on a log source: the replay starts at the log's first event.
+    #[tokio::test]
+    async fn a_job_s_copy_of_a_log_starts_over_after_a_gap() {
+        let (w, p) = log_job_cut_halfway("mode: never, chunk_size: 2").await;
+        let replays = w.source.replays().len();
+        w.source.lose_at_prepare();
+        run_before(&w, &p).await;
+        let replay = &w.source.replays()[replays][0];
+        assert_eq!((&replay.after, replay.then_stream), (&None, false));
+        assert_eq!(w.ids("a"), [2, 4, 6, 8, 10, 12]);
+    }
+
+    /// DA-SNAP-30: a table switched to `never` with its copy unfinished is a gap, told once.
+    #[tokio::test]
+    async fn an_unfinished_copy_dropped_by_never_is_a_gap() {
+        for on_mysql in [false, true] {
+            let build = |m: &str| match on_mysql {
+                true => mysql(m),
+                false => mode(m),
+            };
+            let w = even_rows(on_mysql);
+            cut_halfway(&w, &build("mode: initial, chunk_size: 2")).await;
+            let p = build("mode: never");
+            let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+            end.unwrap();
+            assert!(!w.ids("a").contains(&12), "{:?}", w.ids("a"));
+            // `b`'s copy, of no row, was cut too: its own gap.
+            let gaps = || {
+                let mut all = w.gaps.recorded();
+                all.retain(|(table, _)| table == "public.a");
+                all
+            };
+            assert_eq!(gaps().len(), 1, "{:?}", st.warnings);
+            assert!(
+                gaps()[0].1.contains("last copy didn't finish"),
+                "{:?}",
+                gaps()
+            );
+            run_before(&w, &p).await;
+            assert_eq!(gaps().len(), 1, "once");
+        }
+    }
+
+    /// A job's own running copy under `never` goes on: no gap.
+    #[tokio::test]
+    async fn a_job_s_unfinished_copy_under_never_is_no_gap() {
+        let w = even_rows(true);
+        let p = mysql("mode: never, chunk_size: 2");
+        run_before(&w, &p).await;
+        asked_before(&w, &["a"]).await;
+        cut_halfway(&w, &p).await;
+        assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
+        assert!(w.gaps.recorded().is_empty());
     }
 
     /// The job cancelled: the start that ends its copy abandons the document, in one write.

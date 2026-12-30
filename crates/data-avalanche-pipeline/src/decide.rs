@@ -68,9 +68,10 @@ const FIRST_READ_GAP: &str = "the table is new to the pipeline, and snapshot mod
      snapshot: changes before the position the stream resumes from are missing; snapshot the table \
      on demand";
 
-/// `never`'s gap in a log source's table whose last copy was left unfinished.
-const COPY_LEFT_GAP: &str = "the table's last copy didn't finish, and snapshot mode never takes no \
-     snapshot: messages the copy passed may be missing; snapshot the table on demand";
+/// `never`'s gap in a table whose last copy was left unfinished: the mode's own before the switch
+/// to `never` (`in_progress`, DA-SNAP-30), or a log source's that no job runs (`copy_left`).
+const UNFINISHED_GAP: &str = "the table's last copy didn't finish, and snapshot mode never takes no \
+     snapshot: rows it didn't copy may be missing; snapshot the table on demand";
 
 /// Why a job's halted keyless table isn't copied: the job clears its halt, and it streams on.
 pub(crate) const KEYLESS_HALT_CLEARED: &str = "it has no primary key, so it isn't copied: its \
@@ -87,10 +88,11 @@ pub(crate) enum Decision {
     Stop,
 }
 
-/// The decision, and a warning when `never` leaves a gap: the position was lost or the table was
-/// added to the stream at this start, and `never` takes no snapshot (Q-M6a-1). A keyless table is
-/// never snapshotted: it is warned [`KEYLESS_NOT_COPIED`], or [`KEYLESS_GAP`] after a gap, when
-/// added to the stream again, or when streamed after a start that didn't stream it (`dumps.json`).
+/// The decision, and a warning when `never` leaves a gap: the position was lost, the table was
+/// added to the stream at this start, or its copy isn't finished, and `never` takes no snapshot
+/// (Q-M6a-1). A keyless table is never snapshotted: it is warned [`KEYLESS_NOT_COPIED`], or
+/// [`KEYLESS_GAP`] after a gap, when added to the stream again, or when streamed after a start that
+/// didn't stream it (`dumps.json`).
 ///
 /// A snapshot in progress never resumes when rows before its cursor may have changed unread
 /// (Data-Flow Phase 0 step 2 ¶, DA-SNAP-27). Three places see to it, each for a copy the others
@@ -99,8 +101,8 @@ pub(crate) enum Decision {
 ///   first time (`first_read`, `copy_left`), whatever left its document. A start of this pipeline's
 ///   own leaves such a table no cursor to lose: it caches the table's schema before its session
 ///   reads a chunk;
-/// - the worker's `unread`, for a job's running copy, which goes on whatever the mode, so this
-///   isn't asked: the config takes the table;
+/// - the worker, for a job's running copy, which goes on whatever the mode, so this isn't asked:
+///   after a gap, in the config or outside it, and when the config takes the table (`unread`);
 /// - the worker's reset of the cursor of a table a start leaves out. The start that takes it back
 ///   finds it in `dumps.json`, where it can't be told from a dump's, whose copy resumes (D-M21l.6).
 pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
@@ -172,7 +174,7 @@ fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String
                      missing; snapshot the table on demand"
                 )),
                 None if f.first_read => Some(FIRST_READ_GAP.to_owned()),
-                None if f.copy_left => Some(COPY_LEFT_GAP.to_owned()),
+                None if f.copy_left || f.in_progress => Some(UNFINISHED_GAP.to_owned()),
                 None => None,
             };
             (Decision::Stream, warning)
@@ -257,7 +259,7 @@ mod tests {
                             w == KEYLESS_GAP
                                 || w.contains("changes before now are missing")
                                 || w.contains("resumes from are missing")
-                                || w.contains("the copy passed may be missing"),
+                                || w.contains("it didn't copy may be missing"),
                             "{mode:?} {plan:?} {f:?}: {w}"
                         );
                     } else {
@@ -403,14 +405,18 @@ mod tests {
     /// which is no gap.
     #[test]
     fn never_tells_a_first_read() {
+        // A copy left unfinished: a log source's no job runs any more, or the mode's before the
+        // switch to `never` (DA-SNAP-30).
         let copy_left = Facts {
             copy_left: true,
             ..Facts::default()
         };
-        assert_eq!(
-            decide(M::Never, RESUME, copy_left),
-            (Decision::Stream, Some(COPY_LEFT_GAP.to_owned()))
-        );
+        for unfinished in [copy_left, facts(true, true, true, false)] {
+            assert_eq!(
+                decide(M::Never, RESUME, unfinished),
+                (Decision::Stream, Some(UNFINISHED_GAP.to_owned()))
+            );
+        }
         let first_read = Facts {
             first_read: true,
             ..Facts::default()
