@@ -248,6 +248,9 @@ struct Db {
     unconfigured: BTreeSet<TableRef>,
     /// [`FakeSource::look_for_tables`].
     looks: bool,
+    /// `added_tables` calls made, and [`FakeSource::hold_looks`].
+    look_calls: usize,
+    hold_looks: bool,
     next_source_id: u64,
     rows: BTreeMap<TableRef, BTreeMap<Key, Row>>,
     /// Stalled transactions: the rows they changed, as they were before (`None`: absent).
@@ -368,6 +371,8 @@ impl FakeSource {
             origin: None,
             unconfigured: BTreeSet::new(),
             looks: false,
+            look_calls: 0,
+            hold_looks: false,
             next_source_id: 1000,
             rows: BTreeMap::new(),
             stalled: BTreeMap::new(),
@@ -625,6 +630,21 @@ impl FakeSource {
     /// source does; without this it names none, as a database does.
     pub fn look_for_tables(&self) {
         self.db().looks = true;
+    }
+
+    /// `added_tables` calls wait, before they read the catalog, until [`Self::release_looks`].
+    pub fn hold_looks(&self) {
+        self.db().hold_looks = true;
+    }
+
+    pub fn release_looks(&self) {
+        self.db().hold_looks = false;
+        self.wake.notify_waiters();
+    }
+
+    /// `added_tables` calls made so far, a held one included.
+    pub fn looks(&self) -> usize {
+        self.db().look_calls
     }
 
     /// Drops `table` from the catalog (it streams nothing more).
@@ -1671,6 +1691,14 @@ impl SourceConnector for FakeSource {
     }
 
     async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
+        self.db().look_calls += 1;
+        loop {
+            let released = self.wake.notified();
+            if !self.db().hold_looks {
+                break;
+            }
+            released.await;
+        }
         self.take_fault(Method::AddedTables)?;
         let db = self.db();
         Ok(db

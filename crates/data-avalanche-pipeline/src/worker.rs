@@ -165,7 +165,13 @@ impl PipelineWorker {
                         tracing::info!(pipeline = %core.settings.pipeline_id, "the source has new tables ({}): the start runs again to take them", names.join(", "));
                         contended_since = None;
                         attempt = 0;
-                        take_added(core).await?;
+                        if take_added_retried(core).await? {
+                            return Ok(Exit::Drained);
+                        }
+                        // Named, but not resolved: the next heartbeat would name it again.
+                        for table in tables.iter().filter(|t| !core.known.contains(t)) {
+                            tracing::warn!(pipeline = %core.settings.pipeline_id, "the source named {table} as new, but the start doesn't resolve it: it runs again at each heartbeat");
+                        }
                         continue;
                     }
                     Err(e) if transient_state(&e) => SourceError::Transient(e.to_string()),
@@ -590,6 +596,29 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
 /// aren't copied again (D-M21j.4).
 async fn take_added(core: &mut Core) -> Result<(), WorkerError> {
     phase_0(core, None, true).await
+}
+
+/// [`take_added`], tried again in place while the state store fails transiently, `degraded`
+/// showing why. A worker ended by it would be followed by one whose first start copies every
+/// table under `always`; a session opened after half a start would miss what a job was to be told.
+/// `core.known` changes only once a try succeeds, so each try is a rerun. True when a drain
+/// arrives meanwhile.
+async fn take_added_retried(core: &mut Core) -> Result<bool, WorkerError> {
+    let status = core.status.clone();
+    let mut shown = Retrying::new(status);
+    let mut attempt = 0;
+    loop {
+        match take_added(core).await {
+            Ok(()) => return Ok(false),
+            Err(e) if transient_state(&e) => shown.failed(&e),
+            Err(e) => return Err(e),
+        }
+        let delay = core.tuning.source_backoff.delay(attempt);
+        attempt = attempt.saturating_add(1);
+        if drained_while(core, delay).await {
+            return Ok(true);
+        }
+    }
 }
 
 /// Phase 0 itself (`rerun`: [`take_added`]'s). Leaves the core tracking the tables to stream,
@@ -3851,6 +3880,66 @@ mod tests {
         })
         .await;
         end.unwrap();
+        assert_eq!(st.reconnects, 0);
+    }
+
+    /// D-M21j.4: `dump_always` dumps at the pipeline's start, not at a rerun for an added table.
+    #[tokio::test]
+    async fn dump_always_doesn_t_dump_again_at_a_rerun() {
+        let w = World::new(&["a", "c"]);
+        w.source.load(&t("a"), rows(1..=2));
+        let p = mode("mode: initial, overrides: { public.a: dump_always }");
+        let (end, _) = run_looking(&w, &p, async |h| {
+            wait_until("a is dumped", || w.ids("a") == [1, 2]).await;
+            streamed(&h.status, &w).await;
+            let reads = w.source.reads(&t("a"));
+            w.source.create_table(schema("b"));
+            w.source.load(&t("b"), rows(1..=3));
+            wait_until("b is copied", || w.ids("b") == [1, 2, 3]).await;
+            streamed(&h.status, &w).await;
+            assert_eq!(w.source.reads(&t("a")), reads, "a isn't dumped again");
+        })
+        .await;
+        end.unwrap();
+    }
+
+    /// A state store that fails transiently during the rerun is tried again in place: the worker
+    /// goes on, the rerun still a rerun (`always` copies `a` no second time), and no reconnect
+    /// is counted.
+    #[tokio::test]
+    async fn a_storage_error_during_the_rerun_is_retried() {
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=2));
+        let (end, st) = run_looking(&w, &mode("mode: always"), async |h| {
+            streamed(&h.status, &w).await;
+            let reads = w.source.reads(&t("a"));
+            w.store
+                .fail_writes(&data_avalanche_state::table_schema_key(&t("b")), 1);
+            w.source.create_table(schema("b"));
+            w.source.load(&t("b"), rows(1..=3));
+            wait_until("b is copied", || w.ids("b") == [1, 2, 3]).await;
+            streamed(&h.status, &w).await;
+            assert_eq!(w.source.reads(&t("a")), reads, "a isn't copied again");
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(st.reconnects, 0);
+        assert_eq!(st.degraded, None);
+    }
+
+    /// While the store goes on failing, the rerun shows the error, and a drain ends the worker.
+    #[tokio::test]
+    async fn a_drain_ends_a_rerun_the_store_keeps_failing() {
+        let w = World::new(&["a"]);
+        let (end, st) = run_looking(&w, &mode("mode: initial"), async |h| {
+            streamed(&h.status, &w).await;
+            w.store
+                .fail_writes(&data_avalanche_state::table_schema_key(&t("b")), usize::MAX);
+            w.source.create_table(schema("b"));
+            wait_until("the error shows", || h.status.borrow().degraded.is_some()).await;
+        })
+        .await;
+        assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
         assert_eq!(st.reconnects, 0);
     }
 

@@ -1564,6 +1564,7 @@ impl<'c> Session<'c> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use arrow_array::cast::AsArray;
@@ -1925,6 +1926,83 @@ mod tests {
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
         assert_eq!(w.ids("a"), [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// DA-SRC-45: a table found while a transaction is open ends the session once that
+    /// transaction has committed: ended inside it, a transaction longer than a heartbeat would be
+    /// cut and read again for ever.
+    #[tokio::test]
+    async fn an_added_table_waits_for_the_open_transaction() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.look_for_tables();
+        let p = pipeline(
+            "",
+            "flush: { seconds: 0 }, max_transaction_batch_rows: 2, buffer_capacity_rows: 1",
+            "",
+        );
+        let (mut core, _control, status) = w.core(&p, &["a"]);
+        core.settings.heartbeat = Duration::from_millis(5);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink.hold_commits();
+        let mut txn = FakeTxn::new();
+        for id in 1..=6 {
+            txn = txn.insert(&t("a"), row(id, "x"));
+        }
+        w.source.commit(txn);
+        let end_of_log = w.source.wal_end();
+        let driver = async {
+            wait_until("a slice waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            w.source.create_table(schema("b"));
+            // The second look from here goes out once the first one's answer is taken.
+            let looks = w.source.looks();
+            wait_until("the table is found", || w.source.looks() >= looks + 2).await;
+            w.sink.release_commits();
+        };
+        let (end, ()) = tokio::join!(s.run(), driver);
+        assert!(matches!(end.unwrap(), End::Added(tables) if tables == [t("b")]));
+        assert_eq!(w.ids("a"), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(status.borrow().checkpoint.as_ref(), Some(&end_of_log));
+    }
+
+    /// A look still out when the pause arrives ends the session at the resume, not while paused.
+    #[tokio::test]
+    async fn a_table_found_after_a_pause_waits_for_the_resume() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.look_for_tables();
+        w.source.create_table(schema("b"));
+        w.source.hold_looks();
+        let (mut core, control, status) = w.core(&flush_each(), &["a"]);
+        core.settings.heartbeat = Duration::from_millis(5);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        let resumed = AtomicBool::new(false);
+        let driver = async {
+            wait_until("a look is out", || w.source.looks() == 1).await;
+            control.send(Command::Pause).await.unwrap();
+            wait_until("paused", || status.borrow().phase == Phase::Paused).await;
+            w.source.release_looks();
+            // Two more heartbeats' reads taken: the loop has gone on past the answer.
+            for _ in 0..2 {
+                let read = status.borrow().source_read_at;
+                wait_until("the paused session goes on", || {
+                    status.borrow().source_read_at > read
+                })
+                .await;
+            }
+            resumed.store(true, Ordering::SeqCst);
+            control.send(Command::Resume).await.unwrap();
+        };
+        let run = async {
+            let end = s.run().await;
+            assert!(resumed.load(Ordering::SeqCst), "ended while paused");
+            end
+        };
+        let (end, ()) = tokio::join!(run, driver);
+        assert!(matches!(end.unwrap(), End::Added(tables) if tables == [t("b")]));
     }
 
     /// A paused session waits on its timers and nothing else: ten seconds pass on the paused
