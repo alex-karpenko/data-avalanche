@@ -279,6 +279,22 @@ async fn phase_0(core: &mut Core, lost: Option<Checkpoint>, rerun: bool) -> Resu
   rows beyond v1's count; `updated:`; `doc/v1.5/README.md`'s row.
 - [ ] **Step 4: Commit.** `docs: topics created after the start (DA-SRC-45)`
 
+## Deviations
+
+Task 1 (`d0a989d`, `05ce8d1`):
+- **A storage error during the rerun is retried in place**, not `take_added(core).await?` as Step 3
+  says. The first review found that a transient one ended the worker, and the next worker, with an
+  empty `known`, copied every table again under `always`: two Global Constraints broken.
+  `take_added_retried` backs off as a reconnect does, shows the error as `degraded`, counts no
+  reconnect, and a drain ends it. Pinned: `a_storage_error_during_the_rerun_is_retried`,
+  `a_drain_ends_a_rerun_the_store_keeps_failing`.
+- **A named table the start doesn't resolve is logged** (`warn`): the start would run again at each
+  heartbeat.
+- **Three more tests**, each failing without its condition: `End::Added` waits for the open
+  transaction, and for the resume; `dump_always` doesn't dump again.
+- **Left:** a drain or a pause that arrives while Phase 0 itself runs waits for it, as at the first
+  start and after a lost position.
+
 ## Exit criteria
 
 - The three commits pass `CLAUDE.md`'s quality gates; the Kafka integration tests and the scenario
