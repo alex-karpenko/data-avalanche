@@ -1,10 +1,10 @@
 //! M21d (D-M21d.1, D-M21d.2): pipelines that read Kafka (`source.type: kafka`), on test-infra's
-//! broker and schema registry. Debezium (test-infra's Connect, on the suite's
-//! PostgreSQL, MySQL or MariaDB) writes JSON with its schemas into a Delta mirror across a
-//! crash, Avro with a column added while the pipeline
-//! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
-//! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
-//! registry is down and back, and JSON read past a consumer group the broker denies.
+//! broker and schema registry. Debezium (test-infra's Connect, on the suite's PostgreSQL, MySQL or
+//! MariaDB) writes JSON with its schemas into a Delta mirror across a crash, Avro with a column
+//! added while the pipeline reads behind on two partitions, and Protobuf at its converter's
+//! defaults with a NULL decimal. Our own Kafka sink writes an upsert topic into an object-store
+//! changelog, Avro while the registry is down and back, and JSON read past a consumer group the
+//! broker denies.
 //! M21k: a mirror copied again after a crash keeps its newest rows (DA-SRC-50).
 //! M21h: a Kafka source into our Kafka sink, as a changelog across a crash and as a mirror.
 
@@ -441,6 +441,9 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
     .await;
     let p = started_after_the_topic(&e, "items").await;
     e.mirrored("items", &["id", "doc"]).await;
+    // The first copy is done, and the marker is past the `old` rows.
+    let copied = e.completed("items", None).await;
+    let old = e.marker("items").await;
 
     // The update reaches the topic while the reader is stopped, and the upstream is done with it.
     let (code, body) = p.ask(&e.test, "stop").await;
@@ -470,6 +473,11 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
     let stored = e.docs().position().await.expect("the position reads");
     let stored = stored.expect("a checkpoint").doc.position;
     let marker = e.marker("items").await;
+    // Between the two, so the next copy replays the `old` rows and stops before the `new` ones.
+    assert!(
+        stored.covers(&old).expect("two Kafka positions"),
+        "the checkpoint {stored} is past the `old` rows at {old}"
+    );
     assert!(
         !stored.covers(&marker).expect("two Kafka positions"),
         "the marker {marker} is past the checkpoint {stored}"
@@ -477,7 +485,6 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
 
     // The next start copies the table again, its first step past the crash: a restart alone runs
     // the generation in `globals.state`, not the file.
-    let copied = e.snapshot("items").await.expect("the first copy");
     // The first `initial` is the reader's: its pipeline comes before the upstream's.
     let always = e.config().replacen(
         "snapshots: { mode: initial }",
@@ -487,7 +494,12 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
     e.write_config(&always);
     e.publish_config().await;
     let p = e.start(&[]);
-    e.completed("items", Some(&copied)).await;
+    let again = e.completed("items", Some(&copied)).await;
+    assert_eq!(
+        again.row_count,
+        Some(3),
+        "the three `old` versions replayed"
+    );
     e.exec("INSERT INTO items VALUES (4, 'later')").await;
     // The later change follows the replay and the update in the stream: once it is in, so is all
     // before it.

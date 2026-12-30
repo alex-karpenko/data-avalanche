@@ -199,8 +199,8 @@ services:
   # Debezium Connect 3.8 with Confluent's Avro and Protobuf converters (manual/connect/Dockerfile,
   # as probes K7 and K12 ran it), for the Kafka source's E2E (M21d, tests/e2e/kafka_source.rs):
   # REST on 58083, its configs, offsets and statuses in the broker (DOCKER listener). Each test
-  # puts its own connector and deletes it. Only the e2e-postgres job starts it (profile connect),
-  # with DATA_AVALANCHE_E2E_CONNECT=1; the image is built at the first start.
+  # puts its own connector and deletes it. The e2e-postgres and e2e-mysql jobs start it
+  # (profile connect), with DATA_AVALANCHE_E2E_CONNECT=1; the image is built at the first start.
   connect:
     profiles: [connect]
     build: { context: ./manual/connect, args: { CONFLUENT: "8.4.1" } }

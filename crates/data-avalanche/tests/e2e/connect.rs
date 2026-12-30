@@ -63,6 +63,16 @@ fn slot(e: &E2e) -> String {
     format!("{}_dbz", e.schema)
 }
 
+/// The replica id of the test's MySQL or MariaDB connector: one per run, from the run's digits,
+/// since nothing waits for an earlier connector's binlog session to end, and a server ends the
+/// older of two sessions of one id. In 10000…19999: above the servers' own (1), below the
+/// pipelines' derived ones (2^31 and up).
+fn server_id(e: &E2e) -> u64 {
+    let prefix = e.topic_prefix();
+    let run = prefix.rsplit('_').next().unwrap_or_default();
+    10_000 + u64::from_str_radix(run, 16).expect("the run's digits") % 10_000
+}
+
 /// The connector of the test's source, on the server as Connect reaches it on test-infra's
 /// network: PostgreSQL's service is `postgres-<major>` of host port `554<major>`.
 fn source(e: &E2e) -> Value {
@@ -85,8 +95,7 @@ fn source(e: &E2e) -> Value {
             },
             "database.hostname": t.service, "database.port": "3306",
             "database.user": "root", "database.password": "avalanche",
-            // Its replica id: no pipeline of the suite takes it (each derives a larger one).
-            "database.server.id": "5801",
+            "database.server.id": server_id(e).to_string(),
             "database.include.list": e.schema,
             "include.schema.changes": "false",
             // Its record of the DDL: a topic the source's template doesn't name.
