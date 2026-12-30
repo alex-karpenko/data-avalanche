@@ -1302,15 +1302,6 @@ async fn phase_0(
             abandoned.push(table.clone());
         }
     }
-    // So does the document of a copy outside the config that this start fails, of a table never
-    // tracked: its cursor would be resumed once the config takes the table (DA-SNAP-27). A
-    // tracked one's is reset below, as the other left-out tables'.
-    abandoned.extend(
-        failed
-            .keys()
-            .filter(|t| running.contains(*t) && !configured.contains(t) && !cached.contains_key(*t))
-            .cloned(),
-    );
 
     // Persist, in this order: a restart in between redoes what follows. The gaps first: once
     // `dumps.json` drops a table or the checkpoint moves, no later start warns of its gap again,
@@ -1330,13 +1321,19 @@ async fn phase_0(
             })
             .await?;
     }
-    // The unfinished copy of a table left out starts over when the table is back: rows before its
-    // cursor change unread meanwhile. A job's running copy goes on outside the config, unless
-    // this start fails it.
+    // A copy nothing reads from here loses its cursor, so it starts over when the config takes
+    // the table: rows before the cursor change unread meanwhile. That is a left-out table's, and
+    // a job's copy outside the config that this start fails (DA-SNAP-27); any other running copy
+    // goes on. The document stays `in_progress`: should the start die before the job records the
+    // failure, and the next one not fail it, the copy runs again from its first row.
     let mut restarted = vec![];
+    let failed_copies = failed
+        .keys()
+        .filter(|t| running.contains(*t) && !configured.contains(t));
     for table in left_out
         .iter()
-        .filter(|t| !running.contains(*t) || failed.contains_key(*t))
+        .filter(|t| !running.contains(*t))
+        .chain(failed_copies)
     {
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         if doc.is_some_and(|d| d.status == SnapshotStatus::InProgress && d.cursor.is_some()) {
@@ -4642,7 +4639,8 @@ mod tests {
             .unwrap();
         run_before(&w, &p).await;
         let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
-        assert_eq!(doc.status, SnapshotStatus::None, "abandoned");
+        assert_eq!(doc.status, SnapshotStatus::InProgress);
+        assert!(doc.cursor.is_none(), "{doc:?}");
         w.source.inside_config(&t("a"));
         let p = mysql("mode: initial, chunk_size: 2");
         assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
@@ -4663,6 +4661,34 @@ mod tests {
         w.source.inside_config(&t("a"));
         let p = mysql("mode: initial, chunk_size: 2");
         assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
+    }
+
+    /// DA-SNAP-27: a start that fails a job's copy and dies before the job records it leaves the
+    /// copy to be run again: once the failure is gone, it is copied from the first row and the job
+    /// ends.
+    #[tokio::test]
+    async fn a_crash_before_a_job_records_its_failed_copy_copies_it_from_the_start() {
+        for tracked in [false, true] {
+            let (w, p) = job_cut_halfway(tracked).await;
+            w.source.alter(&t("a"), keyless("a"));
+            w.store
+                .fail_writes(&data_avalanche_state::job_key("p~job1"), 1);
+            let (end, _) = run(&w, &p, async |_| {}).await;
+            assert!(end.is_err(), "the start fails at the job's write");
+            w.source.alter(&t("a"), schema("a"));
+            let (end, _) = run(&w, &p, async |status| {
+                wait_until("the whole copy, durable", || {
+                    w.ids("a").last() == Some(&12) && status.borrow().snapshots.is_empty()
+                })
+                .await;
+            })
+            .await;
+            end.unwrap();
+            assert_eq!(w.ids("a"), [1, 2, 4, 6, 8, 10, 12], "{tracked}");
+            // What the job's follower ends the job's table from.
+            let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+            assert_eq!(doc.status, SnapshotStatus::Completed, "{tracked}");
+        }
     }
 
     /// DA-SNAP-27: a lost position starts a `dump_initial` copy over, though the sink has the
