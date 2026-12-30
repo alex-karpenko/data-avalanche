@@ -5,6 +5,7 @@
 //! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
 //! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
 //! registry is down and back, and JSON read past a consumer group the broker denies.
+//! M21k: a mirror copied again after a crash keeps its newest rows (DA-SRC-50).
 //! M21h: a Kafka source into our Kafka sink, as a changelog across a crash and as a mirror.
 
 use std::collections::BTreeMap;
@@ -414,6 +415,88 @@ async fn a_second_job_copies_what_a_topic_got_since_the_first() {
     );
     e.exec("INSERT INTO items VALUES (2, 'b')").await;
     e.mirrored("items", &["id", "doc"]).await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// DA-SRC-50 on the broker: a crash between a commit and its checkpoint leaves a mirror table's
+/// marker past the checkpoint. The next start, under `snapshots.mode: always`, replays the topic
+/// up to the checkpoint, writing older row versions over newer ones: the marker goes back there,
+/// so the changes after it land again.
+#[tokio::test]
+async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
+    require_it!();
+    let test = "ksrc_again";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'old'), (2, 'old'), (3, 'old');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(PLAINTEXT),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    e.mirrored("items", &["id", "doc"]).await;
+
+    // The update reaches the topic while the reader is stopped, and the upstream is done with it.
+    let (code, body) = p.ask(&e.test, "stop").await;
+    assert_eq!(code, 202, "{body}");
+    p.shows(&e.test, "stopped").await;
+    e.exec("UPDATE items SET doc = 'new'").await;
+    let topic = e.topic("items");
+    eventually(
+        "the upstream wrote the update",
+        Duration::from_secs(60),
+        async || raw(&topic).len() >= 6,
+    )
+    .await;
+    assert!(p.terminate().await.success());
+
+    // The process's one commit is the reader's: it crashes before the checkpoint.
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    p.ready().await;
+    let (code, body) = p.ask(&e.test, "resume").await;
+    assert_eq!(code, 202, "{body}");
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    assert_eq!(
+        e.rows("items", &["id", "doc"]).await,
+        [["1", "new"], ["2", "new"], ["3", "new"]]
+    );
+    let stored = e.docs().position().await.expect("the position reads");
+    let stored = stored.expect("a checkpoint").doc.position;
+    let marker = e.marker("items").await;
+    assert!(
+        !stored.covers(&marker).expect("two Kafka positions"),
+        "the marker {marker} is past the checkpoint {stored}"
+    );
+
+    // The next start copies the table again, its first step past the crash: a restart alone runs
+    // the generation in `globals.state`, not the file.
+    let copied = e.snapshot("items").await.expect("the first copy");
+    // The first `initial` is the reader's: its pipeline comes before the upstream's.
+    let always = e.config().replacen(
+        "snapshots: { mode: initial }",
+        "snapshots: { mode: always }",
+        1,
+    );
+    e.write_config(&always);
+    e.publish_config().await;
+    let p = e.start(&[]);
+    e.completed("items", Some(&copied)).await;
+    e.exec("INSERT INTO items VALUES (4, 'later')").await;
+    // The later change follows the replay and the update in the stream: once it is in, so is all
+    // before it.
+    e.converged("items").await;
+    assert_eq!(
+        e.rows("items", &["id", "doc"]).await,
+        [["1", "new"], ["2", "new"], ["3", "new"], ["4", "later"]]
+    );
+    assert!(e.halts().await.tables.is_empty(), "no halt");
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

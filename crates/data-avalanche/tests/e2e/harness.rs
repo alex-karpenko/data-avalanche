@@ -16,13 +16,15 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use data_avalanche_core::{Sink, SourcePosition, TableRef};
 use data_avalanche_sink_delta::{DeltaLocation, DeltaSink, DeltaSinkConfig};
 use data_avalanche_state::{
-    DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError, TableSnapshotDoc, Versioned,
+    ConfigGenerations, DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError,
+    TableSnapshotDoc, Versioned,
 };
 use data_avalanche_storage::{
     ObjectStoreVersioned, StoreError, colocated_state, explicit_state, table_root,
 };
 use data_avalanche_testkit::{delete_prefix, unique_prefix};
 use futures_util::TryStreamExt;
+use jiff::Timestamp;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
@@ -168,6 +170,9 @@ pub struct E2e {
     /// The test's pipelines write or read Kafka topics ([`Options::kafka`],
     /// [`Options::kafka_source`], `@TOPICS@`): [`Self::cleanup`] deletes them.
     kafka: bool,
+    /// The pipeline writes Kafka ([`Options::kafka`]), so its documents are at an explicit
+    /// `state.prefix`; a Kafka source with another sink keeps them beside its lake.
+    state_apart: bool,
 }
 
 /// How a test reaches a node's API: plain HTTP, or TLS trusting one certificate.
@@ -253,6 +258,7 @@ impl E2e {
             kafka: o.kafka.is_some()
                 || o.kafka_source.is_some()
                 || o.pipelines.contains("@TOPICS@"),
+            state_apart: o.kafka.is_some(),
         };
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
@@ -272,6 +278,21 @@ impl E2e {
     /// Rewrites the config file: what the next reload publishes (Clustering §9.2).
     pub fn write_config(&self, text: &str) {
         std::fs::write(self.config_path(), text).expect("the config file");
+    }
+
+    /// Publishes the config file as the cluster's next generation in `globals.state`, as a
+    /// reload does, with no node running: the next start runs it from its first step.
+    pub async fn publish_config(&self) {
+        let generations = ConfigGenerations::new(self.docs_at(&format!("{}/globals", self.prefix)));
+        let current = generations
+            .current()
+            .await
+            .expect("the generation reads")
+            .expect("a node published one");
+        generations
+            .publish(&current.pointer, &self.config(), "e2e", Timestamp::now())
+            .await
+            .expect("the generation published");
     }
 
     /// The `source` block of a pipeline named `test` (on PostgreSQL the slot and publication
@@ -887,9 +908,9 @@ pipelines:
     }
 
     /// Where the pipeline's own documents are: beside its lake (`<sink.prefix>/.pipeline-state`),
-    /// or a Kafka pipeline's explicit `state.prefix` ([`Options::kafka`]).
+    /// or a Kafka sink's explicit `state.prefix` ([`Options::kafka`]).
     fn state_root(&self) -> String {
-        if self.kafka {
+        if self.state_apart {
             explicit_state(
                 &self.store.bucket(),
                 None,
