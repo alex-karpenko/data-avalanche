@@ -1321,19 +1321,14 @@ async fn phase_0(
             })
             .await?;
     }
-    // A copy nothing reads from here loses its cursor, so it starts over when the config takes
-    // the table: rows before the cursor change unread meanwhile. That is a left-out table's, and
-    // a job's copy outside the config that this start fails (DA-SNAP-27); any other running copy
-    // goes on. The document stays `in_progress`: should the start die before the job records the
-    // failure, and the next one not fail it, the copy runs again from its first row.
+    // The unfinished copy of a table left out starts over when the table is back: rows before its
+    // cursor change unread meanwhile. A job's running copy goes on outside the config, unless
+    // this start fails it (DA-SNAP-27). A table never tracked needs no reset: where one position
+    // stands for every table, it is first read when the config takes it, and isn't resumed.
     let mut restarted = vec![];
-    let failed_copies = failed
-        .keys()
-        .filter(|t| running.contains(*t) && !configured.contains(t));
     for table in left_out
         .iter()
-        .filter(|t| !running.contains(*t))
-        .chain(failed_copies)
+        .filter(|t| !running.contains(*t) || failed.contains_key(*t))
     {
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         if doc.is_some_and(|d| d.status == SnapshotStatus::InProgress && d.cursor.is_some()) {
@@ -4621,29 +4616,41 @@ mod tests {
         assert_eq!(w.gaps.recorded().len(), 1, "once");
     }
 
-    /// DA-SNAP-27: a job's copy that a start fails (here for its halt) leaves no cursor: the
+    /// DA-SNAP-27: a job's copy of a table outside the config that halts fails its job, ended by
+    /// the cluster's follower while the worker runs, or else by the next start. Either way the
     /// config taking the table copies it from the first row.
     #[tokio::test]
     async fn a_failed_job_s_copy_starts_over_when_the_config_takes_the_table() {
-        let (w, p) = job_cut_halfway(false).await;
-        w.docs
-            .record_halt(&TableHalt {
-                table: t("a"),
-                reason: HaltReason::NotReplicable {
-                    reason: "no usable identity".into(),
-                },
-                at: w.source.wal_end(),
-                copy: true,
-            })
-            .await
-            .unwrap();
-        run_before(&w, &p).await;
-        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
-        assert_eq!(doc.status, SnapshotStatus::InProgress);
-        assert!(doc.cursor.is_none(), "{doc:?}");
-        w.source.inside_config(&t("a"));
-        let p = mysql("mode: initial, chunk_size: 2");
-        assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
+        for followed in [true, false] {
+            let (w, p) = job_cut_halfway(false).await;
+            w.docs
+                .record_halt(&TableHalt {
+                    table: t("a"),
+                    reason: HaltReason::NotReplicable {
+                        reason: "no usable identity".into(),
+                    },
+                    at: w.source.wal_end(),
+                    copy: true,
+                })
+                .await
+                .unwrap();
+            if followed {
+                w.docs
+                    .update_snapshot_job("p~job1", |j| {
+                        let why = Some("TABLE_NOT_REPLICABLE".into());
+                        j.tables[0].end(JobTableStatus::Failed, why, Timestamp::now());
+                        j.settle(Timestamp::now());
+                    })
+                    .await
+                    .unwrap();
+            }
+            run_before(&w, &p).await;
+            assert!(w.docs.halts().await.unwrap().tables.is_empty());
+            w.source.inside_config(&t("a"));
+            let p = mysql("mode: initial, chunk_size: 2");
+            let got = copied(&w, &p).await;
+            assert_eq!(got, [1, 2, 4, 6, 8, 10, 12], "followed: {followed}");
+        }
     }
 
     /// DA-SNAP-27: the same for a tracked table left out, whose job fails without a halt (here
@@ -4661,34 +4668,6 @@ mod tests {
         w.source.inside_config(&t("a"));
         let p = mysql("mode: initial, chunk_size: 2");
         assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
-    }
-
-    /// DA-SNAP-27: a start that fails a job's copy and dies before the job records it leaves the
-    /// copy to be run again: once the failure is gone, it is copied from the first row and the job
-    /// ends.
-    #[tokio::test]
-    async fn a_crash_before_a_job_records_its_failed_copy_copies_it_from_the_start() {
-        for tracked in [false, true] {
-            let (w, p) = job_cut_halfway(tracked).await;
-            w.source.alter(&t("a"), keyless("a"));
-            w.store
-                .fail_writes(&data_avalanche_state::job_key("p~job1"), 1);
-            let (end, _) = run(&w, &p, async |_| {}).await;
-            assert!(end.is_err(), "the start fails at the job's write");
-            w.source.alter(&t("a"), schema("a"));
-            let (end, _) = run(&w, &p, async |status| {
-                wait_until("the whole copy, durable", || {
-                    w.ids("a").last() == Some(&12) && status.borrow().snapshots.is_empty()
-                })
-                .await;
-            })
-            .await;
-            end.unwrap();
-            assert_eq!(w.ids("a"), [1, 2, 4, 6, 8, 10, 12], "{tracked}");
-            // What the job's follower ends the job's table from.
-            let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
-            assert_eq!(doc.status, SnapshotStatus::Completed, "{tracked}");
-        }
     }
 
     /// DA-SNAP-27: a lost position starts a `dump_initial` copy over, though the sink has the

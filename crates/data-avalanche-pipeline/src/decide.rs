@@ -19,7 +19,7 @@ pub(crate) struct Facts {
     /// The pipeline tracked it before (its schema is cached): it "has a confirmed offset".
     pub tracked_before: bool,
     /// Its snapshot document says `in_progress`: a snapshot to resume from its cursor, unless the
-    /// start follows a gap.
+    /// start follows a gap or reads the table for the first time (`first_read`).
     pub in_progress: bool,
     /// The sink has the table (`table_state().exists`, before `ensure_table`).
     pub sink_has_table: bool,
@@ -82,7 +82,11 @@ pub(crate) enum Decision {
 /// The decision, and a warning when `never` leaves a gap: the position was lost or the table was
 /// added to the stream at this start, and `never` takes no snapshot (Q-M6a-1). After a gap (the
 /// position lost, an orphan adopted) a snapshot in progress starts over: rows before its cursor
-/// may have changed in the gap (D-M6a.8). A keyless table is never snapshotted: it is warned
+/// may have changed in the gap (D-M6a.8). So does one of a table a resume reads for the first
+/// time (`first_read`, DA-SNAP-27): whatever left its document, a job's copy however its job
+/// ended, the stream never brought the changes to the rows before the cursor. A start of this
+/// pipeline's own leaves a first-read table no cursor to lose: it caches the table's schema before
+/// its session reads a chunk. A keyless table is never snapshotted: it is warned
 /// [`KEYLESS_NOT_COPIED`], or [`KEYLESS_GAP`] after a gap, when added to the stream again, or
 /// when streamed after a start that didn't stream it (`dumps.json`).
 pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
@@ -132,7 +136,7 @@ fn is_dump(mode: SnapshotMode) -> bool {
 fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
     let recovery = recovers(plan);
     let snapshot = |dump| Decision::Snapshot {
-        resume: f.in_progress && !recovery,
+        resume: f.in_progress && !recovery && !f.first_read,
         dump,
     };
     match mode {
@@ -511,6 +515,28 @@ mod tests {
                     "{mode:?} {plan:?}"
                 );
             }
+        }
+    }
+
+    /// DA-SNAP-27: a table a resume reads for the first time has a copy nothing streamed, so it
+    /// never resumes: it starts over.
+    #[test]
+    fn a_table_first_read_never_resumes_a_copy() {
+        let interrupted = Facts {
+            first_read: true,
+            ..facts(false, true, true, false)
+        };
+        for (mode, dump) in [
+            (M::Initial, false),
+            (M::Always, false),
+            (M::DumpAlways, true),
+            (M::DumpInitial, true),
+        ] {
+            assert_eq!(
+                decide(mode, RESUME, interrupted).0,
+                snap(false, dump),
+                "{mode:?}"
+            );
         }
     }
 
