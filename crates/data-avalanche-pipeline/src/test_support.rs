@@ -387,6 +387,7 @@ pub(crate) fn docs() -> (PipelineDocs, Arc<FlakyStore>) {
     let store = Arc::new(FlakyStore {
         inner,
         failing: Mutex::new(vec![]),
+        written: Mutex::new(vec![]),
     });
     (PipelineDocs::new(DocStore::new(store.clone())), store)
 }
@@ -396,6 +397,8 @@ pub(crate) fn docs() -> (PipelineDocs, Arc<FlakyStore>) {
 pub(crate) struct FlakyStore {
     inner: ObjectStoreVersioned,
     failing: Mutex<Vec<(String, usize)>>,
+    /// Each write's key, the failed ones' too, in order.
+    written: Mutex<Vec<String>>,
 }
 
 impl FlakyStore {
@@ -406,7 +409,20 @@ impl FlakyStore {
             .push((key.to_owned(), times));
     }
 
+    /// How many writes `key` has had.
+    pub(crate) fn writes(&self, key: &str) -> usize {
+        let written = self
+            .written
+            .lock()
+            .expect("no test panics while holding the lock");
+        written.iter().filter(|k| *k == key).count()
+    }
+
     fn fault(&self, key: &str) -> Result<(), StoreError> {
+        self.written
+            .lock()
+            .expect("no test panics while holding the lock")
+            .push(key.to_owned());
         let mut failing = self
             .failing
             .lock()

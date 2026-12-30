@@ -933,20 +933,13 @@ async fn phase_0(
     // timeline before the start persists what it decided (Data-Flow Phase 0 step 2 §).
     let mut gaps: Vec<(TableRef, String)> = vec![];
     // What this start does to `dumps.json`: a table a dump mode dumps or stops, or one left out
-    // (below), goes in; one that streams from here goes out. A halted table, and one not resolved
-    // now, keeps its entry.
+    // (`left_out`, below), goes in; one that streams from here goes out. A halted table, and one
+    // not resolved now, keeps its entry.
     let mut dumped_now = BTreeSet::new();
     let mut streamed_now = BTreeSet::new();
     let mut dump_only = !resolved_tables.is_empty();
-    // Where one position stands for every table, a table this start leaves out goes unread from
-    // here: a later start that streams it again must know (DA-SRC-47). A log source keeps each
-    // table's own place.
+    // One position stands for every table; a log source keeps each table's own place.
     let one_position = source.capabilities().snapshot == SnapshotRead::Keyset;
-    let left_out: Vec<TableRef> = gone
-        .iter()
-        .map(|c| c.table().clone())
-        .filter(|t| one_position && !halted.contains(t))
-        .collect();
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
         // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4). One
@@ -969,10 +962,9 @@ async fn phase_0(
             .as_ref()
             .is_some_and(|d| d.status == SnapshotStatus::InProgress);
         let tracked_before = cached.contains_key(table);
-        // A log source's copy that failed, or was stopped, may have moved its topic's position
-        // to its end (D-M21l.4). A job's running copy goes on from its cursor.
-        let copy_left = !one_position
-            && !running.contains(table)
+        let first_taken = !tracked_before && plan == Plan::Resume;
+        // A job's running copy goes on from its cursor.
+        let unfinished = !running.contains(table)
             && doc.as_ref().is_some_and(|d| {
                 matches!(
                     d.status,
@@ -986,7 +978,8 @@ async fn phase_0(
             in_progress: in_progress && !cancelling.contains_key(table),
             sink_has_table: state.exists,
             added: added.contains(table),
-            first_read: (one_position || copy_left) && !tracked_before && plan == Plan::Resume,
+            first_read: first_taken && one_position,
+            copy_left: first_taken && !one_position && unfinished,
             keyless: now.is_keyless(),
             dumped: dumps.contains(table),
         };
@@ -1004,7 +997,7 @@ async fn phase_0(
                 None,
             )
         } else if running.contains(table) && in_progress {
-            // Rows before the cursor may have changed unread too: a copy of a table outside the
+            // `decide` isn't asked, and its rule holds here too: a copy of a table outside the
             // config isn't streamed, and this start is the first to stream it.
             let unread = facts.first_read || (facts.dumped && !dump);
             let resume = !gap && !unread;
@@ -1314,6 +1307,16 @@ async fn phase_0(
         }
     }
 
+    // Where one position stands for every table, a table this start leaves out goes unread from
+    // here: a later start that streams it again must know (DA-SRC-47). A halted one doesn't
+    // stream again by itself, unless a job clears its halt at this start: from here only the
+    // job's copy reads it.
+    let left_out: Vec<&TableRef> = cached
+        .keys()
+        .filter(|t| one_position && !resolved_tables.contains_key(*t))
+        .filter(|t| !halted.contains(*t) || cleared.contains(*t))
+        .collect();
+
     // Persist, in this order: a restart in between redoes what follows. The gaps first: once
     // `dumps.json` drops a table or the checkpoint moves, no later start warns of its gap again,
     // so a crash after their write records them again, and one before it loses none.
@@ -1332,15 +1335,16 @@ async fn phase_0(
             })
             .await?;
     }
-    // The unfinished copy of a table left out starts over when the table is back: rows before its
-    // cursor change unread meanwhile. A job's running copy goes on outside the config, unless
-    // this start fails it (DA-SNAP-27). A table never tracked needs no reset: where one position
-    // stands for every table, it is first read when the config takes it, and isn't resumed.
+    // The unfinished copy of a table left out loses its cursor (`decide` says why here). A job's
+    // running copy goes on outside the config, unless this start fails it (DA-SNAP-27); one a job
+    // starts now is written without a cursor as it is; a cancelled one is abandoned below. A
+    // table never tracked needs no reset: it is first read when the config takes it.
     let mut restarted = vec![];
-    for table in left_out
-        .iter()
-        .filter(|t| !running.contains(*t) || failed.contains_key(*t))
-    {
+    for &table in left_out.iter().filter(|&&t| {
+        (!running.contains(t) || failed.contains_key(t))
+            && !requests.contains(t)
+            && !cancelling.contains_key(t)
+    }) {
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         if doc.is_some_and(|d| d.status == SnapshotStatus::InProgress && d.cursor.is_some()) {
             restarted.push(table);
@@ -1383,17 +1387,7 @@ async fn phase_0(
     // one it dumps, stops or leaves out recorded. Written only when the set changed.
     let mut next = dumps.clone();
     next.extend(dumped_now);
-    next.extend(left_out.iter().cloned());
-    // A table left out whose halt a job clears at this start wasn't in `left_out`, halted as it
-    // was: from here only the job's copy reads it.
-    if one_position {
-        next.extend(
-            cleared
-                .iter()
-                .filter(|t| cached.contains_key(*t) && !resolved_tables.contains_key(*t))
-                .cloned(),
-        );
-    }
+    next.extend(left_out.into_iter().cloned());
     next.retain(|t| !streamed_now.contains(t));
     if next != dumps {
         core.may_write()?;
@@ -1726,7 +1720,7 @@ mod tests {
         SchemaDelta, ServerIdentity, SourcePosition, TRUNCATE_OP, log_schema, unchanged_mask_field,
         upsert_schema,
     };
-    use data_avalanche_state::{JobTableStatus, PositionDoc, SlotDoc, SnapshotJobDoc};
+    use data_avalanche_state::{JobCancel, JobTableStatus, PositionDoc, SlotDoc, SnapshotJobDoc};
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
     use super::*;
@@ -4652,6 +4646,29 @@ mod tests {
         }
     }
 
+    /// The job cancelled: the start that ends its copy abandons the document, in one write.
+    #[tokio::test]
+    async fn a_cancelled_copy_of_a_table_left_out_is_abandoned_once() {
+        let (w, p) = job_cut_halfway(true).await;
+        w.docs
+            .update_snapshot_job("p~job1", |j| {
+                j.cancel = Some(JobCancel {
+                    by: "ops".into(),
+                    role: "operator".into(),
+                    at: Timestamp::now(),
+                    note: None,
+                });
+            })
+            .await
+            .unwrap();
+        let key = data_avalanche_state::table_snapshot_key(&t("a"));
+        let before = w.store.writes(&key);
+        run_before(&w, &p).await;
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::None);
+        assert_eq!(w.store.writes(&key) - before, 1);
+    }
+
     /// Crashes at the second commit to a table: its first chunk's cursor is saved by then.
     #[derive(Debug, Default)]
     struct SecondCommit(AtomicUsize);
@@ -4692,23 +4709,36 @@ mod tests {
         (w, p)
     }
 
-    /// D-M21l.4: a log source's copy the pipeline halted may have moved its topic's position, so
-    /// the config taking the table later reads it for the first time: copied whole under
-    /// `initial`, and a gap, told once, under `never`.
+    /// A log source's copy the pipeline ended may have moved its topic's position, so the config
+    /// taking the table later never resumes it: it is copied whole under `initial`, and a gap, told
+    /// once with its own reason, under `never`. The copy's document is left `in_progress` by a
+    /// halt, and `broken` by `timeouts.snapshot`.
     #[tokio::test]
     async fn a_log_table_whose_copy_failed_is_read_for_the_first_time() {
-        for initial in [false, true] {
+        for (initial, broken) in [(false, false), (false, true), (true, false), (true, true)] {
             let m = match initial {
                 true => "mode: initial, chunk_size: 2",
                 false => "mode: never, chunk_size: 2",
             };
             let (w, p) = log_job_cut_halfway(m).await;
+            let mut reason = HaltReason::NotReplicable {
+                reason: "no usable identity".into(),
+            };
+            if broken {
+                reason = HaltReason::SnapshotTimeout { limit_secs: 1 };
+                let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+                w.docs
+                    .save_table_snapshot(&TableSnapshotDoc {
+                        status: SnapshotStatus::Broken,
+                        ..doc
+                    })
+                    .await
+                    .unwrap();
+            }
             w.docs
                 .record_halt(&TableHalt {
                     table: t("a"),
-                    reason: HaltReason::NotReplicable {
-                        reason: "no usable identity".into(),
-                    },
+                    reason,
                     at: w.source.wal_end(),
                     copy: true,
                 })
@@ -4718,22 +4748,46 @@ mod tests {
             assert!(w.docs.halts().await.unwrap().tables.is_empty());
             let replays = w.source.replays().len();
             w.source.inside_config(&t("a"));
-            run_before(&w, &p).await;
+            let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+            end.unwrap();
             run_before(&w, &p).await;
             let gaps = w.gaps.recorded().len();
             match initial {
                 true => {
                     let replay = &w.source.replays()[replays][0];
-                    assert_eq!(replay.after, None, "from the log's start");
-                    assert_eq!(w.ids("a"), [2, 4, 6, 8, 10, 12]);
-                    assert_eq!(gaps, 0);
+                    assert_eq!(replay.after, None, "from the log's start; broken: {broken}");
+                    assert_eq!(w.ids("a"), [2, 4, 6, 8, 10, 12], "broken: {broken}");
+                    assert_eq!(gaps, 0, "broken: {broken}");
                 }
                 false => {
                     assert_eq!(w.source.replays().len(), replays, "no copy");
-                    assert_eq!(gaps, 1);
+                    assert_eq!(gaps, 1, "broken: {broken}");
+                    assert!(
+                        st.warnings
+                            .iter()
+                            .any(|w| w.contains("the table's last copy didn't finish")),
+                        "{:?}",
+                        st.warnings
+                    );
                 }
             }
         }
+    }
+
+    /// M21j: a log source's table new at a resume, never copied, is read from its log's start, so
+    /// under `never` it is no gap and nothing is warned of.
+    #[tokio::test]
+    async fn a_log_table_new_at_a_resume_is_no_gap_under_never() {
+        let w = World::new(&["b"]);
+        w.source.replaying();
+        let p = mode("mode: never");
+        run_before(&w, &p).await;
+        w.source.create_table(schema("a"));
+        let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert!(st.tracked.contains(&t("a")), "{:?}", st.tracked);
+        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+        assert!(w.gaps.recorded().is_empty());
     }
 
     /// The config taking a table whose job's copy still runs resumes it, with no gap.

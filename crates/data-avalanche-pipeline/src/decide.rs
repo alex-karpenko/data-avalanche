@@ -18,19 +18,22 @@ pub(crate) enum Plan {
 pub(crate) struct Facts {
     /// The pipeline tracked it before (its schema is cached): it "has a confirmed offset".
     pub tracked_before: bool,
-    /// Its snapshot document says `in_progress`: a snapshot to resume from its cursor, unless the
-    /// start follows a gap or reads the table for the first time (`first_read`).
+    /// Its snapshot document says `in_progress`: a snapshot to resume from its cursor, unless it
+    /// starts over ([`decide`]).
     pub in_progress: bool,
     /// The sink has the table (`table_state().exists`, before `ensure_table`).
     pub sink_has_table: bool,
     /// `prepare` began publishing it at this start (`Prepared::added`): its changes before now
     /// never reached the stream.
     pub added: bool,
-    /// A resume reads it for the first time, and changes before the position it resumes from may
-    /// be missing: from a source with one position for every table they went by unread (a MySQL
-    /// binlog; a PostgreSQL publication that held the table already); a log source's table whose
-    /// copy no job runs any more, left unfinished, may have had its position moved (D-M21l.4).
+    /// A resume reads it for the first time, from a source with one position for every table: its
+    /// changes before that position went by unread (a MySQL binlog; a PostgreSQL publication that
+    /// held the table already).
     pub first_read: bool,
+    /// A resume takes a log source's table for the first time, and a copy of it that no job runs
+    /// any more didn't finish. The pipeline may have halted that copy while the source read on to
+    /// its end and moved the topic's position there, past messages that reached no sink.
+    pub copy_left: bool,
     /// It has no identifier (a changelog pipeline's table without a primary key): it is never
     /// snapshotted, since a chunk can't be reconciled with the stream without a key.
     pub keyless: bool,
@@ -65,6 +68,10 @@ const FIRST_READ_GAP: &str = "the table is new to the pipeline, and snapshot mod
      snapshot: changes before the position the stream resumes from are missing; snapshot the table \
      on demand";
 
+/// `never`'s gap in a log source's table whose last copy was left unfinished.
+const COPY_LEFT_GAP: &str = "the table's last copy didn't finish, and snapshot mode never takes no \
+     snapshot: messages the copy passed may be missing; snapshot the table on demand";
+
 /// Why a job's halted keyless table isn't copied: the job clears its halt, and it streams on.
 pub(crate) const KEYLESS_HALT_CLEARED: &str = "it has no primary key, so it isn't copied: its \
      halt is cleared, and its changelog lacks the changes made while it was halted";
@@ -81,15 +88,21 @@ pub(crate) enum Decision {
 }
 
 /// The decision, and a warning when `never` leaves a gap: the position was lost or the table was
-/// added to the stream at this start, and `never` takes no snapshot (Q-M6a-1). After a gap (the
-/// position lost, an orphan adopted) a snapshot in progress starts over: rows before its cursor
-/// may have changed in the gap (D-M6a.8). So does one of a table a resume reads for the first
-/// time (`first_read`, DA-SNAP-27): whatever left its document, a job's copy however its job
-/// ended, the stream never brought the changes to the rows before the cursor. A start of this
-/// pipeline's own leaves a first-read table no cursor to lose: it caches the table's schema before
-/// its session reads a chunk. A keyless table is never snapshotted: it is warned
-/// [`KEYLESS_NOT_COPIED`], or [`KEYLESS_GAP`] after a gap, when added to the stream again, or
-/// when streamed after a start that didn't stream it (`dumps.json`).
+/// added to the stream at this start, and `never` takes no snapshot (Q-M6a-1). A keyless table is
+/// never snapshotted: it is warned [`KEYLESS_NOT_COPIED`], or [`KEYLESS_GAP`] after a gap, when
+/// added to the stream again, or when streamed after a start that didn't stream it (`dumps.json`).
+///
+/// A snapshot in progress never resumes when rows before its cursor may have changed unread
+/// (Data-Flow Phase 0 step 2 ¶, DA-SNAP-27). Three places see to it, each for a copy the others
+/// can't judge:
+/// - here, for a copy no job runs: after a gap (D-M6a.8), or of a table a resume takes for the
+///   first time (`first_read`, `copy_left`), whatever left its document. A start of this pipeline's
+///   own leaves such a table no cursor to lose: it caches the table's schema before its session
+///   reads a chunk;
+/// - the worker's `unread`, for a job's running copy, which goes on whatever the mode, so this
+///   isn't asked: the config takes the table;
+/// - the worker's reset of the cursor of a table a start leaves out. The start that takes it back
+///   finds it in `dumps.json`, where it can't be told from a dump's, whose copy resumes (D-M21l.6).
 pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
     let decided = by_mode(mode, plan, f);
     if !f.keyless {
@@ -137,7 +150,7 @@ fn is_dump(mode: SnapshotMode) -> bool {
 fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String>) {
     let recovery = recovers(plan);
     let snapshot = |dump| Decision::Snapshot {
-        resume: f.in_progress && !recovery && !f.first_read,
+        resume: f.in_progress && !recovery && !f.first_read && !f.copy_left,
         dump,
     };
     match mode {
@@ -159,6 +172,7 @@ fn by_mode(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Option<String
                      missing; snapshot the table on demand"
                 )),
                 None if f.first_read => Some(FIRST_READ_GAP.to_owned()),
+                None if f.copy_left => Some(COPY_LEFT_GAP.to_owned()),
                 None => None,
             };
             (Decision::Stream, warning)
@@ -200,6 +214,7 @@ mod tests {
             sink_has_table,
             added,
             first_read: false,
+            copy_left: false,
             keyless: false,
             dumped: false,
         }
@@ -219,7 +234,7 @@ mod tests {
             M::DumpInitial,
         ];
         let (mut gaps, mut notes) = (0, 0);
-        for bits in 0u8..128 {
+        for bits in 0u8..=255 {
             let bit = |n: u8| bits & (1 << n) != 0;
             let f = Facts {
                 tracked_before: bit(0),
@@ -229,6 +244,7 @@ mod tests {
                 keyless: bit(4),
                 dumped: bit(5),
                 first_read: bit(6),
+                copy_left: bit(7),
             };
             for mode in modes {
                 for plan in plans {
@@ -240,7 +256,8 @@ mod tests {
                         assert!(
                             w == KEYLESS_GAP
                                 || w.contains("changes before now are missing")
-                                || w.contains("resumes from are missing"),
+                                || w.contains("resumes from are missing")
+                                || w.contains("the copy passed may be missing"),
                             "{mode:?} {plan:?} {f:?}: {w}"
                         );
                     } else {
@@ -381,10 +398,19 @@ mod tests {
         );
     }
 
-    /// DA-SRC-47: under `never` a table a resume reads for the first time has its own gap; a
-    /// keyless one is told it isn't copied, which is no gap.
+    /// DA-SRC-47: under `never` a table a resume reads for the first time has its own gap, and so
+    /// has a log source's whose last copy didn't finish; a keyless one is told it isn't copied,
+    /// which is no gap.
     #[test]
     fn never_tells_a_first_read() {
+        let copy_left = Facts {
+            copy_left: true,
+            ..Facts::default()
+        };
+        assert_eq!(
+            decide(M::Never, RESUME, copy_left),
+            (Decision::Stream, Some(COPY_LEFT_GAP.to_owned()))
+        );
         let first_read = Facts {
             first_read: true,
             ..Facts::default()
@@ -519,25 +545,33 @@ mod tests {
         }
     }
 
-    /// DA-SNAP-27: a table a resume reads for the first time has a copy nothing streamed, so it
-    /// never resumes: it starts over.
+    /// DA-SNAP-27: a table a resume takes for the first time has a copy nothing streamed, or a log
+    /// source's copy that didn't finish: it never resumes, it starts over.
     #[test]
     fn a_table_first_read_never_resumes_a_copy() {
-        let interrupted = Facts {
-            first_read: true,
-            ..facts(false, true, true, false)
-        };
-        for (mode, dump) in [
-            (M::Initial, false),
-            (M::Always, false),
-            (M::DumpAlways, true),
-            (M::DumpInitial, true),
+        let interrupted = facts(false, true, true, false);
+        for f in [
+            Facts {
+                first_read: true,
+                ..interrupted
+            },
+            Facts {
+                copy_left: true,
+                ..interrupted
+            },
         ] {
-            assert_eq!(
-                decide(mode, RESUME, interrupted).0,
-                snap(false, dump),
-                "{mode:?}"
-            );
+            for (mode, dump) in [
+                (M::Initial, false),
+                (M::Always, false),
+                (M::DumpAlways, true),
+                (M::DumpInitial, true),
+            ] {
+                assert_eq!(
+                    decide(mode, RESUME, f).0,
+                    snap(false, dump),
+                    "{mode:?} {f:?}"
+                );
+            }
         }
     }
 
