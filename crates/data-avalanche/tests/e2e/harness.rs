@@ -937,6 +937,26 @@ pipelines:
             .map(|v| v.doc)
     }
 
+    /// [`Self::snapshot`] of the pipeline whose state is under `<prefix>/<state>`; `None` before it
+    /// wrote one.
+    #[allow(dead_code)] // the load target's
+    pub async fn snapshot_in(&self, state: &str, table: &str) -> Option<TableSnapshotDoc> {
+        self.docs_apart(state)
+            .1
+            .table_snapshot(&self.table(table))
+            .await
+            .expect("the snapshot document reads")
+            .map(|v| v.doc)
+    }
+
+    /// The documents of the pipeline whose state is under `<prefix>/<state>`, and their root.
+    fn docs_apart(&self, state: &str) -> (String, PipelineDocs) {
+        let prefix = format!("{}/{state}", self.prefix);
+        let root = explicit_state(&self.store.bucket(), None, &prefix).root;
+        let docs = PipelineDocs::new(self.docs_at(&root));
+        (root, docs)
+    }
+
     /// Waits until the table's snapshot is completed (`completed_at` set, and not `before`'s),
     /// and returns its document.
     pub async fn completed(
@@ -979,9 +999,7 @@ pipelines:
     /// The halts of the pipeline whose state is under `<prefix>/<state>`. A missing registry
     /// reads as no halt, so the pipeline's state document must be there: the root is right.
     async fn halts_at(&self, state: &str) -> HaltsDoc {
-        let prefix = format!("{}/{state}", self.prefix);
-        let root = explicit_state(&self.store.bucket(), None, &prefix).root;
-        let docs = PipelineDocs::new(self.docs_at(&root));
+        let (root, docs) = self.docs_apart(state);
         assert!(
             docs.state().await.expect("the state reads").is_some(),
             "no pipeline state under {root}"

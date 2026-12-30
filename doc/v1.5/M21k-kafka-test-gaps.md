@@ -91,9 +91,11 @@ topics exist, which only M21j finds without a restart.
   pipelines at the default 30 s flush add up to about 60 s. The first runs gave a p99 of 59.8 s and
   60.4 s: held to 60 s alone, a healthy chain fails by chance. The writer is held to 60 s, the
   chain to the writer's p99 plus 60 s.
-  **Users meet it too:** a pipeline reading a data-avalanche pipeline's topics at the defaults sits
-  at its `lag_target`, and `DataAvalancheReplicationLag` may fire. Task 5 adds that to the docs'
-  Kafka source page: set `lag_target` to the sum, or shorten a flush. No default changes.
+  **Users meet it too:** a pipeline reading a data-avalanche pipeline's topics at the defaults
+  peaks at about its `lag_target`: the console may show its tables stale for moments, and
+  `DataAvalancheReplicationLag` (above the target for 5 minutes) has less room to spare. Task 5 adds
+  that to the docs' Kafka source page: set `lag_target` to the sum, or shorten a flush. No default
+  changes.
 - **D-M21k.10 — The crash scenario copies again by `snapshots.mode: always`, not by a job (Claude).**
   The copy has to be asked for before the first start after the crash: that start moves the
   checkpoint past the window. A job can only be asked of a running process. Both reach the same

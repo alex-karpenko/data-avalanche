@@ -110,7 +110,7 @@ async fn kafka_lag_at_the_defaults() {
     w.prefill(&e).await;
     let mut p = e.start(&[]);
     p.ready().await;
-    snapshotted(&e, &w.tables, Duration::from_secs(1800)).await;
+    chain::snapshotted(&e, &w.tables, Duration::from_secs(1800)).await;
     let writer = w.start(&e);
     tokio::time::sleep(WARM_UP).await;
     let [reader, sender] = chain::pipelines(&e);
@@ -121,8 +121,7 @@ async fn kafka_lag_at_the_defaults() {
     let counts = writer.stop().await;
     let achieved = counts.changes as f64 / (WARM_UP + window).as_secs_f64();
     record(RUN, "kafka_rate", achieved, "changes/s", None);
-    let mut slow = vec![];
-    for (metric, lag, target, limit) in [
+    let lags = [
         ("kafka_sink_lag", &sent, "<= 60", STEADY_P99),
         (
             "kafka_chain_lag",
@@ -130,20 +129,27 @@ async fn kafka_lag_at_the_defaults() {
             "<= the sink's p99 + 60",
             sent.quantile(0.99) + STEADY_P99,
         ),
-    ] {
+    ];
+    // Every figure is recorded before any is asserted: a failed run keeps both sides'.
+    let mut slow = vec![];
+    for (metric, lag, target, limit) in lags {
         let p99 = lag.quantile(0.99);
         let met = p99 <= limit;
+        let n = lag.0.len() as f64;
         record(RUN, &format!("{metric}_p50"), lag.quantile(0.5), "s", None);
         record(RUN, &format!("{metric}_p99"), p99, "s", Some((target, met)));
+        record(RUN, &format!("{metric}_samples"), n, "", None);
+        if !met {
+            slow.push(format!("{metric} {p99} s, over {limit} s"));
+        }
+    }
+    for (metric, lag, ..) in lags {
         let n = lag.0.len() as u64;
         assert!(
             n >= window.as_secs() * 9 / 10,
             "{metric}: {n} samples over {window:?}"
         );
         assert!(lag.quantile(0.5) > 0.0, "{metric}: its p50 is 0");
-        if !met {
-            slow.push(format!("{metric} {p99} s, over {limit} s"));
-        }
     }
     assert_eq!(
         counts.failed, 0,
@@ -266,7 +272,11 @@ async fn failover(test: &str, metric: &str, more: &str, o: Options<'_>) {
     let mut c = Cluster::with(test, &ddl, more, o).await;
     w.prefill(&c.e).await;
     c.start_all().await;
-    snapshotted(&c.e, &w.tables, Duration::from_secs(1800)).await;
+    if c.ids().iter().any(|id| id == chain::UP) {
+        chain::snapshotted(&c.e, &w.tables, Duration::from_secs(1800)).await;
+    } else {
+        snapshotted(&c.e, &w.tables, Duration::from_secs(1800)).await;
+    }
     let writer = w.start(&c.e);
     tokio::time::sleep(WARM_UP).await;
     let before = c.holders().await;

@@ -285,8 +285,8 @@ suite.
 
 | Run | What | Default length |
 |---|---|---|
-| `bench` | D-V1.3's lag in steady state (p99 at most 60 s) and across a holder's loss (back within 2 minutes), at the product's defaults; MERGE's cost under random-key churn | about 1 h 30 |
-| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder, a Kafka broker outage | about 25 min |
+| `bench` | D-V1.3's lag in steady state (p99 at most 60 s) and across a holder's loss (back within 2 minutes), at the product's defaults, each again through Kafka (below); MERGE's cost under random-key churn | about 1 h 30 without the Kafka runs |
+| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder, a Kafka broker outage (below) | about 25 min without the broker's |
 | `soak` | three nodes, three pipelines, churn every 10 minutes (a column added, a pause, a leave, a job, a `kill -9`), the lakes checked every hour, `n1`'s memory at most twice its first reading | 24 h |
 
 The knobs, each optional: `DATA_AVALANCHE_LOAD_RATE` (changes a second, 1000; chaos takes a

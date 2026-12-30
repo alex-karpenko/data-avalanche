@@ -245,9 +245,20 @@ impl BrokerPaused {
 
 impl Drop for BrokerPaused {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker")
+        // Dropped while a test's assertion unwinds, a panic here would abort the whole binary:
+        // then best effort, and say what failed.
+        let unwinding = std::thread::panicking();
+        let unpaused = std::process::Command::new("docker")
             .args(["unpause", KAFKA_CONTAINER])
             .output();
+        if !unpaused.as_ref().is_ok_and(|o| o.status.success()) {
+            let message = format!("{KAFKA_CONTAINER} didn't unpause: {unpaused:?}");
+            if unwinding {
+                eprintln!("{message}");
+                return;
+            }
+            panic!("{message}");
+        }
     }
 }
 
@@ -264,7 +275,7 @@ async fn a_broker_outage_loses_nothing() {
     w.prefill(&e).await;
     let mut p = e.start(&[]);
     p.ready().await;
-    snapshotted(&e, &w.tables, Duration::from_secs(600)).await;
+    chain::snapshotted(&e, &w.tables, Duration::from_secs(600)).await;
     let writer = w.start(&e);
     tokio::time::sleep(AROUND).await;
     let mut before = vec![];
