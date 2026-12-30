@@ -167,8 +167,8 @@ pub(crate) struct Progress {
 /// The settings a reload changes while the connector runs (config §9.2.3, class R).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Live {
-    /// How often the stream looks for added partitions and reads the cluster: from the next
-    /// stream.
+    /// How often the stream looks for added partitions, and the session reads the cluster and
+    /// looks for new topics: from the next stream.
     pub heartbeat: Duration,
     /// At the next `acknowledge`, the open stream's too.
     pub commit_offsets: bool,
@@ -447,7 +447,7 @@ impl KafkaConnector {
         let mut reads = Vec::new();
         for (topic, ps) in partitions {
             let Some(had) = stored.topic(topic) else {
-                continue; // a table new to the checkpoint: `added`
+                continue; // new to the checkpoint: the stream reads it from its oldest message
             };
             for p in had.keys().filter(|p| !ps.contains(p)) {
                 out.changed.push(format!(
@@ -645,9 +645,12 @@ impl SourceConnector for KafkaConnector {
 
     /// The selected topics a start didn't have, each with a schema or a reason to halt. One
     /// without either yet (created, its first message still to come) isn't named, or each
-    /// heartbeat would run the start again for nothing; nor is one the broker can't describe now.
+    /// heartbeat would run the start again for nothing. While the broker can't describe a topic
+    /// of the template the look fails, as [`Self::resolve_tables`] would: a rerun of the start
+    /// would hold every table until it can.
     async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
         let topics = self.control.topics(None).await?;
+        topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
         let live = self.live();
         let found: Vec<_> = topics
             .partitions

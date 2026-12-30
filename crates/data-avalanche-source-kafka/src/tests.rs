@@ -1503,8 +1503,9 @@ async fn a_tombstone_moves_the_position_and_a_message_that_doesn_t_decode_halts_
     let p = producer();
     send_tombstone(&p, &topic, 0).await;
     send_garbage(&p, &topic, 0).await;
-    let got = items(&mut s, 4).await;
+    let got = items(&mut s, 5).await;
     let [
+        StreamItem::KeepAlive(opened),
         StreamItem::KeepAlive(skipped),
         StreamItem::Begin { xid, txn, .. },
         StreamItem::TableHalt {
@@ -1517,6 +1518,8 @@ async fn a_tombstone_moves_the_position_and_a_message_that_doesn_t_decode_halts_
     else {
         panic!("{got:#?}")
     };
+    // The checkpoint names no topic: the open's names it.
+    assert_eq!(kafka(opened).get(&topic, 0), Some(&at(0, None)));
     assert_eq!(kafka(skipped).next(&topic, 0), 1);
     assert_eq!(kafka(txn).next(&topic, 0), 2);
     assert_eq!(*halted, table);
@@ -1716,6 +1719,98 @@ async fn a_new_topic_whose_first_messages_expired_streams_from_its_oldest() {
     );
     delete(&old).await;
     delete(&new).await;
+}
+
+/// D-M21j.5: a new topic is in the position from the stream's open, though none of its partitions
+/// has a message: what arrives and expires while the pipeline is down is then a loss, reported,
+/// not a topic taken for new again.
+#[tokio::test]
+async fn a_new_topic_without_messages_is_in_the_position_from_the_open() {
+    require_it!();
+    let prefix = unique("kquiet");
+    let (old, new) = (
+        format!("{prefix}.public.old"),
+        format!("{prefix}.public.new"),
+    );
+    create(&old, 1).await;
+    create(&new, 2).await;
+    let p = producer();
+    send(&p, &old, 0, json!({"op": "c", "id": 0})).await;
+    let tables = [
+        TableRef::new("public", "old"),
+        TableRef::new("public", "new"),
+    ];
+    let mut stored = KafkaOffsets::new();
+    stored.set(&old, 0, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let mut s = c
+        .open_stream(&cp, &tables.each_ref().map(schema_of))
+        .await
+        .unwrap();
+    send(&p, &old, 0, json!({"op": "c", "id": 1})).await;
+    let read = take(&mut s, 1).await;
+    s.close().await.unwrap();
+    for partition in 0..2 {
+        send(&p, &new, partition, json!({"op": "c", "id": partition})).await;
+    }
+    let mut del = TopicPartitionList::new();
+    del.add_partition_offset(&new, 0, Offset::Offset(1))
+        .unwrap();
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+    let cp = Checkpoint {
+        position: last_commit(&read),
+        ..cp
+    };
+    let e = c.prepare(Some(&cp), &tables).await.unwrap_err();
+    assert!(
+        e.to_string().contains(OFFSET_OUT_OF_RANGE)
+            && e.to_string().contains(&format!("{new}/0 at offset 0")),
+        "{e}"
+    );
+    delete(&old).await;
+    delete(&new).await;
+}
+
+/// A heartbeat's look fails while the broker can't describe a topic of the template, as a start
+/// would: the tables stream on, rather than wait in a rerun of the start for that topic.
+#[tokio::test]
+async fn a_look_fails_while_a_topic_of_the_template_can_t_be_described() {
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_LEADER_NOT_AVAILABLE;
+
+    let mock = MockCluster::new(1).unwrap();
+    let brokers = mock.bootstrap_servers();
+    let (new, bad) = ("kmock.public.new", "kmock.public.bad");
+    for t in [new, bad] {
+        mock.create_topic(t, 1, 1).unwrap();
+    }
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    let value = dbz_value(new, "c", &[("id", "int64")], json!({"id": 1}));
+    send_dbz(&producer, new, 0, Some(&dbz_key(new, 1)), &value).await;
+    let c = KafkaConnector::new(
+        &pipeline_at(&[&brokers], "10s", "kmock", "public.*", ""),
+        json_decoder(),
+    )
+    .unwrap();
+    let known = BTreeSet::new();
+    assert_eq!(
+        c.added_tables(&known).await.unwrap(),
+        [TableRef::new("public", "new")]
+    );
+    mock.topic_error(bad, RD_KAFKA_RESP_ERR_LEADER_NOT_AVAILABLE)
+        .unwrap();
+    let e = c.added_tables(&known).await.unwrap_err();
+    assert!(e.is_transient() && e.to_string().contains(bad), "{e}");
 }
 
 /// A message that doesn't decode mid-replay halts the table in a transaction of its own, at the

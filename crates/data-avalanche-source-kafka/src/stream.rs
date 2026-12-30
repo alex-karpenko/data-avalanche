@@ -16,6 +16,9 @@
 //! partitions, and a dump unassigns them. Offsets compare per partition, so the other tables
 //! stream on meanwhile (the contract of `SourceConnector::open_replaying`).
 //!
+//! A streamed table's topic the checkpoint doesn't name starts at its oldest message (D-M21j.5),
+//! and the position names each of its partitions from the open, with a `KeepAlive`.
+//!
 //! At each heartbeat the stream looks for partitions added to its topics, and moves a streamed
 //! partition's position past the transaction markers its consumer read past (a `KeepAlive`), so
 //! the position reaches the log's end, as the source's current position reads it.
@@ -205,9 +208,10 @@ impl KafkaStream {
             let new = s.from.topic(&topic).is_none();
             for p in s.partitions.get(&topic).into_iter().flatten() {
                 let low = s.marks.get(&(topic.clone(), *p)).map_or(0, |(low, _)| *low);
-                // The position takes that start for every partition: once one's message has
-                // named the topic, another left out would be at 0, its expired messages a loss.
-                if new && low > 0 {
+                // The position names every partition of it from the open, one at 0 too: a
+                // `KeepAlive` carries that, so what arrives and expires unread is a loss at the
+                // next start, not a topic new again.
+                if new {
                     position.set(
                         &topic,
                         *p,

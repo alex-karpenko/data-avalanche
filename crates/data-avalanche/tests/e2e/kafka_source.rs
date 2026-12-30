@@ -310,18 +310,21 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
 }
 
 /// DA-SRC-45: a pipeline started before its topics exist reads each once it does, found at a
-/// heartbeat, with no restart asked: the first topic of a pipeline that had none, then a second
-/// while the first streams.
+/// heartbeat, with no restart asked: the first topic of a pipeline that had none, copied
+/// (`initial`), then a second while the first streams, under `never`: read from its oldest
+/// message, so no gap is recorded or warned of (D-M21j.5).
 #[tokio::test]
 async fn topics_created_after_the_start_are_read_without_a_restart() {
     require_it!();
     let test = "ksrc_added";
+    let more = format!("e2e_{test}.more");
     let e = E2e::new(
         test,
         "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
          INSERT INTO items VALUES (1, 'a'), (2, 'b');",
         Options {
-            tables: ", snapshots: { mode: initial }",
+            // A topic's table is `<schema>.<table>` on either database.
+            tables: &format!(", snapshots: {{ mode: initial, overrides: {{ {more}: never }} }}"),
             kafka_source: Some(&format!("{PLAINTEXT}, heartbeat: 1s")),
             pipelines: &upstream(test, "", ""),
             ..Options::default()
@@ -341,6 +344,12 @@ async fn topics_created_after_the_start_are_read_without_a_restart() {
     e.mirrored("more", &["id", "n"]).await;
     e.mirrored("items", &["id", "doc"]).await;
     assert!(e.halts().await.tables.is_empty(), "no halt");
+    let (code, v) = p.call("GET", "/v1/events?kind=table.gap").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["events"].as_array().map(Vec::len), Some(0), "{v}");
+    // A start's warnings about a table (missing changes among them) are logged under its name.
+    let log = p.log();
+    assert!(!log.contains(&format!("table {more}:")), "{log}");
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
