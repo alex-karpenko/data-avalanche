@@ -314,6 +314,19 @@ Task 2 (`c004e0a`, `20d065b`):
 - **For Task 3's docs:** each heartbeat asks the registry about every selected topic that has no
   message yet.
 
+Task 3 (`2109157`, `74e5e2e`, `1af5771`):
+- **"`never`'s warning is a database's" was wrong**: only a PostgreSQL start that adds the table to
+  its publication warns. `MySqlConnector::prepare` never names an added table, and PostgreSQL doesn't
+  name one its publication already published. The site now says so (Snapshots, the `table.gap` event,
+  the sink's keyless tables). The missing warning is older than M21j and against Data-Flow Phase 0
+  step 2 §: recorded as **DA-SRC-47** (🟡, open), not fixed here.
+- **"Under either mode" became "under every mode"**: `always` and the `dump_*` modes read a new topic
+  from its oldest message too.
+- **The site also says** that the tables the pipeline already had aren't copied again under `always`,
+  and that a database's rows written before the restart aren't read under `never`.
+- **Left, outside the plan:** `test-infra/manual` still explains its `kafka-sources` Job by the old
+  limit; the Job restarts pipelines that no longer need it.
+
 ## Exit criteria
 
 - The three commits pass `CLAUDE.md`'s quality gates; the Kafka integration tests and the scenario
