@@ -11,10 +11,10 @@ use std::time::Instant;
 
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
-    ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
-    PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SnapshotStep,
-    SourceConnector, SourceError, SourcePosition, SourceSeq, StartPlan, TableChangeLog,
-    TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
+    ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason,
+    HaltedTables, LogTxn, PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason,
+    SnapshotStep, SourceConnector, SourceError, SourcePosition, SourceSeq, StartPlan,
+    TableChangeLog, TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -168,9 +168,10 @@ impl PipelineWorker {
                         if take_added_retried(core).await? {
                             return Ok(Exit::Drained);
                         }
-                        // Named, but not resolved: the next heartbeat would name it again.
+                        // Named, but not resolved: it went away, or a reload excluded it. If the
+                        // next heartbeat's look names it still, the start runs again.
                         for table in tables.iter().filter(|t| !core.known.contains(t)) {
-                            tracing::warn!(pipeline = %core.settings.pipeline_id, "the source named {table} as new, but the start doesn't resolve it: it runs again at each heartbeat");
+                            tracing::warn!(pipeline = %core.settings.pipeline_id, "the source named {table} as new, but the start doesn't resolve it (gone since, or no longer selected): the next heartbeat's look decides again");
                         }
                         continue;
                     }
@@ -802,6 +803,8 @@ async fn phase_0(
     let intent = stored.as_ref().is_some_and(|s| s.intent);
     let stored_seq = stored.as_ref().and_then(|s| s.seq);
     let checkpoint = stored.map(|s| s.checkpoint);
+    // A resume from a position of the source's own, past what a brought-back table's log lost.
+    let mut raised = false;
     let (plan, at, added, server) = match lost {
         Some(from) => (
             Plan::Fresh(SnapshotReason::PositionLost),
@@ -832,12 +835,39 @@ async fn phase_0(
                 ),
                 _ => None,
             };
+            // Each table's halt as this start finds it: a source with a position per table finds a
+            // halted one's where the halt left it (Data-Flow Phase 2c). A keyless table a job
+            // brings back isn't copied, so it streams from what its log still holds.
+            let halted_tables = {
+                let stay: BTreeSet<TableRef> = recorded
+                    .iter()
+                    .chain(halts.iter().map(|(t, _)| t))
+                    .filter(|t| resolved_tables.contains_key(*t))
+                    .cloned()
+                    .collect();
+                let (streamed, copied) = cleared
+                    .difference(&stay)
+                    .cloned()
+                    .partition(|t| resolved_tables[t].is_keyless());
+                HaltedTables {
+                    stay,
+                    copied,
+                    streamed,
+                }
+            };
             // `prepare` may create, recreate or advance the slot.
             let prepared = write_retry(
                 &tuning,
                 &core.status,
                 || core.may_write(),
-                || source.prepare_marked(checkpoint.as_ref(), &refs, marked.as_ref()),
+                || {
+                    source.prepare_marked(
+                        checkpoint.as_ref(),
+                        &refs,
+                        marked.as_ref(),
+                        &halted_tables,
+                    )
+                },
             )
             .await?;
             warnings.extend(prepared.warnings);
@@ -848,6 +878,8 @@ async fn phase_0(
                             "the source resumes a stream the pipeline has no checkpoint for".into(),
                         ));
                     };
+                    raised = prepared.resume_at.is_some();
+                    let at = prepared.resume_at.unwrap_or(at);
                     (Plan::Resume, at, prepared.added, prepared.server)
                 }
                 StartPlan::Snapshot { from, reason } => {
@@ -904,12 +936,12 @@ async fn phase_0(
     let mut dump_only = !resolved_tables.is_empty();
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
-        // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4).
+        // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4). One
+        // that recovers copies as any recovery does: a copy that was running starts over.
+        let goes_on = rerun && plan == Plan::Resume && core.known.contains(table);
         let mode = match core.settings.mode(table) {
-            SnapshotMode::Always if rerun && core.known.contains(table) => SnapshotMode::Initial,
-            SnapshotMode::DumpAlways if rerun && core.known.contains(table) => {
-                SnapshotMode::DumpInitial
-            }
+            SnapshotMode::Always if goes_on => SnapshotMode::Initial,
+            SnapshotMode::DumpAlways if goes_on => SnapshotMode::DumpInitial,
             mode => mode,
         };
         dump_only &= core.settings.is_dump(table);
@@ -1081,7 +1113,7 @@ async fn phase_0(
                     None => "and with periodic rescans off (rescan_interval 0) an idle table keeps its cached schema until a change of it streams".to_owned(),
                 };
                 warnings.push(format!(
-                    "table {table}: its schema changed while the pipeline was down; the stream applies the change in order {idle}; if it is being snapshotted, it is held and rescanned before the snapshot reads it"
+                    "table {table}: its schema changed since the checkpoint; the stream applies the change in order {idle}; if it is being snapshotted, it is held and rescanned before the snapshot reads it"
                 ));
                 schema = c.clone();
             }
@@ -1324,7 +1356,7 @@ async fn phase_0(
         && checkpoint
             .as_ref()
             .is_some_and(|c| c.server.is_some() && c.server != server);
-    let fresh = (matches!(plan, Plan::Fresh(_)) || moved).then_some(doc);
+    let fresh = (matches!(plan, Plan::Fresh(_)) || moved).then(|| doc.clone());
     // The `_seq` a job's `T` stands at (DA-FLOW-10): the checkpoint's, on a resume from it.
     let at_seq = (matches!(plan, Plan::Resume) && !moved)
         .then_some(stored_seq)
@@ -1346,6 +1378,12 @@ async fn phase_0(
         .collect();
     core.may_write()?;
     jobs.note_cleared(&core.docs, &noted).await?;
+    // The resume's own position before the halts are cleared: a table halted no more is checked at
+    // its checkpoint, where its log has lost messages, and would stop the pipeline.
+    if raised {
+        core.may_write()?;
+        doc.save(&core.docs).await?;
+    }
     // The cleared halts after the baselined schemas: a restart in between finds the table halted
     // and asked for still, and baselines it again.
     for table in &cleared {
@@ -3944,6 +3982,289 @@ mod tests {
     }
 
     /// A MySQL → Delta pipeline `p` over the fake's `public.*`, its `snapshots` set to `tables`.
+    /// A halt recorded for `table` before the start, at the log's end.
+    async fn halted_before(w: &World, table: &str) {
+        w.docs
+            .record_halt(&TableHalt {
+                table: t(table),
+                reason: HaltReason::NotReplicable {
+                    reason: "no usable identity".into(),
+                },
+                at: w.source.wal_end(),
+                copy: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A first run of `p`: the slot, the sink tables, the schemas and the checkpoint.
+    async fn run_before(w: &World, p: &Pipeline) {
+        let (end, _) = run(w, p, async |status| streamed(&status, w).await).await;
+        end.unwrap();
+    }
+
+    /// A snapshot job `p~job1` of `tables`, queued before the start.
+    async fn asked_before(w: &World, tables: &[&str]) {
+        let tables = tables.iter().map(|name| t(name)).collect();
+        let job = SnapshotJobDoc::new("p~job1".into(), tables, "ops".into(), Timestamp::now());
+        w.docs.create_snapshot_job(&job).await.unwrap();
+    }
+
+    /// S-M21j.5: `prepare` is told the halted tables, and which of them a job brings back at this
+    /// start: copied again, or (a keyless one) streamed on. At a rerun the table still halted is
+    /// told so again, and its recorded halt stays as it was.
+    #[tokio::test]
+    async fn prepare_is_told_the_halted_tables_and_those_a_job_brings_back() {
+        let w = World::with(vec![schema("a"), schema("b"), keyless("c"), schema("d")]);
+        let p = changelog("mode: never");
+        run_before(&w, &p).await;
+        for table in ["a", "b", "c"] {
+            halted_before(&w, table).await;
+        }
+        // `d` isn't halted: the job copies it, and brings nothing back.
+        asked_before(&w, &["b", "c", "d"]).await;
+        let (end, st) = run_looking(&w, &p, async |h| {
+            streamed(&h.status, &w).await;
+            let before = w.docs.halts().await.unwrap().tables;
+            assert_eq!(before.len(), 1, "{before:?}");
+            assert_eq!(before[0].table, t("a"));
+            w.source.create_table(schema("e"));
+            wait_until("e is tracked", || {
+                h.status.borrow().tracked.contains(&t("e"))
+            })
+            .await;
+            w.source.commit(
+                FakeTxn::new()
+                    .insert(&t("a"), row(1, "s"))
+                    .insert(&t("e"), row(1, "s")),
+            );
+            streamed(&h.status, &w).await;
+            assert_eq!(
+                w.docs.halts().await.unwrap().tables,
+                before,
+                "the halt's reason, position and time are the first's"
+            );
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(
+            w.source.halted_told(),
+            [
+                HaltedTables::default(),
+                HaltedTables {
+                    stay: [t("a")].into(),
+                    copied: [t("b")].into(),
+                    streamed: [t("c")].into(),
+                },
+                HaltedTables {
+                    stay: [t("a")].into(),
+                    ..HaltedTables::default()
+                },
+            ]
+        );
+        assert_eq!(st.halted.keys().collect::<Vec<_>>(), [&t("a")]);
+        assert!(events(&w, "a").is_empty(), "halted: nothing of it lands");
+        assert_eq!(events(&w, "e"), [("I".to_owned(), 1)]);
+    }
+
+    /// S-M21j.5: the position `prepare` gives a resume, past what a brought-back table's log
+    /// lost, is the checkpoint before the table's halt is cleared: a start cut short at the clear
+    /// leaves the table halted, and the next one resumes from there.
+    #[tokio::test]
+    async fn a_resume_s_own_position_is_saved_before_the_halt_is_cleared() {
+        let w = World::new(&["a"]);
+        let p = mode("mode: never");
+        run_before(&w, &p).await;
+        halted_before(&w, "a").await;
+        let stood = w.source.wal_end();
+        w.source.keepalive();
+        let past = w.source.wal_end();
+        assert_ne!(past, stood);
+        w.source.resume_at(past.clone());
+        asked_before(&w, &["a"]).await;
+        w.store.fail_writes(data_avalanche_state::HALTS_KEY, 1);
+        let (end, _) = run(&w, &p, async |_| {}).await;
+        assert!(end.as_ref().is_err_and(transient_state), "{end:?}");
+        assert_eq!(w.docs.halts().await.unwrap().tables.len(), 1);
+        assert_eq!(SourcePosition::Pg(slot_lsn(&w).await), past);
+        let (end, st) = run(&w, &p, async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        assert_eq!(w.source.prepares()[1..], [Some(stood), Some(past.clone())]);
+        assert_eq!(w.source.opened()[1..], [past]);
+    }
+
+    /// S-M21j.5: a truncating job of a halted log table, the sink's marker past the checkpoint (a
+    /// crash between a commit and its checkpoint): resumed from the log's end, the replay copies
+    /// every change, those the marker covers too, and the next one is live. Nothing is lost or
+    /// lands twice, in a mirror and in a changelog.
+    #[tokio::test]
+    async fn a_truncating_copy_of_a_halted_log_table_passes_the_marker() {
+        let sink = "flush: { seconds: 0 }";
+        for changelog in [false, true] {
+            let sink = match changelog {
+                true => format!("{sink}, write_mode: changelog"),
+                false => sink.to_owned(),
+            };
+            let p = Yaml {
+                tables: "\n      snapshots: { mode: never }",
+                sink: &sink,
+                ..Yaml::default()
+            }
+            .build();
+            let w = World::new(&["a"]);
+            w.source.replaying();
+            run_before(&w, &p).await;
+            let checkpoint = slot_lsn(&w).await;
+            for id in 1..=2 {
+                w.source
+                    .commit(FakeTxn::new().insert(&t("a"), row(id, "x")));
+            }
+            let mut crashing = deps(&w);
+            crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+            let end = run_with(&p, crashing, async |_| {}).await;
+            assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+            assert_eq!(slot_lsn(&w).await, checkpoint, "behind the marker");
+            assert!(w.sink.marker(&t("a")).is_some());
+            halted_before(&w, "a").await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(3, "x")));
+            w.source.resume_at(w.source.wal_end());
+            let job = SnapshotJobDoc::new(
+                "p~job1".into(),
+                vec![t("a")],
+                "ops".into(),
+                Timestamp::now(),
+            )
+            .truncating();
+            w.docs.create_snapshot_job(&job).await.unwrap();
+            let landed = events_or_ids(&w, changelog).len();
+            let (end, st) = run(&w, &p, async |status| {
+                streamed(&status, &w).await;
+                w.source.commit(FakeTxn::new().insert(&t("a"), row(4, "x")));
+                streamed(&status, &w).await;
+            })
+            .await;
+            end.unwrap();
+            assert!(st.halted.is_empty(), "{:?}", st.halted);
+            let got = events_or_ids(&w, changelog);
+            match changelog {
+                true => assert_eq!(got[landed..], [0, 1, 2, 3, 4], "0: the truncate"),
+                false => assert_eq!(got, [1, 2, 3, 4]),
+            }
+        }
+    }
+
+    /// `a`'s ids: a changelog's events in order, a `T` as 0, or a mirror's rows.
+    fn events_or_ids(w: &World, changelog: bool) -> Vec<i64> {
+        match changelog {
+            true => events(w, "a").into_iter().map(|(_, id)| id).collect(),
+            false => w.ids("a"),
+        }
+    }
+
+    /// D-M21j.4's limit: a rerun that recovers (`offset_reset_action: re_snapshot`) starts every
+    /// copy over, so a `dump_always` copy that was running is dumped whole, not left partial and
+    /// shown `copied`.
+    #[tokio::test]
+    async fn a_rerun_that_recovers_dumps_a_running_dump_always_again() {
+        let w = World::new(&["a", "c"]);
+        w.source.load(&t("a"), rows(1..=4));
+        w.source.hold_reads();
+        let p = mode("mode: initial, chunk_size: 2, overrides: { public.a: dump_always }");
+        let (end, st) = run_looking(&w, &p, async |h| {
+            wait_until("a's first chunk is read", || w.source.reads(&t("a")) == 1).await;
+            w.source.lose_at_prepare();
+            w.source.create_table(schema("b"));
+            wait_until("the rerun", || w.source.prepares().len() == 2).await;
+            w.source.release_reads();
+            wait_until("a is copied", || h.status.borrow().copied.contains(&t("a"))).await;
+            streamed(&h.status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(w.ids("a"), [1, 2, 3, 4]);
+        assert_eq!(st.reconnects, 0);
+    }
+
+    /// Holds the source's streams once the first chunk is emitted, until the test releases them.
+    #[derive(Debug)]
+    struct HoldAfterChunk(data_avalanche_testkit::FakeSource, AtomicBool);
+
+    impl Hooks for HoldAfterChunk {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            if matches!(point, HookPoint::ChunkEmitted { .. })
+                && !self.1.swap(true, Ordering::SeqCst)
+            {
+                self.0.hold_stream();
+            }
+            HookAction::Continue
+        }
+    }
+
+    /// A rerun while a log source's replay is under way: the copy resumes after its last durable
+    /// chunk, each event landing once, in order, beside the added table.
+    #[tokio::test]
+    async fn a_replay_under_way_resumes_from_its_cursor_at_a_rerun() {
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "x"))
+                .insert(&t("a"), row(2, "x"))
+                .insert(&t("a"), row(3, "x")),
+        );
+        w.source.commit(
+            FakeTxn::new()
+                .update(&t("a"), row(2, "y"))
+                .insert(&t("a"), row(4, "x")),
+        );
+        w.source.look_for_tables();
+        let p = changelog("mode: initial, chunk_size: 2");
+        let mut held = deps(&w);
+        held.hooks = Arc::new(HoldAfterChunk(w.source.clone(), AtomicBool::new(false)));
+        let (mut worker, handle) = PipelineWorker::new(&p, held, fast());
+        worker.core.settings.heartbeat = Duration::from_millis(5);
+        let driver = async {
+            wait_until("the first chunk", || !w.sink.log(&t("a")).is_empty()).await;
+            w.source.create_table(schema("b"));
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(7, "x")));
+            wait_until("the rerun", || w.source.replays().len() == 2).await;
+            w.source.release_stream();
+            streamed(&handle.status, &w).await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "s")));
+            streamed(&handle.status, &w).await;
+            let reconnects = handle.status.borrow().reconnects;
+            handle.control.send(Command::Drain).await.unwrap();
+            reconnects
+        };
+        let (end, reconnects) = tokio::join!(worker.run(), driver);
+        end.unwrap();
+        assert_eq!(reconnects, 0);
+        let replays = w.source.replays();
+        let after = |n: usize, table: &str| {
+            replays[n]
+                .iter()
+                .find(|r| *r.schema.table() == t(table))
+                .map(|r| r.after.clone())
+        };
+        assert_eq!(after(0, "a"), Some(None));
+        assert_eq!(after(1, "a"), Some(Some("2".into())), "its cursor");
+        assert_eq!(after(1, "b"), Some(None));
+        let ev = |e: &[(&str, i64)]| {
+            e.iter()
+                .map(|(op, id)| ((*op).to_owned(), *id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(&w, "a"),
+            ev(&[("I", 1), ("I", 2), ("I", 3), ("U", 2), ("I", 4), ("I", 9)])
+        );
+        assert_eq!(events(&w, "b"), ev(&[("I", 7)]));
+    }
+
     fn mysql(tables: &str) -> Pipeline {
         let tables = format!("\n      snapshots: {{ {tables} }}");
         Yaml {
@@ -5218,7 +5539,7 @@ mod tests {
         assert!(
             !st.warnings
                 .iter()
-                .any(|m| m.contains("changed while the pipeline was down")),
+                .any(|m| m.contains("changed since the checkpoint")),
             "{:?}",
             st.warnings
         );
@@ -5247,7 +5568,7 @@ mod tests {
         let drift = |st: &WorkerStatus| {
             st.warnings
                 .iter()
-                .any(|m| m.contains("changed while the pipeline was down"))
+                .any(|m| m.contains("changed since the checkpoint"))
         };
         for fold in [true, false] {
             let w = World::new(&["a"]);
@@ -5433,7 +5754,7 @@ mod tests {
         assert!(
             st.warnings
                 .iter()
-                .any(|m| m.contains("changed while the pipeline was down")),
+                .any(|m| m.contains("changed since the checkpoint")),
             "{:?}",
             st.warnings
         );

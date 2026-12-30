@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, SnapshotMode, load_str};
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
-    ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
-    Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceEngine,
-    SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef,
-    TableSchema,
+    ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason,
+    HaltedTables, Op, Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail,
+    SourceEngine, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem,
+    TableRef, TableSchema,
 };
 use data_avalanche_testkit::require_it;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
@@ -1776,6 +1776,294 @@ async fn a_new_topic_without_messages_is_in_the_position_from_the_open() {
     );
     delete(&old).await;
     delete(&new).await;
+}
+
+/// Deletes `topic/partition`'s messages before `before`, as retention does.
+async fn expire(topic: &str, partition: i32, before: i64) {
+    let mut del = TopicPartitionList::new();
+    del.add_partition_offset(topic, partition, Offset::Offset(before))
+        .unwrap();
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+}
+
+/// S-M21j.5: a halted table's offsets stand still, so retention passes them, or its topic is
+/// created again: the start doesn't check them, and the other tables resume. A table that isn't
+/// halted still stops the pipeline, and alone is named.
+#[tokio::test]
+async fn a_halted_table_s_topic_isn_t_checked() {
+    require_it!();
+    let prefix = unique("khalted");
+    let tables = ["live", "expired", "again"].map(|t| TableRef::new("public", t));
+    let [live, expired, again] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for topic in [&live, &expired, &again] {
+        create(topic, 1).await;
+        for i in 0..3 {
+            send(&p, topic, 0, json!({"op": "c", "id": i})).await;
+        }
+    }
+    expire(&expired, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(0, None));
+    stored.set(&expired, 0, at(1, None));
+    // The message there has another timestamp: the topic was created again.
+    stored.set(&again, 0, at(1, Some(5)));
+    for action in ["error", "re_snapshot"] {
+        let c = connector(&pipeline(
+            &prefix,
+            "public.*",
+            &format!("        offset_reset_action: {action}"),
+        ));
+        let cp = Checkpoint {
+            position: SourcePosition::Kafka(stored.clone()),
+            server: c.preflight().await.unwrap().server,
+        };
+        let halted = HaltedTables {
+            stay: tables[1..].iter().cloned().collect(),
+            ..HaltedTables::default()
+        };
+        let prepared = c
+            .prepare_marked(Some(&cp), &tables, None, &halted)
+            .await
+            .unwrap();
+        assert_eq!(prepared.plan, StartPlan::Resume, "{action}: {prepared:?}");
+        assert_eq!(prepared.resume_at, None, "{action}");
+        assert!(prepared.warnings.is_empty(), "{action}: {prepared:?}");
+        let halted = HaltedTables {
+            stay: [tables[2].clone()].into(),
+            ..HaltedTables::default()
+        };
+        let prepared = c.prepare_marked(Some(&cp), &tables, None, &halted).await;
+        if action == "error" {
+            let e = prepared.unwrap_err().to_string();
+            assert!(
+                e.starts_with(OFFSET_OUT_OF_RANGE) && e.contains(&expired) && !e.contains(&again),
+                "{e}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    prepared.unwrap().plan,
+                    StartPlan::Snapshot {
+                        reason: SnapshotReason::PositionLost,
+                        ..
+                    }
+                ),
+                "it recovers"
+            );
+        }
+    }
+    for topic in [&live, &expired, &again] {
+        delete(topic).await;
+    }
+}
+
+/// S-M21j.5: a table a snapshot job brings back from a halt, its offset before its log's start:
+/// the start resumes with that partition at its log's end, so the replay copies what it still
+/// holds, once, and what comes after is live. A partition whose offset is in its log is replayed
+/// up to it, as any. A second start with no new message resumes. The topic created again is still
+/// another source.
+#[tokio::test]
+async fn a_table_brought_back_copies_what_its_topic_holds_and_streams_on() {
+    require_it!();
+    let prefix = unique("kback");
+    let tables = ["live", "back"].map(|t| TableRef::new("public", t));
+    let [live, back] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    create(&live, 1).await;
+    create(&back, 2).await;
+    let p = producer();
+    send(&p, &live, 0, json!({"op": "c", "id": 0})).await;
+    for i in 0..4 {
+        send(&p, &back, 0, json!({"op": "c", "id": i})).await;
+    }
+    for i in 10..13 {
+        send(&p, &back, 1, json!({"op": "c", "id": i})).await;
+    }
+    expire(&back, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(1, None));
+    stored.set(&back, 0, at(1, None));
+    // Partition 1's offset is still in its log.
+    stored.set(&back, 1, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored.clone()),
+        server: c.preflight().await.unwrap().server,
+    };
+    let halted = HaltedTables {
+        copied: [tables[1].clone()].into(),
+        ..HaltedTables::default()
+    };
+    let prepared = c
+        .prepare_marked(Some(&cp), &tables, None, &halted)
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    let resumed = Checkpoint {
+        position: prepared.resume_at.expect("past what expired"),
+        ..cp.clone()
+    };
+    let place = kafka(&resumed.position);
+    assert_eq!(place.get(&live, 0), Some(&at(1, None)), "as it was");
+    assert_eq!(place.get(&back, 0), Some(&at(4, None)));
+    assert_eq!(place.get(&back, 1), Some(&at(1, None)), "as it was");
+    // The next start, the halt cleared: nothing came meanwhile.
+    assert_eq!(
+        c.prepare(Some(&resumed), &tables).await.unwrap().plan,
+        StartPlan::Resume
+    );
+    let mut s = c
+        .open_replaying(
+            &resumed,
+            &tables.each_ref().map(schema_of),
+            &[Replay {
+                schema: schema_of(&tables[1]),
+                after: None,
+                then_stream: true,
+                limit: 100,
+            }],
+        )
+        .await
+        .unwrap();
+    send(&p, &back, 0, json!({"op": "c", "id": 4})).await;
+    send(&p, &back, 1, json!({"op": "c", "id": 13})).await;
+    let mut copied = vec![];
+    let mut streamed = vec![];
+    let mut last = false;
+    while streamed.len() < 4 {
+        for item in items(&mut s, 1).await {
+            match item {
+                StreamItem::Replay(chunk) => {
+                    last = chunk.next.is_none();
+                    copied.extend(ids(&chunk
+                        .events
+                        .into_iter()
+                        .map(StreamItem::Change)
+                        .collect::<Vec<_>>()));
+                }
+                item @ StreamItem::Change(_) => {
+                    assert!(last, "a live change before the replay's last chunk");
+                    streamed.extend(ids(&[item]));
+                }
+                _ => {}
+            }
+        }
+    }
+    copied.sort_unstable();
+    streamed.sort_unstable();
+    assert_eq!(copied, [2, 3, 10]);
+    assert_eq!(streamed, [4, 11, 12, 13], "each message once");
+    s.close().await.unwrap();
+    // Its topic created again: the markers name the old topic's offsets.
+    stored.set(&back, 1, at(1, Some(5)));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        ..cp
+    };
+    let e = c
+        .prepare_marked(Some(&cp), &tables, None, &halted)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.starts_with(SOURCE_CHANGED), "{e}");
+    delete(&live).await;
+    delete(&back).await;
+}
+
+/// S-M21j.5: a keyless table a job brings back isn't copied: it streams from the oldest message
+/// its topic still holds, and a partition whose offset is in its log from there.
+#[tokio::test]
+async fn a_keyless_table_brought_back_streams_from_what_its_topic_holds() {
+    require_it!();
+    let prefix = unique("kkeyless");
+    let table = TableRef::new("public", "back");
+    let topic = format!("{prefix}.{table}");
+    create(&topic, 2).await;
+    let p = producer();
+    for partition in 0..2 {
+        for i in 0..4 {
+            let id = i64::from(partition) * 10 + i;
+            send(&p, &topic, partition, json!({"op": "c", "id": id})).await;
+        }
+    }
+    expire(&topic, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&topic, 0, at(1, None));
+    stored.set(&topic, 1, at(3, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let halted = HaltedTables {
+        streamed: [table.clone()].into(),
+        ..HaltedTables::default()
+    };
+    let prepared = c
+        .prepare_marked(Some(&cp), std::slice::from_ref(&table), None, &halted)
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    let resumed = Checkpoint {
+        position: prepared.resume_at.expect("past what expired"),
+        ..cp
+    };
+    let place = kafka(&resumed.position);
+    assert_eq!(place.get(&topic, 0), Some(&at(2, None)));
+    assert_eq!(place.get(&topic, 1), Some(&at(3, None)));
+    let mut s = c.open_stream(&resumed, &[schema_of(&table)]).await.unwrap();
+    let mut got = ids(&take(&mut s, 3).await);
+    got.sort_unstable();
+    assert_eq!(got, [2, 3, 13]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// S-M21j.5: a position lost mid-stream is blamed on the topics the stream read, not on one it
+/// didn't (a halted table's), though the checkpoint names both.
+#[tokio::test]
+async fn a_lost_position_names_no_topic_the_stream_didn_t_read() {
+    require_it!();
+    let prefix = unique("kblame");
+    let tables = ["live", "halted"].map(|t| TableRef::new("public", t));
+    let [live, halted] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for topic in [&live, &halted] {
+        create(topic, 1).await;
+        for i in 0..3 {
+            send(&p, topic, 0, json!({"op": "c", "id": i})).await;
+        }
+    }
+    expire(&live, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(1, None));
+    // Created again: `KAFKA_SOURCE_CHANGED` wins over the loss, if it is asked.
+    stored.set(&halted, 0, at(1, Some(5)));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let mut s = c.open_stream(&cp, &[schema_of(&tables[0])]).await.unwrap();
+    let e = tokio::time::timeout(T, s.next())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(e, SourceError::PositionUnreachable { .. }),
+        "{e:?}"
+    );
+    s.close().await.unwrap();
+    let e = c.reset_position(&cp).await.unwrap_err().to_string();
+    assert!(
+        e.starts_with(OFFSET_OUT_OF_RANGE) && e.contains(&live) && !e.contains(&halted),
+        "{e}"
+    );
+    delete(&live).await;
+    delete(&halted).await;
 }
 
 /// A heartbeat's look fails while the broker can't describe a topic of the template, as a start

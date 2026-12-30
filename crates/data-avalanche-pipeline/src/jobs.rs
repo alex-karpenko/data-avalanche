@@ -1512,6 +1512,9 @@ mod tests {
         assert_eq!(halts.len(), 1, "{halts:?}");
         assert_eq!(halts[0].reason, reason);
         assert!(!halts[0].copy, "the pipeline's table");
+        // The start halts it before `prepare`: the source is told, as of one halted before.
+        let told = w.source.halted_told();
+        assert_eq!(told.last().unwrap().stay, [t("a")].into(), "{told:?}");
         assert_eq!(w.source.reads(&t("a")), 0);
         assert_eq!(snapshot_status(&w, "a").await, SnapshotStatus::None);
         assert_eq!(job(&w, "p~1").await.status, JobStatus::Cancelled);

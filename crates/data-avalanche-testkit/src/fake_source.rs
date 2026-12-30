@@ -40,9 +40,9 @@ use async_trait::async_trait;
 use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ChangeStream, Checkpoint, Chunk, ChunkVisibility, ColumnSchema, ColumnValue,
-    HaltReason, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, Replay, ReplayChunk,
-    RescanReport, ResolvedTables, RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint,
-    ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities, SourceConnector,
+    HaltReason, HaltedTables, InFlightTxn, KeysetCursor, Op, Preflight, Prepared, Replay,
+    ReplayChunk, RescanReport, ResolvedTables, RetainedLog, Row, SchemaChange, SchemaDelta,
+    SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason, SourceCapabilities, SourceConnector,
     SourceDetail, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem,
     TableRef, TableSchema, TransactionBoundary, XidSnapshot, identifier_values,
 };
@@ -311,6 +311,12 @@ struct Db {
     prepares: Vec<Option<Checkpoint>>,
     /// What each `prepare_marked` was told the lake's highest marker is.
     marks: Vec<Option<SourcePosition>>,
+    /// The halted tables each `prepare_marked` was told.
+    halted: Vec<HaltedTables>,
+    /// [`FakeSource::resume_at`].
+    resume_at: Option<SourcePosition>,
+    /// [`FakeSource::lose_at_prepare`].
+    lost_at_prepare: bool,
     /// Column names compare without case, as MySQL's do (DA-SRC-25).
     fold: bool,
     /// [`FakeSource::set_row_estimates`].
@@ -416,6 +422,9 @@ impl FakeSource {
             fetches: BTreeMap::new(),
             prepares: vec![],
             marks: vec![],
+            halted: vec![],
+            resume_at: None,
+            lost_at_prepare: false,
             fold: false,
             estimates: BTreeMap::new(),
             capabilities: SourceCapabilities {
@@ -824,6 +833,22 @@ impl FakeSource {
     /// What each start's `prepare_marked` was told the lake's highest marker is (DA-SRC-33).
     pub fn marks(&self) -> Vec<Option<SourcePosition>> {
         self.db().marks.clone()
+    }
+
+    /// The halted tables each start's `prepare_marked` was told.
+    pub fn halted_told(&self) -> Vec<HaltedTables> {
+        self.db().halted.clone()
+    }
+
+    /// The position the next resuming `prepare` reports in `Prepared::resume_at`.
+    pub fn resume_at(&self, at: SourcePosition) {
+        self.db().resume_at = Some(at);
+    }
+
+    /// The next `prepare` finds the checkpoint's position lost and recovers, though the open
+    /// stream never met the loss ([`Self::lose_slot`] fails the stream).
+    pub fn lose_at_prepare(&self) {
+        self.db().lost_at_prepare = true;
     }
 
     /// The checkpoint's position each `prepare` was called with.
@@ -1342,10 +1367,12 @@ impl SourceConnector for FakeSource {
         checkpoint: Option<&Checkpoint>,
         tables: &[TableRef],
         marked: Option<&SourcePosition>,
+        halted: &HaltedTables,
     ) -> Result<Prepared, SourceError> {
         {
             let mut db = self.db();
             db.marks.push(marked.cloned());
+            db.halted.push(halted.clone());
             // As `continues` decides: the slot confirmed exactly the checkpoint, and no marker
             // is past it.
             db.continuing = db.followed
@@ -1400,8 +1427,10 @@ impl SourceConnector for FakeSource {
             None => false,
         };
         let checkpoint = checkpoint.map(|c| lsn(&c.position));
+        let lost = std::mem::take(&mut db.lost_at_prepare);
         let reason = match (checkpoint, db.slot) {
             (Some(_), _) if changed => Some(SnapshotReason::SourceChanged),
+            (Some(_), Some(_)) if lost => Some(SnapshotReason::PositionLost),
             (None, None) => Some(SnapshotReason::FirstStart),
             (None, Some(_)) => {
                 return Err(SourceError::Permanent(
@@ -1417,6 +1446,7 @@ impl SourceConnector for FakeSource {
             None => Prepared {
                 plan: StartPlan::Resume,
                 added: std::mem::take(&mut db.added),
+                resume_at: db.resume_at.take(),
                 warnings: vec![],
                 server,
             },
@@ -1429,6 +1459,7 @@ impl SourceConnector for FakeSource {
                         reason,
                     },
                     added: vec![],
+                    resume_at: None,
                     warnings: vec![],
                     server,
                 }

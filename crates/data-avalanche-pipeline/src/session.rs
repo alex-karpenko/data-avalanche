@@ -1067,7 +1067,7 @@ impl<'c> Session<'c> {
         for (table, rounds) in self.snaps.held_round() {
             self.core.update(|st| {
                 st.warn(format!(
-                    "table {table}: its snapshot is still held after {rounds} catalog rescans: its schema changed while the pipeline was down, and its cached schema hasn't caught up with the catalog (the catalog keeps changing, or the stream has yet to commit a change of it); it reads nothing until a rescan finds the cache up to date"
+                    "table {table}: its snapshot is still held after {rounds} catalog rescans: its schema changed since the checkpoint, and its cached schema hasn't caught up with the catalog (the catalog keeps changing, or the stream has yet to commit a change of it); it reads nothing until a rescan finds the cache up to date"
                 ));
             });
         }

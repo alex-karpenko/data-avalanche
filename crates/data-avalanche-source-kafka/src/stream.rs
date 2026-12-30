@@ -9,12 +9,13 @@
 //! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12), each row read into the
 //! table's schema as it resolved (D-M21c.7). That end is the checkpoint's offset, or for a topic
 //! the checkpoint doesn't name, the last stable offset at open; such a topic enters the position
-//! at its end, with a `KeepAlive` at open. A partition that reaches its end is paused, and its
-//! later messages are held (a dump drops them), until the table's last chunk. Every 200 ms the
-//! stream compares each replaying partition's position with its end, so a tail of transaction
-//! markers alone finishes. Then a streamed table emits its held messages and resumes its
-//! partitions, and a dump unassigns them. Offsets compare per partition, so the other tables
-//! stream on meanwhile (the contract of `SourceConnector::open_replaying`).
+//! at its end, with a `KeepAlive` at open. (Where retention passed the offset of a table a job
+//! brings back, `prepare` has moved the checkpoint to the partition's end, S-M21j.5.) A partition
+//! that reaches its end is paused, and its later messages are held (a dump drops them), until the
+//! table's last chunk. Every 200 ms the stream compares each replaying partition's position with
+//! its end, so a tail of transaction markers alone finishes. Then a streamed table emits its held
+//! messages and resumes its partitions, and a dump unassigns them. Offsets compare per partition,
+//! so the other tables stream on meanwhile (the contract of `SourceConnector::open_replaying`).
 //!
 //! A streamed table's topic the checkpoint doesn't name starts at its oldest message (D-M21j.5),
 //! and the position names each of its partitions from the open, with a `KeepAlive`.

@@ -1015,6 +1015,7 @@ impl PgConnector {
         Ok(Prepared {
             plan,
             added,
+            resume_at: None,
             warnings,
             server: Some(server),
         })
