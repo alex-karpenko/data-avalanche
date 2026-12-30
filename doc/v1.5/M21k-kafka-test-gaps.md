@@ -315,8 +315,8 @@ second asked, 100,000 keys a table, 30 minutes measured (1,801 samples a side).
 | `kafka_sink_lag` p50 / p99 | 15.7 s / 30.3 s | 15.5 s / 30.3 s | p99 ≤ 60 s |
 | `kafka_chain_lag` p50 / p99 | 42.2 s / 61.0 s | 44.2 s / 61.0 s | p99 ≤ 90.3 s (the sink's + 60 s) |
 | `kafka_failover_landed` / `_recovered`, both pipelines on the killed node | 59.9 s / 59.9 s | 59.6 s / 59.6 s | ≤ 120 s |
-| The writer's lag at the end of the broker's 45 s pause | 75.0 s | 51.9 s | ≥ 40 s |
+| The writer's lag at the end of the broker's 45 s pause | 51.9 s | 75.0 s | ≥ 40 s |
 | `broker_outage_landed`, after the load ends | 40.5 s | 47.5 s | every row lands |
 
-Every target is met, the leases stayed, and nothing halted. The broker's container held about 1 GB
+Every target is met, the leases stayed, and nothing halted. The broker's container held about 1.1 GiB
 at most. The harness changes after `cd71eed` don't touch what these runs measure.
