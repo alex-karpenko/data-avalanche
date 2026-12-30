@@ -16,6 +16,7 @@ mod decode;
 mod kafka_decoder;
 mod stream;
 mod template;
+mod written;
 
 pub use connector::{KafkaConnector, OFFSET_OUT_OF_RANGE, SOURCE_CHANGED};
 pub use decode::{DecodeFailure, Decoded, Decoder, Newest, RawMessage, Reading};

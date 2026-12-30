@@ -63,6 +63,7 @@
 //! - **the reload diff:** [`diff`], [`diff_with`], [`Fingerprints`], [`ConfigDiff`],
 //!   [`FieldChange`], [`PipelineChange`], [`Mutability`];
 //! - **external checks:** [`ClusterAnchor`] and the three `check_*` functions;
+//! - **what a rule compares by**, for the runtime to compare alike: [`broker_key`];
 //! - **env:** [`Env`], [`ProcessEnv`].
 
 mod build;
@@ -109,6 +110,7 @@ pub use mask::{MASK, MaskError, WrittenChange, WrittenDiff, diff_written, mask_s
 pub use material::{FileRef, Origin, Pem};
 pub use mutability::Mutability;
 pub use registry::{RULES, RuleInput, RuleLocus, RuleMeta, RuleSeverity, rule_meta};
+pub use rules::cross::broker_key;
 pub use secret::{FingerprintKey, Secret, text_fingerprint};
 pub use template::{Env, ProcessEnv};
 pub use units::{ByteSize, ByteSizeError, HostPort, HostPortError};

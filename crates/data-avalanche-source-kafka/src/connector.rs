@@ -27,6 +27,7 @@ use crate::consumer::{self, Control, Found, Stats};
 use crate::decode::{Decoder, Newest, RawMessage};
 use crate::stream::{KafkaStream, REPLAY_POLL, StreamSetup};
 use crate::template::TopicTemplate;
+use crate::written::Written;
 
 /// A start's halt when the stored offsets are no longer in their topics (retention deleted the
 /// messages) and `offset_reset_action` is `error`.
@@ -205,6 +206,8 @@ pub struct KafkaConnector {
     kafka: SourceKafka,
     client: KafkaClient,
     template: TopicTemplate,
+    /// The pipeline's own Kafka sink, when it writes to the source's cluster.
+    written: Option<Written>,
     decoder: Arc<dyn Decoder>,
     control: Control,
     /// Shared with the open stream, which reads `commit_offsets` at each `acknowledge`.
@@ -252,6 +255,7 @@ impl KafkaConnector {
         Ok(Self {
             pipeline_id: pipeline.id.clone(),
             template: TopicTemplate::new(&kafka.topic, kafka.prefix.as_deref()),
+            written: Written::of(pipeline),
             client,
             decoder,
             control,
@@ -325,6 +329,28 @@ impl KafkaConnector {
                     .join(", ")
             ))),
         }
+    }
+
+    /// The topics the pipeline's own Kafka sink writes `tables` to on this cluster, each with why
+    /// it is no table of the pipeline (S-M21j.6): read, its messages would be written again, one
+    /// topic further at each look.
+    fn own_topics<'a>(
+        &self,
+        tables: impl IntoIterator<Item = &'a TableRef>,
+    ) -> BTreeMap<String, String> {
+        let Some(written) = &self.written else {
+            return BTreeMap::new();
+        };
+        written
+            .topics(tables)
+            .into_iter()
+            .map(|(topic, t)| {
+                let why = format!(
+                    "topic {topic} is the one the pipeline's own Kafka sink writes table {t} to"
+                );
+                (topic, why)
+            })
+            .collect()
     }
 
     /// The partitions of `tables`' topics, and each one's `(low, end)`.
@@ -679,6 +705,14 @@ impl SourceConnector for KafkaConnector {
             }
         }
         found.retain(|(t, _)| live.selects(t));
+        let own = self.own_topics(found.iter().map(|(t, _)| t));
+        found.retain(|(_, topic)| match own.get(topic) {
+            Some(why) => {
+                out.warnings.push(format!("{why}: it is left out"));
+                false
+            }
+            None => true,
+        });
         self.schemas(found, &mut out).await?;
         warn_skipped(&out);
         Ok(out)
@@ -686,19 +720,22 @@ impl SourceConnector for KafkaConnector {
 
     /// The selected topics a start didn't have, each with a schema or a reason to halt. One
     /// without either yet (created, its first message still to come) isn't named, or each
-    /// heartbeat would run the start again for nothing. While the broker can't describe a topic
+    /// heartbeat would run the start again for nothing; nor is one the pipeline's own sink
+    /// writes, which a start leaves out. While the broker can't describe a topic
     /// of the template the look fails, as [`Self::resolve_tables`] would: a rerun of the start
     /// would hold every table until it can.
     async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
         let topics = self.control.topics(None).await?;
         topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
         let live = self.live();
-        let found: Vec<_> = topics
+        let mut found: Vec<_> = topics
             .partitions
             .keys()
             .filter_map(|topic| Some((self.table_of(topic)?.ok()?, topic.clone())))
-            .filter(|(t, _)| !known.contains(t) && live.selects(t))
+            .filter(|(t, _)| live.selects(t))
             .collect();
+        let own = self.own_topics(found.iter().map(|(t, _)| t));
+        found.retain(|(t, topic)| !known.contains(t) && !own.contains_key(topic));
         let mut out = ResolvedTables::default();
         self.schemas(found, &mut out).await?;
         Ok(out
@@ -713,10 +750,25 @@ impl SourceConnector for KafkaConnector {
         let topics = self.control.topics(None).await?;
         let wanted: Vec<String> = tables.iter().map(|t| self.topic(t)).collect();
         topics.readable(wanted.iter().map(String::as_str))?;
+        // The sink writes the pipeline's tables and, for a job, these.
+        let live = self.live();
+        let read: Vec<TableRef> = topics
+            .partitions
+            .keys()
+            .map(String::as_str)
+            .chain(topics.failures())
+            .filter_map(|topic| self.table_of(topic)?.ok())
+            .filter(|t| live.selects(t))
+            .collect();
+        let own = self.own_topics(read.iter().chain(tables));
         let mut out = ResolvedTables::default();
         let mut found = Vec::new();
         for t in tables {
             let topic = self.topic(t);
+            if let Some(why) = own.get(&topic) {
+                out.skipped.push((t.clone(), why.clone()));
+                continue;
+            }
             if !topics.partitions.contains_key(&topic) {
                 out.skipped.push((t.clone(), format!("no topic {topic}")));
                 continue;

@@ -8,7 +8,7 @@ use data_avalanche_core::{TableRef, WriteMode};
 use rdkafka::config::ClientConfig;
 
 use data_avalanche_kafka::RegistryConfig;
-use data_avalanche_kafka::{KafkaClient, RESERVED, topic_name_error};
+use data_avalanche_kafka::{KafkaClient, RESERVED, table_topic, topic_name_error};
 
 /// The suffix of the default markers topic, after the sink's prefix:
 /// `<prefix>._data_avalanche_markers`. It has [`RESERVED`], which no table's topic has. Core's
@@ -149,27 +149,13 @@ impl KafkaSinkConfig {
         !(self.topic.contains("{schema}") && self.topic.contains("{table}"))
     }
 
-    /// A table's topic: the template with `{prefix}`, `{schema}` and `{table}` filled in, in one
-    /// pass (a name that has a placeholder's text isn't filled again).
+    /// A table's topic: the template with `{prefix}`, `{schema}` and `{table}` filled in
+    /// ([`table_topic`]).
     ///
     /// # Errors
     /// Why the name can't be a table's topic: not a Kafka topic name, or it has [`RESERVED`].
     pub fn topic(&self, table: &TableRef) -> Result<String, String> {
-        let mut name = String::with_capacity(self.topic.len() + 32);
-        let mut rest = self.topic.as_str();
-        while let Some(open) = rest.find('{') {
-            name.push_str(&rest[..open]);
-            let tail = &rest[open..];
-            let (value, len) = match tail {
-                t if t.starts_with("{prefix}") => (self.prefix.as_str(), "{prefix}".len()),
-                t if t.starts_with("{schema}") => (table.schema.as_str(), "{schema}".len()),
-                t if t.starts_with("{table}") => (table.name.as_str(), "{table}".len()),
-                _ => ("{", 1),
-            };
-            name.push_str(value);
-            rest = &tail[len..];
-        }
-        name.push_str(rest);
+        let name = table_topic(&self.topic, &self.prefix, table);
         if let Some(why) = topic_name_error(&name) {
             return Err(format!("its topic {why}"));
         }

@@ -11,9 +11,9 @@ use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, Snapsho
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
     ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason,
-    HaltedTables, Op, Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail,
-    SourceEngine, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem,
-    TableRef, TableSchema,
+    HaltedTables, Op, Replay, ResolvedTables, Row, ServerIdentity, SnapshotReason, SourceConnector,
+    SourceDetail, SourceEngine, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan,
+    StreamItem, TableRef, TableSchema,
 };
 use data_avalanche_testkit::require_it;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
@@ -139,6 +139,19 @@ fn pipeline_at(
     include: &str,
     extra: &str,
 ) -> Pipeline {
+    let sink = "sink: { type: delta, bucket: lake }";
+    pipeline_into(brokers, command, prefix, include, extra, sink)
+}
+
+/// [`pipeline_at`] into another `sink`, its lines.
+fn pipeline_into(
+    brokers: &[&str],
+    command: &str,
+    prefix: &str,
+    include: &str,
+    extra: &str,
+    sink: &str,
+) -> Pipeline {
     let brokers = brokers
         .iter()
         .map(|b| format!("{b:?}"))
@@ -162,7 +175,7 @@ pipelines:
         heartbeat: 1s
 {extra}
     tables: {{ include: ["{include}"] }}
-    sink: {{ type: delta, bucket: lake }}
+    {sink}
 "#
     );
     load_str(
@@ -2064,6 +2077,63 @@ async fn a_lost_position_names_no_topic_the_stream_didn_t_read() {
     );
     delete(&live).await;
     delete(&halted).await;
+}
+
+/// S-M21j.6: a topic the pipeline's own Kafka sink writes for one of its tables is no table: a
+/// start leaves it out with a warning, a look doesn't name it, and a job's copy of it is refused.
+/// Under a sink that shares no broker it is a table as any other.
+#[tokio::test]
+async fn a_topic_the_pipeline_s_own_sink_writes_is_no_table() {
+    require_it!();
+    let prefix = unique("kown");
+    let tables =
+        ["orders", "orders_v2", "orders_v2_v2", "items"].map(|t| TableRef::new("public", t));
+    let topics = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for t in &topics {
+        create(t, 1).await;
+        send(&p, t, 0, json!({"op": "c", "id": 1})).await;
+    }
+    let into = |broker: &str, include: &str| {
+        let sink = format!(
+            "sink: {{ type: kafka, prefix: out, kafka: {{ brokers: [\"{broker}\"], security_protocol: plaintext, topic: \"{prefix}.{{schema}}.{{table}}_v2\" }} }}\n    state: {{ bucket: state }}"
+        );
+        connector(&pipeline_into(
+            &[BROKER],
+            "10s",
+            &prefix,
+            include,
+            "",
+            &sink,
+        ))
+    };
+    let named = |r: &ResolvedTables| -> Vec<String> {
+        r.tables.iter().map(|s| s.table().name.clone()).collect()
+    };
+    let same = into(BROKER, "public.*");
+    let r = same.resolve_tables().await.unwrap();
+    assert_eq!(named(&r), ["items", "orders"], "{r:?}");
+    assert_eq!(r.warnings.len(), 2, "{r:?}");
+    for (w, topic) in r.warnings.iter().zip(&topics[1..]) {
+        assert!(w.contains(topic) && w.contains("own Kafka sink"), "{w}");
+    }
+    let known = BTreeSet::from([tables[0].clone()]);
+    assert_eq!(same.added_tables(&known).await.unwrap(), tables[3..]);
+    let d = same.describe_tables(&tables).await.unwrap();
+    assert_eq!(named(&d), ["orders", "items"], "{d:?}");
+    let skipped: Vec<_> = d.skipped.iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(skipped, tables[1..3]);
+    assert!(d.skipped[0].1.contains("own Kafka sink"), "{d:?}");
+    // The patterns leave `orders` out, so the sink doesn't write `orders_v2`: another does.
+    let r = into(BROKER, "public.*_v2").resolve_tables().await.unwrap();
+    assert_eq!(named(&r), ["orders_v2"], "{r:?}");
+    let other = into("localhost:1", "public.*");
+    let r = other.resolve_tables().await.unwrap();
+    assert_eq!(r.tables.len(), 4, "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    for t in &topics {
+        delete(t).await;
+    }
 }
 
 /// A heartbeat's look fails while the broker can't describe a topic of the template, as a start
