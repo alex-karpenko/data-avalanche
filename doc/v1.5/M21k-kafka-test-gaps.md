@@ -91,7 +91,8 @@ topics exist, which only M21j finds without a restart.
   pipelines at the default 30 s flush add up to about 60 s. The first runs gave a p99 of 59.8 s and
   60.4 s: held to 60 s alone, a healthy chain fails by chance. The writer is held to 60 s, the
   chain to the writer's p99 plus 60 s.
-  **Users meet it too:** a pipeline reading a data-avalanche pipeline's topics at the defaults
+  An upsert message carries no commit time, so there the lag counts from the write to the topic.
+  **Users meet it too:** a pipeline reading a data-avalanche changelog's topics at the defaults
   peaks at about its `lag_target`: the console may show its tables stale for moments, and
   `DataAvalancheReplicationLag` (above the target for 5 minutes) has less room to spare. Task 5 adds
   that to the docs' Kafka source page: set `lag_target` to the sum, or shorten a flush. No default
@@ -99,7 +100,9 @@ topics exist, which only M21j finds without a restart.
 - **D-M21k.10 — The crash scenario copies again by `snapshots.mode: always`, not by a job (Claude).**
   The copy has to be asked for before the first start after the crash: that start moves the
   checkpoint past the window. A job can only be asked of a running process. Both reach the same
-  reposition; the pipeline crate's tests cover the job.
+  reposition; the pipeline crate's tests cover the job. The config is published to `globals.state`
+  while no node runs (`E2e::publish_config`): a restart runs the generation stored there and ignores
+  a rewritten file.
 
 ## File map
 
@@ -256,3 +259,64 @@ test-infra (Docker VM of 7.65 GB). Step 6 of Task 1 was added after, and isn't r
   `no-kafka` and `k3s` green.
 - `cloud.yml` dispatched on the branch (Oleksii's OK first): S3, GCS and Azure green on both sources.
 - Task 5's full runs meet their targets on both databases, or their misses are reported.
+
+## Deviations
+
+Task 1 (`279fd5d`, `c6765d6`, `ab675fc`):
+- **"No halt" was read from the wrong place** in every scenario from Kafka into Delta or the object
+  store, 1.5.0's included: the harness took the state of any Kafka test for the explicit
+  `<prefix>/state`, and a missing document reads as no halt. Task 5's Step 1, pulled forward as
+  `state_apart`. With the right place read, all the scenarios still pass.
+- **Step 6.4 publishes the config** to `globals.state` (D-M21k.10). The scenario also pins what the
+  second copy replays (three rows, the old ones): without that it could pass with nothing replayed.
+- **The connector's `database.server.id` is the run's own** (10000 to 19999), not 5801: a failed
+  run's connector may still hold its session.
+
+Task 2 (`3da046d`, `6f374c6`, `44340a7`):
+- **A failed test's connectors go too, and first,** before the test's DDL: they would write to the
+  topics being deleted. A Connect that is stopped is passed over at once; one that is starting or
+  rebalancing is asked again for 30 s, and never fails a test that doesn't use it.
+
+Task 3 (`24d7b74`, `6f374c6`):
+- The tree check captures `cargo tree` before it greps: in a pipe, a `cargo tree` that fails passes.
+- The job also runs `cargo check --no-default-features` without the tests, the documented build: with
+  them, dev-dependencies add features. `xtask/tests/cloud_e2e.rs` counts five scenarios.
+
+Task 4 (`c196e56`, `68998e2`):
+- **Both pipelines' halts are read** (`assert_chain_unhalted`), here and in every chain scenario of
+  `kafka_source.rs`: each read only the pipeline from Kafka. A wrong place now fails.
+- Each k3s scenario first uninstalls a release a failed run left, before its setup: the old pods hold
+  the slot the setup drops.
+
+Task 5 (`6972d1b`, `0b143cb`, `cd71eed`):
+- **The failover's test is `load_kafka_handover`:** the ring gives that name and `b` to one node, and
+  the run asserts it. Under the first name only the pipeline from Kafka moved, so the Kafka sink's
+  takeover wasn't measured.
+- `cargo xtask bench` and `chaos` take no filter: a run alone is a `cargo test` filter
+  (`test-infra/README.md`).
+- The outage run also asserts the writer's lag passed 40 s, so the pause was felt; the writer's copy
+  is waited for before each run's load; a lag run records every figure before it asserts any.
+
+The whole-branch review (`34e9cf1`, `cb803f6`):
+- **Every "no halt" check requires the pipeline's state document**, the test's own pipeline's too: until
+  then only the writer's place was checked. Seen failing with `state_apart` turned round.
+- A failed k3s scenario prints its pods' logs before it uninstalls them, and the job prints Kafka's.
+- The docs page says from when the lag counts for an upsert topic.
+
+## Results (Task 5, Step 4)
+
+The full runs, 2026-12-30, at `cd71eed`: a release build on the developer's machine (Docker VM of
+7.65 GB), one at a time, the other test databases and Connect stopped. The defaults: 1,000 changes a
+second asked, 100,000 keys a table, 30 minutes measured (1,801 samples a side).
+
+| Run | PostgreSQL 19 | MySQL 9.7 | Target |
+|---|---|---|---|
+| `kafka_rate` | 999 changes/s | 999 changes/s | |
+| `kafka_sink_lag` p50 / p99 | 15.7 s / 30.3 s | 15.5 s / 30.3 s | p99 ≤ 60 s |
+| `kafka_chain_lag` p50 / p99 | 42.2 s / 61.0 s | 44.2 s / 61.0 s | p99 ≤ 90.3 s (the sink's + 60 s) |
+| `kafka_failover_landed` / `_recovered`, both pipelines on the killed node | 59.9 s / 59.9 s | 59.6 s / 59.6 s | ≤ 120 s |
+| The writer's lag at the end of the broker's 45 s pause | 75.0 s | 51.9 s | ≥ 40 s |
+| `broker_outage_landed`, after the load ends | 40.5 s | 47.5 s | every row lands |
+
+Every target is met, the leases stayed, and nothing halted. The broker's container held about 1 GB
+at most. The harness changes after `cd71eed` don't touch what these runs measure.
