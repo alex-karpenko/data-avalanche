@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use crate::harness::{E2e, eventually};
 use crate::source::Source;
-use crate::topics::{CONNECT, KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER, delete_connector};
+use crate::topics::{
+    CONNECT, CONNECT_WAIT, KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER, delete_connector, listed_connectors,
+};
 
 /// Whether this run has test-infra's Connect (`DATA_AVALANCHE_E2E_CONNECT=1`, the e2e-postgres
 /// and e2e-mysql jobs'): a Debezium scenario without it is skipped, saying so.
@@ -126,15 +128,9 @@ pub async fn debezium(
     // Every `e2e_*` connector: the tests run one at a time, so any is a leftover (a failed
     // scenario's connector keeps its slot active, and its WAL growing, until deleted).
     let stale = "e2e_";
-    let listed = c
-        .get(format!("{CONNECT}/connectors"))
-        .send()
+    let listed = listed_connectors(CONNECT, CONNECT_WAIT)
         .await
-        .expect("Connect answers")
-        .text()
-        .await
-        .expect("its answer");
-    let listed: Vec<String> = serde_json::from_str(&listed).expect("a list of connectors");
+        .unwrap_or_else(|e| panic!("{e}"));
     for old in listed.iter().filter(|n| n.starts_with(stale)) {
         delete_connector(CONNECT, &c, old).await;
     }
