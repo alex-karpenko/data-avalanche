@@ -295,6 +295,25 @@ Task 1 (`d0a989d`, `05ce8d1`):
 - **Left:** a drain or a pause that arrives while Phase 0 itself runs waits for it, as at the first
   start and after a lost position.
 
+Task 2 (`c004e0a`, `20d065b`):
+- **A new topic is in the position from the stream's open**, each partition at its start, 0 included.
+  Step 4 only assigned it there. Two losses of the plan's code followed: with several partitions, one
+  whose messages had all expired read as offset 0 at the next start, a false
+  `KAFKA_OFFSET_OUT_OF_RANGE`; and a topic found empty was new again at the next start, so what
+  arrived and expired meanwhile was skipped with nothing reported. Pinned:
+  `a_new_topic_whose_first_messages_expired_streams_from_its_oldest` (two partitions, a restart),
+  `a_new_topic_without_messages_is_in_the_position_from_the_open`.
+- **A look fails while the broker can't describe a topic of the template**, not "left out too": the
+  rerun's `resolve_tables` waits for such a topic with every table, so naming another one would stop
+  them all. Pinned on librdkafka's mock cluster:
+  `a_look_fails_while_a_topic_of_the_template_can_t_be_described`.
+- **A look doesn't log the topics it skips**; a start does.
+- **The scenario's second table is under `never`**, with no `table.gap` event.
+- **Left:** a crash after the open and before the pipeline's next checkpoint write forgets the topic;
+  what expires before the next start is then skipped unreported. The window is one flush.
+- **For Task 3's docs:** each heartbeat asks the registry about every selected topic that has no
+  message yet.
+
 ## Exit criteria
 
 - The three commits pass `CLAUDE.md`'s quality gates; the Kafka integration tests and the scenario
