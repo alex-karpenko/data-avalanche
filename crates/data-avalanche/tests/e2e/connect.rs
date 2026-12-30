@@ -1,7 +1,8 @@
 //! The E2E suite's Debezium (M21d, D-M21d.1): test-infra's Connect (profile `connect`, Debezium
-//! 3.8 with Confluent's Avro and Protobuf converters) reads the test's PostgreSQL schema into
-//! topics prefixed [`E2e::topic_prefix`], the topics a Kafka source pipeline reads. Each test puts
-//! its own connector, named by that prefix, and [`remove`] deletes it with its slot.
+//! 3.8 with Confluent's Avro and Protobuf converters) reads the test's PostgreSQL schema, or its
+//! MySQL or MariaDB database (M21k), into topics prefixed [`E2e::topic_prefix`], the topics a
+//! Kafka source pipeline reads. Each test puts its own connector, named by that prefix, and
+//! [`remove`] deletes it, on PostgreSQL with its slot.
 
 use std::time::Duration;
 
@@ -9,13 +10,13 @@ use serde_json::{Value, json};
 
 use crate::harness::{E2e, eventually};
 use crate::source::Source;
-use crate::topics::REGISTRY_IN_DOCKER;
+use crate::topics::{KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER};
 
 /// test-infra's Connect, its REST API.
 pub const CONNECT: &str = "http://127.0.0.1:58083";
 
 /// Whether this run has test-infra's Connect (`DATA_AVALANCHE_E2E_CONNECT=1`, the e2e-postgres
-/// job's): a Debezium scenario without it is skipped, saying so.
+/// and e2e-mysql jobs'): a Debezium scenario without it is skipped, saying so.
 pub fn available(test: &str) -> bool {
     let on = std::env::var("DATA_AVALANCHE_E2E_CONNECT").is_ok_and(|v| v == "1");
     if !on {
@@ -62,13 +63,37 @@ fn slot(e: &E2e) -> String {
     format!("{}_dbz", e.schema)
 }
 
-/// The PostgreSQL server as Connect reaches it on test-infra's network: the service
-/// `postgres-<major>` of host port `554<major>`.
-fn host(e: &E2e) -> String {
-    let Source::Postgres { port } = e.source else {
-        panic!("Debezium's scenarios read PostgreSQL")
-    };
-    format!("postgres-{}", port - 55400)
+/// The connector of the test's source, on the server as Connect reaches it on test-infra's
+/// network: PostgreSQL's service is `postgres-<major>` of host port `554<major>`.
+fn source(e: &E2e) -> Value {
+    match e.source {
+        Source::Postgres { port } => json!({
+            "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+            "database.hostname": format!("postgres-{}", port - 55400), "database.port": "5432",
+            "database.user": "avalanche", "database.password": "avalanche",
+            "database.dbname": "avalanche",
+            "plugin.name": "pgoutput", "slot.name": slot(e),
+            "publication.name": format!("{}_pub", slot(e)),
+            "publication.autocreate.mode": "filtered",
+            "schema.include.list": e.schema,
+        }),
+        Source::Mysql(t) => json!({
+            "connector.class": if t.mariadb {
+                "io.debezium.connector.mariadb.MariaDbConnector"
+            } else {
+                "io.debezium.connector.mysql.MySqlConnector"
+            },
+            "database.hostname": t.service, "database.port": "3306",
+            "database.user": "root", "database.password": "avalanche",
+            // Its replica id: no pipeline of the suite takes it (each derives a larger one).
+            "database.server.id": "5801",
+            "database.include.list": e.schema,
+            "include.schema.changes": "false",
+            // Its record of the DDL: a topic the source's template doesn't name.
+            "schema.history.internal.kafka.bootstrap.servers": KAFKA_IN_DOCKER,
+            "schema.history.internal.kafka.topic": format!("{}_history", e.topic_prefix()),
+        }),
+    }
 }
 
 fn client() -> reqwest::Client {
@@ -78,7 +103,7 @@ fn client() -> reqwest::Client {
         .expect("an HTTP client")
 }
 
-/// Puts the test's connector: Debezium's PostgreSQL connector on the test's schema, its snapshot
+/// Puts the test's connector: Debezium's, of the test's source, on its schema, its snapshot
 /// first (`r` events), then its changes, into topics of `partitions` partitions, written by
 /// `converter`, with `extra` settings. Connectors an earlier run of the test left are deleted
 /// first. Returns once its task runs and each of `tables` has its topic, its snapshot's first
@@ -109,15 +134,7 @@ pub async fn debezium(
     }
     sweep(e).await;
     let mut config = json!({
-        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
-        "database.hostname": host(e), "database.port": "5432",
-        "database.user": "avalanche", "database.password": "avalanche",
-        "database.dbname": "avalanche",
         "topic.prefix": name,
-        "plugin.name": "pgoutput", "slot.name": slot(e),
-        "publication.name": format!("{}_pub", slot(e)),
-        "publication.autocreate.mode": "filtered",
-        "schema.include.list": e.schema,
         "topic.creation.default.replication.factor": "1",
         "topic.creation.default.partitions": partitions.to_string(),
     });
@@ -126,6 +143,7 @@ pub async fn debezium(
         .settings()
         .as_object()
         .into_iter()
+        .chain(source(e).as_object())
         .chain(extra.as_object())
         .flatten()
     {
@@ -202,6 +220,9 @@ async fn delete(c: &reqwest::Client, name: &str) {
 /// Drops every leftover connector slot (`e2e_*_dbz`) once no walsender holds it, and the
 /// publications (`e2e_*_dbz_pub`) of slots that are gone, on the test's PostgreSQL server.
 async fn sweep(e: &E2e) {
+    if !e.source.is_postgres() {
+        return;
+    }
     eventually(
         "the connectors' slots are free",
         Duration::from_secs(30),
@@ -232,6 +253,9 @@ async fn sweep(e: &E2e) {
 /// Drops the connector's slot once no walsender holds it (a deleted connector's task stops
 /// within seconds), and its publication.
 async fn drop_slot(e: &E2e) {
+    if !e.source.is_postgres() {
+        return;
+    }
     let slot = slot(e);
     eventually(
         "the connector's slot is free",

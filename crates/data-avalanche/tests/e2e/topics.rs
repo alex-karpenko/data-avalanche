@@ -21,6 +21,9 @@ pub const REGISTRY: &str = "http://127.0.0.1:58081";
 /// test-infra's schema registry as its other containers reach it (Debezium's converters).
 pub const REGISTRY_IN_DOCKER: &str = "http://schema-registry:8081";
 
+/// test-infra's broker as its other containers reach it (Debezium).
+pub const KAFKA_IN_DOCKER: &str = "kafka:19094";
+
 /// test-infra's broker and registry containers.
 pub const KAFKA_CONTAINER: &str = "data-avalanche-test-kafka-1";
 pub const REGISTRY_CONTAINER: &str = "data-avalanche-test-schema-registry-1";

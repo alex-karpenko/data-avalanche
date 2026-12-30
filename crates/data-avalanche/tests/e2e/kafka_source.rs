@@ -1,6 +1,7 @@
 //! M21d (D-M21d.1, D-M21d.2): pipelines that read Kafka (`source.type: kafka`), on test-infra's
-//! broker and schema registry. Debezium (test-infra's Connect, PostgreSQL only) writes JSON with
-//! its schemas into a Delta mirror across a crash, Avro with a column added while the pipeline
+//! broker and schema registry. Debezium (test-infra's Connect, on the suite's
+//! PostgreSQL, MySQL or MariaDB) writes JSON with its schemas into a Delta mirror across a
+//! crash, Avro with a column added while the pipeline
 //! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
 //! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
 //! registry is down and back, and JSON read past a consumer group the broker denies.
@@ -13,7 +14,7 @@ use data_avalanche_testkit::require_it;
 use serde_json::{Value, json};
 
 use crate::connect::{self, Converter};
-use crate::harness::{E2e, Options, Proc, eventually};
+use crate::harness::{Doc, E2e, Options, Proc, eventually};
 use crate::jobs::ended;
 use crate::topics::{RegistryDown, acls, cleanup_policy, count, last, raw};
 
@@ -74,14 +75,12 @@ where
 #[tokio::test]
 async fn debezium_json_into_a_delta_mirror_across_a_crash() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available("debezium_json_into_a_delta_mirror_across_a_crash") {
         return;
     }
     let e = E2e::new(
         "ksrc_json",
-        "CREATE TABLE items (id bigint PRIMARY KEY, doc text, n numeric(10,2));
-         INSERT INTO items SELECT g, 'row ' || g, g / 4.0 FROM generate_series(1, 20) g;",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text, n numeric(10,2));",
         Options {
             tables: ", snapshots: { mode: initial }",
             kafka_source: Some(PLAINTEXT),
@@ -89,6 +88,8 @@ async fn debezium_json_into_a_delta_mirror_across_a_crash() {
         },
     )
     .await;
+    e.insert_series("items", 20, Doc::Row).await;
+    e.exec("UPDATE items SET n = id / 4.0").await;
     connect::debezium(&e, Converter::Json, 1, json!({}), &["items"]).await;
     e.exec(
         "UPDATE items SET doc = 'changed' WHERE id % 3 = 0;
@@ -119,14 +120,12 @@ async fn debezium_json_into_a_delta_mirror_across_a_crash() {
 #[tokio::test]
 async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available("debezium_avro_adds_a_column_read_behind_on_two_partitions") {
         return;
     }
     let e = E2e::new(
         "ksrc_avro",
-        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
-         INSERT INTO items SELECT g, 'row ' || g FROM generate_series(1, 40) g;",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
         Options {
             tables: ", snapshots: { mode: initial }",
             kafka_source: Some(&format!(
@@ -137,6 +136,7 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
         },
     )
     .await;
+    e.insert_series("items", 40, Doc::Row).await;
     connect::debezium(&e, Converter::Avro, 2, json!({}), &["items"]).await;
     let mut p = e.start(&[]);
     p.ready().await;
@@ -145,7 +145,7 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
     e.exec(
         "UPDATE items SET doc = 'before' WHERE id % 2 = 0;
          ALTER TABLE items ADD COLUMN notes text;
-         UPDATE items SET doc = 'after', notes = 'n' || id WHERE id % 2 = 1;",
+         UPDATE items SET doc = 'after', notes = CONCAT('n', id) WHERE id % 2 = 1;",
     )
     .await;
     let topic = e.topic("items");
@@ -181,7 +181,6 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
 #[tokio::test]
 async fn debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available(
         "debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null",
     ) {
