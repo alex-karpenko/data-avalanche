@@ -110,9 +110,9 @@ table and snapshot it again. A snapshot (the first one, or a job) appends the ta
 A changelog pipeline logs a table without a primary key too. Its log starts where the stream first
 tracks the table: the existing rows aren't copied, because a snapshot can't line a copied row up
 with the stream without a key. A start that would copy such a table warns. After a gap in the
-stream (the position lost, the source server changed), or when the table is added to the stream
-again, the warning says its log lacks the changes made before that start that the stream didn't
-bring. Under a `dump_always` or `dump_initial` snapshot mode the table is stopped with nothing
+stream (the position lost, the source server changed), or when a PostgreSQL start adds the table to
+its publication again, the warning says its log lacks the changes made before that start that the
+stream didn't bring; MySQL and MariaDB don't warn of a table included again. Under a `dump_always` or `dump_initial` snapshot mode the table is stopped with nothing
 copied, with the start's warning; switched later to a mode that streams it, the start warns of the
 same gap. A snapshot job fails it with `it has no primary key, so it isn't
 copied: its changelog holds the changes the stream brought since the pipeline first tracked it`,
