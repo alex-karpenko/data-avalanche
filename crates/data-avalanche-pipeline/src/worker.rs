@@ -12,9 +12,10 @@ use std::time::Instant;
 use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason,
-    HaltedTables, LogTxn, PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason,
-    SnapshotStep, SourceConnector, SourceError, SourcePosition, SourceSeq, StartPlan,
-    TableChangeLog, TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec, WriteMode,
+    HaltedTables, LogTxn, PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotRead,
+    SnapshotReason, SnapshotStep, SourceConnector, SourceError, SourcePosition, SourceSeq,
+    StartPlan, TableChangeLog, TableChangeSet, TableChanges, TableRef, TableSchema, TableSpec,
+    WriteMode,
 };
 use data_avalanche_state::{PipelineDocs, SnapshotStatus, StateError, TableHalt, TableSnapshotDoc};
 use data_avalanche_storage::StoreError;
@@ -704,7 +705,8 @@ async fn phase_0(
         .map(|h| (h.table, h.reason))
         .collect();
     let recorded: BTreeSet<TableRef> = recorded_halts.keys().cloned().collect();
-    // The tables a dump mode dumped or stopped and no start has streamed since (S-M20a.6).
+    // The tables a dump mode dumped or stopped, or a start left out, and no start has streamed
+    // since (S-M20a.6, DA-SRC-47).
     let dumps: BTreeSet<TableRef> = core.docs.dumps().await?.tables.into_iter().collect();
     let stored = core.settings.checkpoint.load(&core.docs).await?;
     let jobs = Jobs::load(&core.docs).await?;
@@ -929,11 +931,21 @@ async fn phase_0(
     // The warnings that a table's changes before now are missing: each recorded in the
     // timeline before the start persists what it decided (Data-Flow Phase 0 step 2 §).
     let mut gaps: Vec<(TableRef, String)> = vec![];
-    // What this start does to `dumps.json`: a table a dump mode dumps or stops goes in, one that
-    // streams from here goes out. A halted table, and one not resolved now, keeps its entry.
+    // What this start does to `dumps.json`: a table a dump mode dumps or stops, or one left out
+    // (below), goes in; one that streams from here goes out. A halted table, and one not resolved
+    // now, keeps its entry.
     let mut dumped_now = BTreeSet::new();
     let mut streamed_now = BTreeSet::new();
     let mut dump_only = !resolved_tables.is_empty();
+    // Where one position stands for every table, a table this start leaves out goes unread from
+    // here: a later start that streams it again must know (DA-SRC-47). A log source keeps each
+    // table's own place.
+    let one_position = source.capabilities().snapshot == SnapshotRead::Keyset;
+    let left_out: Vec<TableRef> = gone
+        .iter()
+        .map(|c| c.table().clone())
+        .filter(|t| one_position && !halted.contains(t))
+        .collect();
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
         // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4). One
@@ -958,11 +970,12 @@ async fn phase_0(
         let tracked_before = cached.contains_key(table);
         let facts = Facts {
             tracked_before,
-            // After a gap, a snapshot starts over: rows before its cursor may have changed. A
+            // After a gap `decide` starts it over: rows before its cursor may have changed. A
             // stopped copy isn't resumed: its document is abandoned.
-            in_progress: in_progress && !gap && !cancelling.contains_key(table),
+            in_progress: in_progress && !cancelling.contains_key(table),
             sink_has_table: state.exists,
             added: added.contains(table),
+            first_read: one_position && !tracked_before && plan == Plan::Resume,
             keyless: now.is_keyless(),
             dumped: dumps.contains(table),
         };
@@ -980,7 +993,11 @@ async fn phase_0(
                 None,
             )
         } else if running.contains(table) && in_progress {
-            (Decision::Snapshot { resume: !gap, dump }, None)
+            // Rows before the cursor may have changed unread too: a copy of a table outside the
+            // config isn't streamed, and this start is the first to stream it.
+            let unread = facts.first_read || (facts.dumped && !dump);
+            let resume = !gap && !unread;
+            (Decision::Snapshot { resume, dump }, None)
         } else {
             decide(mode, plan, facts)
         };
@@ -1304,7 +1321,16 @@ async fn phase_0(
             })
             .await?;
     }
-    for table in &requests {
+    // The unfinished copy of a table left out starts over when the table is back: rows before its
+    // cursor change unread meanwhile. A job's running copy goes on outside the config.
+    let mut restarted = vec![];
+    for table in left_out.iter().filter(|t| !running.contains(*t)) {
+        let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
+        if doc.is_some_and(|d| d.status == SnapshotStatus::InProgress && d.cursor.is_some()) {
+            restarted.push(table);
+        }
+    }
+    for table in requests.iter().chain(restarted) {
         core.may_write()?;
         core.docs
             .save_table_snapshot(&TableSnapshotDoc {
@@ -1336,11 +1362,12 @@ async fn phase_0(
             })
             .await?;
     }
-    // The dumped tables before the checkpoint (Data-Flow Phase 0 step 2 ‡), after the snapshot
-    // requests: a restart in between finds a table this start snapshots in progress, and one it
-    // dumps or stops recorded. Written only when the set changed.
+    // The tables not streamed, before the checkpoint (Data-Flow Phase 0 step 2 ‡), after the
+    // snapshot requests: a restart in between finds a table this start snapshots in progress, and
+    // one it dumps, stops or leaves out recorded. Written only when the set changed.
     let mut next = dumps.clone();
     next.extend(dumped_now);
+    next.extend(left_out.iter().cloned());
     next.retain(|t| !streamed_now.contains(t));
     if next != dumps {
         core.may_write()?;
@@ -3220,9 +3247,9 @@ mod tests {
         assert_eq!(
             st.warnings,
             [
-                "table public.a: the table was copied by a dump mode and not streamed since, and \
-              snapshot mode never takes no snapshot: changes before now are missing; snapshot \
-              the table on demand"
+                "table public.a: the table wasn't streamed since an earlier start (a dump mode \
+              copied it, or the config left it out), and snapshot mode never takes no snapshot: \
+              changes before now are missing; snapshot the table on demand"
             ]
         );
         assert!(w.docs.dumps().await.unwrap().tables.is_empty());
@@ -3234,9 +3261,9 @@ mod tests {
     }
 
     /// `a`'s gap under `never` after [`dump_a_beside_b`], as the timeline records it.
-    const NEVER_DUMPED_A: &str = "the table was copied by a dump mode and not streamed since, and snapshot mode \
-              never takes no snapshot: changes before now are missing; snapshot the table on \
-              demand";
+    const NEVER_DUMPED_A: &str = "the table wasn't streamed since an earlier start (a dump mode \
+              copied it, or the config left it out), and snapshot mode never takes no snapshot: \
+              changes before now are missing; snapshot the table on demand";
 
     /// DA-SNAP-26 (Data-Flow Phase 0 step 2 §): a start that records `a`'s gap and dies at its
     /// `dumps.json` write leaves `a` in the file, so the next start warns and records it again:
@@ -4262,6 +4289,288 @@ mod tests {
             ev(&[("I", 1), ("I", 2), ("I", 3), ("U", 2), ("I", 4), ("I", 9)])
         );
         assert_eq!(events(&w, "b"), ev(&[("I", 7)]));
+    }
+
+    /// A MySQL pipeline over `a` and `b` with the snapshot mode `m`, after three starts: `a`
+    /// streams row 1, is outside the config while row 2 is written, and is inside again when row 3
+    /// is. Returns the last start's status.
+    async fn excluded_then_included(m: &str) -> (World, WorkerStatus) {
+        let w = World::new(&["a", "b"]);
+        w.source.set_server(Some(server(1)));
+        let p = mysql(m);
+        let (end, _) = run(&w, &p, async |status| {
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "s")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        w.source.outside_config(&t("a"));
+        let (end, _) = run(&w, &p, async |status| {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(2, "while excluded")));
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(1, "b")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        w.source.inside_config(&t("a"));
+        let (end, st) = run(&w, &p, async |status| {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(3, "again")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        (w, st)
+    }
+
+    /// DA-SRC-47: under `initial` a table included again is copied, so the row written while it
+    /// was out is there.
+    #[tokio::test]
+    async fn a_table_included_again_is_copied_under_initial() {
+        let (w, st) = excluded_then_included("mode: initial").await;
+        assert_eq!(w.ids("a"), [1, 2, 3], "{:?}", st.warnings);
+    }
+
+    /// DA-SRC-47: under `never` the start that includes it again records the gap, once.
+    #[tokio::test]
+    async fn a_table_included_again_is_a_gap_under_never() {
+        let (w, st) = excluded_then_included("mode: never").await;
+        assert_eq!(
+            w.gaps.recorded().len(),
+            1,
+            "{:?} {:?}",
+            w.ids("a"),
+            st.warnings
+        );
+    }
+
+    /// DA-SRC-47: under `never` a table a resume reads for the first time is a gap; the first
+    /// start's tables, and the ones it goes on streaming, aren't.
+    #[tokio::test]
+    async fn a_table_first_read_at_a_resume_is_a_gap_under_never() {
+        let w = World::new(&["b"]);
+        w.source.set_server(Some(server(1)));
+        let p = mysql("mode: never");
+        for id in 1..=2 {
+            let (end, _) = run(&w, &p, async |status| {
+                w.source
+                    .commit(FakeTxn::new().insert(&t("b"), row(id, "s")));
+                streamed(&status, &w).await;
+            })
+            .await;
+            end.unwrap();
+            assert!(w.gaps.recorded().is_empty());
+        }
+        w.source.create_table(schema("a"));
+        w.source.load(&t("a"), rows(1..=1));
+        let (end, st) = run(&w, &p, async |status| {
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(3, "s")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(
+            w.gaps.recorded().len(),
+            1,
+            "{:?} {:?}",
+            w.ids("a"),
+            st.warnings
+        );
+    }
+
+    /// A log source keeps each table's own place, so one left out for a while isn't copied again,
+    /// nor a gap.
+    #[tokio::test]
+    async fn a_log_table_included_again_goes_on_from_its_place() {
+        let w = World::new(&["a", "b"]);
+        w.source.replaying();
+        let p = mode("mode: initial");
+        run_before(&w, &p).await;
+        w.source.outside_config(&t("a"));
+        run_before(&w, &p).await;
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty());
+        w.source.inside_config(&t("a"));
+        run_before(&w, &p).await;
+        assert_eq!(w.source.replays().len(), 1, "the first start's alone");
+        assert!(w.gaps.recorded().is_empty());
+    }
+
+    /// Row 1 of `a` is committed once the first chunk is read; the crash comes with the third,
+    /// when the second one's cursor, and a position past row 1, are saved.
+    #[derive(Debug)]
+    struct Halfway(data_avalanche_testkit::FakeSource, AtomicUsize);
+
+    impl Hooks for Halfway {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            let HookPoint::ChunkEmitted { .. } = point else {
+                return HookAction::Continue;
+            };
+            match self.1.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    self.0.commit(FakeTxn::new().insert(&t("a"), row(1, "s")));
+                }
+                2 => return HookAction::Crash,
+                _ => {}
+            }
+            HookAction::Continue
+        }
+    }
+
+    /// `a` and `b`, `a` with the rows 2, 4, … 12, on a MySQL server when `on_mysql`, else
+    /// PostgreSQL.
+    fn even_rows(on_mysql: bool) -> World {
+        let w = World::new(&["a", "b"]);
+        w.source.set_server(on_mysql.then(|| server(1)));
+        let rows = (1..=6).map(|n| row(2 * n, "s")).collect();
+        w.source.load(&t("a"), rows);
+        w
+    }
+
+    /// A start of `p` that ends with `a` copied halfway, its cursor saved.
+    async fn cut_halfway(w: &World, p: &Pipeline) {
+        let mut crashing = deps(w);
+        crashing.hooks = Arc::new(Halfway(w.source.clone(), AtomicUsize::new(0)));
+        let end = run_with(p, crashing, async |h| {
+            let _ = tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
+        })
+        .await;
+        assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::InProgress);
+        assert!(doc.cursor.is_some(), "{doc:?}");
+    }
+
+    /// Runs `p` until `a`'s last row is in the lake, and returns `a`'s ids.
+    async fn copied(w: &World, p: &Pipeline) -> Vec<i64> {
+        let (end, _) = run(w, p, async |_| {
+            wait_until("a's last row", || w.ids("a").last() == Some(&12)).await;
+        })
+        .await;
+        end.unwrap();
+        w.ids("a")
+    }
+
+    /// DA-SNAP-27: a copy the config leaves out halfway starts over when the table is back, so a
+    /// row written before its cursor meanwhile is copied.
+    #[tokio::test]
+    async fn a_copy_left_out_halfway_starts_over() {
+        let w = even_rows(true);
+        let p = mysql("mode: initial, chunk_size: 2");
+        cut_halfway(&w, &p).await;
+        w.source.outside_config(&t("a"));
+        w.source.commit(FakeTxn::new().insert(&t("a"), row(3, "s")));
+        w.source.commit(FakeTxn::new().insert(&t("b"), row(1, "b")));
+        run_before(&w, &p).await;
+        w.source.inside_config(&t("a"));
+        assert_eq!(copied(&w, &p).await, [1, 2, 3, 4, 6, 8, 10, 12]);
+    }
+
+    /// D-M21l.6: a dump switched to a streaming mode halfway resumes, and nothing is missing: its
+    /// live changes were applied while it copied.
+    #[tokio::test]
+    async fn a_dump_cut_halfway_lacks_nothing_when_streamed() {
+        let w = even_rows(false);
+        let dump = "mode: initial, chunk_size: 2, overrides: { public.a: dump_initial }";
+        cut_halfway(&w, &mode(dump)).await;
+        let now = mode("mode: initial, chunk_size: 2");
+        assert_eq!(copied(&w, &now).await, [1, 2, 4, 6, 8, 10, 12]);
+    }
+
+    /// `a`, which the config leaves out (after a start that had it, when `tracked`), copied
+    /// halfway by a job.
+    async fn job_cut_halfway(tracked: bool) -> (World, Pipeline) {
+        let w = even_rows(true);
+        let p = mysql("mode: never, chunk_size: 2");
+        if tracked {
+            run_before(&w, &p).await;
+        }
+        w.source.outside_config(&t("a"));
+        run_before(&w, &p).await;
+        asked_before(&w, &["a"]).await;
+        cut_halfway(&w, &p).await;
+        (w, p)
+    }
+
+    /// DA-SNAP-27: a job's copy of a table outside the config starts over when the config takes
+    /// the table: nothing streamed the rows before its cursor.
+    #[tokio::test]
+    async fn a_job_s_copy_halfway_starts_over_when_the_config_takes_the_table() {
+        for tracked in [false, true] {
+            let (w, p) = job_cut_halfway(tracked).await;
+            w.source.inside_config(&t("a"));
+            assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12], "{tracked}");
+        }
+    }
+
+    /// Still outside the config, the job's copy goes on from its cursor: row 1 isn't read.
+    #[tokio::test]
+    async fn a_job_s_copy_of_a_table_left_out_goes_on() {
+        for tracked in [false, true] {
+            let (w, p) = job_cut_halfway(tracked).await;
+            assert_eq!(copied(&w, &p).await, [2, 4, 6, 8, 10, 12], "{tracked}");
+        }
+    }
+
+    /// Left out under an older node, which recorded nothing, and still left out at the upgrade:
+    /// that start records it, and it is copied when the config takes it back.
+    #[tokio::test]
+    async fn a_table_an_older_node_left_out_is_copied_too() {
+        let w = World::new(&["a", "b"]);
+        w.source.set_server(Some(server(1)));
+        let p = mysql("mode: initial");
+        run_before(&w, &p).await;
+        w.source.outside_config(&t("a"));
+        w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "s")));
+        w.source.commit(FakeTxn::new().insert(&t("b"), row(1, "b")));
+        run_before(&w, &p).await;
+        w.docs.save_dumps(&BTreeSet::new()).await.unwrap();
+        run_before(&w, &p).await;
+        w.source.inside_config(&t("a"));
+        run_before(&w, &p).await;
+        assert_eq!(w.ids("a"), [1]);
+        assert!(w.docs.dumps().await.unwrap().tables.is_empty(), "streamed");
+    }
+
+    /// A halted table left out keeps its halt, and is not copied when it is back.
+    #[tokio::test]
+    async fn a_halted_table_left_out_stays_halted() {
+        let w = World::new(&["a", "b"]);
+        w.source.set_server(Some(server(1)));
+        let p = mysql("mode: initial");
+        run_before(&w, &p).await;
+        halted_before(&w, "a").await;
+        w.source.outside_config(&t("a"));
+        run_before(&w, &p).await;
+        w.source.inside_config(&t("a"));
+        let reads = w.source.reads(&t("a"));
+        let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert!(st.halted.contains_key(&t("a")), "{:?}", st.halted);
+        assert_eq!(w.source.reads(&t("a")), reads, "not copied");
+    }
+
+    /// DA-SNAP-27: a lost position starts a `dump_initial` copy over, though the sink has the
+    /// table: it isn't stopped with a part of its rows.
+    #[tokio::test]
+    async fn a_dump_initial_cut_by_a_lost_position_starts_over() {
+        let w = World::new(&["a", "b"]);
+        w.source.load(&t("a"), rows(1..=6));
+        let p = mode("mode: initial, chunk_size: 2, overrides: { public.a: dump_initial }");
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| {
+            matches!(p, HookPoint::CheckpointPersisted { .. })
+        }));
+        let end = run_with(&p, crashing, async |h| {
+            let _ = tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
+        })
+        .await;
+        assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+        assert_eq!(w.ids("a"), [1, 2], "a part of it");
+        w.source.lose_slot();
+        let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert_eq!(w.ids("a"), [1, 2, 3, 4, 5, 6], "copied {:?}", st.copied);
     }
 
     /// A MySQL → Delta pipeline `p` over the fake's `public.*`, its `snapshots` set to `tables`.

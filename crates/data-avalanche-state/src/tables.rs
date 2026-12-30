@@ -1,6 +1,6 @@
 //! Per-table documents beside the snapshot state (Data-Flow §State Layout): the schema cache,
 //! `schemas/<schema>.<table>.json`, one per tracked table, the halt registry, `halts.json`, and
-//! the tables a `dump_*` mode dumped or stopped, `dumps.json`.
+//! the tables not streamed since an earlier start, `dumps.json`.
 //!
 //! The schema cache holds each table's schema as of the pipeline's checkpoint, with the source's
 //! identity of the table (`TableSchema::source_id`): a restart opens the stream with it, and a
@@ -11,10 +11,11 @@
 //! after it are dropped, so resuming it from a later checkpoint would skip them. A recorded halt
 //! keeps the table halted at every start until a re-snapshot clears it.
 //!
-//! A table a `dump_*` mode dumped or stopped has no confirmed offset: its changes weren't
-//! streamed since (Data-Flow Phase 0 step 2 ‡). `dumps.json` names those tables, from the start
-//! that dumps or stops one to the first start that streams it, which treats it as added to the
-//! stream. It is written before the next checkpoint, and only once a dump mode has named a table.
+//! A table a `dump_*` mode dumped or stopped, or a start left out (where one position stands for
+//! every table), has no confirmed offset: its changes weren't streamed since (Data-Flow Phase 0
+//! step 2 ‡). `dumps.json` names those tables, from the start that records one to the first start
+//! that streams it, which treats it as added to the stream. It is written before the next
+//! checkpoint, and only once a start has named a table.
 
 use std::collections::BTreeSet;
 
@@ -97,8 +98,8 @@ impl Document for HaltsDoc {
     const SCHEMA_VERSION: u64 = 1;
 }
 
-/// `dumps.json`: the tables a `dump_*` mode dumped or stopped and no start has streamed since,
-/// in table order, each once (Data-Flow Phase 0 step 2 ‡, S-M20a.6).
+/// `dumps.json`: the tables a `dump_*` mode dumped or stopped, or a start left out, and no start
+/// has streamed since, in table order, each once (Data-Flow Phase 0 step 2 ‡, S-M20a.6).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DumpsDoc {
@@ -217,8 +218,8 @@ impl PipelineDocs {
             .await
     }
 
-    /// The tables a `dump_*` mode dumped or stopped and no start has streamed since; empty when
-    /// no dump mode ever named one.
+    /// The tables a `dump_*` mode dumped or stopped, or a start left out, and no start has
+    /// streamed since; empty when none was ever named.
     ///
     /// # Errors
     /// A storage or decode failure.
@@ -231,9 +232,9 @@ impl PipelineDocs {
             .unwrap_or_default())
     }
 
-    /// Replaces the set of dumped tables with `tables`. Nothing is written when the set is
-    /// unchanged (an absent document is the empty set): a pipeline no dump mode named a table of
-    /// never gets the document. Returns whether it was written.
+    /// Replaces the set of tables not streamed with `tables`. Nothing is written when the set is
+    /// unchanged (an absent document is the empty set): a pipeline no start named a table of never
+    /// gets the document. Returns whether it was written.
     ///
     /// # Errors
     /// A storage or decode failure.

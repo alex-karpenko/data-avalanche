@@ -31,8 +31,8 @@
 //! the intent recorded before a first start creates the slot), `replication/position.json` (MySQL /
 //! MariaDB, with the source server identity), per-table snapshot state, on-demand snapshot jobs,
 //! the schema cache (`schemas/<schema>.<table>.json`), the halt registry (`halts.json`), the
-//! tables a dump mode dumped or stopped (`dumps.json`), and the management API's `status.json`
-//! and `requests.json` with the desired state's transitions.
+//! tables not streamed since a dump or since a start left them out (`dumps.json`), and the
+//! management API's `status.json` and `requests.json` with the desired state's transitions.
 
 mod anchor;
 mod charts;
