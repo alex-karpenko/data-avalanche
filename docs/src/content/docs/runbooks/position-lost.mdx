@@ -231,7 +231,8 @@ in `error` under `offset_reset_action: error`, the default:
 
 - **`KAFKA_OFFSET_OUT_OF_RANGE`:** an offset before its partition's first message. Retention
   deleted messages the pipeline hadn't read (it was stopped, or behind, longer than the topic's
-  `retention.ms`).
+  `retention.ms`). A halted table's offsets don't count, nor those of one a snapshot job brings back
+  ([Positions](/data-avalanche/configuration/kafka-source/#positions-retention-and-recovery)).
 - **`KAFKA_SOURCE_CHANGED`:** the brokers are another cluster's (its id differs); or a topic was
   deleted and created again (an offset past its log's end, a partition it no longer has, or the
   message before the position carries another timestamp); or an unclean leader election truncated

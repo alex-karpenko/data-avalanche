@@ -315,7 +315,9 @@ Task 2 (`c004e0a`, `20d065b`):
 - **A look doesn't log the topics it skips**; a start does.
 - **The scenario's second table is under `never`**, with no `table.gap` event.
 - **Left:** a crash after the open and before the pipeline's next checkpoint write forgets the topic;
-  what expires before the next start is then skipped unreported. The window is one flush.
+  what expires before the next start is then skipped unreported. The window is one flush where
+  `flush.seconds` is set; with only a rows or bytes trigger an idle pipeline holds it until its next
+  flush.
 - **For Task 3's docs:** each heartbeat asks the registry about every selected topic that has no
   message yet.
 
@@ -331,6 +333,44 @@ Task 3 (`2109157`, `74e5e2e`, `1af5771`):
   and that a database's rows written before the restart aren't read under `never`.
 - **Left, outside the plan:** `test-infra/manual` still explains its `kafka-sources` Job by the old
   limit; the Job restarts pipelines that no longer need it.
+
+Whole-branch review (one fix wave, `3dc1014`, `9660ac5` and the docs' commit; S-M21j.5–6 its spec
+patches):
+- **Found, Important: a halted table's stale offset stopped the pipeline at a rerun.** The start
+  checked every resolved table's topic, but a halted table isn't streamed, so its offset stands
+  still: once retention passed it, or its topic was created again, the next start stopped the whole
+  pipeline (or, under `re_snapshot`, copied every table). 1.5.0 has the cause too (a restart meets
+  it); a rerun for a new topic made it happen unasked. **Fixed:** `prepare_marked` is told the halted
+  tables (`HaltedTables`: those that stay so, those a job copies again, the keyless ones it
+  streams on). Kafka doesn't check the first kind; the other two pass what retention deleted.
+- **Decided: where a table brought back resumes.** A partition whose offset is before its log's start
+  is set to its end for a copied table, so the replay copies all it holds and what follows is live.
+  Raised only to the oldest message, the replay would end at once, and the messages would come as
+  live changes, which the sink skips up to the table's marker: after a crash between a commit and its
+  checkpoint, a truncating job would lose them. A keyless table's goes on from the oldest message. A
+  partition whose offset is in its log stays there: what follows it is live, so a truncate (`op` `t`)
+  since the halt is applied, where a replay would halt at it. `prepare` returns the position
+  (`Prepared::resume_at`) and the start saves it as the checkpoint **before** it clears the halt, not
+  in a `KeepAlive` from the stream's open: a crash in between would leave a table halted no more at
+  an offset that stops the pipeline, and the stream can't tell a keyless table brought back from
+  one whose loss must be reported. The checkpoint's document is unchanged.
+- **Found, Important: a pipeline into its source's cluster read its own output**, a topic further
+  each heartbeat (`…_v2`, `…_v2_v2`), where the templates differ (V-169 compares them alone).
+  **Fixed:** with a broker in common, a topic the sink writes for a selected table is no table. Of the
+  selected tables alone (the spec's "one of its tables"): the sink writes no other, so a topic
+  named after an excluded table is somebody else's. The sink's template is filled by one function,
+  moved to `data-avalanche-kafka` (`table_topic`).
+- **A lost position is blamed on the topics the stream read** (`reset_position` checked every one
+  the checkpoint names, a halted table's too).
+- **Minors, fixed:** a rerun that recovers starts a running `dump_always` copy over (it ended partial,
+  shown `copied`); the warnings "schema changed since the checkpoint" and "named, but not resolved" are
+  true at a rerun too; two tests of what already held (a halted table at a rerun, a replay
+  resumed at one); the docs' four sentences.
+- **Left:** a topic created again under a table brought back is still `KAFKA_SOURCE_CHANGED`, so
+  that job's start stops the pipeline under `error`. A topic written for a table that is no longer
+  read (excluded, or its topic deleted) is a table again. A truncating job otherwise copies up to
+  the checkpoint, so where a crash left the marker past it, the messages in between are skipped
+  (older than M21j; measured on the fake source).
 
 ## Exit criteria
 

@@ -390,7 +390,9 @@ sink:
     message, under `never` too, and is in the position from the stream's open (DA-SRC-46). A
     pattern no topic fills yet still warns at the start. A database's tables resolve at start
     alone (Q-M21j-1). Left: a crash after a new topic's open and before the next checkpoint write
-    forgets it, so what expires before the next start is skipped unreported.
+    forgets it, so what expires before the next start is skipped unreported. A halted table's
+    offsets stand still and aren't checked (S-M21j.5), and a topic the pipeline's own Kafka sink
+    writes on the same cluster is no table (S-M21j.6).
 - **A replay reads the table's schema as it resolved** (D-M21c.7): each message's row is projected
   onto it by name (a missing column null, an extra one dropped, a narrower integer or `float32`
   widened, anything else `SCHEMA_MISMATCH`). The replay's last message decides whether a missing

@@ -103,7 +103,9 @@ The job clears the halt, takes the table's schema from the source's catalog, cop
 streams it again. Follow it with `GET /v1/snapshots/<job_id>` (see
 [Snapshot jobs](/data-avalanche/runbooks/snapshot-jobs/)). A changelog pipeline's table without a
 primary key is the exception: the job clears its halt and streams it without a copy, and fails it
-in the job (its log lacks the changes made while it was halted).
+in the job (its log lacks the changes made while it was halted). From a Kafka source the job copies
+what the table's topic still holds: what its retention deleted while the table was halted can't
+come back ([Positions, retention and recovery](/data-avalanche/configuration/kafka-source/#positions-retention-and-recovery)).
 
 :::caution[Rows deleted while the table was halted]
 A job upserts every row it reads. A row deleted at the source while the table was halted stays in

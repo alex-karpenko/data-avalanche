@@ -135,9 +135,19 @@ source's. `sink.prefix` is the pipeline's id by default, so a pipeline with the 
 reads the prefix `billing` on the same cluster would read what it writes, without end. The config
 refuses the same topics when the two `brokers` lists share a broker
 ([V-169](/data-avalanche/reference/validation-rules/#v-169)). It compares the two topic templates with
-their prefixes filled, so two cases are yours to avoid: different templates that name one topic for a
-table (`topic: "billing.public.{table}"` here), and two lists with no broker in common that reach one
-cluster.
+their prefixes filled, so it doesn't catch a template that differs and still names a topic the source
+would read: `topic: "billing.public.{table}"` here names each table's own topic, and
+`topic: "billing.{schema}.{table}_v2"` a topic that is a table to the source, whose own `_v2` would
+come next. The pipeline does, where the two lists share a broker: a topic its own sink writes for
+one of its tables is no table. The start leaves it out with a warning (`topic … is the one the
+pipeline's own Kafka sink writes table … to: it is left out`), no `heartbeat` takes it, and a
+snapshot job fails it. Under a template that names each table's own topic, that is every table.
+
+What the pipeline can't see is yours to avoid:
+- **two lists with no broker in common that reach one cluster**: the topics written are tables like any
+  other;
+- **a topic written for a table it no longer reads** (excluded since, or its topic deleted): the
+  sink doesn't write it any more, so it is a table again. Exclude it too, or delete it.
 
 In a changelog, each event's `source` block
 [names the message it was read from](/data-avalanche/configuration/kafka/#from-a-kafka-source). A
@@ -261,6 +271,14 @@ again) or `KAFKA_OFFSET_OUT_OF_RANGE` (retention), under `offset_reset_action: e
 default. `re_snapshot` reads each table's topic again from its start instead, as `snapshots.mode`
 says for a recovery ([A lost position](/data-avalanche/runbooks/position-lost/#a-kafka-topic-changed-or-its-messages-expired)).
 
+**A halted table's topic isn't checked:** its offsets stand still while it is halted, and retention
+may pass them. When a [snapshot job](/data-avalanche/runbooks/halted-table/#3-copy-the-table-again)
+brings the table back, what expired meanwhile is no error: the job copies what the topic still holds,
+and the stream goes on from there. A keyless table, which isn't copied, streams from there. A topic
+deleted and created again is still checked then: the job's start puts the pipeline in error
+(`KAFKA_SOURCE_CHANGED`), or reads every table again under `re_snapshot`. To leave the table halted,
+cancel the job and restart the pipeline.
+
 The fingerprint can't decide in every case, and then the start warns and resumes: a message
 compaction removed; more than one offset without a message before the position (an aborted
 transaction's records, or two commit markers); a compacted topic created again and written past
@@ -287,7 +305,7 @@ fingerprint isn't checked.
 | `SCHEMA_MISMATCH` | a value its column can't take; a column added while the table replayed | a snapshot job |
 | `NO_IDENTIFIER`, `NULL_IDENTIFIER` | no key schema and no `tables.primary_key`; a null key column | name the key in `tables.primary_key` (reload) |
 | `NUMERIC_OVERFLOW` | a decimal beyond 38 digits under `numeric_overflow_action: error` | `numeric_overflow_action: string` |
-| `TABLE_DROPPED` | the table's topic was deleted | include it again once it is back, and copy it |
+| `TABLE_DROPPED` | the table's topic was deleted | once it is back, a snapshot job (for a topic created again, read [this](#positions-retention-and-recovery) first) |
 
 A registry that doesn't answer halts nothing: the stream ends, and it reopens from the durable
 position until the registry is back. The other codes are the

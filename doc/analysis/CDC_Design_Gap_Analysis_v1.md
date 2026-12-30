@@ -2648,8 +2648,8 @@ Open (v1): 0, unchanged.
 ## 120. 1.5.1 M21j: topics created after the start are read without a restart (2026-12-30)
 
 M21j (`doc/v1.5/M21j-added-topics.md`), built 2026-12-30 (`d0a989d`, `05ce8d1`, `c004e0a`,
-`20d065b` and the docs' commit); the whole-branch review and the PR are next. The spec patches
-S-M21j.1–3 (`doc/specs/Data-Flow.md`, Phases 0 and 2c) and S-M21j.4
+`20d065b` and the docs' commit), its whole-branch review's findings fixed; the PR is next. The
+spec patches S-M21j.1–3, .5 and .6 (`doc/specs/Data-Flow.md`, Phases 0 and 2c) and S-M21j.4
 (`doc/specs/Configuration_Specification.md` §9.2.3, `heartbeat`) are applied.
 - **The findings:** DA-SRC-45 (§113.1), planned for 1.5.1; and DA-SRC-46, found by the plan's
   probe (V1, on 1.5.0's code). Under `snapshots.mode: never`, the default, a topic new to a
@@ -2671,6 +2671,15 @@ S-M21j.1–3 (`doc/specs/Data-Flow.md`, Phases 0 and 2c) and S-M21j.4
   transient storage error in the rerun ended the worker, whose successor copied every table again
   under `always` (the rerun is now retried in place, shown as `degraded`); a new topic assigned
   but not yet in the position could be skipped, or reported as a false loss, at the next start.
+- **Found in the whole-branch review,** two Important, both fixed (`3dc1014`, `9660ac5`):
+  - A halted table's offset stands still, and a start checked it with the others: once retention
+    passed it (or its topic was created again) the next start, now a rerun for a new topic too,
+    stopped the whole pipeline. The root cause is in 1.5.0 (two restarts meet it). S-M21j.5: a
+    halted table's topic isn't checked, and for one a job brings back what retention deleted is no
+    error: the job copies what the topic still holds, and the stream goes on from there.
+  - A pipeline into its source's own cluster, its templates different (V-169 passes), read its own
+    output, one topic further at each heartbeat. S-M21j.6: a topic its sink writes for one of its
+    tables is no table while the two lists share a broker.
 - **Tests:** the pipeline crate's `a_table_added_while_streaming_is_taken_without_a_restart`,
   `always_copies_only_the_added_table_at_a_rerun`,
   `a_storage_error_during_the_rerun_is_retried` and its neighbours; the Kafka source's
@@ -2679,12 +2688,18 @@ S-M21j.1–3 (`doc/specs/Data-Flow.md`, Phases 0 and 2c) and S-M21j.4
   `a_new_topic_without_messages_is_in_the_position_from_the_open` and
   `a_look_fails_while_a_topic_of_the_template_can_t_be_described`; the E2E scenario
   `topics_created_after_the_start_are_read_without_a_restart`, passed on PostgreSQL 19 and MySQL
-  9.7; 2,538 workspace tests.
+  9.7; the review's `prepare_is_told_the_halted_tables_and_those_a_job_brings_back`,
+  `a_truncating_copy_of_a_halted_log_table_passes_the_marker`,
+  `a_table_brought_back_copies_what_its_topic_holds_and_streams_on` and
+  `a_topic_the_pipeline_s_own_sink_writes_is_no_table`; 2,550 workspace tests.
 - **Left, accepted:** a crash after a new topic's open and before the pipeline's next checkpoint
   write forgets the topic, so what expires before the next start is skipped unreported (the window
-  is one flush). A drain or a pause that arrives while Phase 0 runs waits for it, as at the first
-  start. With `avro` or `protobuf`, each heartbeat asks the registry about every selected topic
-  that has neither a message with a value nor a registered schema yet.
+  is one flush with `flush.seconds` set; without it, until an idle pipeline's next flush). A
+  truncating job copies up to the checkpoint, so where a crash left the table's marker past it, the
+  messages in between are skipped (older than M21j). A drain or a pause that arrives
+  while Phase 0 runs waits for it, as at the first start. With `avro` or `protobuf`, each heartbeat
+  asks the registry about every selected topic that has neither a message with a value nor a
+  registered schema yet.
 - **Surfaced** by Task 3's review, not fixed here: **DA-SRC-47** 🟡 🆕 🟥 (row in §86.1's table).
   Under `never`, a database table first read at a later start isn't always warned of: never on
   MySQL or MariaDB, and not on PostgreSQL for a table its publication already published. Older
