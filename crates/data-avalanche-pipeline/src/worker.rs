@@ -3981,7 +3981,6 @@ mod tests {
         assert_eq!(st.reconnects, 0);
     }
 
-    /// A MySQL → Delta pipeline `p` over the fake's `public.*`, its `snapshots` set to `tables`.
     /// A halt recorded for `table` before the start, at the log's end.
     async fn halted_before(w: &World, table: &str) {
         w.docs
@@ -4265,6 +4264,7 @@ mod tests {
         assert_eq!(events(&w, "b"), ev(&[("I", 7)]));
     }
 
+    /// A MySQL → Delta pipeline `p` over the fake's `public.*`, its `snapshots` set to `tables`.
     fn mysql(tables: &str) -> Pipeline {
         let tables = format!("\n      snapshots: {{ {tables} }}");
         Yaml {

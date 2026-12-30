@@ -449,16 +449,20 @@ impl KafkaConnector {
     ///   checkpoint after a crash between a commit and its checkpoint), though a `truncate` job
     ///   has emptied the table;
     /// - of one streamed without a copy (keyless), from its oldest message.
+    ///
+    /// With it, a warning for each partition that goes on: what expired there is in no copy.
     fn brought_back(
         stored: &KafkaOffsets,
         marks: &BTreeMap<(String, u32), (u64, u64)>,
         copied: &BTreeSet<String>,
         streamed: &BTreeSet<String>,
-    ) -> Option<KafkaOffsets> {
+    ) -> (Option<KafkaOffsets>, Vec<String>) {
         let mut at = stored.clone();
+        let mut warnings = Vec::new();
         for ((topic, p), (low, end)) in marks {
             // A topic new to the checkpoint is the stream's to place, at its open.
-            if stored.topic(topic).is_none() || stored.next(topic, *p) >= *low {
+            let was = stored.next(topic, *p);
+            if stored.topic(topic).is_none() || was >= *low {
                 continue;
             }
             let next = if copied.contains(topic) {
@@ -468,6 +472,9 @@ impl KafkaConnector {
             } else {
                 continue;
             };
+            warnings.push(format!(
+                "{topic}/{p}: the messages from offset {was} up to offset {low}, where its log starts now, expired while its table was halted"
+            ));
             at.set(
                 topic,
                 *p,
@@ -477,7 +484,7 @@ impl KafkaConnector {
                 },
             );
         }
-        (at != *stored).then_some(at)
+        ((at != *stored).then_some(at), warnings)
     }
 
     async fn server(&self) -> Result<Option<ServerIdentity>, SourceError> {
@@ -500,8 +507,9 @@ impl KafkaConnector {
     ///
     /// An offset that stood still (`still`: a `dump_*` table's topic, which never advances, and
     /// one of a table a snapshot job brings back from a halt) is reported neither below the
-    /// log's start nor without a fingerprint (R17, R19, S-M21j.5). A read the broker doesn't answer within the command timeout is `Transient`: the
-    /// watermarks put the offset inside the log.
+    /// log's start nor without a fingerprint (R17, R19, S-M21j.5). A read the broker doesn't
+    /// answer within the command timeout is `Transient`: the watermarks put the offset inside
+    /// the log.
     async fn check(
         &self,
         stored: &KafkaOffsets,
@@ -859,7 +867,7 @@ impl SourceConnector for KafkaConnector {
         let Findings {
             range,
             changed,
-            warnings,
+            mut warnings,
         } = self.check(stored, &partitions, &marks, &still).await?;
         if !changed.is_empty() {
             return recover(SnapshotReason::SourceChanged, SOURCE_CHANGED, changed);
@@ -867,13 +875,14 @@ impl SourceConnector for KafkaConnector {
         if !range.is_empty() {
             return recover(SnapshotReason::PositionLost, OFFSET_OUT_OF_RANGE, range);
         }
+        let (resume_at, expired) = Self::brought_back(stored, &marks, &copied, &streamed);
+        warnings.extend(expired);
         // None is `added`: the stream reads a topic the checkpoint doesn't name from its oldest
         // message, so no change of it is missing (D-M21j.5).
         Ok(Prepared {
             plan: StartPlan::Resume,
             added: vec![],
-            resume_at: Self::brought_back(stored, &marks, &copied, &streamed)
-                .map(SourcePosition::Kafka),
+            resume_at: resume_at.map(SourcePosition::Kafka),
             warnings,
             server,
         })

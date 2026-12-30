@@ -1915,6 +1915,19 @@ async fn a_table_brought_back_copies_what_its_topic_holds_and_streams_on() {
         .await
         .unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    // `live`'s partition has no fingerprint, which is said too.
+    let expired: Vec<_> = prepared
+        .warnings
+        .iter()
+        .filter(|w| w.contains("expired"))
+        .collect();
+    assert_eq!(
+        expired,
+        [&format!(
+            "{back}/0: the messages from offset 1 up to offset 2, where its log starts now, expired while its table was halted"
+        )],
+        "the raised partition alone"
+    );
     let resumed = Checkpoint {
         position: prepared.resume_at.expect("past what expired"),
         ..cp.clone()
@@ -1924,9 +1937,11 @@ async fn a_table_brought_back_copies_what_its_topic_holds_and_streams_on() {
     assert_eq!(place.get(&back, 0), Some(&at(4, None)));
     assert_eq!(place.get(&back, 1), Some(&at(1, None)), "as it was");
     // The next start, the halt cleared: nothing came meanwhile.
-    assert_eq!(
-        c.prepare(Some(&resumed), &tables).await.unwrap().plan,
-        StartPlan::Resume
+    let next = c.prepare(Some(&resumed), &tables).await.unwrap();
+    assert_eq!(next.plan, StartPlan::Resume);
+    assert!(
+        next.warnings.iter().all(|w| !w.contains("expired")),
+        "said once: {next:?}"
     );
     let mut s = c
         .open_replaying(
@@ -2020,6 +2035,13 @@ async fn a_keyless_table_brought_back_streams_from_what_its_topic_holds() {
         .await
         .unwrap();
     assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert_eq!(
+        prepared.warnings,
+        [format!(
+            "{topic}/0: the messages from offset 1 up to offset 2, where its log starts now, expired while its table was halted"
+        )],
+        "the raised partition alone"
+    );
     let resumed = Checkpoint {
         position: prepared.resume_at.expect("past what expired"),
         ..cp
