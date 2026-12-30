@@ -244,6 +244,15 @@ retained message, inside the stream, in log order.
   message under every mode.
 - **A snapshot job** reads the table's topic again. While it replays, the table shows the topic's
   past versions of each row, and its live changes wait; the other tables stream on.
+- **Where a copy ends.** For a table the pipeline streams, the replay ends where the stream opened,
+  and the stream goes on from there. For one it doesn't stream (a `dump_*` table, or a snapshot
+  job's table the config doesn't replicate), it ends at the topic's end when the replay opened, so
+  each new dump or job copies what the topic got since the last one.
+- **A table copied without being streamed, then streamed** under `never`, goes on from where its
+  last finished copy ended, or, if none finished, from its oldest retained message. If the
+  pipeline halted such a copy (a sink's rejection, `timeouts.snapshot`), the start that takes the
+  table under `never` warns that its changes before now are missing and records a `table.gap`
+  event: ask for a snapshot job for it.
 - **What the topic still holds** is what the copy holds. A topic with time retention has lost its
   older messages: a mirror then keeps rows whose last change expired. Ask the job with
   `"truncate": true` for exactly what the topic holds. A compacted topic holds each key's last

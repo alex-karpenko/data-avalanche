@@ -423,7 +423,7 @@ sink:
 A snapshot of a Kafka-sourced table means re-reading every message its topic still holds, from the earliest retained offset, and transferring all of it to the sink (Oleksii, 2026-12-13). It applies to the first start (`snapshots.mode: initial`) and to an on-demand snapshot job.
 
 **How the re-read runs: the stream rewinds** (D-M21a.2, Oleksii, 2026-12-26; `doc/v1.5/M21a-source-capabilities.md`):
-- The stream opens with the tables to replay, each from its earliest retained offset (or after the cursor its last durable chunk left). It brings each table's events in log order, in chunks between transactions, up to the position the stream opened at. An empty last chunk follows, then the table's live changes.
+- The stream opens with the tables to replay, each from its earliest retained offset (or after the cursor its last durable chunk left). It brings each table's events in log order, in chunks between transactions, up to the position the stream opened at (a table not streamed after its replay, a dump or a job's copy, up to the log's end when it opened; M21l, DA-SRC-49). An empty last chunk follows, then the table's live changes.
 - The chunks are change sets of their own at the frontier, flagged `snapshot`, with their ops and commit times kept. Per-key order holds, so the table converges without a reconcile.
 - **The job's position** is the replay's cursor, kept in the snapshot document as a keyset cursor is. A restarted job resumes after it.
 

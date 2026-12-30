@@ -112,6 +112,24 @@ goes in a config reloaded once every node runs 1.5: 1.4 doesn't know the source.
 1.4, remove such pipelines from the config first; their state stays where it was, and their topics
 are the producers'.
 
+## From 1.5.0 to 1.5.1: tables that may lack rows
+
+Until 1.5.1 a table could lack rows with nothing said. The upgrade doesn't bring back rows already
+missed, so look for these tables:
+
+- a MySQL or MariaDB table that was excluded and then included again before the upgrade, and a
+  PostgreSQL one under `slot_management: require_existing` or a publication `FOR ALL TABLES`: it
+  may lack the changes made meanwhile;
+- a Kafka table that the pipeline doesn't stream (a `dump_*` table, or one the config doesn't
+  replicate) and that was copied more than once, by snapshot jobs or `dump_always`: it may lack
+  what its topic got after the first copy.
+
+A [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) brings the rows the source still holds;
+for a Kafka table, ask it once every node runs 1.5.1. A table still excluded at the upgrade needs
+none: the first start on 1.5.1 records it, and including it later copies it (`initial`, `always`)
+or warns that its changes before now are missing (`never`). `dumps.json` needs nothing at an
+upgrade or a rollback.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see
