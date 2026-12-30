@@ -286,7 +286,7 @@ suite.
 | Run | What | Default length |
 |---|---|---|
 | `bench` | D-V1.3's lag in steady state (p99 at most 60 s) and across a holder's loss (back within 2 minutes), at the product's defaults; MERGE's cost under random-key churn | about 1 h 30 |
-| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder | about 25 min |
+| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder, a Kafka broker outage | about 25 min |
 | `soak` | three nodes, three pipelines, churn every 10 minutes (a column added, a pause, a leave, a job, a `kill -9`), the lakes checked every hour, `n1`'s memory at most twice its first reading | 24 h |
 
 The knobs, each optional: `DATA_AVALANCHE_LOAD_RATE` (changes a second, 1000; chaos takes a
@@ -294,6 +294,29 @@ quarter, the soak a fifth), `DATA_AVALANCHE_LOAD_KEYS` (keys a table, 100 000),
 `DATA_AVALANCHE_LOAD_MINUTES` (the steady window, 30), `DATA_AVALANCHE_CHURN_KEYS` (1 000 000),
 `DATA_AVALANCHE_CHURN_MINUTES` (10), `DATA_AVALANCHE_SOAK_MINUTES` (1440),
 `DATA_AVALANCHE_SOAK_CHURN_MINUTES` (10), `DATA_AVALANCHE_SOAK_CHECK_MINUTES` (60).
+
+The Kafka runs (M21k) put two pipelines on the test broker and schema registry, through Avro: `b`
+writes the source's changes to topics, and the test's reads them into Delta.
+
+| Run | What |
+|---|---|
+| `bench::kafka_lag_at_the_defaults` | the steady-state workload and knobs, both pipelines' lag sampled over the same window: the writer's p99 at most 60 s, the chain's at most the writer's plus 60 s |
+| `bench::a_kafka_failover_recovers_within_two_minutes` | the holder of the reading pipeline is killed; every pipeline it held is back within 2 minutes |
+| `chaos::a_broker_outage_loses_nothing` | the broker paused (`docker pause`) for 45 s under load: every row lands, both pipelines keep their leases, neither halts |
+
+One alone is its name as the load target's filter, one run at a time with nothing else heavy beside
+it (`cargo xtask bench` and `chaos` run them with the others):
+
+```sh
+DATA_AVALANCHE_IT=1 DATA_AVALANCHE_LOAD=1 DATA_AVALANCHE_SKIP_GCS=1 \
+  cargo test --release --locked -p data-avalanche --features e2e-hooks --test load -- \
+  --test-threads=1 --nocapture bench::kafka_lag_at_the_defaults
+```
+
+For MySQL 9.7 add `DATA_AVALANCHE_E2E_SOURCE=mysql`. A run shortened by
+`DATA_AVALANCHE_LOAD_MINUTES` or `_KEYS` proves the run, not the figures. The outage run leaves the
+broker unpaused even when it fails; a run killed outright leaves it paused (`docker unpause
+data-avalanche-test-kafka-1`).
 
 ## Lease conformance T1–T10 (M2)
 

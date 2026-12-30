@@ -85,6 +85,15 @@ markers topic, is never a table.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
 
+## Lag behind a pipeline that writes the topics
+
+A pipeline's lag counts from the source database's commit, which a change event carries. Reading
+another data-avalanche pipeline's topics, it therefore includes that pipeline's lag: at the default
+30 s flush on both, about as much as the default 60 s `lag_target`, so
+[`DataAvalancheReplicationLag`](/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag) may
+fire on a healthy chain. Set the reading pipeline's `lag_target` to the sum of what the two
+pipelines may each take, or shorten a `sink.flush`.
+
 ## Into a Kafka sink
 
 A Kafka source goes into a [Kafka sink](/data-avalanche/configuration/kafka/) in either write mode:
