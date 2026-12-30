@@ -43,9 +43,10 @@ flowchart TB
 
 - Each chunk is `chunk_size` rows (10000) in key order. The cursor is checkpointed with the flush
   that commits the chunk, so a crash resumes at the next chunk, never at the first row.
-- On PostgreSQL, MySQL and MariaDB a copy does start over from the first row when rows before its
-  cursor may have changed unread: after a lost position or a source change, when the config left
-  the table out meanwhile, or when the config takes a table that a job is still copying.
+- A copy does start over from the first row when rows before its cursor may have changed unread:
+  after a lost position or a source change, a job's copy included; and on PostgreSQL, MySQL and
+  MariaDB when the config left the table out meanwhile, or takes a table that a job is still
+  copying.
 - A row the stream changes while the snapshot runs converges: the streamed change wins over the
   chunk's older copy.
 - `parallelism` (1) tables are snapshotted at once; one table is read in order. On PostgreSQL each
@@ -78,6 +79,10 @@ deleted at the source meanwhile stays in a mirror table: when the table must be 
 a snapshot job asked with `"truncate": true`. A Kafka topic new to a running pipeline needs no
 warning: the stream reads it from its oldest retained message, so none of the changes it holds is
 missing.
+
+A table switched to `never` before its copy finished keeps the rows copied so far and streams on:
+the start warns and records a `table.gap` event, on every source, and a snapshot job copies the
+rest.
 
 ## Snapshot jobs
 

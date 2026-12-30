@@ -125,6 +125,13 @@ missed, so look for these tables:
   what its topic got after the first copy;
 - a Kafka table that a snapshot job with `"truncate": true` copied right after a crash: it may
   lack the changes made just before the crash;
+- a Kafka table in a mirror that was copied again right after a crash without `"truncate": true` (by
+  a snapshot job, `snapshots.mode: always`, or a switch from a dump mode to `initial`): it may hold
+  old versions of rows changed just before the crash;
+- a Kafka table that was excluded while `offset_reset_action: re_snapshot` recovered the pipeline:
+  once included again, it may lack messages from before the recovery;
+- a table switched to `snapshots.mode: never` before its first copy finished: it lacks the rows the
+  copy hadn't read;
 - a database table whose copy was not finished when the config left it out and took it back, or
   when the config took it while a job was copying it, or a `dump_initial` table whose copy was
   running when the position was lost (shown `copied` with part of its rows): it may lack rows, or
