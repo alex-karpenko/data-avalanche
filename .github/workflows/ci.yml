@@ -4,10 +4,11 @@ name: ci
 # with no open PR runs nothing; a merge to main runs cache.yml, which only builds.
 #
 # The Rust build cache: a pull request's own caches are visible to that pull request only, and
-# main's to every one. cache.yml builds on main what the jobs below build and saves it under the
-# shared key `ci`; every job here restores it and saves nothing (cache-save-if), so a new pull
-# request starts from main's compiled dependencies and pull requests don't fill the repository's
-# 10 GB of caches. The jobs don't wait for `check`: each one runs on its own runner from the start.
+# main's to every one. cache.yml builds on main what the jobs below build, all but `no-kafka`'s
+# builds, and saves it under the shared key `ci`; every job here restores it and saves nothing
+# (cache-save-if), so a new pull request starts from main's compiled dependencies and pull requests
+# don't fill the repository's 10 GB of caches. `no-kafka` compiles what its features change. The
+# jobs don't wait for `check`: each one runs on its own runner from the start.
 on:
   pull_request:
 
@@ -407,9 +408,9 @@ jobs:
         run: rm -f "$RUNNER_TEMP/gcs-key.json"
 
   # The smoke deploy (M11a): the image built from deploy/docker/Dockerfile, imported into
-  # test-infra's k3s, and the Helm chart's three pods running a pipeline from PostgreSQL 19 into
-  # RustFS; a deleted pod hands the pipeline to the others. Then (M21k) a pipeline from PostgreSQL
-  # 19 to Kafka topics and one from those topics into RustFS. No secrets.
+  # test-infra's k3s, and the Helm chart's three pods in two scenarios: a pipeline from PostgreSQL
+  # 19 into RustFS, which a deleted pod hands to the others; and (M21k) a pipeline from PostgreSQL
+  # 19 to Kafka topics beside one from those topics into RustFS. No secrets.
   k3s:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -458,11 +459,14 @@ jobs:
         run: >-
           cargo test --locked -p data-avalanche --features e2e-hooks --test e2e --
           k3s:: --test-threads=1
+      # A failed scenario prints its pods' logs itself, before it uninstalls them; what the
+      # pods' lines find here is a killed run's.
       - name: Pods and logs on failure
         if: failure()
         run: |
           kubectl get pods -o wide || true
           kubectl logs -l app.kubernetes.io/name=data-avalanche --prefix --tail=200 || true
+          docker compose -f test-infra/compose.yaml logs --no-color postgres-19 kafka
       - name: Stop the containers
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile k3s down -v

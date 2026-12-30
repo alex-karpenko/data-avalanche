@@ -227,14 +227,14 @@ Bucket requirements:
 
 `ci.yml` runs on pull requests only: opening a PR and every push to its head branch run it; a push
 to a branch with no open PR runs nothing. A merge to `main` runs `cache.yml`, which builds what
-`ci.yml`'s jobs build and runs no tests: it saves the Rust build cache under `main`, the one ref
-every pull request can restore from, and `ci.yml`'s jobs restore it and save nothing. Pull requests from forks receive no
-secrets. The workflow detects the empty secret, sets `DATA_AVALANCHE_SKIP_GCS=1` and emits a notice,
-so fork PRs test S3/Azure only; a maintainer re-runs GCS from a same-repository branch before
-merging. On a same-repository pull request, a missing `GCP_SA_KEY` secret or
-`DATA_AVALANCHE_GCS_BUCKET` variable is a misconfiguration, not a fork limitation: the workflow
-prints an `::error::` and fails the integration job. S3 and Azure need no CI secrets because they
-run on the emulators above.
+`ci.yml`'s jobs build (but not `no-kafka`'s builds) and runs no tests: it saves the Rust build cache
+under `main`, the one ref every pull request can restore from, and `ci.yml`'s jobs restore it and
+save nothing. Pull requests from forks receive no secrets. The workflow detects the empty secret,
+sets `DATA_AVALANCHE_SKIP_GCS=1` and emits a notice, so fork PRs test S3/Azure only; a maintainer
+re-runs GCS from a same-repository branch before merging. On a same-repository pull request, a
+missing `GCP_SA_KEY` secret or `DATA_AVALANCHE_GCS_BUCKET` variable is a misconfiguration, not a
+fork limitation: the workflow prints an `::error::` and fails the integration job. S3 and Azure need
+no CI secrets because they run on the emulators above.
 
 ## Real S3 and Azure (`cloud.yml`)
 

@@ -981,9 +981,9 @@ pipelines:
         }
     }
 
-    /// The pipeline's halt registry.
+    /// The pipeline's halt registry, once the pipeline has opened ([`halts_under`]).
     pub async fn halts(&self) -> HaltsDoc {
-        self.docs().halts().await.expect("the halts read")
+        halts_under(&self.state_root(), &self.docs()).await
     }
 
     /// Neither pipeline of a chain has a halted table: the test's, and the one writing its topics,
@@ -996,15 +996,10 @@ pipelines:
         assert!(up.is_empty(), "the upstream halted {when}: {up:?}");
     }
 
-    /// The halts of the pipeline whose state is under `<prefix>/<state>`. A missing registry
-    /// reads as no halt, so the pipeline's state document must be there: the root is right.
+    /// The halts of the pipeline whose state is under `<prefix>/<state>` ([`halts_under`]).
     async fn halts_at(&self, state: &str) -> HaltsDoc {
         let (root, docs) = self.docs_apart(state);
-        assert!(
-            docs.state().await.expect("the state reads").is_some(),
-            "no pipeline state under {root}"
-        );
-        docs.halts().await.expect("the halts read")
+        halts_under(&root, &docs).await
     }
 
     /// The Delta table's commits in version order, each its actions.
@@ -1229,6 +1224,16 @@ async fn read_again<T>(
             Err(e) => panic!("{what} doesn't read, tried {tried} of {READS}: {e}"),
         }
     }
+}
+
+/// The halts `docs` holds, a pipeline's documents under `root`. A missing registry reads as no
+/// halt, so the pipeline's state document must be there: the root is right.
+async fn halts_under(root: &str, docs: &PipelineDocs) -> HaltsDoc {
+    assert!(
+        docs.state().await.expect("the state reads").is_some(),
+        "no pipeline state under {root}"
+    );
+    docs.halts().await.expect("the halts read")
 }
 
 /// Drops the slot, waiting for a walsender still holding it to go.

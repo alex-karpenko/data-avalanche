@@ -451,7 +451,6 @@ pub async fn registry(path: &str) -> Value {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-
     use std::time::Duration;
 
     use super::{connectors, delete_connector, listed_connectors, of_a_run, try_delete_connector};

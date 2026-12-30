@@ -3,7 +3,8 @@ name: cache
 # The Rust build cache ci.yml restores. A pull request's own caches are visible to that pull request
 # only, and main's to every one, so a merge to main builds what ci.yml's jobs build (their clippy
 # runs, the workspace's tests, the E2E binary with its crash points, the MySQL source's tests) and
-# runs nothing. rust-cache saves the dependencies' build, and ~/.cargo's registry, under the shared
+# runs nothing. The builds of its `no-kafka` job aren't here: that job compiles what its features
+# change. rust-cache saves the dependencies' build, and ~/.cargo's registry, under the shared
 # key `ci`; ci.yml's jobs restore it and save nothing. The Rust flags, the toolchain and the
 # runner image are the setup action's defaults here and there, so the builds match.
 on:

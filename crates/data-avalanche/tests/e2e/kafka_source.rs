@@ -414,6 +414,7 @@ async fn a_second_job_copies_what_a_topic_got_since_the_first() {
     );
     e.exec("INSERT INTO items VALUES (2, 'b')").await;
     e.mirrored("items", &["id", "doc"]).await;
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

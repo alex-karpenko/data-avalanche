@@ -67,7 +67,8 @@ fn uid(pod: &str) -> Option<String> {
     (out.status.success() && !uid.is_empty()).then_some(uid)
 }
 
-/// Uninstalls the release when the scenario ends, failed or not.
+/// Uninstalls the release when the scenario ends, failed or not; a failed one prints its pods'
+/// logs first, which go with them.
 struct Release;
 
 impl Release {
@@ -133,10 +134,41 @@ impl Release {
 
 impl Drop for Release {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            print_logs();
+        }
         let _ = Command::new("helm")
             .args(["uninstall", RELEASE, "--wait"])
             .env("KUBECONFIG", repo("test-infra/.k3s/kubeconfig.yaml"))
             .output();
+    }
+}
+
+/// Prints the end of each pod's log. It runs while a failed test unwinds, where a panic would
+/// abort: a failure of its own is only told.
+fn print_logs() {
+    let out = Command::new("kubectl")
+        .args([
+            "logs",
+            "-l",
+            "app.kubernetes.io/name=data-avalanche",
+            "--prefix",
+            "--tail=200",
+            "--request-timeout=30s",
+        ])
+        .env("KUBECONFIG", repo("test-infra/.k3s/kubeconfig.yaml"))
+        .output();
+    match out {
+        Ok(out) => {
+            eprintln!("the pods' logs:\n{}", String::from_utf8_lossy(&out.stdout));
+            if !out.status.success() {
+                eprintln!(
+                    "the pods' logs weren't all read: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        Err(e) => eprintln!("the pods' logs weren't read: kubectl: {e}"),
     }
 }
 
