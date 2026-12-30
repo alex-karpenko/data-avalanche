@@ -190,6 +190,8 @@ struct Fault {
     op: SinkOp,
     /// `None`: any table.
     table: Option<TableRef>,
+    /// Matching calls let through before the first failure.
+    skip: usize,
     remaining: usize,
     error: Box<dyn Fn() -> SinkError + Send>,
 }
@@ -269,12 +271,25 @@ impl MemorySink {
         times: usize,
         error: impl Fn() -> SinkError + Send + 'static,
     ) {
+        self.fail_after(op, table, 0, times, error);
+    }
+
+    /// [`Self::fail`], after the first `skip` matching calls went through.
+    pub fn fail_after(
+        &self,
+        op: SinkOp,
+        table: Option<&TableRef>,
+        skip: usize,
+        times: usize,
+        error: impl Fn() -> SinkError + Send + 'static,
+    ) {
         self.faults
             .lock()
             .expect("no test panics while holding the lock")
             .push(Fault {
                 op,
                 table: table.cloned(),
+                skip,
                 remaining: times,
                 error: Box::new(error),
             });
@@ -291,6 +306,10 @@ impl MemorySink {
         else {
             return Ok(());
         };
+        if f.skip > 0 {
+            f.skip -= 1;
+            return Ok(());
+        }
         f.remaining -= 1;
         Err((f.error)())
     }

@@ -890,55 +890,255 @@ async fn a_dump_replays_and_isn_t_streamed_after() {
 }
 
 /// DA-SRC-49: a table that isn't streamed after its replay (a dump, a job's copy of one outside the
-/// config) is copied to its topic's end each time, not to where its last copy ended, and the
-/// position names the new end.
+/// config) is copied to its topic's end each time, not to where its last copy ended, on every
+/// partition; the position names the new ends once the copy ends.
 #[tokio::test]
 async fn a_second_dump_copies_what_came_since_the_first() {
     require_it!();
     let prefix = unique("kdump2");
     let topic = format!("{prefix}.public.orders");
-    create(&topic, 1).await;
+    create(&topic, 2).await;
     let p = producer();
     let c = connector(&pipeline(&prefix, "public.*", ""));
     let table = TableRef::new("public", "orders");
     let mut from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
-    for (round, sent) in [(1, 3), (2, 2)] {
-        for i in 0..sent {
-            send(&p, &topic, 0, json!({"op": "c", "id": round * 10 + i})).await;
+    for (round, sent, ends) in [(1, [2, 1], [2, 1]), (2, [1, 1], [3, 2])] {
+        for (partition, n) in (0..).zip(sent) {
+            for i in 0..n {
+                send(
+                    &p,
+                    &topic,
+                    partition,
+                    json!({"op": "c", "id": round * 10 + i}),
+                )
+                .await;
+            }
         }
         let mut s = c
-            .open_replaying(
-                &from,
-                &[],
-                &[Replay {
-                    schema: schema_of(&table),
-                    after: None,
-                    then_stream: false,
-                    limit: 10,
-                }],
-            )
+            .open_replaying(&from, &[], &[dump_of(&table, None, 10)])
             .await
             .unwrap();
-        let items = take(&mut s, 2).await;
-        let end = if round == 1 { 3 } else { 5 };
+        let out = items(&mut s, 3).await;
         let [
-            StreamItem::KeepAlive(position),
             StreamItem::Replay(rows),
             StreamItem::Replay(last),
-        ] = &items[..]
+            StreamItem::KeepAlive(position),
+        ] = &out[..]
         else {
-            panic!("round {round}: {items:#?}")
+            panic!("round {round}: {out:#?}")
         };
-        assert_eq!(kafka(position).next(&topic, 0), end, "round {round}");
+        assert_eq!(kafka(position).next(&topic, 0), ends[0], "round {round}");
+        assert_eq!(kafka(position).next(&topic, 1), ends[1], "round {round}");
         assert_eq!(
             rows.events.len() as u64,
-            end,
+            ends[0] + ends[1],
             "round {round}: every message"
         );
         assert!(last.next.is_none());
         s.close().await.unwrap();
         from = Checkpoint::from(position.clone());
     }
+    delete(&topic).await;
+}
+
+/// A replay of a table that isn't streamed after it.
+fn dump_of(table: &TableRef, after: Option<String>, limit: usize) -> Replay {
+    Replay {
+        schema: schema_of(table),
+        after,
+        then_stream: false,
+        limit,
+    }
+}
+
+/// The items through the last chunk of a replay.
+async fn through_last(s: &mut Box<dyn ChangeStream>) -> Vec<StreamItem> {
+    let mut out = Vec::new();
+    loop {
+        out.extend(items(s, 1).await);
+        if matches!(out.last(), Some(StreamItem::Replay(c)) if c.next.is_none()) {
+            return out;
+        }
+    }
+}
+
+/// The stream brings nothing more for a while.
+async fn quiet(s: &mut Box<dyn ChangeStream>) {
+    let next = tokio::time::timeout(Duration::from_secs(2), s.next()).await;
+    assert!(next.is_err(), "{next:?}");
+}
+
+/// DA-SRC-49: a copy's topic moves in the position when the copy ends, not when it opens, so one
+/// cut short leaves it where the last finished copy ended. Resumed after its cursor, it ends at
+/// the log's end now. Streamed instead (the config takes the table), it goes on live from the
+/// cursor, past the position's offset.
+#[tokio::test]
+async fn a_copy_moves_its_topic_s_offset_only_when_it_ends() {
+    require_it!();
+    let prefix = unique("kdumpcut");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let send_up_to = async |from: u64, to: u64| {
+        for i in from..to {
+            send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+        }
+    };
+    send_up_to(0, 3).await;
+    let mut at = KafkaOffsets::new();
+    at.set(
+        &topic,
+        0,
+        PartitionOffset {
+            next: 3,
+            fingerprint: None,
+        },
+    );
+    let from = Checkpoint::from(SourcePosition::Kafka(at));
+    send_up_to(3, 5).await;
+
+    let mut s = c
+        .open_replaying(&from, &[], &[dump_of(&table, None, 2)])
+        .await
+        .unwrap();
+    let out = items(&mut s, 1).await;
+    let [StreamItem::Replay(first)] = &out[..] else {
+        panic!("no position before the copy ends: {out:#?}")
+    };
+    let cursor = first.next.clone();
+    assert_eq!(cursor.as_deref(), Some("0=2"));
+    s.close().await.unwrap();
+
+    send_up_to(5, 7).await;
+    let mut s = c
+        .open_replaying(&from, &[], &[dump_of(&table, cursor, 10)])
+        .await
+        .unwrap();
+    let out = through_last(&mut s).await;
+    let [StreamItem::Replay(rest), StreamItem::Replay(_)] = &out[..] else {
+        panic!("{out:#?}")
+    };
+    assert_eq!(rest.events.len(), 5, "after the cursor, to the end now");
+    let [StreamItem::KeepAlive(end)] = &items(&mut s, 1).await[..] else {
+        panic!()
+    };
+    assert_eq!(kafka(end).next(&topic, 0), 7);
+    s.close().await.unwrap();
+
+    let streamed = Replay {
+        then_stream: true,
+        ..dump_of(&table, Some("0=5".into()), 10)
+    };
+    let mut s = c.open_replaying(&from, &[], &[streamed]).await.unwrap();
+    let out = through_last(&mut s).await;
+    assert_eq!(out.len(), 1, "nothing left to replay: {out:#?}");
+    let out = take(&mut s, 1).await;
+    let change = out.iter().find_map(|i| match i {
+        StreamItem::Change(e) => Some(e.change_seq),
+        _ => None,
+    });
+    assert_eq!(
+        change,
+        Some(SourceSeq::Kafka {
+            partition: 0,
+            offset: 5
+        }),
+        "{out:#?}"
+    );
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// DA-SRC-49: the position never moves back. A topic outside the config made again shorter is
+/// copied to its new end, and the checkpoint keeps the higher offset, which every later commit
+/// carries.
+#[tokio::test]
+async fn a_copy_of_a_shorter_log_keeps_the_checkpoint_s_offset() {
+    require_it!();
+    let prefix = unique("kdumpshort");
+    let topic = format!("{prefix}.public.orders");
+    let live = format!("{prefix}.public.users");
+    create(&topic, 1).await;
+    create(&live, 1).await;
+    let p = producer();
+    for i in 0..5 {
+        send(&p, &topic, 0, json!({"op": "c", "id": i})).await;
+    }
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let mut at = KafkaOffsets::new();
+    at.set(
+        &topic,
+        0,
+        PartitionOffset {
+            next: 100,
+            fingerprint: None,
+        },
+    );
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(at)),
+            &[schema_of(&TableRef::new("public", "users"))],
+            &[dump_of(&table, None, 10)],
+        )
+        .await
+        .unwrap();
+    // The live topic is new: named at the open, with the copied one where it was.
+    let [StreamItem::KeepAlive(opened)] = &items(&mut s, 1).await[..] else {
+        panic!()
+    };
+    assert_eq!(kafka(opened).next(&topic, 0), 100);
+    let out = through_last(&mut s).await;
+    let [StreamItem::Replay(rows), StreamItem::Replay(_)] = &out[..] else {
+        panic!("{out:#?}")
+    };
+    assert_eq!(rows.events.len(), 5);
+    send(&p, &live, 0, json!({"op": "c", "id": 1})).await;
+    let out = take(&mut s, 1).await;
+    let Some(StreamItem::Commit(b)) = out.last() else {
+        panic!("{out:#?}")
+    };
+    assert_eq!(kafka(&b.commit_pos).next(&topic, 0), 100, "{out:#?}");
+    s.close().await.unwrap();
+    delete(&topic).await;
+    delete(&live).await;
+}
+
+/// DA-SRC-49: a copy whose table halts didn't finish: its topic stays out of the position.
+#[tokio::test]
+async fn a_copy_that_halts_leaves_the_position() {
+    require_it!();
+    let prefix = unique("kdumphalt");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    send(&p, &topic, 0, json!({"op": "c", "id": 1})).await;
+    send_garbage(&p, &topic, 0).await;
+    send(&p, &topic, 0, json!({"op": "c", "id": 2})).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new())),
+            &[],
+            &[dump_of(&table, None, 10)],
+        )
+        .await
+        .unwrap();
+    let out = through_last(&mut s).await;
+    assert!(
+        out.iter()
+            .any(|i| matches!(i, StreamItem::TableHalt { .. })),
+        "{out:#?}"
+    );
+    assert!(
+        !out.iter().any(|i| matches!(i, StreamItem::KeepAlive(_))),
+        "{out:#?}"
+    );
+    quiet(&mut s).await;
+    s.close().await.unwrap();
     delete(&topic).await;
 }
 
@@ -2396,10 +2596,10 @@ async fn a_replay_ends_on_its_last_message_and_keeps_its_fingerprint() {
     delete(&topic).await;
 }
 
-/// A `dump_*` table's topic stays in the stored position, its offset never advanced (a finished
-/// dump is never read again; one restarted replays from the log's start at least): retention
-/// passing it is no lost position (R19). The session gives `prepare` every resolved table, a
-/// dump's too (`worker.rs`, `refs`).
+/// A `dump_*` table's topic stays in the stored position, its offset moved only when a copy ends
+/// (a finished dump is never read again; one restarted replays from the log's start at least):
+/// retention passing it is no lost position (R19). The session gives `prepare` every resolved
+/// table, a dump's too (`worker.rs`, `refs`).
 #[tokio::test]
 async fn a_dump_s_stale_offset_isn_t_out_of_range() {
     require_it!();

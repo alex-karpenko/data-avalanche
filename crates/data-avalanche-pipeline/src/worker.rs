@@ -1535,21 +1535,24 @@ async fn phase_0(
         let key = schema.identifier();
         let truncate = Empty::Truncate { job };
         let mut emptied = commit_empty(core, &tuning, table, key, &at, at_seq, truncate).await;
+        let mut refused = "the truncate";
         // The emptied table holds nothing its marker names. A replay ends at the checkpoint, and
         // the changes from there to the marker come live: the marker goes back, or the guard
         // would skip them (DA-SRC-48). Rows read by keyset are the source's now: they need none.
         if emptied.is_ok() && !one_position {
+            refused = "the reposition after the truncate";
             emptied = commit_empty(core, &tuning, table, key, &at, None, Empty::Reposition).await;
         }
         match emptied {
             Ok(_) => {}
-            // A sink that refuses the truncate for good (a Kafka mirror refuses every one) halts
-            // the table, its rows kept, and its job table fails; the other tables go on.
+            // A sink that refuses either commit for good halts the table, and its job table fails;
+            // the other tables go on. A refused truncate (a Kafka mirror refuses every one)
+            // keeps the table's rows; after a refused reposition it is empty.
             Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                 let reason = HaltReason::SinkRejected {
                     detail: format!(
-                        "a truncating job asked to copy it again, and the sink refuses the \
-                         truncate: {reason}"
+                        "a truncating job asked to copy it again, and the sink refuses \
+                         {refused}: {reason}"
                     ),
                 };
                 let copy = copies.contains_key(table);
@@ -4198,58 +4201,112 @@ mod tests {
         }
     }
 
+    /// A log table `a` whose marker a crash left past the checkpoint, rows 1 and 2 committed,
+    /// and a truncating job of it queued.
+    async fn past_the_marker(changelog: bool) -> (World, Pipeline) {
+        let sink = match changelog {
+            true => "flush: { seconds: 0 }, write_mode: changelog",
+            false => "flush: { seconds: 0 }",
+        };
+        let p = Yaml {
+            tables: "\n      snapshots: { mode: never }",
+            sink,
+            ..Yaml::default()
+        }
+        .build();
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        run_before(&w, &p).await;
+        let checkpoint = slot_lsn(&w).await;
+        for id in 1..=2 {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(id, "x")));
+        }
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+        let end = run_with(&p, crashing, async |_| {}).await;
+        assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+        assert_eq!(slot_lsn(&w).await, checkpoint, "behind the marker");
+        let job = SnapshotJobDoc::new(
+            "p~job1".into(),
+            vec![t("a")],
+            "ops".into(),
+            Timestamp::now(),
+        )
+        .truncating();
+        w.docs.create_snapshot_job(&job).await.unwrap();
+        (w, p)
+    }
+
+    /// Runs the job [`past_the_marker`] queued, with row 4 committed after the start: every row
+    /// lands, a changelog's after one `T`, `landed` being its events before the job.
+    async fn copied_past_the_marker(w: &World, p: &Pipeline, changelog: bool, landed: usize) {
+        let (end, st) = run(w, p, async |status| {
+            streamed(&status, w).await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(4, "x")));
+            streamed(&status, w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        let got = events_or_ids(w, changelog);
+        match changelog {
+            true => assert_eq!(got[landed..], [0, 1, 2, 4], "0: the truncate"),
+            false => assert_eq!(got, [1, 2, 4]),
+        }
+    }
+
     /// DA-SRC-48: a marker a crash left past the checkpoint goes back to it when a truncating job
     /// empties a log table, so the replay and the live changes after it bring every row, a
     /// changelog's after one `T`.
     #[tokio::test]
     async fn a_truncating_copy_of_a_log_table_passes_the_marker() {
         for changelog in [false, true] {
-            let sink = match changelog {
-                true => "flush: { seconds: 0 }, write_mode: changelog",
-                false => "flush: { seconds: 0 }",
-            };
-            let p = Yaml {
-                tables: "\n      snapshots: { mode: never }",
-                sink,
-                ..Yaml::default()
-            }
-            .build();
-            let w = World::new(&["a"]);
-            w.source.replaying();
-            run_before(&w, &p).await;
-            let checkpoint = slot_lsn(&w).await;
-            for id in 1..=2 {
-                w.source
-                    .commit(FakeTxn::new().insert(&t("a"), row(id, "x")));
-            }
-            let mut crashing = deps(&w);
-            crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
-            let end = run_with(&p, crashing, async |_| {}).await;
-            assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
-            assert_eq!(slot_lsn(&w).await, checkpoint, "behind the marker");
-            let job = SnapshotJobDoc::new(
-                "p~job1".into(),
-                vec![t("a")],
-                "ops".into(),
-                Timestamp::now(),
-            )
-            .truncating();
-            w.docs.create_snapshot_job(&job).await.unwrap();
+            let (w, p) = past_the_marker(changelog).await;
             let landed = events_or_ids(&w, changelog).len();
-            let (end, st) = run(&w, &p, async |status| {
-                streamed(&status, &w).await;
-                w.source.commit(FakeTxn::new().insert(&t("a"), row(4, "x")));
-                streamed(&status, &w).await;
+            copied_past_the_marker(&w, &p, changelog, landed).await;
+        }
+    }
+
+    /// A start that fails between the truncate and the reposition leaves the job's table queued:
+    /// the next one does both again, and a changelog holds one `T`.
+    #[tokio::test]
+    async fn a_start_that_fails_before_the_reposition_empties_again() {
+        for changelog in [false, true] {
+            let (w, p) = past_the_marker(changelog).await;
+            let landed = events_or_ids(&w, changelog).len();
+            w.sink
+                .fail_after(SinkOp::Commit, Some(&t("a")), 1, 1, || SinkError::NoTable {
+                    table: t("a"),
+                });
+            let end = run_with(&p, deps(&w), async |h| {
+                let _ = tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
             })
             .await;
-            end.unwrap();
-            assert!(st.halted.is_empty(), "{:?}", st.halted);
-            let got = events_or_ids(&w, changelog);
-            match changelog {
-                true => assert_eq!(got[landed..], [0, 1, 2, 4], "0: the truncate"),
-                false => assert_eq!(got, [1, 2, 4]),
-            }
+            assert!(matches!(end, Err(WorkerError::Sink(_))), "{end:?}");
+            copied_past_the_marker(&w, &p, changelog, landed).await;
         }
+    }
+
+    /// A sink that takes the truncate and refuses the reposition halts the table, emptied: the
+    /// halt names the commit refused.
+    #[tokio::test]
+    async fn a_reposition_refused_after_a_truncate_is_named() {
+        let (w, p) = past_the_marker(false).await;
+        w.sink.fail_after(SinkOp::Commit, Some(&t("a")), 1, 1, || {
+            SinkError::Permanent {
+                reason: "no".into(),
+            }
+        });
+        let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        let halt = st.halted.get(&t("a")).map(ToString::to_string);
+        assert!(
+            halt.as_ref()
+                .is_some_and(|h| h.contains("refuses the reposition after the truncate")),
+            "{halt:?}"
+        );
+        assert!(w.ids("a").is_empty(), "emptied");
     }
 
     /// `a`'s ids: a changelog's events in order, a `T` as 0, or a mirror's rows.

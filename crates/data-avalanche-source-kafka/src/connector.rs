@@ -505,11 +505,11 @@ impl KafkaConnector {
     ///   (R15; with a later message there, the topic's `cleanup.policy` decides, R18). One that
     ///   can't decide, and a partition without a fingerprint, are warnings.
     ///
-    /// An offset that stood still (`still`: a `dump_*` table's topic, which never advances, and
-    /// one of a table a snapshot job brings back from a halt) is reported neither below the
-    /// log's start nor without a fingerprint (R17, R19, S-M21j.5). A read the broker doesn't
-    /// answer within the command timeout is `Transient`: the watermarks put the offset inside
-    /// the log.
+    /// An offset that stood still (`still`: a `dump_*` table's topic, which moves only when a copy
+    /// of it ends, and one of a table a snapshot job brings back from a halt) is reported neither
+    /// below the log's start nor without a fingerprint (R17, R19, S-M21j.5). A read the broker
+    /// doesn't answer within the command timeout is `Transient`: the watermarks put the offset
+    /// inside the log.
     async fn check(
         &self,
         stored: &KafkaOffsets,
@@ -542,9 +542,9 @@ impl KafkaConnector {
                     continue;
                 }
                 if at.next < low {
-                    // A dump's offset never advances: a finished dump isn't read again, and one
-                    // restarted replays from the log's start at least (R19). A table brought back
-                    // is copied from there, or streams from there.
+                    // A dump's offset moves only when a copy of it ends: a finished dump isn't
+                    // read again, and one restarted replays from the log's start at least (R19). A
+                    // table brought back is copied from there, or streams from there.
                     if !still.contains(topic) {
                         out.range.push(format!(
                             "{topic}/{p} at offset {} is outside its log ({low}..{end})",

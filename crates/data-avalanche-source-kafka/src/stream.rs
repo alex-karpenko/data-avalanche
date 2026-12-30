@@ -8,14 +8,18 @@
 //! A replayed table's topic is read from its start (or after its cursor) up to the position the
 //! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12), each row read into the
 //! table's schema as it resolved (D-M21c.7). That end is the checkpoint's offset, or for a topic
-//! the checkpoint doesn't name, the last stable offset at open; such a topic enters the position
-//! at its end, with a `KeepAlive` at open. (Where retention passed the offset of a table a job
-//! brings back, `prepare` has moved the checkpoint to the partition's end, S-M21j.5.) A partition
-//! that reaches its end is paused, and its later messages are held (a dump drops them), until the
-//! table's last chunk. Every 200 ms the stream compares each replaying partition's position with
-//! its end, so a tail of transaction markers alone finishes. Then a streamed table emits its held
-//! messages and resumes its partitions, and a dump unassigns them. Offsets compare per partition,
-//! so the other tables stream on meanwhile (the contract of `SourceConnector::open_replaying`).
+//! the checkpoint doesn't name or a table not streamed after its replay (a dump, a job's copy),
+//! the last stable offset at open. A table streamed after its replay whose topic the checkpoint
+//! doesn't name enters the position at its end, with a `KeepAlive` at open. A table not streamed
+//! after it enters the position, or moves in it (never back), only when its replay ends, with a
+//! `KeepAlive` after the last chunk: a copy cut short or halted here leaves the position as it
+//! was. (Where retention passed the offset of a table a job brings back, `prepare` has moved the
+//! checkpoint to the partition's end, S-M21j.5.) A partition that reaches its end is paused, and
+//! its later messages are held (a dump drops them), until the table's last chunk. Every 200 ms
+//! the stream compares each replaying partition's position with its end, so a tail of transaction
+//! markers alone finishes. Then a streamed table emits its held messages and resumes its
+//! partitions, and a dump unassigns them. Offsets compare per partition, so the other tables
+//! stream on meanwhile (the contract of `SourceConnector::open_replaying`).
 //!
 //! A streamed table's topic the checkpoint doesn't name starts at its oldest message (D-M21j.5),
 //! and the position names each of its partitions from the open, with a `KeepAlive`.
@@ -82,6 +86,8 @@ struct Replaying {
     schema: TableSchema,
     then_stream: bool,
     limit: usize,
+    /// The table halted in this replay: its copy isn't whole.
+    halted: bool,
     /// Each partition's end: its replay is done once it reads up to it.
     ends: BTreeMap<u32, u64>,
     /// Each partition's next offset to replay.
@@ -239,6 +245,7 @@ impl KafkaStream {
                 schema: r.schema.clone(),
                 then_stream: r.then_stream,
                 limit: r.limit.max(1),
+                halted: false,
                 ends: BTreeMap::new(),
                 next: BTreeMap::new(),
                 done: BTreeSet::new(),
@@ -272,7 +279,9 @@ impl KafkaStream {
                 if start >= end {
                     rep.done.insert(*p);
                 }
-                if !opened_at {
+                // A table that isn't streamed after its replay enters the position when its copy
+                // ends (`copied_to`).
+                if !opened_at && r.then_stream {
                     position.set(
                         &topic,
                         *p,
@@ -636,6 +645,7 @@ impl KafkaStream {
         };
         if let Some(reason) = halt {
             // The table halts; the session drops its later chunks.
+            rep.halted = true;
             let table = rep.schema.table().clone();
             self.halt_table(table, seq, reason, h.timestamp_ms);
             return Ok(());
@@ -755,6 +765,7 @@ impl KafkaStream {
                     .find(|c| rep.schema.column(&c.name).is_none())
                     .map(|c| (c.name.clone(), w.seq, w.timestamp_ms))
             });
+            let whole = added.is_none() && !rep.halted;
             if let Some((column, seq, timestamp_ms)) = added {
                 let reason = HaltReason::SchemaMismatch {
                     column,
@@ -790,6 +801,9 @@ impl KafkaStream {
                 }
                 resume(&self.consumer, &topic, &partitions)?;
             } else {
+                if whole {
+                    self.copied_to(&topic, &rep.ends);
+                }
                 // Not read any more: the source's current position leaves it out.
                 self.progress
                     .lock()
@@ -809,6 +823,31 @@ impl KafkaStream {
             }
         }
         Ok(())
+    }
+
+    /// A copy of `topic`, a table not streamed after its replay, ended: the position takes its
+    /// ends, with a `KeepAlive` when that moved it, and never moves back (a topic made again may
+    /// be shorter than the offset the checkpoint names). Only then, so a copy cut short leaves the
+    /// table to stream from where its last finished one ended, or, never copied, from its topic's
+    /// oldest message.
+    fn copied_to(&mut self, topic: &str, ends: &BTreeMap<u32, u64>) {
+        let mut moved = false;
+        for (&p, &end) in ends {
+            if self.position.get(topic, p).is_none_or(|at| at.next < end) {
+                let at = PartitionOffset {
+                    next: end,
+                    fingerprint: None,
+                };
+                self.place(topic, p, at);
+                moved = true;
+            }
+        }
+        if moved {
+            self.pending
+                .push_back(StreamItem::KeepAlive(SourcePosition::Kafka(
+                    self.position.clone(),
+                )));
+        }
     }
 
     /// The partitions added to the stream's topics since it opened, each assigned from its start
