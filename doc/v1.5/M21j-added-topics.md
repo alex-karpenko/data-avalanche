@@ -368,9 +368,12 @@ patches):
   resumed at one); the docs' four sentences.
 - **Left:** a topic created again under a table brought back is still `KAFKA_SOURCE_CHANGED`, so
   that job's start stops the pipeline under `error`. A topic written for a table that is no longer
-  read (excluded, or its topic deleted) is a table again. A truncating job otherwise copies up to
-  the checkpoint, so where a crash left the marker past it, the messages in between are skipped
-  (older than M21j; measured on the fake source).
+  read (excluded, or its topic deleted) is a table again.
+- **Recorded, not fixed: DA-SRC-48** (🟡, older than M21j): a truncating job of a table whose marker
+  a crash left past the checkpoint loses the messages in between (measured on the fake source).
+- **Recorded, not fixed: DA-SRC-49** (🟡, older than M21j): a table's second dump, or a second job's
+  copy of one outside the config, ends where the first one did (measured on Kafka).
+- **After the re-review:** a partition set past what expired is warned of, with its offsets.
 
 ## Exit criteria
 

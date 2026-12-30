@@ -136,9 +136,9 @@ reads the prefix `billing` on the same cluster would read what it writes, withou
 refuses the same topics when the two `brokers` lists share a broker
 ([V-169](/data-avalanche/reference/validation-rules/#v-169)). It compares the two topic templates with
 their prefixes filled, so it doesn't catch a template that differs and still names a topic the source
-would read: `topic: "billing.public.{table}"` here names each table's own topic, and
-`topic: "billing.{schema}.{table}_v2"` a topic that is a table to the source, whose own `_v2` would
-come next. The pipeline does, where the two lists share a broker: a topic its own sink writes for
+would read: `topic: "billing.public.{table}"` here names each table's own topic, and under a
+pattern such as `include: ['public.*']`, `topic: "billing.{schema}.{table}_v2"` names a topic that
+is a table to the source, whose own `_v2` would come next. The pipeline does, where the two lists share a broker: a topic its own sink writes for
 one of its tables is no table. The start leaves it out with a warning (`topic … is the one the
 pipeline's own Kafka sink writes table … to: it is left out`), no `heartbeat` takes it, and a
 snapshot job fails it. Under a template that names each table's own topic, that is every table.
