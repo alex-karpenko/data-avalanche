@@ -34,10 +34,10 @@ fn upstream(test: &str, kafka: &str, sink: &str) -> String {
 }
 
 /// The test's process started, and its Kafka pipeline restarted (`POST …/restart`) once the
-/// upstream pipeline has committed a message to `table`'s topic: a pipeline resolves its tables
-/// at its start, so a topic created after it is read from its next (the upstream creates it at
-/// its own start). A `read_committed` read decides, not the watermarks, which count the open
-/// transaction's messages too.
+/// upstream pipeline has committed a message to `table`'s topic (the upstream creates it at its
+/// own start). A heartbeat would find the topic too; these scenarios restart instead of waiting
+/// for one, which covers the restart's path. A `read_committed` read decides, not the
+/// watermarks, which count the open transaction's messages too.
 async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
     let mut p = e.start(&[]);
     p.ready().await;

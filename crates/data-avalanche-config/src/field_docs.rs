@@ -663,7 +663,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "pipelines.*.source.kafka.heartbeat",
         Value("60s"),
-        "How often the stream looks for partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m.",
+        "How often the pipeline looks for topics created since its start and partitions added to its topics, and the pace of the stream watchdog. 1 s to 10 m.",
     ),
     f(
         "pipelines.*.source.kafka.envelope",

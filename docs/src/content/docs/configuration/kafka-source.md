@@ -74,10 +74,12 @@ topics by the `schema.table` they name: Debezium's MySQL and MariaDB topics name
 where the template says `{schema}`. A topic with `_data_avalanche_` in its name, a Kafka sink's
 markers topic, is never a table.
 
-- **A topic created after the pipeline started is read from its next start.** A pipeline resolves
-  its tables when it starts, so a pattern no topic filled yet warns (`tables.include … matches no
-  topic`) and the table comes with a restart: start Debezium first, or restart the pipeline
-  (`POST /v1/pipelines/<id>/restart`) once its topics exist.
+- **A topic created after the start** is found at a `heartbeat` (60 s), once it holds a message
+  (or, in Avro and Protobuf, its schema is registered), and read without a restart: the pipeline
+  makes what it read durable and runs its start again, a pause of seconds for its other tables. A
+  pattern no topic fills yet still warns at the start (`tables.include … matches no topic`). A
+  paused pipeline looks once it is resumed; a `dumped` one doesn't look. With `avro` or
+  `protobuf`, each heartbeat asks the registry about every selected topic that has no message yet.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
 
@@ -179,7 +181,7 @@ things to know:
 **At start**, a table's columns are its topic's newest message's writer schema (each partition's
 last message with a value, the newest by timestamp across them), else, in Avro and Protobuf, the
 registry's latest version of the topic's value subject. A topic with neither is skipped with a
-warning, until a message arrives and the pipeline starts again.
+warning; a later [heartbeat](#topics-and-tables) finds it once it has one of them.
 
 **Mid-stream**, a message whose writer the table holds is read into the table's schema without a
 change: each of its columns is one of the table's, by name, of the same type or a narrower
@@ -225,7 +227,9 @@ A Kafka source has no table to copy: its snapshot is the topic read again from i
 retained message, inside the stream, in log order.
 
 - **The first start** under `snapshots.mode: initial` reads each table's topic from its start,
-  then streams it; under `never` (the default) it starts at each partition's end.
+  then streams it; under `never` (the default) it starts at each partition's end. A topic new to a
+  running pipeline, or first added to `tables.include` later, is read from its oldest retained
+  message under every mode.
 - **A snapshot job** reads the table's topic again. While it replays, the table shows the topic's
   past versions of each row, and its live changes wait; the other tables stream on.
 - **What the topic still holds** is what the copy holds. A topic with time retention has lost its

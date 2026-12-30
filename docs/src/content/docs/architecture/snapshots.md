@@ -66,6 +66,10 @@ While a table replays, its live changes wait; the other tables stream on. What h
 and how a snapshot job copies a topic, are on the Kafka source's page
 ([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 
+Under `never`, a database's table added to the stream later is warned of: its changes before now
+are missing. A Kafka topic new to a running pipeline gets no such warning. The stream reads it
+from its oldest retained message, so none of the changes it holds is missing.
+
 ## Snapshot jobs
 
 `POST /v1/pipelines/<id>/snapshots` with `{"tables": ["public.orders"]}` copies tables on demand,

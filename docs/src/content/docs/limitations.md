@@ -54,11 +54,16 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
   ([V-168](/data-avalanche/reference/validation-rules/#v-168)). A value Debezium left out
   (`__debezium_unavailable_value`) keeps the table's earlier value
   ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
-- **A topic created after the start is read from the next start.** The tables are resolved when
-  the pipeline starts: restart it once the topic exists
-  ([topics and tables](/data-avalanche/configuration/kafka-source/#topics-and-tables)).
 
-PostgreSQL, MySQL and MariaDB refuse what they can't read whole:
+PostgreSQL, MySQL and MariaDB resolve their tables when the pipeline starts:
+
+- **A table created after the start is read from the next start.** Restart the pipeline
+  (`POST /v1/pipelines/<id>/restart`) once the table exists. The pipeline doesn't look for new
+  tables by itself: online schema-change tools (gh-ost, pt-online-schema-change) create
+  short-lived tables such as `_orders_new`, which a pattern like `public.*` would copy as soon as
+  they appeared.
+
+They also refuse what they can't read whole:
 
 - **A PostgreSQL database must be `UTF8`.** The start refuses any other encoding
   ([PostgreSQL](/data-avalanche/configuration/sources/#postgresql)).
