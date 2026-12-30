@@ -966,6 +966,29 @@ pipelines:
         self.docs().halts().await.expect("the halts read")
     }
 
+    /// Neither pipeline of a chain has a halted table: the test's, and the one writing its topics,
+    /// whose state is under `<prefix>/state_up` ([`crate::kafka_source::upstream`]). `when` names
+    /// the moment in the failure.
+    pub async fn assert_chain_unhalted(&self, when: &str) {
+        let own = self.halts().await.tables;
+        assert!(own.is_empty(), "halted {when}: {own:?}");
+        let up = self.halts_at("state_up").await.tables;
+        assert!(up.is_empty(), "the upstream halted {when}: {up:?}");
+    }
+
+    /// The halts of the pipeline whose state is under `<prefix>/<state>`. A missing registry
+    /// reads as no halt, so the pipeline's state document must be there: the root is right.
+    async fn halts_at(&self, state: &str) -> HaltsDoc {
+        let prefix = format!("{}/{state}", self.prefix);
+        let root = explicit_state(&self.store.bucket(), None, &prefix).root;
+        let docs = PipelineDocs::new(self.docs_at(&root));
+        assert!(
+            docs.state().await.expect("the state reads").is_some(),
+            "no pipeline state under {root}"
+        );
+        docs.halts().await.expect("the halts read")
+    }
+
     /// The Delta table's commits in version order, each its actions.
     pub async fn log(&self, table: &str) -> Vec<Vec<serde_json::Value>> {
         self.log_in("lake", table).await

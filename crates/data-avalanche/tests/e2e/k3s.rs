@@ -104,6 +104,16 @@ impl Release {
     /// Uninstalled, its pods gone.
     fn uninstalled(self) {
         drop(self);
+        Self::clear();
+    }
+
+    /// No release, and none of its pods. A scenario starts with it, before [`E2e::new`]: the pods
+    /// of one a failed or killed run left still hold the slot it drops.
+    fn clear() {
+        run(
+            "helm",
+            &["uninstall", RELEASE, "--ignore-not-found", "--wait"],
+        );
         // `helm uninstall --wait` returns once the StatefulSet is gone, its pods perhaps still
         // leaving: one takes the pipeline over from the others, and its slot, while the cleanup
         // drops them.
@@ -167,6 +177,7 @@ fn in_cluster(config: &str) -> String {
     ] {
         assert!(out.contains(moved), "{moved} isn't in:\n{out}");
     }
+    assert!(!out.contains(KAFKA), "a broker wasn't moved:\n{out}");
     out
 }
 
@@ -210,6 +221,7 @@ async fn three_pods_run_a_pipeline_and_a_deleted_pod_hands_it_off() {
     require_it!();
     require_k3s!();
     crate::postgres_only!();
+    Release::clear();
     let e = E2e::new(
         "k3s",
         "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
@@ -286,6 +298,7 @@ async fn the_pods_write_and_read_kafka() {
     require_it!();
     require_k3s!();
     crate::postgres_only!();
+    Release::clear();
     let test = "k3s_kafka";
     let e = E2e::new(
         test,
@@ -307,7 +320,7 @@ async fn the_pods_write_and_read_kafka() {
     )
     .await;
     e.mirrored("items", &["id", "doc"]).await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     release.uninstalled();
     e.cleanup().await;
 }

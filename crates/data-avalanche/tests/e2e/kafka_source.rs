@@ -63,8 +63,7 @@ where
     Fut: Future<Output = bool>,
 {
     eventually(what, Duration::from_secs(60), async || {
-        let halts = e.halts().await.tables;
-        assert!(halts.is_empty(), "halted before {what}: {halts:?}");
+        e.assert_chain_unhalted(&format!("before {what}")).await;
         cond().await
     })
     .await;
@@ -305,7 +304,7 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
         .find(|v| v["_op"] == "U")
         .expect("the update");
     assert_eq!(changed["doc"], "changed");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -344,7 +343,7 @@ async fn topics_created_after_the_start_are_read_without_a_restart() {
         .await;
     e.mirrored("more", &["id", "n"]).await;
     e.mirrored("items", &["id", "doc"]).await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     let (code, v) = p.call("GET", "/v1/events?kind=table.gap").await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["events"].as_array().map(Vec::len), Some(0), "{v}");
@@ -508,7 +507,7 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
         e.rows("items", &["id", "doc"]).await,
         [["1", "new"], ["2", "new"], ["3", "new"], ["4", "later"]]
     );
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -565,10 +564,7 @@ async fn the_registry_down_and_back_loses_nothing() {
             async || p.log().contains("the schema registry at"),
         )
         .await;
-        assert!(
-            e.halts().await.tables.is_empty(),
-            "no halt while it is down"
-        );
+        e.assert_chain_unhalted("while the registry is down").await;
         assert_eq!(
             e.ids("items").await,
             [1, 2],
@@ -576,7 +572,7 @@ async fn the_registry_down_and_back_loses_nothing() {
         );
     }
     e.mirrored("items", &["id", "doc", "notes"]).await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -622,7 +618,7 @@ async fn a_denied_consumer_group_doesn_t_stop_the_reads() {
         async || p.log().contains("Group authorization failed"),
     )
     .await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     acls(&[
         "--remove",
@@ -737,7 +733,7 @@ async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
         .map(|(_, _, source)| source["offset"].as_i64().expect("an offset"))
         .collect();
     assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -782,7 +778,7 @@ async fn a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row() {
     let want = BTreeMap::from([(1, doc("a")), (2, doc("changed")), (3, None)]);
     without_a_halt(&e, "the update and the delete", async || docs() == want).await;
     assert_eq!(cleanup_policy(&e.out_topic("items")).await, "compact");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

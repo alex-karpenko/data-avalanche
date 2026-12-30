@@ -408,7 +408,8 @@ jobs:
 
   # The smoke deploy (M11a): the image built from deploy/docker/Dockerfile, imported into
   # test-infra's k3s, and the Helm chart's three pods running a pipeline from PostgreSQL 19 into
-  # RustFS; a deleted pod hands the pipeline to the others. No secrets.
+  # RustFS; a deleted pod hands the pipeline to the others. Then (M21k) a pipeline from PostgreSQL
+  # 19 to Kafka topics and one from those topics into RustFS. No secrets.
   k3s:
     runs-on: ubuntu-latest
     timeout-minutes: 120
