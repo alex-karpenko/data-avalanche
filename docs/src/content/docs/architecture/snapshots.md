@@ -73,9 +73,11 @@ and how a snapshot job copies a topic, are on the Kafka source's page
 Under `never`, a database table that a later start takes for the first time, or takes back after
 the config left it out, is streamed from then on, without what came before: `initial` or a
 [snapshot job](#snapshot-jobs) copies its rows. The start warns and records a `table.gap` event, on
-every database. Under `initial` such a table is copied whole. A Kafka topic new to a running
-pipeline needs no warning: the stream reads it from its oldest retained message, so none of the
-changes it holds is missing.
+every database. Under `initial` such a table is copied whole. The copy only upserts, so a row
+deleted at the source meanwhile stays in a mirror table: when the table must be exact, copy it with
+a snapshot job asked with `"truncate": true`. A Kafka topic new to a running pipeline needs no
+warning: the stream reads it from its oldest retained message, so none of the changes it holds is
+missing.
 
 ## Snapshot jobs
 

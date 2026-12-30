@@ -36,7 +36,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`M21i-console-consistency.md`](M21i-console-consistency.md) | M21i: the console's sources and sinks shown alike: the Source panel names its type and says where the source is, the pipeline list filters by every source and sink type, the lists name each end without its address; the project's rules for the console (DA-API-26; D-M21i.1–5) | Merged 2026-12-28 (#132); its known limit fixed 2026-12-29 (#133). Gap v1 §118 |
 | [`v1.5.0-release.md`](v1.5.0-release.md) | The release: the refresh (Rust 1.101), the Dependabot triage, the verification, the docs, the bump and the tag | **Released** 2026-12-29: merged (#135), `v1.5.0` tagged on `6f91ad8`, `release.yml` run 52615094520 published the images, the chart and the GitHub release (gap §119) |
 | [`M21j-added-topics.md`](M21j-added-topics.md) | 1.5.1: a Kafka topic created after the start is read without a restart (DA-SRC-45), and a new topic is read from its oldest message (DA-SRC-46) | Merged 2026-12-30 (#138); spec patches S-M21j.1–6 applied. Gap v1 §120 |
-| [`M21l-unread-changes.md`](M21l-unread-changes.md) | 1.5.1: changes that went by unread: a table left out for a while is copied or its gap told (DA-SRC-47), a Kafka table's repeated copies hold every message (DA-SRC-48, DA-SRC-49), an unfinished copy starts over when rows behind its cursor may have changed (DA-SNAP-27) | Built 2026-12-30; spec patches S-M21l.1–4 applied; the whole-branch review and the PR are next. Gap v1 §121 |
+| [`M21l-unread-changes.md`](M21l-unread-changes.md) | 1.5.1: changes that went by unread: a table left out for a while is copied or its gap told (DA-SRC-47), a Kafka table's repeated copies hold every message (DA-SRC-48, DA-SRC-49), an unfinished copy starts over when rows behind its cursor may have changed (DA-SNAP-27) | Built 2026-12-30; spec patches S-M21l.1–4 applied; the whole-branch review's fixes are in, and the PR is next. Gap v1 §121 |
 | `M21k-kafka-test-gaps.md` | 1.5.1: Kafka's test gaps: under load, across a failover and a broker outage; Debezium on MySQL and MariaDB; the build without Kafka in CI; Kafka on k3s and on the clouds; a failed test's topics deleted | Plan, for approval 2026-12-30, on its own branch; built after M21j merges |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
@@ -154,7 +154,7 @@ are working names; each plan settles its own.
 A patch release from `main` (Oleksii, 2026-12-30), each milestone on its own branch with its own PR:
 
 1. **M21j, topics created after the start** (DA-SRC-45, DA-SRC-46).
-2. **M21l, changes that went by unread** (DA-SRC-47, DA-SRC-48, DA-SRC-49, DA-SNAP-27).
+2. **M21l, changes that went by unread** (DA-SRC-47, DA-SRC-48, DA-SRC-49, DA-SRC-51, DA-SNAP-27).
 3. **M21k, Kafka's test gaps**: D-M20g.8's items (a failed test's topics, Kafka in the cloud and
    k3s jobs, the build without Kafka), and two more: no load run with Kafka, and Debezium's MySQL
    and MariaDB connectors (D-M21d.9). Its runs start pipelines before their topics exist, so it is
@@ -186,10 +186,11 @@ Collected at the release:
 - **Upgrading from 1.5.0** (`runbooks/upgrade.md`, "From 1.5.0 to 1.5.1"): a MySQL or MariaDB table
   (or a PostgreSQL one under `require_existing` or `FOR ALL TABLES`) excluded and included again
   before the upgrade may lack rows, and so may a Kafka table the pipeline doesn't stream that jobs
-  or `dump_always` copied more than once: a snapshot job (for Kafka, on 1.5.1) brings them. So may
-  a Kafka table that a truncating job copied right after a crash, a database table whose unfinished
-  copy was left out and taken back or taken over from a job, and a `dump_initial` table whose copy
-  a lost position cut. A database table still excluded at the upgrade is handled by itself.
+  or `dump_always` copied more than once: a snapshot job (for Kafka, on 1.5.1) brings them. Rows
+  may also be lacking in a Kafka table that a truncating job copied right after a crash, in a
+  database table whose unfinished copy was left out and taken back or taken over from a job, and in
+  a `dump_initial` table whose copy a lost position cut: the same job brings them. A database table
+  still excluded at the upgrade is handled by itself.
   `dumps.json` needs nothing at an upgrade or a rollback.
 
 ## For the 1.5.0 release notes
