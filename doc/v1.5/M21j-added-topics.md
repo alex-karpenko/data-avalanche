@@ -130,6 +130,11 @@ start, without a restart. And a gap this plan's probe found on the way:
 - **S-M21j.4 — Configuration §9.2.3, `heartbeat`.** "How often the stream looks for partitions added
   to its topics" becomes "How often the pipeline looks for topics created since its start and
   partitions added to its topics".
+- **S-M21j.5 — Data-Flow, Phase 2c, "At start"** (the whole-branch review, approved 2026-12-30): a
+  halted table's partitions aren't checked; when a snapshot job brings it back, an offset before the
+  log's start is no error.
+- **S-M21j.6 — Data-Flow, Phase 2c, Schemas** (the same): a topic the pipeline's own Kafka sink
+  writes for one of its tables is never a table when source and sink share a broker (as V-169).
 
 ## File map
 
@@ -147,7 +152,7 @@ start, without a restart. And a gap this plan's probe found on the way:
 | `crates/data-avalanche-config/src/field_docs.rs`, the generated reference | 3 | the heartbeat's text (`cargo xtask docs`) |
 | `docs/src/content/docs/{configuration/kafka-source.md,limitations.md,architecture/snapshots.md}` | 3 | below |
 | `doc/research/Sources_and_Sinks_Expansion.md`, `doc/analysis/CDC_Design_Gap_Analysis_v1.md`, `doc/v1.5/README.md` | 3 | §7.0; the new section; the row |
-| `doc/specs/{Data-Flow,Configuration_Specification}.md` | spec | S-M21j.1–4, after approval |
+| `doc/specs/{Data-Flow,Configuration_Specification}.md` | spec | S-M21j.1–6, after approval |
 
 ## Verification (where the code came from)
 

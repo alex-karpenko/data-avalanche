@@ -478,6 +478,8 @@ A topic created after the start is found at a heartbeat (Phase 0). Under `never`
 checkpoint is read from its oldest message: none of its changes is missing, so nothing is warned
 of. The identifier is `tables.primary_key`, else the key schema's fields; without one,
 the table halts `NO_IDENTIFIER` in a mirror pipeline and is read keyless in a changelog one.
+A topic the pipeline's own Kafka sink writes for one of its tables is never a table when source and
+sink share a broker (compared as V-169 does): it is left out with a warning.
 
 Mid-stream, a message whose writer columns the table's schema holds is read into the schema, as a
 replayed message is (below): each of its columns is one of the schema's, by name, of the same type
@@ -511,6 +513,10 @@ met in a replay halts the table (`TABLE_NOT_REPLICABLE`).
    again (its offsets started over). Behind a marker with later messages after it, a mismatch
    decides only on a topic whose `cleanup.policy` has no `compact` (a compacted log can lose a
    message mid-log).
+
+A halted table's partitions aren't checked: its offsets stand still while it is halted. When a
+snapshot job brings it back, an offset before the log's start is no error: the job copies what the
+topic still holds, and the stream goes on from there.
 
 A topic created again is `KAFKA_SOURCE_CHANGED`, which wins over `KAFKA_OFFSET_OUT_OF_RANGE`: a
 halt, or with `offset_reset_action: re_snapshot` a recovery from each partition's end, the tables
