@@ -138,6 +138,15 @@ All in `doc/specs/Data-Flow.md`.
   And Phase 4's reposition: "A recovery from a changed source commits one per table …" is preceded by
   "A truncating job of a log source commits one per table it emptied (On-Demand Snapshot, step 2)."
 
+From the reviews (approved by Oleksii, 2026-12-30):
+- **S-M21l.5 — Phase 1, a source whose log is the table's history** (DA-SRC-50): in mirror mode, a
+  table replayed at a start and then streamed, not emptied first, gets its marker put back to the
+  checkpoint when it is past it. Phase 4's list of repositions names it.
+- **S-M21l.6 — Phase 0 step 2 ¶**: a copy starts over for a table left out, or taken by the config
+  while a job copies it, where one position stands for every table; a Kafka topic's copy goes on.
+- **S-M21l.7 — Phase 0 step 2 §** (DA-SNAP-30): a table switched to `never` with its copy unfinished
+  is a gap.
+
 ## File map
 
 | File | Task | Change |

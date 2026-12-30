@@ -76,15 +76,18 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
      for every table (PostgreSQL, MySQL, MariaDB). A Kafka topic keeps its own offsets, and goes on
      from them.
    § Each warning a start raises that a table's changes before now are missing (`never` after a
-     gap, a dump or an addition, for a table left out since an earlier start, or for one a resume
-     reads for the first time; a keyless table's gap) is also recorded in the cluster's timeline
+     gap, a dump or an addition, for a table left out since an earlier start, for one a resume
+     reads for the first time, or for one whose copy isn't finished; a keyless table's gap) is also
+     recorded in the cluster's timeline
      as a `table.gap` event, written and awaited before the start persists its decisions (its halts,
      snapshot requests, `dumps.json`, schemas and checkpoint). A crash after it records it again at
      the next start: a warning may repeat, never be lost.
    ¶ A snapshot in progress resumes at its cursor only while the table's changes were streamed or
      its copy is all there is of it. It starts over when rows before the cursor may have changed
-     unread: after a lost position or a source change (a `dump_initial` copy too), when the table was
-     left out meanwhile, and when the config takes a table a job is still copying.
+     unread: after a lost position or a source change (a `dump_initial` copy too), and, where one
+     position stands for every table (PostgreSQL, MySQL, MariaDB), when the table was left out
+     meanwhile or the config takes a table a job is still copying. A Kafka topic's copy goes on: the
+     topic still holds what follows its cursor.
 
 3. Apply table include/exclude glob filters → resolved table set
    └── per resolved table: a source column named like a lineage column → halt that table
@@ -195,6 +198,12 @@ table's live changes come only after its replay, in the same order, so nothing i
 While a table replays, its mirror shows the row versions of the log's past until the replay
 catches up (a `truncate` job rebuilds it from empty), and its live changes wait. Other tables
 stream on.
+
+In mirror mode, a table whose log is replayed at a start and then streamed, and that isn't emptied
+first, gets its marker put back to the checkpoint (a reposition, Phase 4) when the marker is past
+it: the replay writes row versions from before the marker, so the changes up to it must come live
+again, where the guard would skip them. A changelog keeps its marker: it already holds those
+changes.
 
 **A keyless table** (changelog mode only) isn't snapshotted: without a key a chunk can't be
 reconciled with the stream (2c). Where its `snapshot_mode` would snapshot it, it streams, with a
@@ -780,7 +789,9 @@ and the flush's per-table position. A **reposition** change set (`reposition` se
 either, and its commit stores its own position instead of the union: after a source change
 (another PostgreSQL system or timeline, another MySQL server in file/position mode) the new
 server's positions may sort below the stored markers, and the union would skip its changes.
-A truncating job of a log source commits one per table it emptied (On-Demand Snapshot, step 2).
+A truncating job of a log source commits one per table it emptied (On-Demand Snapshot, step 2),
+and a start of a log source one per mirror table it replays with the marker past the checkpoint
+(Phase 1).
 A recovery from a changed source commits one per table the sink holds, and per table the pipeline
 resolves or has a cached schema for, under the key the table was made with; a table whose
 reposition the sink refuses for good halts `SINK_REJECTED` (DA-SRC-32), and stays halted while the
