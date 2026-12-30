@@ -94,7 +94,7 @@ start, without a restart. And a gap this plan's probe found on the way:
   page lists them, and a copy shows its progress there. A new event kind would need a rolling-upgrade
   rule for a line nobody acts on.
 
-### Questions for Oleksii
+### Questions, answered (Oleksii, 2026-12-30: both as recommended)
 
 - **Q-M21j-1 — Only Kafka, or PostgreSQL and MySQL too?** They also resolve their tables only at
   start. **Recommended: Kafka only.** Online schema-change tools (gh-ost, pt-online-schema-change)
@@ -107,7 +107,7 @@ start, without a restart. And a gap this plan's probe found on the way:
   to 60 s before the topic is found. The cost: a long-lived topic added to `tables.include` later
   is read whole, though the mode says `never`. The first start still begins at each partition's end.
 
-## Spec patches (for approval; applied in the spec commit after the plan's)
+## Spec patches (approved by Oleksii, 2026-12-30; applied in the spec commit after the plan's)
 
 - **S-M21j.1 — Data-Flow, Phase 0, after "Each time table set changes against current publication
   set, publication should be updated to reflect actual set."** Add the paragraph:
