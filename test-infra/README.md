@@ -262,9 +262,10 @@ through the bucket variable and the credentials of the tables above (`DATA_AVALA
 and `GOOGLE_SERVICE_ACCOUNT_PATH` for GCS). The binary gets the credentials from the test's
 environment. A run writes under `data-avalanche-it/e2e-<test>/<uuid>/` and deletes it at the end.
 
-The cloud subset is the four scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
+The cloud subset is the five scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
 it on GCS on every PR, on PostgreSQL 19 and MySQL 9.7; `cloud.yml`'s `e2e` runs it on S3, GCS and
-Azure weekly and on manual dispatch. By hand, with the source's container up:
+Azure weekly and on manual dispatch. One of them reads and writes Kafka, so by hand, with the
+source's container and `kafka` up:
 
 ```sh
 DATA_AVALANCHE_IT=1 DATA_AVALANCHE_E2E_STORE=gcs DATA_AVALANCHE_GCS_BUCKET=<bucket> \

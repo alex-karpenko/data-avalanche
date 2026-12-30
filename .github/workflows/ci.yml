@@ -107,6 +107,29 @@ jobs:
         run: |
           cargo audit || { echo "::warning::cargo audit reported RustSec advisories (non-blocking) - see this step's log"; exit 1; }
 
+  # The binary without its `kafka` feature (docs: deployment/container.md): librdkafka isn't in its
+  # dependency tree, it builds, and a Kafka pipeline is refused at start. Beside `check`, which
+  # builds with the feature.
+  no-kafka:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: ci
+          cache-save-if: false
+      - name: No librdkafka
+        run: |
+          tree=$(cargo tree --locked -p data-avalanche --no-default-features -e normal,build)
+          if grep rdkafka <<< "$tree"; then
+            echo "::error::the build without the kafka feature links librdkafka"
+            exit 1
+          fi
+      - name: Clippy
+        run: cargo clippy --locked -p data-avalanche --no-default-features --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked -p data-avalanche --no-default-features --lib --bins --test cli
+
   # Integration tests, the workspace's (the slice-1 E2E suite on PostgreSQL is e2e-postgres): DB
   # containers + S3/Azure emulators (test-infra/compose.yaml) + a REAL GCS bucket.
   # Requirements (documented in test-infra/README.md, "CI requirements"):
@@ -315,9 +338,9 @@ jobs:
         if: always()
         run: docker compose -f test-infra/compose.yaml --profile connect down -v
 
-  # The cloud E2E subset (Q-M12-2, Q-M12c-4) on the real GCS bucket, per change: the four scenarios
+  # The cloud E2E subset (Q-M12-2, Q-M12c-4) on the real GCS bucket, per change: the five scenarios
   # test-infra/cloud-e2e.txt names (a snapshot then the stream, a crash replay, a node takeover, a
-  # halted table copied again), with globals.state and the lake in the bucket
+  # halted table copied again, a Kafka sink and source), with globals.state and the lake in the bucket
   # (DATA_AVALANCHE_E2E_STORE=gcs), on PostgreSQL 19 and on MySQL 9.7. S3 and Azure run it weekly
   # (cloud.yml). The GCS credentials as the integration job's; a fork PR skips it with a notice.
   e2e-gcs:
@@ -360,9 +383,9 @@ jobs:
             printf '%s' "$GCP_SA_KEY" > "$RUNNER_TEMP/gcs-key.json"
             echo "GOOGLE_SERVICE_ACCOUNT_PATH=$RUNNER_TEMP/gcs-key.json" >> "$GITHUB_ENV"
           fi
-      - name: Start the source
+      - name: Start the source and Kafka
         if: env.SKIP_CLOUD_E2E != '1'
-        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-97' }}
+        run: docker compose -f test-infra/compose.yaml up -d --wait kafka ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-97' }}
       - name: Cloud E2E on GCS
         if: env.SKIP_CLOUD_E2E != '1'
         run: |
