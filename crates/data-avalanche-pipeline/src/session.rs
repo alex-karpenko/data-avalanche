@@ -53,6 +53,9 @@ pub(crate) struct Core {
     pub status: watch::Sender<WorkerStatus>,
     /// The tables Phase 0 tracks. A session streams each one unless it is halted or a done dump.
     pub tracked: BTreeSet<TableRef>,
+    /// Every table the last start resolved, tracked, halted or done with: what a heartbeat's
+    /// [`SourceConnector::added_tables`] doesn't name again.
+    pub known: BTreeSet<TableRef>,
     /// A job's tables outside the config whose copy runs (Q-M9b-3), with their schemas as Phase
     /// 0 described them: read like a dump, never streamed, their schemas cached nowhere.
     pub copies: BTreeMap<TableRef, TableSchema>,
@@ -154,6 +157,9 @@ pub(crate) enum End {
     Exit(Exit),
     /// The source failed: a transient failure reopens the stream, a lost position recovers it.
     Source(SourceError),
+    /// The source has tables the last start didn't resolve (DA-SRC-45), everything read before
+    /// them durable: the worker runs its start again.
+    Added(Vec<TableRef>),
 }
 
 /// `buffer_capacity_rows` as semaphore permits.
@@ -245,6 +251,10 @@ pub(crate) struct Session<'c> {
     /// by up to `timeouts.command`; a timeout fails the guard read as transient, which counts as
     /// answered: one late reading, no false reconnect.
     detail_read: JoinSet<Result<Option<SourceDetail>, SourceError>>,
+    /// The heartbeat's look for tables the last start didn't resolve.
+    added_read: JoinSet<Result<Vec<TableRef>, SourceError>>,
+    /// The tables it found: the session ends once its open transaction does.
+    added: Vec<TableRef>,
     watchdog: Watchdog,
     /// A reload changed the heartbeat or the rescan interval: the loop re-arms its timers.
     retimed: bool,
@@ -441,6 +451,8 @@ impl<'c> Session<'c> {
             paused: None,
             retained_read: JoinSet::new(),
             detail_read: JoinSet::new(),
+            added_read: JoinSet::new(),
+            added: vec![],
             watchdog: Watchdog::default(),
             retimed: false,
             open_since: None,
@@ -535,6 +547,13 @@ impl<'c> Session<'c> {
                 }
                 return Ok(End::Exit(Exit::Drained));
             }
+            if !self.added.is_empty() && !self.core.pause && !self.acc.in_transaction() {
+                self.flush()?;
+                if let Some(end) = self.until_durable().await? {
+                    return Ok(end);
+                }
+                return Ok(End::Added(std::mem::take(&mut self.added)));
+            }
             if self.core.pause && self.paused.is_none() && !self.acc.in_transaction() {
                 self.flush()?;
                 if let Some(end) = self.until_durable().await? {
@@ -595,6 +614,9 @@ impl<'c> Session<'c> {
                 }
                 read = self.detail_read.join_next(), if !self.detail_read.is_empty() => {
                     self.source_detail(read.expect("not empty"));
+                }
+                read = self.added_read.join_next(), if !self.added_read.is_empty() => {
+                    self.added_tables(read.expect("not empty"));
                 }
                 _ = async { rescan.as_mut().expect("guarded").tick().await },
                     if rescan.is_some() && self.rescan.is_none() && !parked =>
@@ -1159,6 +1181,12 @@ impl<'c> Session<'c> {
             let source = self.core.source.clone();
             self.detail_read.spawn(async move { source.detail().await });
         }
+        if self.added_read.is_empty() && !self.core.pause {
+            let source = self.core.source.clone();
+            let known = self.core.known.clone();
+            self.added_read
+                .spawn(async move { source.added_tables(&known).await });
+        }
         // The sink's own figures: its memory, read here at once.
         let sink = self.core.sink.detail();
         self.core.update(|st| st.sink = sink);
@@ -1241,6 +1269,16 @@ impl<'c> Session<'c> {
             }),
             Ok(Err(e)) => tracing::debug!(error = %e, "the source's detail can't be read"),
             Err(e) => tracing::debug!(error = %e, "the source's detail read ended"),
+        }
+    }
+
+    /// A heartbeat's look for new tables came back. A failed one is the next heartbeat's to try
+    /// again: whether the source answers is the watchdog's (`retained`).
+    fn added_tables(&mut self, read: Result<Result<Vec<TableRef>, SourceError>, JoinError>) {
+        match read {
+            Ok(Ok(tables)) => self.added = tables,
+            Ok(Err(e)) => tracing::warn!("looking for tables added to the source: {e}"),
+            Err(e) => tracing::warn!("the look for tables added to the source ended: {e}"),
         }
     }
 

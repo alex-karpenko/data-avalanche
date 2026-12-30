@@ -69,6 +69,7 @@ pub enum Method {
     EndOtherReader,
     Augment,
     Rescan,
+    AddedTables,
     /// `teardown`.
     Teardown,
 }
@@ -245,6 +246,8 @@ struct Db {
     origin: Option<SourceOrigin>,
     /// [`FakeSource::outside_config`].
     unconfigured: BTreeSet<TableRef>,
+    /// [`FakeSource::look_for_tables`].
+    looks: bool,
     next_source_id: u64,
     rows: BTreeMap<TableRef, BTreeMap<Key, Row>>,
     /// Stalled transactions: the rows they changed, as they were before (`None`: absent).
@@ -364,6 +367,7 @@ impl FakeSource {
             catalog: BTreeMap::new(),
             origin: None,
             unconfigured: BTreeSet::new(),
+            looks: false,
             next_source_id: 1000,
             rows: BTreeMap::new(),
             stalled: BTreeMap::new(),
@@ -615,6 +619,12 @@ impl FakeSource {
     /// it out, `describe_tables` finds it.
     pub fn outside_config(&self, table: &TableRef) {
         self.db().unconfigured.insert(table.clone());
+    }
+
+    /// `added_tables` names the catalog's tables the last start didn't resolve, as a Kafka
+    /// source does; without this it names none, as a database does.
+    pub fn look_for_tables(&self) {
+        self.db().looks = true;
     }
 
     /// Drops `table` from the catalog (it streams nothing more).
@@ -1658,6 +1668,17 @@ impl SourceConnector for FakeSource {
                 )
             }
         })
+    }
+
+    async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
+        self.take_fault(Method::AddedTables)?;
+        let db = self.db();
+        Ok(db
+            .catalog
+            .keys()
+            .filter(|t| db.looks && !known.contains(t) && !db.unconfigured.contains(t))
+            .cloned()
+            .collect())
     }
 
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError> {

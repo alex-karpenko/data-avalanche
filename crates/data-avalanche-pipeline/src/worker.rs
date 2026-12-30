@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use data_avalanche_config::Pipeline;
+use data_avalanche_config::{Pipeline, SnapshotMode};
 use data_avalanche_core::{
     ChangeSetError, Checkpoint, ColumnSchema, CommitMarker, CommitOutcome, HaltReason, LogTxn,
     PositionRange, SchemaHint, Sink, SinkError, SinkKind, SnapshotReason, SnapshotStep,
@@ -120,6 +120,7 @@ impl PipelineWorker {
             control: control_rx,
             status: status_tx,
             tracked: BTreeSet::new(),
+            known: BTreeSet::new(),
             copies: BTreeMap::new(),
             dump_only: false,
             snapshot_started: BTreeMap::new(),
@@ -159,6 +160,14 @@ impl PipelineWorker {
                 Ok(Ok(session)) => match session.run().await {
                     Ok(End::Exit(exit)) => return Ok(exit),
                     Ok(End::Source(e)) => e,
+                    Ok(End::Added(tables)) => {
+                        let names: Vec<String> = tables.iter().map(ToString::to_string).collect();
+                        tracing::info!(pipeline = %core.settings.pipeline_id, "the source has new tables ({}): the start runs again to take them", names.join(", "));
+                        contended_since = None;
+                        attempt = 0;
+                        take_added(core).await?;
+                        continue;
+                    }
                     Err(e) if transient_state(&e) => SourceError::Transient(e.to_string()),
                     Err(e) => return Err(e),
                 },
@@ -570,10 +579,27 @@ async fn commit_empty(
 }
 
 /// Data-Flow Phase 0, or its rerun after the stream position was lost mid-run (`lost` holds the
-/// new checkpoint `reset_position` returned). Leaves the core tracking the tables to stream, with
-/// every decision persisted: halts and snapshot requests first, then the cached schemas, then a
-/// fresh start's checkpoint, recorded with the server the start read.
+/// new checkpoint `reset_position` returned). Leaves the core as [`phase_0`] does.
 pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(), WorkerError> {
+    phase_0(core, lost, false).await
+}
+
+/// Phase 0 again, mid-run, for tables the last start didn't resolve (DA-SRC-45): they are taken
+/// as any start takes a new table, and the others go on from the checkpoint. `always` and
+/// `dump_always` copy at the pipeline's start, which this isn't: the tables the last start had
+/// aren't copied again (D-M21j.4).
+async fn take_added(core: &mut Core) -> Result<(), WorkerError> {
+    phase_0(core, None, true).await
+}
+
+/// Phase 0 itself (`rerun`: [`take_added`]'s). Leaves the core tracking the tables to stream,
+/// with every decision persisted: halts and snapshot requests first, then the cached schemas,
+/// then a fresh start's checkpoint, recorded with the server the start read.
+async fn phase_0(
+    core: &mut Core,
+    lost: Option<Checkpoint>,
+    rerun: bool,
+) -> Result<(), WorkerError> {
     core.update(|st| st.phase = Phase::Starting);
     let s = &core.settings;
     if s.sink_kind == SinkKind::Iceberg {
@@ -849,7 +875,14 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
     let mut dump_only = !resolved_tables.is_empty();
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
-        let mode = core.settings.mode(table);
+        // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4).
+        let mode = match core.settings.mode(table) {
+            SnapshotMode::Always if rerun && core.known.contains(table) => SnapshotMode::Initial,
+            SnapshotMode::DumpAlways if rerun && core.known.contains(table) => {
+                SnapshotMode::DumpInitial
+            }
+            mode => mode,
+        };
         dump_only &= core.settings.is_dump(table);
         if halted.contains(table) {
             tracked.insert(table.clone());
@@ -1087,6 +1120,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         .keys()
         .chain(resolved.halted.iter().map(|(t, _)| t))
         .collect();
+    let known: BTreeSet<TableRef> = configured.iter().copied().cloned().collect();
     let mut failed: BTreeMap<TableRef, String> = BTreeMap::new();
     // A job's keyless table fails, its halt cleared if it had one (a halt at this start fails it
     // with the halt's reason instead, below). One whose halt a start noted on the job and cleared
@@ -1552,6 +1586,7 @@ pub(crate) async fn start(core: &mut Core, lost: Option<Checkpoint>) -> Result<(
         warnings.into_iter().for_each(|w| st.warn(w));
     });
     core.tracked = tracked;
+    core.known = known;
     core.copies = copies;
     core.drifted = drifted;
     core.dump_only = dump_only;
@@ -3719,6 +3754,104 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("lost the stream position"))
         );
+    }
+
+    /// [`run`] with a heartbeat of 5 ms, over a source that looks for added tables.
+    async fn run_looking<F: Future<Output = ()>>(
+        w: &World,
+        p: &Pipeline,
+        drive: impl FnOnce(WorkerHandle) -> F,
+    ) -> (Result<Exit, WorkerError>, WorkerStatus) {
+        w.source.look_for_tables();
+        let (mut worker, handle) = PipelineWorker::new(p, deps(w), fast());
+        worker.core.settings.heartbeat = Duration::from_millis(5);
+        let status = handle.status.clone();
+        let driver = async move {
+            drive(handle.clone()).await;
+            let _ = handle.control.send(Command::Drain).await;
+        };
+        let (end, ()) = tokio::join!(worker.run(), driver);
+        let last = status.borrow().clone();
+        (end, last)
+    }
+
+    /// DA-SRC-45: a table the source gained while streaming is taken by a rerun of the start: it
+    /// is copied and streamed, the table before it isn't copied again, no reconnect is counted,
+    /// and once taken it reruns nothing more.
+    #[tokio::test]
+    async fn a_table_added_while_streaming_is_taken_without_a_restart() {
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=2));
+        let (end, st) = run_looking(&w, &mode("mode: initial"), async |h| {
+            streamed(&h.status, &w).await;
+            let reads = w.source.reads(&t("a"));
+            w.source.create_table(schema("b"));
+            w.source.load(&t("b"), rows(1..=3));
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(3, "s")));
+            wait_until("b is tracked", || {
+                h.status.borrow().tracked.contains(&t("b"))
+            })
+            .await;
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(9, "s")));
+            streamed(&h.status, &w).await;
+            assert_eq!(w.source.reads(&t("a")), reads, "a isn't copied again");
+            let starts = w.source.prepares().len();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(w.source.prepares().len(), starts, "nothing more to take");
+            assert_eq!(starts, 2, "the first start and the rerun");
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(w.ids("a"), [1, 2, 3]);
+        assert_eq!(w.ids("b"), [1, 2, 3, 9]);
+        assert_eq!(st.reconnects, 0);
+    }
+
+    /// D-M21j.4: `always` copies at the pipeline's start, not at a rerun for an added table: the
+    /// table before it isn't copied again, and the added one is copied.
+    #[tokio::test]
+    async fn always_copies_only_the_added_table_at_a_rerun() {
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=2));
+        let (end, _) = run_looking(&w, &mode("mode: always"), async |h| {
+            streamed(&h.status, &w).await;
+            let reads = w.source.reads(&t("a"));
+            w.source.create_table(schema("b"));
+            w.source.load(&t("b"), rows(1..=3));
+            wait_until("b is copied", || w.ids("b") == [1, 2, 3]).await;
+            streamed(&h.status, &w).await;
+            assert_eq!(w.source.reads(&t("a")), reads, "a isn't copied again");
+        })
+        .await;
+        end.unwrap();
+    }
+
+    /// A paused pipeline takes no table; resumed, it does. A look that fails is tried again at
+    /// the next heartbeat, the stream going on.
+    #[tokio::test]
+    async fn an_added_table_waits_for_a_resume_and_outlives_a_failed_look() {
+        let w = World::new(&["a"]);
+        let (end, st) = run_looking(&w, &mode("mode: initial"), async |h| {
+            streamed(&h.status, &w).await;
+            h.control.send(Command::Pause).await.unwrap();
+            wait_until("paused", || h.status.borrow().phase == Phase::Paused).await;
+            w.source.create_table(schema("b"));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(w.source.prepares().len(), 1, "paused: no rerun");
+            w.source.fail(
+                Method::AddedTables,
+                SourceError::Transient("no answer".into()),
+            );
+            h.control.send(Command::Resume).await.unwrap();
+            wait_until("b is tracked", || {
+                h.status.borrow().tracked.contains(&t("b"))
+            })
+            .await;
+            streamed(&h.status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_eq!(st.reconnects, 0);
     }
 
     /// A MySQL → Delta pipeline `p` over the fake's `public.*`, its `snapshots` set to `tables`.

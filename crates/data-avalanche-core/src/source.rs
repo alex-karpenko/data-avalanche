@@ -2,7 +2,7 @@
 //! source engine. Each source crate implements it; nothing here performs I/O.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -734,6 +734,18 @@ pub trait SourceConnector: Send + Sync {
 
     /// Channel D: one batched catalog read of the tracked tables.
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError>;
+
+    /// The tables the configured patterns select now that a start would track or halt, and that
+    /// aren't in `known` (what the last start resolved). Asked at each heartbeat of a stream: a
+    /// table it names ends the session, and the worker runs its start again (DA-SRC-45). A table
+    /// that can't be described yet isn't named, so it is asked for again. The default names none:
+    /// a database's tables are resolved at start alone (D-M21j.2).
+    async fn added_tables(
+        &self,
+        _known: &BTreeSet<TableRef>,
+    ) -> Result<Vec<TableRef>, SourceError> {
+        Ok(vec![])
+    }
 
     /// Removes what the source created for the pipeline (PostgreSQL `auto_cleanup`: the slot and
     /// the publication). Called when a pipeline is deleted.
