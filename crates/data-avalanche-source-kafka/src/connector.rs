@@ -920,6 +920,13 @@ impl SourceConnector for KafkaConnector {
         })
     }
 
+    fn own_part(&self, table: &TableRef, position: &SourcePosition) -> SourcePosition {
+        match position {
+            SourcePosition::Kafka(p) => SourcePosition::Kafka(p.only([self.topic(table).as_str()])),
+            other => other.clone(),
+        }
+    }
+
     /// The stream lost its position (retention overtook it). On another cluster than the one
     /// `lost` was read on, nothing is replaced (DA-SRC-20): under `re_snapshot` the start runs
     /// again (`SourceChanged`), and its `prepare` recovers; under `error` this halts. Otherwise,

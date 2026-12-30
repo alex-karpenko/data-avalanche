@@ -391,8 +391,8 @@ pub(crate) fn new_run(mode: WriteMode) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Empty {
     /// Moves the table's marker onto `at`: the new server's position (DA-SRC-20), or the
-    /// checkpoint under a log table a job just emptied (DA-SRC-48). The marker is replaced instead
-    /// of joined. A table the lake holds no marker for has nothing to move.
+    /// checkpoint under a log table a job just emptied (DA-SRC-48) or a mirror one the start
+    /// replays (DA-SRC-50). The marker is replaced instead of joined. A table the lake holds no marker for has nothing to move.
     Reposition,
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
     /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
@@ -585,6 +585,33 @@ async fn commit_empty(
         // snapshot's set): the arm is unreachable, and harmless.
         CommitOutcome::Committed { .. } | CommitOutcome::SkippedCovered => Ok(true),
     }
+}
+
+/// Records the halt of a table whose empty commit a start's sink refused, and shows it, unless it
+/// is a copy's: that fails its job table only, and isn't the pipeline's. The job's error for it.
+async fn halt_now(
+    core: &Core,
+    table: &TableRef,
+    reason: HaltReason,
+    at: &SourcePosition,
+    copy: bool,
+) -> Result<String, WorkerError> {
+    core.may_write()?;
+    core.docs
+        .record_halt(&TableHalt {
+            table: table.clone(),
+            reason: reason.clone(),
+            at: at.clone(),
+            copy,
+        })
+        .await?;
+    let error = format!("{}: {reason}", reason.code());
+    if !copy {
+        core.update(|st| {
+            st.halted.insert(table.clone(), reason);
+        });
+    }
+    Ok(error)
 }
 
 /// Data-Flow Phase 0, or its rerun after the stream position was lost mid-run (`lost` holds the
@@ -938,6 +965,8 @@ async fn phase_0(
     let mut dumped_now = BTreeSet::new();
     let mut streamed_now = BTreeSet::new();
     let mut dump_only = !resolved_tables.is_empty();
+    // The tables this start copies and streams.
+    let mut copied_live = vec![];
     // One position stands for every table; a log source keeps each table's own place.
     let one_position = source.capabilities().snapshot == SnapshotRead::Keyset;
     let fold = source.column_names_fold();
@@ -1192,6 +1221,9 @@ async fn phase_0(
         // It streams from here (`Stream`, or a snapshot that streams on), unless halted above.
         if !dumped {
             streamed_now.insert(table.clone());
+        }
+        if matches!(decision, Decision::Snapshot { dump: false, .. }) {
+            copied_live.push(now);
         }
         tracked.insert(table.clone());
     }
@@ -1500,23 +1532,11 @@ async fn phase_0(
                     ),
                 };
                 let copy = copies.contains_key(table);
-                core.may_write()?;
-                core.docs
-                    .record_halt(&TableHalt {
-                        table: table.clone(),
-                        reason: reason.clone(),
-                        at: at.clone(),
-                        copy,
-                    })
-                    .await?;
                 started.remove(table);
-                failed.insert(table.clone(), format!("{}: {reason}", reason.code()));
-                // A copy's halt fails its job table only: it isn't the pipeline's.
-                if !copy {
-                    core.update(|st| {
-                        st.halted.insert(table.clone(), reason);
-                    });
-                }
+                failed.insert(
+                    table.clone(),
+                    halt_now(core, table, reason, &at, copy).await?,
+                );
                 continue;
             }
             to_empty.push(schema);
@@ -1560,23 +1580,56 @@ async fn phase_0(
                     ),
                 };
                 let copy = copies.contains_key(table);
-                core.may_write()?;
-                core.docs
-                    .record_halt(&TableHalt {
-                        table: table.clone(),
-                        reason: reason.clone(),
-                        at: at.clone(),
-                        copy,
-                    })
-                    .await?;
                 started.remove(table);
-                failed.insert(table.clone(), format!("{}: {reason}", reason.code()));
-                // A copy's halt fails its job table only: it isn't the pipeline's.
-                if !copy {
-                    core.update(|st| {
-                        st.halted.insert(table.clone(), reason);
-                    });
-                }
+                failed.insert(
+                    table.clone(),
+                    halt_now(core, table, reason, &at, copy).await?,
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // A mirror table whose log is replayed and that isn't emptied: the replay writes the row
+    // versions up to `at` over the newer ones a marker past it covers, so the marker goes back
+    // there and the changes in between come live again (DA-SRC-50). The marker's own part alone
+    // is compared: it names the whole stream's position. A changelog holds those changes already.
+    // After a source change every table is repositioned below. Before the jobs are recorded, so a
+    // refusal fails the job's table; a restart in between finds the copy requested, or in
+    // progress, and the marker still past `at`, or there already.
+    let replayed: &[&TableSchema] = match core.settings.write_mode {
+        WriteMode::Mirror if !one_position => &copied_live,
+        _ => &[],
+    };
+    for schema in replayed {
+        let table = schema.table();
+        if truncated.contains(table) || plan == Plan::Fresh(SnapshotReason::SourceChanged) {
+            continue;
+        }
+        let state =
+            sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
+        // A marker of another kind of source is the sink's to refuse, at the first commit.
+        let covered = state.marker.is_none_or(|m| {
+            let own = source.own_part(table, &m.committed_position);
+            at.covers(&own).unwrap_or(true)
+        });
+        if covered {
+            continue;
+        }
+        let key = schema.identifier();
+        match commit_empty(core, &tuning, table, key, &at, None, Empty::Reposition).await {
+            Ok(_) => {}
+            Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
+                let reason = HaltReason::SinkRejected {
+                    detail: format!(
+                        "its log is replayed from before its marker, and the sink refuses the \
+                         reposition before the replay: {reason}"
+                    ),
+                };
+                started.remove(table);
+                failed.insert(
+                    table.clone(),
+                    halt_now(core, table, reason, &at, false).await?,
+                );
             }
             Err(e) => return Err(e),
         }
@@ -4311,6 +4364,197 @@ mod tests {
             "{halt:?}"
         );
         assert!(w.ids("a").is_empty(), "emptied");
+    }
+
+    /// A pipeline with the snapshot mode `m`, one event a chunk, into a changelog or a mirror.
+    fn log_pipeline(m: &str, appends: bool) -> Pipeline {
+        let m = format!("mode: {m}, chunk_size: 1");
+        match appends {
+            true => changelog(&m),
+            false => mode(&m),
+        }
+    }
+
+    /// A log table `a` whose row 1 went through "older" and "old" up to the checkpoint, and is
+    /// "new" past it: in the lake, but a crash (when `crash`) came before the checkpoint.
+    async fn updated_past_the_checkpoint(appends: bool, crash: bool) -> World {
+        let p = log_pipeline("never", appends);
+        let w = World::new(&["a"]);
+        w.source.replaying();
+        run_before(&w, &p).await;
+        for (op, v) in [(true, "older"), (false, "old")] {
+            w.source.commit(match op {
+                true => FakeTxn::new().insert(&t("a"), row(1, v)),
+                false => FakeTxn::new().update(&t("a"), row(1, v)),
+            });
+        }
+        run_before(&w, &p).await;
+        let checkpoint = slot_lsn(&w).await;
+        w.source
+            .commit(FakeTxn::new().update(&t("a"), row(1, "new")));
+        if !crash {
+            run_before(&w, &p).await;
+            return w;
+        }
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+        let end = run_with(&p, crashing, async |_| {}).await;
+        assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+        assert_eq!(slot_lsn(&w).await, checkpoint, "behind the marker");
+        w
+    }
+
+    fn value(w: &World) -> Vec<Option<String>> {
+        w.text("a", "doc")
+    }
+
+    /// `a`'s document as a start cut after its replay's first event left it.
+    async fn cut_after_one_event(w: &World) {
+        w.docs
+            .save_table_snapshot(&TableSnapshotDoc {
+                table: t("a"),
+                status: SnapshotStatus::InProgress,
+                start_position: Some(w.source.wal_end()),
+                cursor: Some(data_avalanche_state::SnapshotCursor {
+                    key: vec![],
+                    chunk_size: 1,
+                    rows_done: 1,
+                    collation: None,
+                    replay: Some("1".into()),
+                }),
+                row_count: None,
+                completed_at: None,
+                run: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// DA-SRC-50: a crash left a mirror table's marker past the checkpoint. A start that replays
+    /// the table without emptying it writes "old" over "new"; the marker goes back to the
+    /// checkpoint, so "new" comes live again and lands: for a job, `always`, a resumed copy, and
+    /// a dump table switched to `initial`.
+    #[tokio::test]
+    async fn a_replay_over_a_marker_past_the_checkpoint_keeps_the_newest_row() {
+        let mut got = vec![];
+        for case in ["job", "always", "resumed", "dumped"] {
+            let w = updated_past_the_checkpoint(false, true).await;
+            assert_eq!(value(&w), [Some("new".into())]);
+            let m = match case {
+                "job" => {
+                    asked_before(&w, &["a"]).await;
+                    "never"
+                }
+                "always" => "always",
+                "resumed" => {
+                    cut_after_one_event(&w).await;
+                    "initial"
+                }
+                _ => {
+                    let dump = log_pipeline("dump_initial", false);
+                    let end = run_with(&dump, deps(&w), async |h| {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
+                    })
+                    .await;
+                    end.unwrap();
+                    assert!(w.docs.dumps().await.unwrap().tables.contains(&t("a")));
+                    "initial"
+                }
+            };
+            let replays = w.source.replays().len();
+            run_before(&w, &log_pipeline(m, false)).await;
+            assert_eq!(w.source.replays().len(), replays + 1, "{case}: replayed");
+            got.push((case, value(&w).remove(0).unwrap()));
+        }
+        let new = |case| (case, "new".to_owned());
+        assert_eq!(got, ["job", "always", "resumed", "dumped"].map(new));
+    }
+
+    /// DA-SRC-50: a changelog keeps its marker: it holds the change past the checkpoint, so the
+    /// job adds its copy's events alone.
+    #[tokio::test]
+    async fn a_changelog_replayed_past_the_checkpoint_keeps_its_marker() {
+        let w = updated_past_the_checkpoint(true, true).await;
+        let held = events(&w, "a").len();
+        assert_eq!(held, 3);
+        let marker = w.sink.marker(&t("a")).unwrap().committed_position;
+        asked_before(&w, &["a"]).await;
+        run_before(&w, &log_pipeline("never", true)).await;
+        let got: Vec<String> = w
+            .sink
+            .log(&t("a"))
+            .iter()
+            .flat_map(|b| {
+                let v = b.column_by_name("doc").unwrap().as_string::<i32>();
+                (0..b.num_rows())
+                    .map(|i| v.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(got, ["older", "old", "new", "older", "old"]);
+        let now = w.sink.marker(&t("a")).unwrap().committed_position;
+        assert!(now.covers(&marker).unwrap(), "{now} {marker}");
+    }
+
+    /// DA-SRC-50: the marker moves only when it is past the checkpoint: a replay's commits are its
+    /// chunks, one per event, and with the marker past it the reposition and the change that comes
+    /// again too.
+    #[tokio::test]
+    async fn a_covered_marker_isn_t_put_back() {
+        for (crash, commits) in [(false, 3), (true, 4)] {
+            let w = updated_past_the_checkpoint(false, crash).await;
+            asked_before(&w, &["a"]).await;
+            let before = w.sink.version(&t("a")).unwrap();
+            run_before(&w, &log_pipeline("never", false)).await;
+            let made = w.sink.version(&t("a")).unwrap() - before;
+            assert_eq!(made, commits, "crash: {crash}");
+            assert_eq!(value(&w), [Some("new".into())], "crash: {crash}");
+        }
+    }
+
+    /// DA-SRC-50: a start that fails right after the reposition is safe to repeat: the next one
+    /// finds the marker at the checkpoint and replays the table.
+    #[tokio::test]
+    async fn a_start_that_fails_after_the_reposition_replays_again() {
+        let w = updated_past_the_checkpoint(false, true).await;
+        asked_before(&w, &["a"]).await;
+        let p = log_pipeline("never", false);
+        w.store
+            .fail_writes(&data_avalanche_state::job_key("p~job1"), 1);
+        let end = run_with(&p, deps(&w), async |h| {
+            let _ = tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
+        })
+        .await;
+        assert!(matches!(end, Err(WorkerError::State(_))), "{end:?}");
+        run_before(&w, &p).await;
+        assert_eq!(value(&w), [Some("new".into())]);
+    }
+
+    /// DA-SRC-50: a sink that refuses the reposition halts the table, which isn't replayed: its
+    /// rows stay, its job's table fails, and the halt names the commit refused.
+    #[tokio::test]
+    async fn a_refused_reposition_before_a_replay_halts_the_table() {
+        let w = updated_past_the_checkpoint(false, true).await;
+        asked_before(&w, &["a"]).await;
+        w.sink
+            .fail(SinkOp::Commit, Some(&t("a")), 1, || SinkError::Permanent {
+                reason: "no".into(),
+            });
+        let replays = w.source.replays().len();
+        let p = log_pipeline("never", false);
+        let (end, st) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        let halt = st.halted.get(&t("a")).map(ToString::to_string);
+        assert!(
+            halt.as_ref()
+                .is_some_and(|h| h.contains("refuses the reposition before the replay")),
+            "{halt:?}"
+        );
+        assert_eq!(w.source.replays().len(), replays, "not replayed");
+        assert_eq!(value(&w), [Some("new".into())]);
+        let job = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
+        assert_eq!(job.tables[0].status, JobTableStatus::Failed, "{job:?}");
     }
 
     /// `a`'s ids: a changelog's events in order, a `T` as 0, or a mirror's rows.

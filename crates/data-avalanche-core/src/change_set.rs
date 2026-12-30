@@ -72,8 +72,8 @@ pub struct TableChangeSet {
     /// The table's marker is replaced by this set's position instead of joined with it: a
     /// source-change start (`SnapshotReason::SourceChanged`) moves every table onto the new
     /// server's positions, which may sit below the ones the lake has marked (DA-SRC-20), and a
-    /// job that emptied a log table moves it back to the checkpoint its replay ends at
-    /// (DA-SRC-48). The guard never skips it; it carries no rows, no truncate and no split.
+    /// start moves it back to the checkpoint a log table's replay ends at, when a job emptied the
+    /// table (DA-SRC-48) or, in mirror mode, when the marker is past it (DA-SRC-50). The guard never skips it; it carries no rows, no truncate and no split.
     pub reposition: bool,
 }
 

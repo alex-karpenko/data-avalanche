@@ -652,6 +652,13 @@ pub trait SourceConnector: Send + Sync {
         self.prepare(checkpoint, tables).await
     }
 
+    /// The part of `position` that is `table`'s: all of it, unless the source keeps a position per
+    /// table (a Kafka topic's partitions). A table's marker names the whole stream's position at
+    /// its last commit, so whether the marker is past another position is its own part's to say.
+    fn own_part(&self, _table: &TableRef, position: &SourcePosition) -> SourcePosition {
+        position.clone()
+    }
+
     /// Replaces a lost stream position after [`SourceError::PositionUnreachable`] (D-15.3): the
     /// new consistent position to snapshot from and stream after, with the server it was read
     /// from when the source records one. `lost` is the checkpoint whose position the stream lost,

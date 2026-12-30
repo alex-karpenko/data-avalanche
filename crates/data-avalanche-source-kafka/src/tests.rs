@@ -434,6 +434,21 @@ fn a_reload_reaches_the_reloadable_settings() {
     assert_eq!(c.live(), live, "a source block isn't a pipeline");
 }
 
+/// DA-SRC-50: a table's own part of a position is its topic's partitions.
+#[test]
+fn a_table_s_own_part_is_its_topic_s() {
+    let c = connector(&pipeline("kown", "public.*", ""));
+    let mut whole = KafkaOffsets::new();
+    whole.set("kown.public.orders", 0, at(3, Some(7)));
+    whole.set("kown.public.orders", 1, at(4, None));
+    let own = SourcePosition::Kafka(whole.clone());
+    whole.set("kown.public.items", 0, at(9, None));
+    let whole = SourcePosition::Kafka(whole);
+    let part = |t: &str| c.own_part(&TableRef::new("public", t), &whole);
+    assert_eq!(part("orders"), own);
+    assert_eq!(part("none"), SourcePosition::Kafka(KafkaOffsets::new()));
+}
+
 #[tokio::test]
 async fn the_preflight_names_the_cluster_and_resolve_finds_the_template_s_topics() {
     require_it!();
