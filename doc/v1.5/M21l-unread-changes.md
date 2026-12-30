@@ -41,7 +41,7 @@ merged"). Four cases where a table silently lacks rows, all older than M21j:
 **Spec:**
 - `doc/specs/Data-Flow.md`: Phase 0 step 2, Phase 1 (a source whose log is the table's history),
   Phase 4 (reposition), On-Demand Snapshot steps 2 and 3, State Layout. **Patched** by
-  S-M21l.1–4 below, on approval.
+  S-M21l.1–4 below.
 - The gap tracker: DA-SRC-47, 48, 49 (§86.1, §120).
 - Evidence: V1–V7 below.
 
@@ -105,7 +105,7 @@ merged"). Four cases where a table silently lacks rows, all older than M21j:
 - A job's copy of a table the config left out, then takes back under a `dump_*` mode before the copy
   is done, still resumes at its cursor.
 
-## Spec patches (for approval; applied in one spec commit before Task 1)
+## Spec patches (approved by Oleksii, 2026-12-30; applied in the spec commit after the plan's)
 
 All in `doc/specs/Data-Flow.md`.
 
@@ -151,7 +151,7 @@ All in `doc/specs/Data-Flow.md`.
 | `crates/data-avalanche/tests/e2e/{kafka_source,jobs}.rs` | 2 | `a_second_job_copies_what_a_topic_got_since_the_first`; `jobs::ended` made `pub` |
 | `docs/src/content/docs/` (five pages) | 3 | below |
 | `doc/analysis/CDC_Design_Gap_Analysis_v1.md`, `doc/v1.5/README.md` | 3 | §121, the rows; M21j merged, M21l's row, the order |
-| `doc/specs/Data-Flow.md` | spec | S-M21l.1–4, after approval |
+| `doc/specs/Data-Flow.md` | spec | S-M21l.1–4 |
 
 ## Verification (where the code came from)
 

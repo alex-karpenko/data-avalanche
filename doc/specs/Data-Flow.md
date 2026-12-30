@@ -71,11 +71,20 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
      to the stream: `initial` snapshots it, and `never` warns that its changes before now are missing
      (a keyless table is warned of the gap and isn't copied). The tables are kept in `dumps.json`:
      recorded by the start that dumps or stops a table, dropped by the first start that streams it.
+     A table an earlier start tracked and a later one leaves out (the config excludes it, or the
+     source doesn't list it) is recorded there too, unless it is halted, where one position stands
+     for every table (PostgreSQL, MySQL, MariaDB). A Kafka topic keeps its own offsets, and goes on
+     from them.
    § Each warning a start raises that a table's changes before now are missing (`never` after a
-     gap, a dump or an addition; a keyless table's gap) is also recorded in the cluster's timeline
+     gap, a dump or an addition, for a table left out since an earlier start, or for one a resume
+     reads for the first time; a keyless table's gap) is also recorded in the cluster's timeline
      as a `table.gap` event, written and awaited before the start persists its decisions (its halts,
      snapshot requests, `dumps.json`, schemas and checkpoint). A crash after it records it again at
      the next start: a warning may repeat, never be lost.
+   ¶ A snapshot in progress resumes at its cursor only while the table's changes were streamed or
+     its copy is all there is of it. It starts over when rows before the cursor may have changed
+     unread: after a lost position or a source change (a `dump_initial` copy too), when the table was
+     left out meanwhile, and when the config takes a table a job is still copying.
 
 3. Apply table include/exclude glob filters → resolved table set
    └── per resolved table: a source column named like a lineage column → halt that table
@@ -172,9 +181,10 @@ READ LOCK` model (which could not resume mid-table — an exported snapshot dies
 replays the table's log inside the stream. The stream opens with the tables to snapshot, each
 from its log's start, or after the cursor its last durable chunk left. It brings each table's
 events in log order, in chunks of at most `chunk_size` events between stream transactions, up to
-the position the stream opened at (for a table that position doesn't hold, the log's end when it
-opened). An empty last chunk follows, then the table's live changes. A `dump_*` table's and a
-job's copy's live changes aren't read.
+the position the stream opened at (for a table that position doesn't hold, or one not streamed
+after its replay, a `dump_*` table's or a job's copy, the log's end when it opened). An empty last
+chunk follows, then the table's live changes. A `dump_*` table's and a job's copy's live changes
+aren't read.
 
 Each chunk is emitted as step 2d emits a keyset chunk: a change set of its own at the frontier,
 flagged `snapshot`. Its events keep their ops (a replayed set carries deletes) and their commit
@@ -770,6 +780,7 @@ and the flush's per-table position. A **reposition** change set (`reposition` se
 either, and its commit stores its own position instead of the union: after a source change
 (another PostgreSQL system or timeline, another MySQL server in file/position mode) the new
 server's positions may sort below the stored markers, and the union would skip its changes.
+A truncating job of a log source commits one per table it emptied (On-Demand Snapshot, step 2).
 A recovery from a changed source commits one per table the sink holds, and per table the pipeline
 resolves or has a cached schema for, under the key the table was made with; a table whose
 reposition the sink refuses for good halts `SINK_REJECTED` (DA-SRC-32), and stays halted while the
@@ -1138,8 +1149,9 @@ membership, the lease registry) lives separately under `globals.state` per
 │                                                  began (`since`, written only when there is one);
 │                                                  written before the next checkpoint; a halted table
 │                                                  stays halted at start
-├── dumps.json                                   — the tables a `dump_*` mode dumped or stopped and no
-│                                                  start has streamed since (Phase 0 step 2 ‡);
+├── dumps.json                                   — the tables a `dump_*` mode dumped or stopped, or a
+│                                                  start left out, and no start has streamed since
+│                                                  (Phase 0 step 2 ‡);
 │                                                  written before the next checkpoint
 └── snapshots/
     ├── <schema>.<table>.json                    — per-table snapshot state (a `.`, `/`, `%` or control character
@@ -1194,7 +1206,10 @@ Request payload: { tables: ["schema.orders", "schema.products"], truncate: false
    none or can't say, which doesn't fail the start) and the halt it cleared. A `truncate` job first
    empties each of its tables' sink table: a snapshot change set with `truncate` and no rows,
    committed (fenced) before the start records the table running, so a crash in between empties
-   it again and a restart after it resumes the copy without emptying it. In changelog mode the
+   it again and a restart after it resumes the copy without emptying it. On a source whose snapshot
+   replays its log, the emptied table's marker then goes back to the checkpoint (a reposition,
+   Phase 4): the replay ends there, and the changes from there to the old marker come live, where the
+   guard would skip them. In changelog mode the
    emptying is a `T` event recorded with the job's id: a restart that repeats it finds the table
    holds it and appends nothing (of two truncating jobs asking for a table, the lower id's). A
    keyless table isn't copied: the job fails it, clearing its halt if it had one: the table streams
