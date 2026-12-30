@@ -75,11 +75,13 @@ where the template says `{schema}`. A topic with `_data_avalanche_` in its name,
 markers topic, is never a table.
 
 - **A topic created after the start** is found at a `heartbeat` (60 s), once it holds a message
-  (or, in Avro and Protobuf, its schema is registered), and read without a restart: the pipeline
-  makes what it read durable and runs its start again, a pause of seconds for its other tables. A
-  pattern no topic fills yet still warns at the start (`tables.include … matches no topic`). A
-  paused pipeline looks once it is resumed; a `dumped` one doesn't look. With `avro` or
-  `protobuf`, each heartbeat asks the registry about every selected topic that has no message yet.
+  with a value (or, in Avro and Protobuf, its schema is registered), and read without a restart:
+  the pipeline makes what it read durable and runs its start again, a pause of seconds for its
+  other tables. The tables it already had go on from where they were and aren't copied again,
+  under `always` and `dump_always` too (a copy that was running resumes). A pattern no topic fills
+  yet still warns at the start (`tables.include … matches no topic`). A paused pipeline looks once
+  it is resumed; a `dumped` one doesn't look. With `avro` or `protobuf`, each heartbeat asks the
+  registry about every selected topic that has neither such a message nor a registered schema yet.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
 

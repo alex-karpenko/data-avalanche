@@ -66,9 +66,12 @@ While a table replays, its live changes wait; the other tables stream on. What h
 and how a snapshot job copies a topic, are on the Kafka source's page
 ([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 
-Under `never`, a database's table added to the stream later is warned of: its changes before now
-are missing. A Kafka topic new to a running pipeline gets no such warning. The stream reads it
-from its oldest retained message, so none of the changes it holds is missing.
+Under `never`, a database table that a later start takes for the first time is streamed without its
+earlier rows: `initial` or a [snapshot job](#snapshot-jobs) copies them. PostgreSQL warns that they
+are missing when that start adds the table to its publication. A table the publication already
+published gets no warning, and neither does a MySQL or MariaDB table. A Kafka topic new to a
+running pipeline needs no warning: the stream reads it from its oldest retained message, so none of
+the changes it holds is missing.
 
 ## Snapshot jobs
 

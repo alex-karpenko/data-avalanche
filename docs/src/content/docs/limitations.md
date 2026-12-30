@@ -58,10 +58,12 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
 PostgreSQL, MySQL and MariaDB resolve their tables when the pipeline starts:
 
 - **A table created after the start is read from the next start.** Restart the pipeline
-  (`POST /v1/pipelines/<id>/restart`) once the table exists. The pipeline doesn't look for new
-  tables by itself: online schema-change tools (gh-ost, pt-online-schema-change) create
-  short-lived tables such as `_orders_new`, which a pattern like `public.*` would copy as soon as
-  they appeared.
+  (`POST /v1/pipelines/<id>/restart`) once the table exists. Under `snapshots.mode: never`, the
+  default, the table is only streamed from then on: the rows written before that restart aren't
+  read, so ask for a [snapshot job](/data-avalanche/architecture/snapshots/#snapshot-jobs) for the
+  table. The pipeline doesn't look for new tables by itself: online schema-change tools (gh-ost,
+  pt-online-schema-change) create short-lived tables such as `_orders_new`, which a pattern like
+  `public.*` would take as soon as they appeared, each with a target of its own.
 
 They also refuse what they can't read whole:
 
