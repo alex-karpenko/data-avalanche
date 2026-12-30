@@ -309,6 +309,42 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
     e.cleanup().await;
 }
 
+/// DA-SRC-45: a pipeline started before its topics exist reads each once it does, found at a
+/// heartbeat, with no restart asked: the first topic of a pipeline that had none, then a second
+/// while the first streams.
+#[tokio::test]
+async fn topics_created_after_the_start_are_read_without_a_restart() {
+    require_it!();
+    let test = "ksrc_added";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!("{PLAINTEXT}, heartbeat: 1s")),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = e.start(&[]);
+    e.mirrored("items", &["id", "doc"]).await;
+    e.exec("CREATE TABLE more (id bigint PRIMARY KEY, n int); INSERT INTO more VALUES (7, 70);")
+        .await;
+    // The upstream reads a database, whose tables it resolves at its own start.
+    let (code, body) = p.ask(&format!("{test}_up"), "restart").await;
+    assert_eq!(code, 202, "{body}");
+    e.mirrored("more", &["id", "n"]).await;
+    e.exec("INSERT INTO more VALUES (8, 80); UPDATE items SET doc = 'A' WHERE id = 1;")
+        .await;
+    e.mirrored("more", &["id", "n"]).await;
+    e.mirrored("items", &["id", "doc"]).await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
 /// Avro through the registry while the registry is down: the pipeline, paused, meets the value's
 /// next schema (a column added) when it resumes, and can't read it. It halts nothing and lands
 /// nothing of it; once the registry is back, the rows land with the column.

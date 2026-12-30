@@ -190,6 +190,12 @@ impl Live {
             exclude: tables.exclude.clone(),
         }
     }
+
+    /// Whether `tables.include` and `exclude` select `t`.
+    fn selects(&self, t: &TableRef) -> bool {
+        self.include.iter().any(|p| pattern_matches(p, t))
+            && !self.exclude.iter().any(|p| pattern_matches(p, t))
+    }
 }
 
 /// The Kafka source of one pipeline.
@@ -379,13 +385,12 @@ impl KafkaConnector {
             };
             match self.decoder.schema(&t, &topic, newest).await {
                 Ok(Some(s)) => out.tables.push(s),
-                Ok(None) => {
-                    let why = format!(
+                Ok(None) => out.skipped.push((
+                    t,
+                    format!(
                         "its topic {topic} gives no schema: no message with a value, and no registered one"
-                    );
-                    tracing::warn!("table {t} is skipped: {why}");
-                    out.skipped.push((t, why));
-                }
+                    ),
+                )),
                 Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
                 Err(e) => return Err(e),
             }
@@ -616,7 +621,6 @@ impl SourceConnector for KafkaConnector {
         let topics = self.control.topics(None).await?;
         // A topic of the template the broker can't describe now: the tables wait for it.
         topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
-        let live = self.live();
         let mut out = ResolvedTables::default();
         let mut found = Vec::new();
         for topic in topics.partitions.keys() {
@@ -626,21 +630,39 @@ impl SourceConnector for KafkaConnector {
                 Some(Ok(t)) => found.push((t, topic.clone())),
             }
         }
+        let live = self.live();
         for p in &live.include {
             if !found.iter().any(|(t, _)| pattern_matches(p, t)) {
                 out.warnings
                     .push(format!("tables.include {p} matches no topic"));
             }
         }
-        let found: Vec<_> = found
-            .into_iter()
-            .filter(|(t, _)| {
-                live.include.iter().any(|p| pattern_matches(p, t))
-                    && !live.exclude.iter().any(|p| pattern_matches(p, t))
-            })
-            .collect();
+        found.retain(|(t, _)| live.selects(t));
         self.schemas(found, &mut out).await?;
+        warn_skipped(&out);
         Ok(out)
+    }
+
+    /// The selected topics a start didn't have, each with a schema or a reason to halt. One
+    /// without either yet (created, its first message still to come) isn't named, or each
+    /// heartbeat would run the start again for nothing; nor is one the broker can't describe now.
+    async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
+        let topics = self.control.topics(None).await?;
+        let live = self.live();
+        let found: Vec<_> = topics
+            .partitions
+            .keys()
+            .filter_map(|topic| Some((self.table_of(topic)?.ok()?, topic.clone())))
+            .filter(|(t, _)| !known.contains(t) && live.selects(t))
+            .collect();
+        let mut out = ResolvedTables::default();
+        self.schemas(found, &mut out).await?;
+        Ok(out
+            .tables
+            .iter()
+            .map(|s| s.table().clone())
+            .chain(out.halted.into_iter().map(|(t, _)| t))
+            .collect())
     }
 
     async fn describe_tables(&self, tables: &[TableRef]) -> Result<ResolvedTables, SourceError> {
@@ -658,6 +680,7 @@ impl SourceConnector for KafkaConnector {
             found.push((t.clone(), topic));
         }
         self.schemas(found, &mut out).await?;
+        warn_skipped(&out);
         Ok(out)
     }
 
@@ -728,14 +751,11 @@ impl SourceConnector for KafkaConnector {
         if !range.is_empty() {
             return recover(SnapshotReason::PositionLost, OFFSET_OUT_OF_RANGE, range);
         }
-        let added = tables
-            .iter()
-            .filter(|t| stored.topic(&self.topic(t)).is_none())
-            .cloned()
-            .collect();
+        // None is `added`: the stream reads a topic the checkpoint doesn't name from its oldest
+        // message, so no change of it is missing (D-M21j.5).
         Ok(Prepared {
             plan: StartPlan::Resume,
-            added,
+            added: vec![],
             warnings,
             server,
         })
@@ -1000,6 +1020,14 @@ impl SourceConnector for KafkaConnector {
         {
             *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Live::of(kafka, &p.tables);
         }
+    }
+}
+
+/// Logs the tables a start skips. A heartbeat's look ([`SourceConnector::added_tables`]) skips the
+/// same ones every time, so it logs none.
+fn warn_skipped(tables: &ResolvedTables) {
+    for (t, why) in &tables.skipped {
+        tracing::warn!("table {t} is skipped: {why}");
     }
 }
 

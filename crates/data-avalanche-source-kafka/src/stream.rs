@@ -199,8 +199,25 @@ impl KafkaStream {
             if replayed.contains(&topic) {
                 continue;
             }
+            // A topic the checkpoint doesn't name is new to the pipeline: read from its oldest
+            // message, which retention may have moved past offset 0 (D-M21j.5). A partition
+            // missing from one it names stays at 0: what expired there is a loss, reported.
+            let new = s.from.topic(&topic).is_none();
             for p in s.partitions.get(&topic).into_iter().flatten() {
-                add(&mut tpl, &topic, *p, s.from.next(&topic, *p))?;
+                let low = s.marks.get(&(topic.clone(), *p)).map_or(0, |(low, _)| *low);
+                // The position takes that start for every partition: once one's message has
+                // named the topic, another left out would be at 0, its expired messages a loss.
+                if new && low > 0 {
+                    position.set(
+                        &topic,
+                        *p,
+                        PartitionOffset {
+                            next: low,
+                            fingerprint: None,
+                        },
+                    );
+                }
+                add(&mut tpl, &topic, *p, position.next(&topic, *p))?;
                 assigned.entry(topic.clone()).or_default().insert(*p);
             }
             streamed.insert(topic.clone());

@@ -2,7 +2,7 @@
 //! on 59092), with a JSON test decoder standing in for M21c's: a message's value is
 //! `{"op": "c"|"u"|"d", "id": n, "v": text}`, a tombstone a skip.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1605,6 +1605,116 @@ async fn a_table_the_checkpoint_doesn_t_name_replays_to_its_end_at_open() {
     assert_eq!(replayed, 3);
     s.close().await.unwrap();
     delete(&named).await;
+    delete(&new).await;
+}
+
+/// DA-SRC-45: what a heartbeat's look names: the selected topics the last start didn't have, one
+/// that halts among them. Not one of another pattern, nor one without a message yet, which would
+/// rerun the start at every heartbeat.
+#[tokio::test]
+async fn an_added_topic_is_named_once_it_gives_a_schema() {
+    require_it!();
+    let prefix = unique("kadded");
+    let topics =
+        ["public.old", "public.new", "public.bare", "sales.other"].map(|t| format!("{prefix}.{t}"));
+    for t in &topics {
+        create(t, 1).await;
+    }
+    let p = producer();
+    let value = |topic: &str| dbz_value(topic, "c", &[("id", "int64")], json!({"id": 1}));
+    for t in [&topics[0], &topics[3]] {
+        send_dbz(&p, t, 0, Some(&dbz_key(t, 1)), &value(t)).await;
+    }
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    let known = BTreeSet::from([TableRef::new("public", "old")]);
+    assert_eq!(c.added_tables(&known).await.unwrap(), [], "no message yet");
+    send_dbz(
+        &p,
+        &topics[1],
+        0,
+        Some(&dbz_key(&topics[1], 1)),
+        &value(&topics[1]),
+    )
+    .await;
+    // Without its schemas: a table that halts.
+    send(&p, &topics[2], 0, json!({"op": "c", "after": {"id": 1}})).await;
+    let mut named = c.added_tables(&known).await.unwrap();
+    named.sort();
+    assert_eq!(
+        named,
+        [
+            TableRef::new("public", "bare"),
+            TableRef::new("public", "new")
+        ]
+    );
+    for t in &topics {
+        delete(t).await;
+    }
+}
+
+/// D-M21j.5: a resumed stream reads a topic its checkpoint doesn't name from its oldest message,
+/// though retention moved that past offset 0: nothing of it is missing, so `prepare` doesn't call
+/// it added, and the pipeline's position isn't lost.
+#[tokio::test]
+async fn a_new_topic_whose_first_messages_expired_streams_from_its_oldest() {
+    require_it!();
+    let prefix = unique("kexpired");
+    let (old, new) = (
+        format!("{prefix}.public.old"),
+        format!("{prefix}.public.new"),
+    );
+    create(&old, 1).await;
+    create(&new, 2).await;
+    let p = producer();
+    send(&p, &old, 0, json!({"op": "c", "id": 0})).await;
+    for i in 0..4 {
+        send(&p, &new, 0, json!({"op": "c", "id": i})).await;
+    }
+    // Partition 1's messages have all expired: the stream reads none of them.
+    for i in 10..12 {
+        send(&p, &new, 1, json!({"op": "c", "id": i})).await;
+    }
+    let mut del = TopicPartitionList::new();
+    for partition in [0, 1] {
+        del.add_partition_offset(&new, partition, Offset::Offset(2))
+            .unwrap();
+    }
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+    let tables = [
+        TableRef::new("public", "old"),
+        TableRef::new("public", "new"),
+    ];
+    let mut stored = KafkaOffsets::new();
+    stored.set(&old, 0, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let prepared = c.prepare(Some(&cp), &tables).await.unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume);
+    assert_eq!(prepared.added, []);
+    let mut s = c
+        .open_stream(&cp, &tables.each_ref().map(schema_of))
+        .await
+        .unwrap();
+    let read = take(&mut s, 2).await;
+    assert_eq!(ids(&read), [2, 3]);
+    s.close().await.unwrap();
+    // A restart: partition 0's messages name the topic now, and partition 1's place in the
+    // position is its log's start, not 0.
+    let cp = Checkpoint {
+        position: last_commit(&read),
+        ..cp
+    };
+    assert_eq!(
+        c.prepare(Some(&cp), &tables).await.unwrap().plan,
+        StartPlan::Resume
+    );
+    delete(&old).await;
     delete(&new).await;
 }
 
