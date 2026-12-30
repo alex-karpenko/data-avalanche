@@ -167,6 +167,16 @@ pub(crate) struct Progress {
     pub copying: BTreeSet<String>,
 }
 
+impl Progress {
+    /// The topics the stream streams: not a dump's or a copy's.
+    fn streamed(&self) -> BTreeSet<String> {
+        let read = self.tables.keys();
+        read.filter(|t| !self.copying.contains(*t))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The settings a reload changes while the connector runs (config §9.2.3, class R).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Live {
@@ -440,6 +450,19 @@ impl KafkaConnector {
             );
         }
         at
+    }
+
+    /// Where a recovery on the same cluster streams from: the partitions in `marks` (of the
+    /// `moved` topics) at their ends, and every other topic `stored` names where it stood
+    /// (DA-SRC-51). The recovery copies no table of those: one the config leaves out goes on from
+    /// its place when it is taken back, and what it lost meanwhile is found then.
+    fn recovered(
+        stored: &KafkaOffsets,
+        moved: &BTreeSet<String>,
+        marks: &BTreeMap<(String, u32), (u64, u64)>,
+    ) -> KafkaOffsets {
+        let others = stored.topics().filter(|t| !moved.contains(*t));
+        stored.only(others).union(&Self::at_ends(marks))
     }
 
     /// `stored` past what retention deleted of the tables a snapshot job brings back from a halt,
@@ -811,11 +834,11 @@ impl SourceConnector for KafkaConnector {
     ) -> Result<Prepared, SourceError> {
         let (mut partitions, marks) = self.ends(tables).await?;
         let server = self.server().await?;
-        let ends = SourcePosition::Kafka(Self::at_ends(&marks));
+        let ends = Self::at_ends(&marks);
         let Some(cp) = checkpoint else {
             return Ok(Prepared {
                 plan: StartPlan::Snapshot {
-                    from: ends,
+                    from: SourcePosition::Kafka(ends),
                     reason: SnapshotReason::FirstStart,
                 },
                 added: vec![],
@@ -831,13 +854,20 @@ impl SourceConnector for KafkaConnector {
             )));
         };
         let action = self.live().offset_reset_action;
+        // On another cluster the stored offsets mean nothing. On this one a stored topic of none of
+        // `tables` (one the config leaves out, a job's copy) keeps its own.
+        let another = matches!((&cp.server, &server), (Some(was), Some(now)) if was != now);
+        let from = SourcePosition::Kafka(match another {
+            true => ends,
+            false => Self::recovered(stored, &self.topics_of(tables), &marks),
+        });
         let recover = |reason: SnapshotReason, code: &str, what: Vec<String>| {
             let text = what.join("; ");
             match action {
                 OffsetResetAction::Error => Err(unresumable(code, &what)),
                 OffsetResetAction::ReSnapshot => Ok(Prepared {
                     plan: StartPlan::Snapshot {
-                        from: ends.clone(),
+                        from: from.clone(),
                         reason,
                     },
                     added: vec![],
@@ -894,8 +924,10 @@ impl SourceConnector for KafkaConnector {
     /// `lost` was read on, nothing is replaced (DA-SRC-20): under `re_snapshot` the start runs
     /// again (`SourceChanged`), and its `prepare` recovers; under `error` this halts. Otherwise,
     /// under `offset_reset_action: error` this halts as the start's check does, with what the
-    /// check finds; under `re_snapshot` the stored topics are at their ends, and the tables are
-    /// snapshotted again.
+    /// check finds; under `re_snapshot` the topics the stream streamed are at their ends, and
+    /// their tables are snapshotted again. Every other stored topic keeps its place
+    /// ([`Self::recovered`]): a halted table's, a finished dump's, one the config leaves out, and
+    /// one being copied, which moves when its copy ends.
     async fn reset_position(&self, lost: &Checkpoint) -> Result<Checkpoint, SourceError> {
         let SourcePosition::Kafka(stored) = &lost.position else {
             return Err(SourceError::Permanent(format!(
@@ -916,15 +948,11 @@ impl SourceConnector for KafkaConnector {
                 }
             });
         }
-        // The stored topics as they are: one that fills the template two ways is read too.
-        let (mut partitions, marks) = self
-            .ends_of(stored.topics().map(str::to_owned).collect())
-            .await?;
         if action == OffsetResetAction::Error {
             // The stream lost a topic it read: not a halted table's, a finished dump's or one
             // excluded since, which stay in the position (S-M21j.5).
-            let read: BTreeSet<String> = self.progress().tables.keys().cloned().collect();
-            partitions.retain(|topic, _| read.contains(topic));
+            let read = self.progress().tables.keys().cloned().collect();
+            let (partitions, marks) = self.ends_of(read).await?;
             let dumps: BTreeSet<String> = stored
                 .topics()
                 .filter(|t| matches!(self.table_of(t), Some(Ok(table)) if self.is_dump(&table)))
@@ -943,8 +971,13 @@ impl SourceConnector for KafkaConnector {
                 )
             });
         }
+        // A streamed topic `lost` doesn't name yet stays out of it: it is new, and read from its
+        // oldest message.
+        let mut moved = self.progress().streamed();
+        moved.retain(|topic| stored.topic(topic).is_some());
+        let (_, marks) = self.ends_of(moved.clone()).await?;
         Ok(Checkpoint {
-            position: SourcePosition::Kafka(Self::at_ends(&marks)),
+            position: SourcePosition::Kafka(Self::recovered(stored, &moved, &marks)),
             server,
         })
     }
@@ -1007,14 +1040,8 @@ impl SourceConnector for KafkaConnector {
     /// stream's position reaches such a topic's end only when its copy ends, and never if it
     /// halts, so what waits for this position must not wait for them.
     async fn current_position(&self) -> Result<SourcePosition, SourceError> {
-        let topics: BTreeSet<String> = {
-            let progress = self.progress();
-            let read = progress.tables.keys();
-            read.filter(|t| !progress.copying.contains(*t))
-                .cloned()
-                .collect()
-        };
-        let (_, marks) = self.ends_of(topics).await?;
+        let streamed = self.progress().streamed();
+        let (_, marks) = self.ends_of(streamed).await?;
         Ok(SourcePosition::Kafka(Self::at_ends(&marks)))
     }
 

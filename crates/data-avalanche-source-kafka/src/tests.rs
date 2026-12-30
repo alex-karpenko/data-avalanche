@@ -667,6 +667,9 @@ async fn an_offset_retention_deleted_is_out_of_range() {
             fingerprint: None,
         },
     );
+    // A topic the config leaves out: a recovery keeps its offset (DA-SRC-51).
+    let out = format!("{prefix}.public.out");
+    stored.set(&out, 0, at(2, Some(7)));
     let mut del = TopicPartitionList::new();
     del.add_partition_offset(&topic, 0, Offset::Offset(4))
         .unwrap();
@@ -706,6 +709,7 @@ async fn an_offset_retention_deleted_is_out_of_range() {
         panic!("{prepared:?}")
     };
     assert_eq!(ends.next(&topic, 0), 6);
+    assert_eq!(ends.get(&out, 0), Some(&at(2, Some(7))));
     assert!(
         prepared
             .warnings
@@ -725,7 +729,7 @@ async fn an_offset_retention_deleted_is_out_of_range() {
     );
     s.close().await.unwrap();
     // The position lost mid-stream: under error the reset halts, as the start does; under
-    // re_snapshot the stored topics are at their ends.
+    // re_snapshot the topic the stream read is at its end.
     let e = c.reset_position(&cp).await.unwrap_err();
     assert!(
         matches!(&e, SourceError::Permanent(m) if m.starts_with(&format!("{OFFSET_OUT_OF_RANGE}: "))
@@ -733,11 +737,12 @@ async fn an_offset_retention_deleted_is_out_of_range() {
             && m.ends_with("set source.kafka.offset_reset_action: re_snapshot to read the topics again from their start")),
         "{e:?}"
     );
+    let s = again.open_stream(&cp, &[schema_of(&table)]).await.unwrap();
+    s.close().await.unwrap();
     let reset = again.reset_position(&cp).await.unwrap();
-    let SourcePosition::Kafka(at) = &reset.position else {
-        panic!("{reset:?}")
-    };
-    assert_eq!(at.next(&topic, 0), 6);
+    let reset = kafka(&reset.position);
+    assert_eq!(reset.next(&topic, 0), 6);
+    assert_eq!(reset.get(&out, 0), Some(&at(2, Some(7))));
     delete(&topic).await;
 }
 
@@ -2477,6 +2482,97 @@ async fn a_look_fails_while_a_topic_of_the_template_can_t_be_described() {
         .unwrap();
     let e = c.added_tables(&known).await.unwrap_err();
     assert!(e.is_transient() && e.to_string().contains(bad), "{e}");
+}
+
+/// A mock cluster (no broker) whose topics `kmock.public.<table>` hold five messages each, and a
+/// connector to it that recovers by itself.
+async fn mocked(
+    tables: &[&str],
+) -> (
+    rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+    KafkaConnector,
+) {
+    let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+    let brokers = mock.bootstrap_servers();
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    for t in tables {
+        let topic = format!("kmock.public.{t}");
+        mock.create_topic(&topic, 1, 1).unwrap();
+        for id in 0..5 {
+            send(&producer, &topic, 0, json!({"op": "c", "id": id})).await;
+        }
+    }
+    let action = "        offset_reset_action: re_snapshot";
+    let p = pipeline_at(&[&brokers], "10s", "kmock", "public.*", action);
+    (mock, connector(&p))
+}
+
+/// DA-SRC-51: a position lost mid-stream moves the topics the stream reads to their ends, and no
+/// other: one the config leaves out goes on from its place when it is taken back, and one being
+/// copied moves when its copy ends. A new one the checkpoint doesn't name yet stays new.
+#[tokio::test]
+async fn a_lost_position_moves_no_topic_the_stream_didn_t_read() {
+    let (_mock, c) = mocked(&["kept", "out", "copied", "new"]).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set("kmock.public.kept", 0, at(3, None));
+    stored.set("kmock.public.out", 0, at(2, Some(7)));
+    stored.set("kmock.public.copied", 0, at(1, None));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let [kept, copied, new] = ["kept", "copied", "new"].map(|t| TableRef::new("public", t));
+    let s = c
+        .open_replaying(
+            &cp,
+            &[schema_of(&kept), schema_of(&new)],
+            &[dump_of(&copied, None, 10)],
+        )
+        .await
+        .unwrap();
+    s.close().await.unwrap();
+    let reset = c.reset_position(&cp).await.unwrap();
+    let got = kafka(&reset.position);
+    assert_eq!(got.get("kmock.public.kept", 0), Some(&at(5, None)));
+    assert_eq!(got.get("kmock.public.out", 0), Some(&at(2, Some(7))));
+    assert_eq!(got.get("kmock.public.copied", 0), Some(&at(1, None)));
+    assert_eq!(got.topic("kmock.public.new"), None);
+    assert_eq!(reset.server, cp.server);
+}
+
+/// DA-SRC-51: a start's recovery keeps the offsets of the topics it doesn't resolve, so a loss
+/// there is still found when the table is back. On another cluster they mean nothing: they go.
+#[tokio::test]
+async fn a_start_s_recovery_keeps_the_offsets_of_the_topics_left_out() {
+    let (_mock, c) = mocked(&["kept", "out"]).await;
+    let mut stored = KafkaOffsets::new();
+    // Past the log's end: the topic was created again.
+    stored.set("kmock.public.kept", 0, at(9, None));
+    stored.set("kmock.public.out", 0, at(2, Some(7)));
+    let here = c.preflight().await.unwrap().server;
+    let another = Some(ServerIdentity::Kafka {
+        cluster_id: "another".into(),
+    });
+    for (server, out) in [(here, Some(at(2, Some(7)))), (another, None)] {
+        let cp = Checkpoint {
+            position: SourcePosition::Kafka(stored.clone()),
+            server,
+        };
+        let kept = TableRef::new("public", "kept");
+        let prepared = c.prepare(Some(&cp), &[kept]).await.unwrap();
+        let StartPlan::Snapshot {
+            from: SourcePosition::Kafka(from),
+            reason: SnapshotReason::SourceChanged,
+        } = &prepared.plan
+        else {
+            panic!("{prepared:?}")
+        };
+        assert_eq!(from.get("kmock.public.kept", 0), Some(&at(5, None)));
+        assert_eq!(from.get("kmock.public.out", 0), out.as_ref(), "{cp:?}");
+    }
 }
 
 /// A message that doesn't decode mid-replay halts the table in a transaction of its own, at the
