@@ -10,7 +10,8 @@
 //! table's schema as it resolved (D-M21c.7). That end is the checkpoint's offset, or for a topic
 //! the checkpoint doesn't name or a table not streamed after its replay (a dump, a job's copy),
 //! the last stable offset at open. A table streamed after its replay whose topic the checkpoint
-//! doesn't name enters the position at its end, with a `KeepAlive` at open. A table not streamed
+//! doesn't name enters the position at its end, with a `KeepAlive` at open, and one whose cursor
+//! is past that end (a job's copy the config took) at its cursor. A table not streamed
 //! after it enters the position, or moves in it (never back), only when its replay ends, with a
 //! `KeepAlive` after the last chunk: a copy cut short or halted here leaves the position as it
 //! was. (Where retention passed the offset of a table a job brings back, `prepare` has moved the
@@ -291,6 +292,22 @@ impl KafkaStream {
                         },
                     );
                 }
+                // A replay taken up past its end (the config took a table a job was copying) has
+                // its live reads start at the cursor, so the position takes it: it is durable,
+                // and a reopen reads nothing before it again.
+                if let Some(&at) = cursor.as_ref().and_then(|c| c.get(p))
+                    && r.then_stream
+                    && at > end
+                {
+                    position.set(
+                        &topic,
+                        *p,
+                        PartitionOffset {
+                            next: at,
+                            fingerprint: None,
+                        },
+                    );
+                }
                 add(&mut tpl, &topic, *p, start)?;
                 assigned.entry(topic.clone()).or_default().insert(*p);
             }
@@ -304,8 +321,9 @@ impl KafkaStream {
         }
         let mut pending = VecDeque::new();
         if position != s.from {
-            // The frontier names every table at once, so a table the checkpoint didn't name
-            // isn't taken for new at the next start.
+            // A table streamed that the checkpoint didn't name is named at once, so it isn't
+            // taken for new at the next start (a copy's enters when it ends); a cursor taken
+            // above goes with it.
             pending.push_back(StreamItem::KeepAlive(SourcePosition::Kafka(
                 position.clone(),
             )));

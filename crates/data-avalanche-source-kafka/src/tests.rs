@@ -971,7 +971,7 @@ async fn quiet(s: &mut Box<dyn ChangeStream>) {
 /// DA-SRC-49: a copy's topic moves in the position when the copy ends, not when it opens, so one
 /// cut short leaves it where the last finished copy ended. Resumed after its cursor, it ends at
 /// the log's end now. Streamed instead (the config takes the table), it goes on live from the
-/// cursor, past the position's offset.
+/// cursor, and the position takes the cursor at the open.
 #[tokio::test]
 async fn a_copy_moves_its_topic_s_offset_only_when_it_ends() {
     require_it!();
@@ -1033,7 +1033,10 @@ async fn a_copy_moves_its_topic_s_offset_only_when_it_ends() {
     };
     let mut s = c.open_replaying(&from, &[], &[streamed]).await.unwrap();
     let out = through_last(&mut s).await;
-    assert_eq!(out.len(), 1, "nothing left to replay: {out:#?}");
+    let [StreamItem::KeepAlive(taken), StreamItem::Replay(_)] = &out[..] else {
+        panic!("the cursor, and nothing left to replay: {out:#?}")
+    };
+    assert_eq!(kafka(taken).next(&topic, 0), 5, "the position takes it");
     let out = take(&mut s, 1).await;
     let change = out.iter().find_map(|i| match i {
         StreamItem::Change(e) => Some(e.change_seq),
@@ -1049,6 +1052,36 @@ async fn a_copy_moves_its_topic_s_offset_only_when_it_ends() {
     );
     s.close().await.unwrap();
     delete(&topic).await;
+}
+
+/// The source's current position, which a rescan's halt waits for, leaves out a topic being
+/// copied: the stream's position reaches its end only when the copy ends, and never if it halts.
+#[tokio::test]
+async fn the_current_position_leaves_out_a_topic_being_copied() {
+    require_it!();
+    let prefix = unique("kdumpnow");
+    let topic = format!("{prefix}.public.orders");
+    let live = format!("{prefix}.public.users");
+    create(&topic, 1).await;
+    create(&live, 1).await;
+    let p = producer();
+    send(&p, &topic, 0, json!({"op": "c", "id": 1})).await;
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new())),
+            &[schema_of(&TableRef::new("public", "users"))],
+            &[dump_of(&table, None, 10)],
+        )
+        .await
+        .unwrap();
+    let current = c.current_position().await.unwrap();
+    assert!(kafka(&current).topic(&topic).is_none(), "{current}");
+    assert!(kafka(&current).topic(&live).is_some(), "{current}");
+    s.close().await.unwrap();
+    delete(&topic).await;
+    delete(&live).await;
 }
 
 /// DA-SRC-49: the position never moves back. A topic outside the config made again shorter is

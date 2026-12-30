@@ -969,6 +969,16 @@ async fn phase_0(
             .as_ref()
             .is_some_and(|d| d.status == SnapshotStatus::InProgress);
         let tracked_before = cached.contains_key(table);
+        // A log source's copy that failed, or was stopped, may have moved its topic's position
+        // to its end (D-M21l.4). A job's running copy goes on from its cursor.
+        let copy_left = !one_position
+            && !running.contains(table)
+            && doc.as_ref().is_some_and(|d| {
+                matches!(
+                    d.status,
+                    SnapshotStatus::InProgress | SnapshotStatus::Broken
+                )
+            });
         let facts = Facts {
             tracked_before,
             // After a gap `decide` starts it over: rows before its cursor may have changed. A
@@ -976,7 +986,7 @@ async fn phase_0(
             in_progress: in_progress && !cancelling.contains_key(table),
             sink_has_table: state.exists,
             added: added.contains(table),
-            first_read: one_position && !tracked_before && plan == Plan::Resume,
+            first_read: (one_position || copy_left) && !tracked_before && plan == Plan::Resume,
             keyless: now.is_keyless(),
             dumped: dumps.contains(table),
         };
@@ -4639,6 +4649,105 @@ mod tests {
         for tracked in [false, true] {
             let (w, p) = job_cut_halfway(tracked).await;
             assert_eq!(copied(&w, &p).await, [2, 4, 6, 8, 10, 12], "{tracked}");
+        }
+    }
+
+    /// Crashes at the second commit to a table: its first chunk's cursor is saved by then.
+    #[derive(Debug, Default)]
+    struct SecondCommit(AtomicUsize);
+
+    impl Hooks for SecondCommit {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            match point {
+                HookPoint::SinkCommitted { .. } if self.0.fetch_add(1, Ordering::SeqCst) == 1 => {
+                    HookAction::Crash
+                }
+                _ => HookAction::Continue,
+            }
+        }
+    }
+
+    /// A log source's `a`, which the config leaves out, its copy by a job cut halfway.
+    async fn log_job_cut_halfway(m: &str) -> (World, Pipeline) {
+        let w = World::new(&["a", "b"]);
+        w.source.replaying();
+        for n in 1..=6 {
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), row(2 * n, "s")));
+        }
+        let p = mode(m);
+        w.source.outside_config(&t("a"));
+        run_before(&w, &p).await;
+        asked_before(&w, &["a"]).await;
+        let mut crashing = deps(&w);
+        crashing.hooks = Arc::new(SecondCommit::default());
+        let end = run_with(&p, crashing, async |h| {
+            let _ = tokio::time::timeout(Duration::from_secs(1), h.control.closed()).await;
+        })
+        .await;
+        assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::InProgress);
+        assert!(doc.cursor.is_some(), "{doc:?}");
+        (w, p)
+    }
+
+    /// D-M21l.4: a log source's copy the pipeline halted may have moved its topic's position, so
+    /// the config taking the table later reads it for the first time: copied whole under
+    /// `initial`, and a gap, told once, under `never`.
+    #[tokio::test]
+    async fn a_log_table_whose_copy_failed_is_read_for_the_first_time() {
+        for initial in [false, true] {
+            let m = match initial {
+                true => "mode: initial, chunk_size: 2",
+                false => "mode: never, chunk_size: 2",
+            };
+            let (w, p) = log_job_cut_halfway(m).await;
+            w.docs
+                .record_halt(&TableHalt {
+                    table: t("a"),
+                    reason: HaltReason::NotReplicable {
+                        reason: "no usable identity".into(),
+                    },
+                    at: w.source.wal_end(),
+                    copy: true,
+                })
+                .await
+                .unwrap();
+            run_before(&w, &p).await;
+            assert!(w.docs.halts().await.unwrap().tables.is_empty());
+            let replays = w.source.replays().len();
+            w.source.inside_config(&t("a"));
+            run_before(&w, &p).await;
+            run_before(&w, &p).await;
+            let gaps = w.gaps.recorded().len();
+            match initial {
+                true => {
+                    let replay = &w.source.replays()[replays][0];
+                    assert_eq!(replay.after, None, "from the log's start");
+                    assert_eq!(w.ids("a"), [2, 4, 6, 8, 10, 12]);
+                    assert_eq!(gaps, 0);
+                }
+                false => {
+                    assert_eq!(w.source.replays().len(), replays, "no copy");
+                    assert_eq!(gaps, 1);
+                }
+            }
+        }
+    }
+
+    /// The config taking a table whose job's copy still runs resumes it, with no gap.
+    #[tokio::test]
+    async fn a_log_table_taken_while_its_copy_runs_resumes() {
+        for m in ["mode: initial, chunk_size: 2", "mode: never, chunk_size: 2"] {
+            let (w, p) = log_job_cut_halfway(m).await;
+            let replays = w.source.replays().len();
+            w.source.inside_config(&t("a"));
+            run_before(&w, &p).await;
+            let replay = &w.source.replays()[replays][0];
+            assert!(replay.after.is_some() && replay.then_stream, "{m}");
+            assert!(w.gaps.recorded().is_empty(), "{m}");
+            assert_eq!(w.ids("a"), [2, 4, 6, 8, 10, 12], "{m}");
         }
     }
 

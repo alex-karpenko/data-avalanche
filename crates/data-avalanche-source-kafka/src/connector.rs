@@ -163,6 +163,8 @@ pub(crate) struct Progress {
     pub position: Option<KafkaOffsets>,
     /// The tables the stream reads, by topic.
     pub tables: BTreeMap<String, TableRef>,
+    /// The topics of `tables` replayed and not streamed after: a dump's, a job's copy's.
+    pub copying: BTreeSet<String>,
 }
 
 /// The settings a reload changes while the connector runs (config §9.2.3, class R).
@@ -1001,10 +1003,17 @@ impl SourceConnector for KafkaConnector {
         })))
     }
 
-    /// Each partition's end, of the topics the stream reads: not a dump's or a copy's once its
-    /// replay is over (the stream's position stays where it was on those).
+    /// Each partition's end, of the topics the stream streams: not a dump's or a copy's. The
+    /// stream's position reaches such a topic's end only when its copy ends, and never if it
+    /// halts, so what waits for this position must not wait for them.
     async fn current_position(&self) -> Result<SourcePosition, SourceError> {
-        let topics: BTreeSet<String> = self.progress().tables.keys().cloned().collect();
+        let topics: BTreeSet<String> = {
+            let progress = self.progress();
+            let read = progress.tables.keys();
+            read.filter(|t| !progress.copying.contains(*t))
+                .cloned()
+                .collect()
+        };
         let (_, marks) = self.ends_of(topics).await?;
         Ok(SourcePosition::Kafka(Self::at_ends(&marks)))
     }
@@ -1079,7 +1088,12 @@ impl SourceConnector for KafkaConnector {
             .chain(replays.iter().map(|r| r.schema.table().clone()))
             .collect();
         let (partitions, marks) = self.ends(&refs).await?;
-        self.progress().tables = refs.iter().map(|t| (self.topic(t), t.clone())).collect();
+        {
+            let copying = replays.iter().filter(|r| !r.then_stream);
+            let mut progress = self.progress();
+            progress.tables = refs.iter().map(|t| (self.topic(t), t.clone())).collect();
+            progress.copying = copying.map(|r| self.topic(r.schema.table())).collect();
+        }
         let heartbeat = self.live().heartbeat;
         let stream = KafkaStream::open(StreamSetup {
             config: self.config(Some(heartbeat.min(Duration::from_secs(30)))),

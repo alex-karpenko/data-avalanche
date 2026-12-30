@@ -26,9 +26,10 @@ pub(crate) struct Facts {
     /// `prepare` began publishing it at this start (`Prepared::added`): its changes before now
     /// never reached the stream.
     pub added: bool,
-    /// A resume reads it for the first time, from a source with one position for every table: its
-    /// changes before that position went by unread (a MySQL binlog; a PostgreSQL publication that
-    /// held the table already).
+    /// A resume reads it for the first time, and changes before the position it resumes from may
+    /// be missing: from a source with one position for every table they went by unread (a MySQL
+    /// binlog; a PostgreSQL publication that held the table already); a log source's table whose
+    /// copy no job runs any more, left unfinished, may have had its position moved (D-M21l.4).
     pub first_read: bool,
     /// It has no identifier (a changelog pipeline's table without a primary key): it is never
     /// snapshotted, since a chunk can't be reconciled with the stream without a key.
