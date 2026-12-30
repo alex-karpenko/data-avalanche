@@ -20,11 +20,11 @@ use crate::jobs::ended;
 use crate::topics::{RegistryDown, acls, cleanup_policy, count, last, raw};
 
 /// The test broker's PLAINTEXT listener, as `source.kafka` entries.
-const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
+pub const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
 
 /// A pipeline `<test>_up` from the test's database into Kafka topics of the run's prefix
 /// (`@TOPICS@`), with these more `sink.kafka` entries and `sink` keys.
-fn upstream(test: &str, kafka: &str, sink: &str) -> String {
+pub fn upstream(test: &str, kafka: &str, sink: &str) -> String {
     format!(
         r#"  {test}_up:
     id: {test}_up

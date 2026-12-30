@@ -169,13 +169,15 @@ DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_PG_REPLICA=55420:55
 
 ## The smoke deploy (k3s)
 
-The Helm chart's scenario (`crates/data-avalanche/tests/e2e/k3s.rs`, M11a) installs the chart
-with three pods on a one-node k3s, runs a pipeline from `postgres-19` into RustFS, and deletes the
-pod that holds it. `test-infra/k3s.sh` starts the `k3s` service (profile `k3s`), waits for its
-node, builds the image from `deploy/docker/Dockerfile` (about 20 minutes the first time) and
-imports it; k3s writes its kubeconfig to `test-infra/.k3s/` (git-ignored). The pods reach
-`postgres-19` and `rustfs` through the chart's `hostAliases`, which the scenario sets from
-`docker inspect`: k3s's DNS doesn't forward to Docker's.
+The Helm chart's scenarios (`crates/data-avalanche/tests/e2e/k3s.rs`) install the chart with three
+pods on a one-node k3s. One (M11a) runs a pipeline from `postgres-19` into RustFS and deletes the
+pod that holds it; the other (M21k) runs a pipeline from `postgres-19` to topics on `kafka` and one
+from those topics into RustFS, with the image's own Kafka client. `test-infra/k3s.sh` starts the
+`k3s` service (profile `k3s`), waits for its node, builds the image from `deploy/docker/Dockerfile`
+(about 20 minutes the first time) and imports it; k3s writes its kubeconfig to `test-infra/.k3s/`
+(git-ignored). The pods reach `postgres-19`, `rustfs` and `kafka` (its DOCKER listener,
+`kafka:19094`) through the chart's `hostAliases`, which the scenario sets from `docker inspect`:
+k3s's DNS doesn't forward to Docker's.
 
 ```sh
 test-infra/up.sh && test-infra/k3s.sh

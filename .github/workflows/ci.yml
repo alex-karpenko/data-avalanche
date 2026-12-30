@@ -426,9 +426,9 @@ jobs:
         with:
           version: v4.3.3
       - uses: docker/setup-buildx-action@v4
-      - name: Start PostgreSQL 19 and RustFS
+      - name: Start PostgreSQL 19, RustFS and Kafka
         run: |
-          docker compose -f test-infra/compose.yaml up -d --wait postgres-19 rustfs
+          docker compose -f test-infra/compose.yaml up -d --wait postgres-19 rustfs kafka
           docker compose -f test-infra/compose.yaml --profile init run --rm rustfs-init
       - name: The image
         uses: docker/build-push-action@v7
