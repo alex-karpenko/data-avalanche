@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-30
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -107,6 +107,13 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
 
 The resolved table set is the result of resolution of configured include filter, minus the exclude filter. Source of the full actual list of tables in the source database is the schema's data at the pipeline start moment. Glob patterns are evaluated against `schema.table` (e.g. `public.*`, `*.orders`).
 Each time table set changes against current publication set, publication should be updated to reflect actual set.
+
+A source may also find tables while it streams (Kafka: topics created since). At each heartbeat
+it names the selected tables the last start didn't resolve and a start would now track or halt.
+The session then makes everything read durable and ends, and Phase 0 runs again: it takes the
+new tables as any start does, and the others go on from the checkpoint. `always` and
+`dump_always` copy at the pipeline's start only: at this rerun they don't copy a table the last
+start had. A paused pipeline doesn't look. A database's tables are resolved at start alone.
 
 ---
 
@@ -426,9 +433,9 @@ Consumer (source.kafka; one per stream, its partitions assigned by hand)
 │   the partition at its last stable offset), auto.offset.reset=error (a lost position is an
 │   error, never a jump), no auto-commit
 │
-├─► assign each table's partitions at the checkpoint's next offsets (a partition the position
-│   doesn't name: offset 0); a table to snapshot is replayed from the earliest offset
-│   (Phase 1)
+├─► assign each table's partitions at the checkpoint's next offsets (a topic the position
+│   doesn't name: its oldest message; a partition it lacks in a topic it names: offset 0); a
+│   table to snapshot is replayed from the earliest offset (Phase 1)
 │
 ├─► each message is one transaction:
 │   Begin   (txn = its partition at offset + 1)
@@ -439,7 +446,8 @@ Consumer (source.kafka; one per stream, its partitions assigned by hand)
 │   Commit  (the stream's position: every partition's next offset)
 │
 ├─► each heartbeat: the cluster's metadata; a partition added to a topic is assigned from
-│   offset 0 (a manually assigned consumer is told of none)
+│   offset 0 (a manually assigned consumer is told of none); a topic added since the start is
+│   named to the pipeline (Phase 0) once it holds a message or a registered schema
 │
 └─► acknowledge: with commit_offsets, the durable position is committed to the group, for
     lag tools only
@@ -466,9 +474,12 @@ model (`research/Type_Mapping.md`, Hop 1 for a Kafka source).
 **Schemas.** A table's schema at start is its topic's newest message's (each partition's last
 message with a value, the newest by timestamp across them). Without one it is the registry's
 latest version of the topic's value subject. A topic with neither is skipped with a warning.
-The tables are resolved at start, so a topic created later is read from the pipeline's next start
-(a restart). The identifier is `tables.primary_key`, else the key schema's fields; without one,
+A topic created after the start is found at a heartbeat (Phase 0). Under `never` a topic new to the
+checkpoint is read from its oldest message: none of its changes is missing, so nothing is warned
+of. The identifier is `tables.primary_key`, else the key schema's fields; without one,
 the table halts `NO_IDENTIFIER` in a mirror pipeline and is read keyless in a changelog one.
+A topic the pipeline's own Kafka sink writes for one of its tables is never a table when source and
+sink share a broker (compared as V-169 does): it is left out with a warning.
 
 Mid-stream, a message whose writer columns the table's schema holds is read into the schema, as a
 replayed message is (below): each of its columns is one of the schema's, by name, of the same type
@@ -502,6 +513,10 @@ met in a replay halts the table (`TABLE_NOT_REPLICABLE`).
    again (its offsets started over). Behind a marker with later messages after it, a mismatch
    decides only on a topic whose `cleanup.policy` has no `compact` (a compacted log can lose a
    message mid-log).
+
+A halted table's partitions aren't checked: its offsets stand still while it is halted. When a
+snapshot job brings it back, an offset before the log's start is no error: the job copies what the
+topic still holds, and the stream goes on from there.
 
 A topic created again is `KAFKA_SOURCE_CHANGED`, which wins over `KAFKA_OFFSET_OUT_OF_RANGE`: a
 halt, or with `offset_reset_action: re_snapshot` a recovery from each partition's end, the tables

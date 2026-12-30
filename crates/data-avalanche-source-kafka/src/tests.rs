@@ -2,7 +2,7 @@
 //! on 59092), with a JSON test decoder standing in for M21c's: a message's value is
 //! `{"op": "c"|"u"|"d", "id": n, "v": text}`, a tombstone a skip.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, SnapshotMode, load_str};
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
-    ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason, Op,
-    Replay, Row, ServerIdentity, SnapshotReason, SourceConnector, SourceDetail, SourceEngine,
-    SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan, StreamItem, TableRef,
-    TableSchema,
+    ChangeStream, Checkpoint, ColumnSchema, ColumnValue as C, ColumnValueType as V, HaltReason,
+    HaltedTables, Op, Replay, ResolvedTables, Row, ServerIdentity, SnapshotReason, SourceConnector,
+    SourceDetail, SourceEngine, SourceError, SourceOrigin, SourcePosition, SourceSeq, StartPlan,
+    StreamItem, TableRef, TableSchema,
 };
 use data_avalanche_testkit::require_it;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
@@ -139,6 +139,19 @@ fn pipeline_at(
     include: &str,
     extra: &str,
 ) -> Pipeline {
+    let sink = "sink: { type: delta, bucket: lake }";
+    pipeline_into(brokers, command, prefix, include, extra, sink)
+}
+
+/// [`pipeline_at`] into another `sink`, its lines.
+fn pipeline_into(
+    brokers: &[&str],
+    command: &str,
+    prefix: &str,
+    include: &str,
+    extra: &str,
+    sink: &str,
+) -> Pipeline {
     let brokers = brokers
         .iter()
         .map(|b| format!("{b:?}"))
@@ -162,7 +175,7 @@ pipelines:
         heartbeat: 1s
 {extra}
     tables: {{ include: ["{include}"] }}
-    sink: {{ type: delta, bucket: lake }}
+    {sink}
 "#
     );
     load_str(
@@ -1503,8 +1516,9 @@ async fn a_tombstone_moves_the_position_and_a_message_that_doesn_t_decode_halts_
     let p = producer();
     send_tombstone(&p, &topic, 0).await;
     send_garbage(&p, &topic, 0).await;
-    let got = items(&mut s, 4).await;
+    let got = items(&mut s, 5).await;
     let [
+        StreamItem::KeepAlive(opened),
         StreamItem::KeepAlive(skipped),
         StreamItem::Begin { xid, txn, .. },
         StreamItem::TableHalt {
@@ -1517,6 +1531,8 @@ async fn a_tombstone_moves_the_position_and_a_message_that_doesn_t_decode_halts_
     else {
         panic!("{got:#?}")
     };
+    // The checkpoint names no topic: the open's names it.
+    assert_eq!(kafka(opened).get(&topic, 0), Some(&at(0, None)));
     assert_eq!(kafka(skipped).next(&topic, 0), 1);
     assert_eq!(kafka(txn).next(&topic, 0), 2);
     assert_eq!(*halted, table);
@@ -1606,6 +1622,575 @@ async fn a_table_the_checkpoint_doesn_t_name_replays_to_its_end_at_open() {
     s.close().await.unwrap();
     delete(&named).await;
     delete(&new).await;
+}
+
+/// DA-SRC-45: what a heartbeat's look names: the selected topics the last start didn't have, one
+/// that halts among them. Not one of another pattern, nor one without a message yet, which would
+/// rerun the start at every heartbeat.
+#[tokio::test]
+async fn an_added_topic_is_named_once_it_gives_a_schema() {
+    require_it!();
+    let prefix = unique("kadded");
+    let topics =
+        ["public.old", "public.new", "public.bare", "sales.other"].map(|t| format!("{prefix}.{t}"));
+    for t in &topics {
+        create(t, 1).await;
+    }
+    let p = producer();
+    let value = |topic: &str| dbz_value(topic, "c", &[("id", "int64")], json!({"id": 1}));
+    for t in [&topics[0], &topics[3]] {
+        send_dbz(&p, t, 0, Some(&dbz_key(t, 1)), &value(t)).await;
+    }
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), json_decoder()).unwrap();
+    let known = BTreeSet::from([TableRef::new("public", "old")]);
+    assert_eq!(c.added_tables(&known).await.unwrap(), [], "no message yet");
+    send_dbz(
+        &p,
+        &topics[1],
+        0,
+        Some(&dbz_key(&topics[1], 1)),
+        &value(&topics[1]),
+    )
+    .await;
+    // Without its schemas: a table that halts.
+    send(&p, &topics[2], 0, json!({"op": "c", "after": {"id": 1}})).await;
+    let mut named = c.added_tables(&known).await.unwrap();
+    named.sort();
+    assert_eq!(
+        named,
+        [
+            TableRef::new("public", "bare"),
+            TableRef::new("public", "new")
+        ]
+    );
+    for t in &topics {
+        delete(t).await;
+    }
+}
+
+/// D-M21j.5: a resumed stream reads a topic its checkpoint doesn't name from its oldest message,
+/// though retention moved that past offset 0: nothing of it is missing, so `prepare` doesn't call
+/// it added, and the pipeline's position isn't lost.
+#[tokio::test]
+async fn a_new_topic_whose_first_messages_expired_streams_from_its_oldest() {
+    require_it!();
+    let prefix = unique("kexpired");
+    let (old, new) = (
+        format!("{prefix}.public.old"),
+        format!("{prefix}.public.new"),
+    );
+    create(&old, 1).await;
+    create(&new, 2).await;
+    let p = producer();
+    send(&p, &old, 0, json!({"op": "c", "id": 0})).await;
+    for i in 0..4 {
+        send(&p, &new, 0, json!({"op": "c", "id": i})).await;
+    }
+    // Partition 1's messages have all expired: the stream reads none of them.
+    for i in 10..12 {
+        send(&p, &new, 1, json!({"op": "c", "id": i})).await;
+    }
+    let mut del = TopicPartitionList::new();
+    for partition in [0, 1] {
+        del.add_partition_offset(&new, partition, Offset::Offset(2))
+            .unwrap();
+    }
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+    let tables = [
+        TableRef::new("public", "old"),
+        TableRef::new("public", "new"),
+    ];
+    let mut stored = KafkaOffsets::new();
+    stored.set(&old, 0, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let prepared = c.prepare(Some(&cp), &tables).await.unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume);
+    assert_eq!(prepared.added, []);
+    let mut s = c
+        .open_stream(&cp, &tables.each_ref().map(schema_of))
+        .await
+        .unwrap();
+    let read = take(&mut s, 2).await;
+    assert_eq!(ids(&read), [2, 3]);
+    s.close().await.unwrap();
+    // A restart: partition 0's messages name the topic now, and partition 1's place in the
+    // position is its log's start, not 0.
+    let cp = Checkpoint {
+        position: last_commit(&read),
+        ..cp
+    };
+    assert_eq!(
+        c.prepare(Some(&cp), &tables).await.unwrap().plan,
+        StartPlan::Resume
+    );
+    delete(&old).await;
+    delete(&new).await;
+}
+
+/// D-M21j.5: a new topic is in the position from the stream's open, though none of its partitions
+/// has a message: what arrives and expires while the pipeline is down is then a loss, reported,
+/// not a topic taken for new again.
+#[tokio::test]
+async fn a_new_topic_without_messages_is_in_the_position_from_the_open() {
+    require_it!();
+    let prefix = unique("kquiet");
+    let (old, new) = (
+        format!("{prefix}.public.old"),
+        format!("{prefix}.public.new"),
+    );
+    create(&old, 1).await;
+    create(&new, 2).await;
+    let p = producer();
+    send(&p, &old, 0, json!({"op": "c", "id": 0})).await;
+    let tables = [
+        TableRef::new("public", "old"),
+        TableRef::new("public", "new"),
+    ];
+    let mut stored = KafkaOffsets::new();
+    stored.set(&old, 0, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let mut s = c
+        .open_stream(&cp, &tables.each_ref().map(schema_of))
+        .await
+        .unwrap();
+    send(&p, &old, 0, json!({"op": "c", "id": 1})).await;
+    let read = take(&mut s, 1).await;
+    s.close().await.unwrap();
+    for partition in 0..2 {
+        send(&p, &new, partition, json!({"op": "c", "id": partition})).await;
+    }
+    let mut del = TopicPartitionList::new();
+    del.add_partition_offset(&new, 0, Offset::Offset(1))
+        .unwrap();
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+    let cp = Checkpoint {
+        position: last_commit(&read),
+        ..cp
+    };
+    let e = c.prepare(Some(&cp), &tables).await.unwrap_err();
+    assert!(
+        e.to_string().contains(OFFSET_OUT_OF_RANGE)
+            && e.to_string().contains(&format!("{new}/0 at offset 0")),
+        "{e}"
+    );
+    delete(&old).await;
+    delete(&new).await;
+}
+
+/// Deletes `topic/partition`'s messages before `before`, as retention does.
+async fn expire(topic: &str, partition: i32, before: i64) {
+    let mut del = TopicPartitionList::new();
+    del.add_partition_offset(topic, partition, Offset::Offset(before))
+        .unwrap();
+    admin()
+        .delete_records(&del, &AdminOptions::new().request_timeout(Some(T)))
+        .await
+        .unwrap();
+}
+
+/// S-M21j.5: a halted table's offsets stand still, so retention passes them, or its topic is
+/// created again: the start doesn't check them, and the other tables resume. A table that isn't
+/// halted still stops the pipeline, and alone is named.
+#[tokio::test]
+async fn a_halted_table_s_topic_isn_t_checked() {
+    require_it!();
+    let prefix = unique("khalted");
+    let tables = ["live", "expired", "again"].map(|t| TableRef::new("public", t));
+    let [live, expired, again] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for topic in [&live, &expired, &again] {
+        create(topic, 1).await;
+        for i in 0..3 {
+            send(&p, topic, 0, json!({"op": "c", "id": i})).await;
+        }
+    }
+    expire(&expired, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(0, None));
+    stored.set(&expired, 0, at(1, None));
+    // The message there has another timestamp: the topic was created again.
+    stored.set(&again, 0, at(1, Some(5)));
+    for action in ["error", "re_snapshot"] {
+        let c = connector(&pipeline(
+            &prefix,
+            "public.*",
+            &format!("        offset_reset_action: {action}"),
+        ));
+        let cp = Checkpoint {
+            position: SourcePosition::Kafka(stored.clone()),
+            server: c.preflight().await.unwrap().server,
+        };
+        let halted = HaltedTables {
+            stay: tables[1..].iter().cloned().collect(),
+            ..HaltedTables::default()
+        };
+        let prepared = c
+            .prepare_marked(Some(&cp), &tables, None, &halted)
+            .await
+            .unwrap();
+        assert_eq!(prepared.plan, StartPlan::Resume, "{action}: {prepared:?}");
+        assert_eq!(prepared.resume_at, None, "{action}");
+        assert!(prepared.warnings.is_empty(), "{action}: {prepared:?}");
+        let halted = HaltedTables {
+            stay: [tables[2].clone()].into(),
+            ..HaltedTables::default()
+        };
+        let prepared = c.prepare_marked(Some(&cp), &tables, None, &halted).await;
+        if action == "error" {
+            let e = prepared.unwrap_err().to_string();
+            assert!(
+                e.starts_with(OFFSET_OUT_OF_RANGE) && e.contains(&expired) && !e.contains(&again),
+                "{e}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    prepared.unwrap().plan,
+                    StartPlan::Snapshot {
+                        reason: SnapshotReason::PositionLost,
+                        ..
+                    }
+                ),
+                "it recovers"
+            );
+        }
+    }
+    for topic in [&live, &expired, &again] {
+        delete(topic).await;
+    }
+}
+
+/// S-M21j.5: a table a snapshot job brings back from a halt, its offset before its log's start:
+/// the start resumes with that partition at its log's end, so the replay copies what it still
+/// holds, once, and what comes after is live. A partition whose offset is in its log is replayed
+/// up to it, as any. A second start with no new message resumes. The topic created again is still
+/// another source.
+#[tokio::test]
+async fn a_table_brought_back_copies_what_its_topic_holds_and_streams_on() {
+    require_it!();
+    let prefix = unique("kback");
+    let tables = ["live", "back"].map(|t| TableRef::new("public", t));
+    let [live, back] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    create(&live, 1).await;
+    create(&back, 2).await;
+    let p = producer();
+    send(&p, &live, 0, json!({"op": "c", "id": 0})).await;
+    for i in 0..4 {
+        send(&p, &back, 0, json!({"op": "c", "id": i})).await;
+    }
+    for i in 10..13 {
+        send(&p, &back, 1, json!({"op": "c", "id": i})).await;
+    }
+    expire(&back, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(1, None));
+    stored.set(&back, 0, at(1, None));
+    // Partition 1's offset is still in its log.
+    stored.set(&back, 1, at(1, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored.clone()),
+        server: c.preflight().await.unwrap().server,
+    };
+    let halted = HaltedTables {
+        copied: [tables[1].clone()].into(),
+        ..HaltedTables::default()
+    };
+    let prepared = c
+        .prepare_marked(Some(&cp), &tables, None, &halted)
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    // `live`'s partition has no fingerprint, which is said too.
+    let expired: Vec<_> = prepared
+        .warnings
+        .iter()
+        .filter(|w| w.contains("expired"))
+        .collect();
+    assert_eq!(
+        expired,
+        [&format!(
+            "{back}/0: the messages from offset 1 up to offset 2, where its log starts now, expired while its table was halted"
+        )],
+        "the raised partition alone"
+    );
+    let resumed = Checkpoint {
+        position: prepared.resume_at.expect("past what expired"),
+        ..cp.clone()
+    };
+    let place = kafka(&resumed.position);
+    assert_eq!(place.get(&live, 0), Some(&at(1, None)), "as it was");
+    assert_eq!(place.get(&back, 0), Some(&at(4, None)));
+    assert_eq!(place.get(&back, 1), Some(&at(1, None)), "as it was");
+    // The next start, the halt cleared: nothing came meanwhile.
+    let next = c.prepare(Some(&resumed), &tables).await.unwrap();
+    assert_eq!(next.plan, StartPlan::Resume);
+    assert!(
+        next.warnings.iter().all(|w| !w.contains("expired")),
+        "said once: {next:?}"
+    );
+    let mut s = c
+        .open_replaying(
+            &resumed,
+            &tables.each_ref().map(schema_of),
+            &[Replay {
+                schema: schema_of(&tables[1]),
+                after: None,
+                then_stream: true,
+                limit: 100,
+            }],
+        )
+        .await
+        .unwrap();
+    send(&p, &back, 0, json!({"op": "c", "id": 4})).await;
+    send(&p, &back, 1, json!({"op": "c", "id": 13})).await;
+    let mut copied = vec![];
+    let mut streamed = vec![];
+    let mut last = false;
+    while streamed.len() < 4 {
+        for item in items(&mut s, 1).await {
+            match item {
+                StreamItem::Replay(chunk) => {
+                    last = chunk.next.is_none();
+                    copied.extend(ids(&chunk
+                        .events
+                        .into_iter()
+                        .map(StreamItem::Change)
+                        .collect::<Vec<_>>()));
+                }
+                item @ StreamItem::Change(_) => {
+                    assert!(last, "a live change before the replay's last chunk");
+                    streamed.extend(ids(&[item]));
+                }
+                _ => {}
+            }
+        }
+    }
+    copied.sort_unstable();
+    streamed.sort_unstable();
+    assert_eq!(copied, [2, 3, 10]);
+    assert_eq!(streamed, [4, 11, 12, 13], "each message once");
+    s.close().await.unwrap();
+    // Its topic created again: the markers name the old topic's offsets.
+    stored.set(&back, 1, at(1, Some(5)));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        ..cp
+    };
+    let e = c
+        .prepare_marked(Some(&cp), &tables, None, &halted)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.starts_with(SOURCE_CHANGED), "{e}");
+    delete(&live).await;
+    delete(&back).await;
+}
+
+/// S-M21j.5: a keyless table a job brings back isn't copied: it streams from the oldest message
+/// its topic still holds, and a partition whose offset is in its log from there.
+#[tokio::test]
+async fn a_keyless_table_brought_back_streams_from_what_its_topic_holds() {
+    require_it!();
+    let prefix = unique("kkeyless");
+    let table = TableRef::new("public", "back");
+    let topic = format!("{prefix}.{table}");
+    create(&topic, 2).await;
+    let p = producer();
+    for partition in 0..2 {
+        for i in 0..4 {
+            let id = i64::from(partition) * 10 + i;
+            send(&p, &topic, partition, json!({"op": "c", "id": id})).await;
+        }
+    }
+    expire(&topic, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&topic, 0, at(1, None));
+    stored.set(&topic, 1, at(3, None));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let halted = HaltedTables {
+        streamed: [table.clone()].into(),
+        ..HaltedTables::default()
+    };
+    let prepared = c
+        .prepare_marked(Some(&cp), std::slice::from_ref(&table), None, &halted)
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan, StartPlan::Resume, "{prepared:?}");
+    assert_eq!(
+        prepared.warnings,
+        [format!(
+            "{topic}/0: the messages from offset 1 up to offset 2, where its log starts now, expired while its table was halted"
+        )],
+        "the raised partition alone"
+    );
+    let resumed = Checkpoint {
+        position: prepared.resume_at.expect("past what expired"),
+        ..cp
+    };
+    let place = kafka(&resumed.position);
+    assert_eq!(place.get(&topic, 0), Some(&at(2, None)));
+    assert_eq!(place.get(&topic, 1), Some(&at(3, None)));
+    let mut s = c.open_stream(&resumed, &[schema_of(&table)]).await.unwrap();
+    let mut got = ids(&take(&mut s, 3).await);
+    got.sort_unstable();
+    assert_eq!(got, [2, 3, 13]);
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// S-M21j.5: a position lost mid-stream is blamed on the topics the stream read, not on one it
+/// didn't (a halted table's), though the checkpoint names both.
+#[tokio::test]
+async fn a_lost_position_names_no_topic_the_stream_didn_t_read() {
+    require_it!();
+    let prefix = unique("kblame");
+    let tables = ["live", "halted"].map(|t| TableRef::new("public", t));
+    let [live, halted] = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for topic in [&live, &halted] {
+        create(topic, 1).await;
+        for i in 0..3 {
+            send(&p, topic, 0, json!({"op": "c", "id": i})).await;
+        }
+    }
+    expire(&live, 0, 2).await;
+    let mut stored = KafkaOffsets::new();
+    stored.set(&live, 0, at(1, None));
+    // Created again: `KAFKA_SOURCE_CHANGED` wins over the loss, if it is asked.
+    stored.set(&halted, 0, at(1, Some(5)));
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let cp = Checkpoint {
+        position: SourcePosition::Kafka(stored),
+        server: c.preflight().await.unwrap().server,
+    };
+    let mut s = c.open_stream(&cp, &[schema_of(&tables[0])]).await.unwrap();
+    let e = tokio::time::timeout(T, s.next())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(e, SourceError::PositionUnreachable { .. }),
+        "{e:?}"
+    );
+    s.close().await.unwrap();
+    let e = c.reset_position(&cp).await.unwrap_err().to_string();
+    assert!(
+        e.starts_with(OFFSET_OUT_OF_RANGE) && e.contains(&live) && !e.contains(&halted),
+        "{e}"
+    );
+    delete(&live).await;
+    delete(&halted).await;
+}
+
+/// S-M21j.6: a topic the pipeline's own Kafka sink writes for one of its tables is no table: a
+/// start leaves it out with a warning, a look doesn't name it, and a job's copy of it is refused.
+/// Under a sink that shares no broker it is a table as any other.
+#[tokio::test]
+async fn a_topic_the_pipeline_s_own_sink_writes_is_no_table() {
+    require_it!();
+    let prefix = unique("kown");
+    let tables =
+        ["orders", "orders_v2", "orders_v2_v2", "items"].map(|t| TableRef::new("public", t));
+    let topics = tables.each_ref().map(|t| format!("{prefix}.{t}"));
+    let p = producer();
+    for t in &topics {
+        create(t, 1).await;
+        send(&p, t, 0, json!({"op": "c", "id": 1})).await;
+    }
+    let into = |broker: &str, include: &str| {
+        let sink = format!(
+            "sink: {{ type: kafka, prefix: out, kafka: {{ brokers: [\"{broker}\"], security_protocol: plaintext, topic: \"{prefix}.{{schema}}.{{table}}_v2\" }} }}\n    state: {{ bucket: state }}"
+        );
+        connector(&pipeline_into(
+            &[BROKER],
+            "10s",
+            &prefix,
+            include,
+            "",
+            &sink,
+        ))
+    };
+    let named = |r: &ResolvedTables| -> Vec<String> {
+        r.tables.iter().map(|s| s.table().name.clone()).collect()
+    };
+    let same = into(BROKER, "public.*");
+    let r = same.resolve_tables().await.unwrap();
+    assert_eq!(named(&r), ["items", "orders"], "{r:?}");
+    assert_eq!(r.warnings.len(), 2, "{r:?}");
+    for (w, topic) in r.warnings.iter().zip(&topics[1..]) {
+        assert!(w.contains(topic) && w.contains("own Kafka sink"), "{w}");
+    }
+    let known = BTreeSet::from([tables[0].clone()]);
+    assert_eq!(same.added_tables(&known).await.unwrap(), tables[3..]);
+    let d = same.describe_tables(&tables).await.unwrap();
+    assert_eq!(named(&d), ["orders", "items"], "{d:?}");
+    let skipped: Vec<_> = d.skipped.iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(skipped, tables[1..3]);
+    assert!(d.skipped[0].1.contains("own Kafka sink"), "{d:?}");
+    // The patterns leave `orders` out, so the sink doesn't write `orders_v2`: another does.
+    let r = into(BROKER, "public.*_v2").resolve_tables().await.unwrap();
+    assert_eq!(named(&r), ["orders_v2"], "{r:?}");
+    let other = into("localhost:1", "public.*");
+    let r = other.resolve_tables().await.unwrap();
+    assert_eq!(r.tables.len(), 4, "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    for t in &topics {
+        delete(t).await;
+    }
+}
+
+/// A heartbeat's look fails while the broker can't describe a topic of the template, as a start
+/// would: the tables stream on, rather than wait in a rerun of the start for that topic.
+#[tokio::test]
+async fn a_look_fails_while_a_topic_of_the_template_can_t_be_described() {
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_LEADER_NOT_AVAILABLE;
+
+    let mock = MockCluster::new(1).unwrap();
+    let brokers = mock.bootstrap_servers();
+    let (new, bad) = ("kmock.public.new", "kmock.public.bad");
+    for t in [new, bad] {
+        mock.create_topic(t, 1, 1).unwrap();
+    }
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    let value = dbz_value(new, "c", &[("id", "int64")], json!({"id": 1}));
+    send_dbz(&producer, new, 0, Some(&dbz_key(new, 1)), &value).await;
+    let c = KafkaConnector::new(
+        &pipeline_at(&[&brokers], "10s", "kmock", "public.*", ""),
+        json_decoder(),
+    )
+    .unwrap();
+    let known = BTreeSet::new();
+    assert_eq!(
+        c.added_tables(&known).await.unwrap(),
+        [TableRef::new("public", "new")]
+    );
+    mock.topic_error(bad, RD_KAFKA_RESP_ERR_LEADER_NOT_AVAILABLE)
+        .unwrap();
+    let e = c.added_tables(&known).await.unwrap_err();
+    assert!(e.is_transient() && e.to_string().contains(bad), "{e}");
 }
 
 /// A message that doesn't decode mid-replay halts the table in a transaction of its own, at the

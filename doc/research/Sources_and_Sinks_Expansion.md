@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-30
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -381,11 +381,18 @@ sink:
     new columns. An added column is one signal, not a flap. Its cost: a column dropped upstream is
     never signalled, not even by a later signal; it stays in the table, null in the rows written
     since, and the table's columns only grow (a rename adds the new name, the old one stays, null).
-  - *Limit (DA-SRC-45, open): a topic created after the start* is read only from the next start.
-    The tables resolve at start; a pattern no topic fills yet warns ("matches no topic") and the
-    table comes with the next start, and `POST /v1/pipelines/<id>/restart` resolves again
-    (D-M21d.6, V5). A later release could re-resolve at each `heartbeat`, as added partitions are
-    found.
+  - *DA-SRC-45, fixed in M21j (1.5.1; S-M21j.1–4): a topic created after the start* was read only
+    from the next start (D-M21d.6, V5). Each `heartbeat` now asks the source for selected topics
+    the last start didn't resolve (`SourceConnector::added_tables`; one with no message and no
+    registered schema isn't named yet). The session makes what it read durable and ends, and
+    Phase 0 runs again: no restart, no reconnect counted. `always` and `dump_always` don't copy a
+    table the last start had. A topic the position doesn't name is read from its oldest retained
+    message, under `never` too, and is in the position from the stream's open (DA-SRC-46). A
+    pattern no topic fills yet still warns at the start. A database's tables resolve at start
+    alone (Q-M21j-1). Left: a crash after a new topic's open and before the next checkpoint write
+    forgets it, so what expires before the next start is skipped unreported. A halted table's
+    offsets stand still and aren't checked (S-M21j.5), and a topic the pipeline's own Kafka sink
+    writes on the same cluster is no table (S-M21j.6).
 - **A replay reads the table's schema as it resolved** (D-M21c.7): each message's row is projected
   onto it by name (a missing column null, an extra one dropped, a narrower integer or `float32`
   widened, anything else `SCHEMA_MISMATCH`). The replay's last message decides whether a missing

@@ -12,11 +12,11 @@ use data_avalanche_config::{
 };
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
-    ChangeStream, Checkpoint, Chunk, KafkaDetail, KafkaPartitionDetail, KafkaTopicDetail,
-    KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables, RetainedLog, Row,
-    SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead, SnapshotReason,
-    SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin,
-    SourcePosition, StartPlan, TableRef, TableSchema,
+    ChangeStream, Checkpoint, Chunk, HaltedTables, KafkaDetail, KafkaPartitionDetail,
+    KafkaTopicDetail, KeysetCursor, Preflight, Prepared, Replay, RescanReport, ResolvedTables,
+    RetainedLog, Row, SchemaChange, SchemaDelta, SchemaHint, ServerIdentity, SnapshotRead,
+    SnapshotReason, SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError,
+    SourceOrigin, SourcePosition, StartPlan, TableRef, TableSchema,
 };
 use data_avalanche_kafka::{KafkaClient, RESERVED};
 use rdkafka::Message;
@@ -27,6 +27,7 @@ use crate::consumer::{self, Control, Found, Stats};
 use crate::decode::{Decoder, Newest, RawMessage};
 use crate::stream::{KafkaStream, REPLAY_POLL, StreamSetup};
 use crate::template::TopicTemplate;
+use crate::written::Written;
 
 /// A start's halt when the stored offsets are no longer in their topics (retention deleted the
 /// messages) and `offset_reset_action` is `error`.
@@ -167,8 +168,8 @@ pub(crate) struct Progress {
 /// The settings a reload changes while the connector runs (config §9.2.3, class R).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Live {
-    /// How often the stream looks for added partitions and reads the cluster: from the next
-    /// stream.
+    /// How often the stream looks for added partitions, and the session reads the cluster and
+    /// looks for new topics: from the next stream.
     pub heartbeat: Duration,
     /// At the next `acknowledge`, the open stream's too.
     pub commit_offsets: bool,
@@ -190,6 +191,12 @@ impl Live {
             exclude: tables.exclude.clone(),
         }
     }
+
+    /// Whether `tables.include` and `exclude` select `t`.
+    fn selects(&self, t: &TableRef) -> bool {
+        self.include.iter().any(|p| pattern_matches(p, t))
+            && !self.exclude.iter().any(|p| pattern_matches(p, t))
+    }
 }
 
 /// The Kafka source of one pipeline.
@@ -199,6 +206,8 @@ pub struct KafkaConnector {
     kafka: SourceKafka,
     client: KafkaClient,
     template: TopicTemplate,
+    /// The pipeline's own Kafka sink, when it writes to the source's cluster.
+    written: Option<Written>,
     decoder: Arc<dyn Decoder>,
     control: Control,
     /// Shared with the open stream, which reads `commit_offsets` at each `acknowledge`.
@@ -246,6 +255,7 @@ impl KafkaConnector {
         Ok(Self {
             pipeline_id: pipeline.id.clone(),
             template: TopicTemplate::new(&kafka.topic, kafka.prefix.as_deref()),
+            written: Written::of(pipeline),
             client,
             decoder,
             control,
@@ -290,13 +300,14 @@ impl KafkaConnector {
         self.template.topic(t)
     }
 
+    /// The topics of `tables`.
+    fn topics_of<'a>(&self, tables: impl IntoIterator<Item = &'a TableRef>) -> BTreeSet<String> {
+        tables.into_iter().map(|t| self.topic(t)).collect()
+    }
+
     /// The topics of `tables`' `dump_*` tables.
     fn dump_topics(&self, tables: &[TableRef]) -> BTreeSet<String> {
-        tables
-            .iter()
-            .filter(|t| self.is_dump(t))
-            .map(|t| self.topic(t))
-            .collect()
+        self.topics_of(tables.iter().filter(|t| self.is_dump(t)))
     }
 
     /// The table a topic is, or why it's none of the pipeline's: `None` when the name doesn't
@@ -320,10 +331,31 @@ impl KafkaConnector {
         }
     }
 
+    /// The topics the pipeline's own Kafka sink writes `tables` to on this cluster, each with why
+    /// it is no table of the pipeline (S-M21j.6): read, its messages would be written again, one
+    /// topic further at each look.
+    fn own_topics<'a>(
+        &self,
+        tables: impl IntoIterator<Item = &'a TableRef>,
+    ) -> BTreeMap<String, String> {
+        let Some(written) = &self.written else {
+            return BTreeMap::new();
+        };
+        written
+            .topics(tables)
+            .into_iter()
+            .map(|(topic, t)| {
+                let why = format!(
+                    "topic {topic} is the one the pipeline's own Kafka sink writes table {t} to"
+                );
+                (topic, why)
+            })
+            .collect()
+    }
+
     /// The partitions of `tables`' topics, and each one's `(low, end)`.
     async fn ends(&self, tables: &[TableRef]) -> Result<Ends, SourceError> {
-        self.ends_of(tables.iter().map(|t| self.topic(t)).collect())
-            .await
+        self.ends_of(self.topics_of(tables)).await
     }
 
     /// The partitions of `topics` the cluster has, and each one's `(low, end)`.
@@ -379,13 +411,12 @@ impl KafkaConnector {
             };
             match self.decoder.schema(&t, &topic, newest).await {
                 Ok(Some(s)) => out.tables.push(s),
-                Ok(None) => {
-                    let why = format!(
+                Ok(None) => out.skipped.push((
+                    t,
+                    format!(
                         "its topic {topic} gives no schema: no message with a value, and no registered one"
-                    );
-                    tracing::warn!("table {t} is skipped: {why}");
-                    out.skipped.push((t, why));
-                }
+                    ),
+                )),
                 Err(SourceError::TableHalt { table, reason }) => out.halted.push((table, reason)),
                 Err(e) => return Err(e),
             }
@@ -409,6 +440,53 @@ impl KafkaConnector {
         at
     }
 
+    /// `stored` past what retention deleted of the tables a snapshot job brings back from a halt,
+    /// while their offsets stood still (S-M21j.5); `None` when it stays as it is. A partition whose
+    /// offset is before its log's start goes on:
+    /// - of a table copied again, from its end: the replay copies all it holds, and what comes
+    ///   after streams. From its oldest message the replay would copy nothing, and what it holds
+    ///   would come as live changes, which the sink skips up to its table's marker (past the
+    ///   checkpoint after a crash between a commit and its checkpoint), though a `truncate` job
+    ///   has emptied the table;
+    /// - of one streamed without a copy (keyless), from its oldest message.
+    ///
+    /// With it, a warning for each partition that goes on: what expired there is in no copy.
+    fn brought_back(
+        stored: &KafkaOffsets,
+        marks: &BTreeMap<(String, u32), (u64, u64)>,
+        copied: &BTreeSet<String>,
+        streamed: &BTreeSet<String>,
+    ) -> (Option<KafkaOffsets>, Vec<String>) {
+        let mut at = stored.clone();
+        let mut warnings = Vec::new();
+        for ((topic, p), (low, end)) in marks {
+            // A topic new to the checkpoint is the stream's to place, at its open.
+            let was = stored.next(topic, *p);
+            if stored.topic(topic).is_none() || was >= *low {
+                continue;
+            }
+            let next = if copied.contains(topic) {
+                *end
+            } else if streamed.contains(topic) {
+                *low
+            } else {
+                continue;
+            };
+            warnings.push(format!(
+                "{topic}/{p}: the messages from offset {was} up to offset {low}, where its log starts now, expired while its table was halted"
+            ));
+            at.set(
+                topic,
+                *p,
+                PartitionOffset {
+                    next,
+                    fingerprint: None,
+                },
+            );
+        }
+        ((at != *stored).then_some(at), warnings)
+    }
+
     async fn server(&self) -> Result<Option<ServerIdentity>, SourceError> {
         Ok(self
             .control
@@ -427,22 +505,23 @@ impl KafkaConnector {
     ///   (R15; with a later message there, the topic's `cleanup.policy` decides, R18). One that
     ///   can't decide, and a partition without a fingerprint, are warnings.
     ///
-    /// A `dump_*` table's topic (`dumps`) stays in the position with an offset that never
-    /// advances: neither below the log's start nor without a fingerprint is it reported (R17,
-    /// R19). A read the broker doesn't answer within the command timeout is `Transient`: the
-    /// watermarks put the offset inside the log.
+    /// An offset that stood still (`still`: a `dump_*` table's topic, which never advances, and
+    /// one of a table a snapshot job brings back from a halt) is reported neither below the
+    /// log's start nor without a fingerprint (R17, R19, S-M21j.5). A read the broker doesn't
+    /// answer within the command timeout is `Transient`: the watermarks put the offset inside
+    /// the log.
     async fn check(
         &self,
         stored: &KafkaOffsets,
         partitions: &BTreeMap<String, Vec<u32>>,
         marks: &BTreeMap<(String, u32), (u64, u64)>,
-        dumps: &BTreeSet<String>,
+        still: &BTreeSet<String>,
     ) -> Result<Findings, SourceError> {
         let mut out = Findings::default();
         let mut reads = Vec::new();
         for (topic, ps) in partitions {
             let Some(had) = stored.topic(topic) else {
-                continue; // a table new to the checkpoint: `added`
+                continue; // new to the checkpoint: the stream reads it from its oldest message
             };
             for p in had.keys().filter(|p| !ps.contains(p)) {
                 out.changed.push(format!(
@@ -464,8 +543,9 @@ impl KafkaConnector {
                 }
                 if at.next < low {
                     // A dump's offset never advances: a finished dump isn't read again, and one
-                    // restarted replays from the log's start at least (R19).
-                    if !dumps.contains(topic) {
+                    // restarted replays from the log's start at least (R19). A table brought back
+                    // is copied from there, or streams from there.
+                    if !still.contains(topic) {
                         out.range.push(format!(
                             "{topic}/{p} at offset {} is outside its log ({low}..{end})",
                             at.next
@@ -478,8 +558,8 @@ impl KafkaConnector {
                 };
                 match at.fingerprint {
                     Some(ts) => reads.push((topic.clone(), *p, last, ts, low)),
-                    // A dump's topic stays in the position, unread: nothing to warn of.
-                    None if !dumps.contains(topic) => out.warnings.push(format!(
+                    // It stayed in the position, unread: nothing to warn of.
+                    None if !still.contains(topic) => out.warnings.push(format!(
                         "{topic}/{p} has no fingerprint: the topic's identity isn't checked"
                     )),
                     None => {}
@@ -616,7 +696,6 @@ impl SourceConnector for KafkaConnector {
         let topics = self.control.topics(None).await?;
         // A topic of the template the broker can't describe now: the tables wait for it.
         topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
-        let live = self.live();
         let mut out = ResolvedTables::default();
         let mut found = Vec::new();
         for topic in topics.partitions.keys() {
@@ -626,31 +705,78 @@ impl SourceConnector for KafkaConnector {
                 Some(Ok(t)) => found.push((t, topic.clone())),
             }
         }
+        let live = self.live();
         for p in &live.include {
             if !found.iter().any(|(t, _)| pattern_matches(p, t)) {
                 out.warnings
                     .push(format!("tables.include {p} matches no topic"));
             }
         }
-        let found: Vec<_> = found
-            .into_iter()
-            .filter(|(t, _)| {
-                live.include.iter().any(|p| pattern_matches(p, t))
-                    && !live.exclude.iter().any(|p| pattern_matches(p, t))
-            })
-            .collect();
+        found.retain(|(t, _)| live.selects(t));
+        let own = self.own_topics(found.iter().map(|(t, _)| t));
+        found.retain(|(_, topic)| match own.get(topic) {
+            Some(why) => {
+                out.warnings.push(format!("{why}: it is left out"));
+                false
+            }
+            None => true,
+        });
         self.schemas(found, &mut out).await?;
+        warn_skipped(&out);
         Ok(out)
+    }
+
+    /// The selected topics a start didn't have, each with a schema or a reason to halt. One
+    /// without either yet (created, its first message still to come) isn't named, or each
+    /// heartbeat would run the start again for nothing; nor is one the pipeline's own sink
+    /// writes, which a start leaves out. While the broker can't describe a topic
+    /// of the template the look fails, as [`Self::resolve_tables`] would: a rerun of the start
+    /// would hold every table until it can.
+    async fn added_tables(&self, known: &BTreeSet<TableRef>) -> Result<Vec<TableRef>, SourceError> {
+        let topics = self.control.topics(None).await?;
+        topics.readable(topics.failures().filter(|t| self.table_of(t).is_some()))?;
+        let live = self.live();
+        let mut found: Vec<_> = topics
+            .partitions
+            .keys()
+            .filter_map(|topic| Some((self.table_of(topic)?.ok()?, topic.clone())))
+            .filter(|(t, _)| live.selects(t))
+            .collect();
+        let own = self.own_topics(found.iter().map(|(t, _)| t));
+        found.retain(|(t, topic)| !known.contains(t) && !own.contains_key(topic));
+        let mut out = ResolvedTables::default();
+        self.schemas(found, &mut out).await?;
+        Ok(out
+            .tables
+            .iter()
+            .map(|s| s.table().clone())
+            .chain(out.halted.into_iter().map(|(t, _)| t))
+            .collect())
     }
 
     async fn describe_tables(&self, tables: &[TableRef]) -> Result<ResolvedTables, SourceError> {
         let topics = self.control.topics(None).await?;
         let wanted: Vec<String> = tables.iter().map(|t| self.topic(t)).collect();
         topics.readable(wanted.iter().map(String::as_str))?;
+        // The sink writes the pipeline's tables and, for a job, these.
+        let live = self.live();
+        let read: Vec<TableRef> = topics
+            .partitions
+            .keys()
+            .map(String::as_str)
+            .chain(topics.failures())
+            .filter_map(|topic| self.table_of(topic)?.ok())
+            .filter(|t| live.selects(t))
+            .collect();
+        let own = self.own_topics(read.iter().chain(tables));
         let mut out = ResolvedTables::default();
         let mut found = Vec::new();
         for t in tables {
             let topic = self.topic(t);
+            if let Some(why) = own.get(&topic) {
+                out.skipped.push((t.clone(), why.clone()));
+                continue;
+            }
             if !topics.partitions.contains_key(&topic) {
                 out.skipped.push((t.clone(), format!("no topic {topic}")));
                 continue;
@@ -658,6 +784,7 @@ impl SourceConnector for KafkaConnector {
             found.push((t.clone(), topic));
         }
         self.schemas(found, &mut out).await?;
+        warn_skipped(&out);
         Ok(out)
     }
 
@@ -666,7 +793,21 @@ impl SourceConnector for KafkaConnector {
         checkpoint: Option<&Checkpoint>,
         tables: &[TableRef],
     ) -> Result<Prepared, SourceError> {
-        let (partitions, marks) = self.ends(tables).await?;
+        self.prepare_marked(checkpoint, tables, None, &HaltedTables::default())
+            .await
+    }
+
+    /// The marker the lake holds isn't asked for: another cluster is another source, whatever its
+    /// offsets. A halted table's topic isn't checked; one of a table a snapshot job brings back
+    /// is, but for what its offset missed while it stood still ([`Self::brought_back`]).
+    async fn prepare_marked(
+        &self,
+        checkpoint: Option<&Checkpoint>,
+        tables: &[TableRef],
+        _marked: Option<&SourcePosition>,
+        halted: &HaltedTables,
+    ) -> Result<Prepared, SourceError> {
+        let (mut partitions, marks) = self.ends(tables).await?;
         let server = self.server().await?;
         let ends = SourcePosition::Kafka(Self::at_ends(&marks));
         let Some(cp) = checkpoint else {
@@ -676,6 +817,7 @@ impl SourceConnector for KafkaConnector {
                     reason: SnapshotReason::FirstStart,
                 },
                 added: vec![],
+                resume_at: None,
                 warnings: vec![],
                 server,
             });
@@ -697,6 +839,7 @@ impl SourceConnector for KafkaConnector {
                         reason,
                     },
                     added: vec![],
+                    resume_at: None,
                     warnings: vec![format!(
                         "{text}: the topics are read again from their start"
                     )],
@@ -715,27 +858,31 @@ impl SourceConnector for KafkaConnector {
                 )],
             );
         }
+        let stay = self.topics_of(&halted.stay);
+        partitions.retain(|topic, _| !stay.contains(topic));
+        let copied = self.topics_of(&halted.copied);
+        let streamed = self.topics_of(&halted.streamed);
+        let mut still = self.dump_topics(tables);
+        still.extend(copied.iter().chain(&streamed).cloned());
         let Findings {
             range,
             changed,
-            warnings,
-        } = self
-            .check(stored, &partitions, &marks, &self.dump_topics(tables))
-            .await?;
+            mut warnings,
+        } = self.check(stored, &partitions, &marks, &still).await?;
         if !changed.is_empty() {
             return recover(SnapshotReason::SourceChanged, SOURCE_CHANGED, changed);
         }
         if !range.is_empty() {
             return recover(SnapshotReason::PositionLost, OFFSET_OUT_OF_RANGE, range);
         }
-        let added = tables
-            .iter()
-            .filter(|t| stored.topic(&self.topic(t)).is_none())
-            .cloned()
-            .collect();
+        let (resume_at, expired) = Self::brought_back(stored, &marks, &copied, &streamed);
+        warnings.extend(expired);
+        // None is `added`: the stream reads a topic the checkpoint doesn't name from its oldest
+        // message, so no change of it is missing (D-M21j.5).
         Ok(Prepared {
             plan: StartPlan::Resume,
-            added,
+            added: vec![],
+            resume_at: resume_at.map(SourcePosition::Kafka),
             warnings,
             server,
         })
@@ -768,10 +915,14 @@ impl SourceConnector for KafkaConnector {
             });
         }
         // The stored topics as they are: one that fills the template two ways is read too.
-        let (partitions, marks) = self
+        let (mut partitions, marks) = self
             .ends_of(stored.topics().map(str::to_owned).collect())
             .await?;
         if action == OffsetResetAction::Error {
+            // The stream lost a topic it read: not a halted table's, a finished dump's or one
+            // excluded since, which stay in the position (S-M21j.5).
+            let read: BTreeSet<String> = self.progress().tables.keys().cloned().collect();
+            partitions.retain(|topic, _| read.contains(topic));
             let dumps: BTreeSet<String> = stored
                 .topics()
                 .filter(|t| matches!(self.table_of(t), Some(Ok(table)) if self.is_dump(&table)))
@@ -1000,6 +1151,14 @@ impl SourceConnector for KafkaConnector {
         {
             *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Live::of(kafka, &p.tables);
         }
+    }
+}
+
+/// Logs the tables a start skips. A heartbeat's look ([`SourceConnector::added_tables`]) skips the
+/// same ones every time, so it logs none.
+fn warn_skipped(tables: &ResolvedTables) {
+    for (t, why) in &tables.skipped {
+        tracing::warn!("table {t} is skipped: {why}");
     }
 }
 

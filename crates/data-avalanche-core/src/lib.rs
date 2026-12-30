@@ -52,7 +52,7 @@ pub use sink::{
     TxnPin, WriteMode, kafka_transactional_id,
 };
 pub use source::{
-    ChangeStream, Checkpoint, Chunk, ChunkVisibility, InFlightTxn, KafkaDetail,
+    ChangeStream, Checkpoint, Chunk, ChunkVisibility, HaltedTables, InFlightTxn, KafkaDetail,
     KafkaPartitionDetail, KafkaTopicDetail, KeysetCursor, MySqlDetail, PgDetail, Preflight,
     Prepared, PublicationDetail, Replay, ReplayChunk, RescanReport, ResolvedTables, RetainedLog,
     SchemaHint, ServerIdentity, SlotDetail, SnapshotRead, SnapshotReason, SourceCapabilities,

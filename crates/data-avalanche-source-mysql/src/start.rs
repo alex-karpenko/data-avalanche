@@ -284,6 +284,7 @@ impl MySqlConnector {
                     reason: SnapshotReason::FirstStart,
                 },
                 added: vec![],
+                resume_at: None,
                 warnings: vec![],
                 server: Some(server),
             });
@@ -309,6 +310,7 @@ impl MySqlConnector {
                         reason: SnapshotReason::PositionLost,
                     },
                     added: vec![],
+                    resume_at: None,
                     warnings: vec![format!(
                         "the source can't serve the checkpoint {position}: {why}; \
                          binlog_purge_action is re_snapshot, so the pipeline re-snapshots from \
@@ -328,6 +330,7 @@ impl MySqlConnector {
         Ok(Prepared {
             plan: StartPlan::Resume,
             added: vec![],
+            resume_at: None,
             warnings: vec![],
             server: Some(server),
         })
@@ -345,6 +348,7 @@ impl MySqlConnector {
                 reason: SnapshotReason::SourceChanged,
             },
             added: vec![],
+            resume_at: None,
             warnings: vec![format!(
                 "{BINLOG_SOURCE_CHANGED}: {why}; binlog_purge_action is re_snapshot, so the \
                  pipeline re-snapshots from the server's position now"

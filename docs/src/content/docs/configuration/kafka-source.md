@@ -74,10 +74,14 @@ topics by the `schema.table` they name: Debezium's MySQL and MariaDB topics name
 where the template says `{schema}`. A topic with `_data_avalanche_` in its name, a Kafka sink's
 markers topic, is never a table.
 
-- **A topic created after the pipeline started is read from its next start.** A pipeline resolves
-  its tables when it starts, so a pattern no topic filled yet warns (`tables.include … matches no
-  topic`) and the table comes with a restart: start Debezium first, or restart the pipeline
-  (`POST /v1/pipelines/<id>/restart`) once its topics exist.
+- **A topic created after the start** is found at a `heartbeat` (60 s), once it holds a message
+  with a value (or, in Avro and Protobuf, its schema is registered), and read without a restart:
+  the pipeline makes what it read durable and runs its start again, a pause of seconds for its
+  other tables. The tables it already had go on from where they were and aren't copied again,
+  under `always` and `dump_always` too (a copy that was running resumes). A pattern no topic fills
+  yet still warns at the start (`tables.include … matches no topic`). A paused pipeline looks once
+  it is resumed; a `dumped` one doesn't look. With `avro` or `protobuf`, each heartbeat asks the
+  registry about every selected topic that has neither such a message nor a registered schema yet.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
 
@@ -131,9 +135,19 @@ source's. `sink.prefix` is the pipeline's id by default, so a pipeline with the 
 reads the prefix `billing` on the same cluster would read what it writes, without end. The config
 refuses the same topics when the two `brokers` lists share a broker
 ([V-169](/data-avalanche/reference/validation-rules/#v-169)). It compares the two topic templates with
-their prefixes filled, so two cases are yours to avoid: different templates that name one topic for a
-table (`topic: "billing.public.{table}"` here), and two lists with no broker in common that reach one
-cluster.
+their prefixes filled, so it doesn't catch a template that differs and still names a topic the source
+would read: `topic: "billing.public.{table}"` here names each table's own topic, and under a
+pattern such as `include: ['public.*']`, `topic: "billing.{schema}.{table}_v2"` names a topic that
+is a table to the source, whose own `_v2` would come next. The pipeline does, where the two lists share a broker: a topic its own sink writes for
+one of its tables is no table. The start leaves it out with a warning (`topic … is the one the
+pipeline's own Kafka sink writes table … to: it is left out`), no `heartbeat` takes it, and a
+snapshot job fails it. Under a template that names each table's own topic, that is every table.
+
+What the pipeline can't see is yours to avoid:
+- **two lists with no broker in common that reach one cluster**: the topics written are tables like any
+  other;
+- **a topic written for a table it no longer reads** (excluded since, or its topic deleted): the
+  sink doesn't write it any more, so it is a table again. Exclude it too, or delete it.
 
 In a changelog, each event's `source` block
 [names the message it was read from](/data-avalanche/configuration/kafka/#from-a-kafka-source). A
@@ -179,7 +193,7 @@ things to know:
 **At start**, a table's columns are its topic's newest message's writer schema (each partition's
 last message with a value, the newest by timestamp across them), else, in Avro and Protobuf, the
 registry's latest version of the topic's value subject. A topic with neither is skipped with a
-warning, until a message arrives and the pipeline starts again.
+warning; a later [heartbeat](#topics-and-tables) finds it once it has one of them.
 
 **Mid-stream**, a message whose writer the table holds is read into the table's schema without a
 change: each of its columns is one of the table's, by name, of the same type or a narrower
@@ -225,7 +239,9 @@ A Kafka source has no table to copy: its snapshot is the topic read again from i
 retained message, inside the stream, in log order.
 
 - **The first start** under `snapshots.mode: initial` reads each table's topic from its start,
-  then streams it; under `never` (the default) it starts at each partition's end.
+  then streams it; under `never` (the default) it starts at each partition's end. A topic new to a
+  running pipeline, or first added to `tables.include` later, is read from its oldest retained
+  message under every mode.
 - **A snapshot job** reads the table's topic again. While it replays, the table shows the topic's
   past versions of each row, and its live changes wait; the other tables stream on.
 - **What the topic still holds** is what the copy holds. A topic with time retention has lost its
@@ -255,6 +271,14 @@ again) or `KAFKA_OFFSET_OUT_OF_RANGE` (retention), under `offset_reset_action: e
 default. `re_snapshot` reads each table's topic again from its start instead, as `snapshots.mode`
 says for a recovery ([A lost position](/data-avalanche/runbooks/position-lost/#a-kafka-topic-changed-or-its-messages-expired)).
 
+**A halted table's topic isn't checked:** its offsets stand still while it is halted, and retention
+may pass them. When a [snapshot job](/data-avalanche/runbooks/halted-table/#3-copy-the-table-again)
+brings the table back, what expired meanwhile is no error: the job copies what the topic still holds,
+and the stream goes on from there. A keyless table, which isn't copied, streams from there. A topic
+deleted and created again is still checked then: the job's start puts the pipeline in error
+(`KAFKA_SOURCE_CHANGED`), or reads every table again under `re_snapshot`. To leave the table halted,
+cancel the job and restart the pipeline.
+
 The fingerprint can't decide in every case, and then the start warns and resumes: a message
 compaction removed; more than one offset without a message before the position (an aborted
 transaction's records, or two commit markers); a compacted topic created again and written past
@@ -281,7 +305,7 @@ fingerprint isn't checked.
 | `SCHEMA_MISMATCH` | a value its column can't take; a column added while the table replayed | a snapshot job |
 | `NO_IDENTIFIER`, `NULL_IDENTIFIER` | no key schema and no `tables.primary_key`; a null key column | name the key in `tables.primary_key` (reload) |
 | `NUMERIC_OVERFLOW` | a decimal beyond 38 digits under `numeric_overflow_action: error` | `numeric_overflow_action: string` |
-| `TABLE_DROPPED` | the table's topic was deleted | include it again once it is back, and copy it |
+| `TABLE_DROPPED` | the table's topic was deleted | once it is back, a snapshot job (for a topic created again, read [this](#positions-retention-and-recovery) first) |
 
 A registry that doesn't answer halts nothing: the stream ends, and it reopens from the durable
 position until the registry is back. The other codes are the

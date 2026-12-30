@@ -108,8 +108,8 @@ fn known_brokers(brokers: &Option<Vec<Leaf<HostPort>>>, ctx: &Ctx) -> BTreeMap<S
 }
 
 /// A broker as V-155 and V-169 compare it: the host lowercased (host names ignore case), without a
-/// trailing dot.
-fn broker_key(b: &str) -> String {
+/// trailing dot. Two lists with a broker in common reach one cluster.
+pub fn broker_key(b: &str) -> String {
     let (host, port) = b.rsplit_once(':').unwrap_or((b, ""));
     format!("{}:{port}", host.trim_end_matches('.').to_ascii_lowercase())
 }

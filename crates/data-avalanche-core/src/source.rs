@@ -2,7 +2,7 @@
 //! source engine. Each source crate implements it; nothing here performs I/O.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -232,11 +232,29 @@ pub struct Prepared {
     /// so each needs a snapshot, whether it is new to the pipeline or was dropped from the
     /// publication behind its back. Empty when the plan snapshots every table.
     pub added: Vec<TableRef>,
+    /// Under [`StartPlan::Resume`], the position the stream resumes from when it isn't the
+    /// checkpoint's: a source whose halted table a snapshot job brings back may have to pass what
+    /// its log lost while the table was halted ([`HaltedTables`], Kafka's retention). The start
+    /// saves it as the checkpoint before it clears the table's halt. `None`: the checkpoint's.
+    pub resume_at: Option<SourcePosition>,
     pub warnings: Vec<String>,
     /// The server the stream reads, recorded with the checkpoint so the next start and the stream's
     /// reconnects can check it (DA-SRC-20). Both sources report one; `None` for a source that
     /// records none (a test double).
     pub server: Option<ServerIdentity>,
+}
+
+/// The tables of a start that were halted before it, or that it halts, for
+/// [`SourceConnector::prepare_marked`]: a source that keeps a position per table (Kafka's
+/// partitions) finds theirs where the halt left it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HaltedTables {
+    /// Halted at this start too: its stream doesn't read them.
+    pub stay: BTreeSet<TableRef>,
+    /// A snapshot job brings them back: copied again at this start, then streamed.
+    pub copied: BTreeSet<TableRef>,
+    /// A snapshot job clears their halt, and they stream on without a copy (keyless tables).
+    pub streamed: BTreeSet<TableRef>,
 }
 
 /// A keyset cursor (Snapshot_Resumability §2): the identifier values of the last row read, in
@@ -617,13 +635,19 @@ pub trait SourceConnector: Send + Sync {
     /// source that can keep its stream across a server change (PostgreSQL's synchronized failover
     /// slot, DA-SRC-33) does only when the new server's position covers it: otherwise a marker
     /// could cover a change the new server makes. `None`: not read, so no such continuation.
+    ///
+    /// `halted` tells which of `tables` are halted, and which of those a snapshot job brings back
+    /// at this start: a source with a position per table (Kafka) doesn't check a halted one's,
+    /// and passes what the log of one brought back lost ([`Prepared::resume_at`]). A source with
+    /// one position for every table (a database's log) has nothing to tell apart.
     async fn prepare_marked(
         &self,
         checkpoint: Option<&Checkpoint>,
         tables: &[TableRef],
         marked: Option<&SourcePosition>,
+        halted: &HaltedTables,
     ) -> Result<Prepared, SourceError> {
-        let _ = marked;
+        let _ = (marked, halted);
         self.prepare(checkpoint, tables).await
     }
 
@@ -734,6 +758,18 @@ pub trait SourceConnector: Send + Sync {
 
     /// Channel D: one batched catalog read of the tracked tables.
     async fn rescan(&self, known: &[TableSchema]) -> Result<RescanReport, SourceError>;
+
+    /// The tables the configured patterns select now that a start would track or halt, and that
+    /// aren't in `known` (what the last start resolved). Asked at each heartbeat of a stream: a
+    /// table it names ends the session, and the worker runs its start again (DA-SRC-45). A table
+    /// that can't be described yet isn't named, so it is asked for again. The default names none:
+    /// a database's tables are resolved at start alone (D-M21j.2).
+    async fn added_tables(
+        &self,
+        _known: &BTreeSet<TableRef>,
+    ) -> Result<Vec<TableRef>, SourceError> {
+        Ok(vec![])
+    }
 
     /// Removes what the source created for the pipeline (PostgreSQL `auto_cleanup`: the slot and
     /// the publication). Called when a pipeline is deleted.
@@ -937,6 +973,7 @@ mod tests {
             Ok(Prepared {
                 plan,
                 added: vec![],
+                resume_at: None,
                 warnings: vec![],
                 server: None,
             })

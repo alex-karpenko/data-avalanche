@@ -11,10 +11,10 @@ use data_avalanche_config::{
     check_column_keys, check_table_set, check_unbounded_numeric,
 };
 use data_avalanche_core::{
-    ChangeStream, Checkpoint, Chunk, HaltReason, InFlightTxn, KeysetCursor, Preflight, Prepared,
-    RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint, SnapshotRead,
-    SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError, SourceOrigin,
-    SourcePosition, TableRef, TableSchema,
+    ChangeStream, Checkpoint, Chunk, HaltReason, HaltedTables, InFlightTxn, KeysetCursor,
+    Preflight, Prepared, RescanReport, ResolvedTables, RetainedLog, Row, SchemaDelta, SchemaHint,
+    SnapshotRead, SourceCapabilities, SourceConnector, SourceDetail, SourceEngine, SourceError,
+    SourceOrigin, SourcePosition, TableRef, TableSchema,
 };
 use tokio::sync::Mutex;
 
@@ -486,6 +486,7 @@ impl SourceConnector for PgConnector {
         checkpoint: Option<&Checkpoint>,
         tables: &[TableRef],
         marked: Option<&SourcePosition>,
+        _halted: &HaltedTables,
     ) -> Result<Prepared, SourceError> {
         PgConnector::prepare_marked(self, checkpoint, tables, marked).await
     }

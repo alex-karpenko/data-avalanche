@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-30
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -824,7 +824,7 @@ registry. A table's schema at start is its topic's newest message's. The positio
 | `group_id` | string | no | `data-avalanche.<id>` | PR | The consumer group the offsets are committed to, so that lag tools see the progress. Never joined: librdkafka needs a group for a manual assignment. |
 | `commit_offsets` | bool | no | `true` | R | Commit each durable position to `group_id`. The pipeline resumes from its own state either way; a failed commit is logged. |
 | `offset_reset_action` | enum `error`\|`re_snapshot` | no | `error` | R | The stored position can't be resumed: retention deleted messages the pipeline hadn't read (`KAFKA_OFFSET_OUT_OF_RANGE`), or the topics aren't the ones it read (another cluster, or a topic deleted and created again: `KAFKA_SOURCE_CHANGED`). `error` halts the pipeline with the code. `re_snapshot`: a recovery from each partition's end, the tables replayed as `snapshots.mode` says for a recovery (none under `never`, a warning naming the gap). V-163. |
-| `heartbeat` | Duration | no | `60s` | R | How often the stream looks for partitions added to its topics, reads the cluster for the stream watchdog, and refreshes the source's detail. 1 s – 10 m (V-167). |
+| `heartbeat` | Duration | no | `60s` | R | How often the pipeline looks for topics created since its start and partitions added to its topics, reads the cluster for the stream watchdog, and refreshes the source's detail. 1 s – 10 m (V-167). |
 | `envelope` | enum `debezium`\|`upsert` | no | `debezium` | PR | `debezium`: Debezium's change events (`op`, `before`, `after`, `source`); a tombstone is skipped, `op` `t` is a truncate. `upsert`: an upsert topic's rows (Debezium's `ExtractNewRecordState`, or a Kafka sink's `mirror`): a row is an upsert; a tombstone, or a row whose `__deleted` is `"true"`, is a delete. V-148. |
 | `encoding` | enum `json`\|`avro`\|`protobuf` | no | `json` | PR | `json`: `JsonConverter` with `schemas.enable`. A message without its schema halts its table: schemaless JSON is never inferred. `avro`, `protobuf`: Confluent's converters, each message's schema read from `schema_registry` by its id. V-148. |
 | `schema_registry.url` / `user` / `password` / `credentials_file` / `tls` / `subject_strategy` | as `sink.kafka.schema_registry`'s (§9.4.5) | with `avro` or `protobuf` | — / `topic` | PR | Required with encoding `avro` or `protobuf`, refused with `json` (V-156); V-157, V-158. `subject_strategy` names the subjects a topic without messages takes its table's schema from. The password is a secret. |

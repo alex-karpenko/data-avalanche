@@ -34,10 +34,10 @@ fn upstream(test: &str, kafka: &str, sink: &str) -> String {
 }
 
 /// The test's process started, and its Kafka pipeline restarted (`POST …/restart`) once the
-/// upstream pipeline has committed a message to `table`'s topic: a pipeline resolves its tables
-/// at its start, so a topic created after it is read from its next (the upstream creates it at
-/// its own start). A `read_committed` read decides, not the watermarks, which count the open
-/// transaction's messages too.
+/// upstream pipeline has committed a message to `table`'s topic (the upstream creates it at its
+/// own start). A heartbeat would find the topic too; these scenarios restart instead of waiting
+/// for one, which covers the restart's path. A `read_committed` read decides, not the
+/// watermarks, which count the open transaction's messages too.
 async fn started_after_the_topic(e: &E2e, table: &str) -> Proc {
     let mut p = e.start(&[]);
     p.ready().await;
@@ -305,6 +305,51 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
         .expect("the update");
     assert_eq!(changed["doc"], "changed");
     assert!(e.halts().await.tables.is_empty(), "no halt");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// DA-SRC-45: a pipeline started before its topics exist reads each once it does, found at a
+/// heartbeat, with no restart asked: the first topic of a pipeline that had none, copied
+/// (`initial`), then a second while the first streams, under `never`: read from its oldest
+/// message, so no gap is recorded or warned of (D-M21j.5).
+#[tokio::test]
+async fn topics_created_after_the_start_are_read_without_a_restart() {
+    require_it!();
+    let test = "ksrc_added";
+    let more = format!("e2e_{test}.more");
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+        Options {
+            // A topic's table is `<schema>.<table>` on either database.
+            tables: &format!(", snapshots: {{ mode: initial, overrides: {{ {more}: never }} }}"),
+            kafka_source: Some(&format!("{PLAINTEXT}, heartbeat: 1s")),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = e.start(&[]);
+    e.mirrored("items", &["id", "doc"]).await;
+    e.exec("CREATE TABLE more (id bigint PRIMARY KEY, n int); INSERT INTO more VALUES (7, 70);")
+        .await;
+    // The upstream reads a database, whose tables it resolves at its own start.
+    let (code, body) = p.ask(&format!("{test}_up"), "restart").await;
+    assert_eq!(code, 202, "{body}");
+    e.mirrored("more", &["id", "n"]).await;
+    e.exec("INSERT INTO more VALUES (8, 80); UPDATE items SET doc = 'A' WHERE id = 1;")
+        .await;
+    e.mirrored("more", &["id", "n"]).await;
+    e.mirrored("items", &["id", "doc"]).await;
+    assert!(e.halts().await.tables.is_empty(), "no halt");
+    let (code, v) = p.call("GET", "/v1/events?kind=table.gap").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["events"].as_array().map(Vec::len), Some(0), "{v}");
+    // A start's warnings about a table (missing changes among them) are logged under its name.
+    let log = p.log();
+    assert!(!log.contains(&format!("table {more}:")), "{log}");
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

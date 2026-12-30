@@ -9,12 +9,16 @@
 //! stream opened at, in [`ReplayChunk`]s between transactions (D-M21b.12), each row read into the
 //! table's schema as it resolved (D-M21c.7). That end is the checkpoint's offset, or for a topic
 //! the checkpoint doesn't name, the last stable offset at open; such a topic enters the position
-//! at its end, with a `KeepAlive` at open. A partition that reaches its end is paused, and its
-//! later messages are held (a dump drops them), until the table's last chunk. Every 200 ms the
-//! stream compares each replaying partition's position with its end, so a tail of transaction
-//! markers alone finishes. Then a streamed table emits its held messages and resumes its
-//! partitions, and a dump unassigns them. Offsets compare per partition, so the other tables
-//! stream on meanwhile (the contract of `SourceConnector::open_replaying`).
+//! at its end, with a `KeepAlive` at open. (Where retention passed the offset of a table a job
+//! brings back, `prepare` has moved the checkpoint to the partition's end, S-M21j.5.) A partition
+//! that reaches its end is paused, and its later messages are held (a dump drops them), until the
+//! table's last chunk. Every 200 ms the stream compares each replaying partition's position with
+//! its end, so a tail of transaction markers alone finishes. Then a streamed table emits its held
+//! messages and resumes its partitions, and a dump unassigns them. Offsets compare per partition,
+//! so the other tables stream on meanwhile (the contract of `SourceConnector::open_replaying`).
+//!
+//! A streamed table's topic the checkpoint doesn't name starts at its oldest message (D-M21j.5),
+//! and the position names each of its partitions from the open, with a `KeepAlive`.
 //!
 //! At each heartbeat the stream looks for partitions added to its topics, and moves a streamed
 //! partition's position past the transaction markers its consumer read past (a `KeepAlive`), so
@@ -199,8 +203,26 @@ impl KafkaStream {
             if replayed.contains(&topic) {
                 continue;
             }
+            // A topic the checkpoint doesn't name is new to the pipeline: read from its oldest
+            // message, which retention may have moved past offset 0 (D-M21j.5). A partition
+            // missing from one it names stays at 0: what expired there is a loss, reported.
+            let new = s.from.topic(&topic).is_none();
             for p in s.partitions.get(&topic).into_iter().flatten() {
-                add(&mut tpl, &topic, *p, s.from.next(&topic, *p))?;
+                let low = s.marks.get(&(topic.clone(), *p)).map_or(0, |(low, _)| *low);
+                // The position names every partition of it from the open, one at 0 too: a
+                // `KeepAlive` carries that, so what arrives and expires unread is a loss at the
+                // next start, not a topic new again.
+                if new {
+                    position.set(
+                        &topic,
+                        *p,
+                        PartitionOffset {
+                            next: low,
+                            fingerprint: None,
+                        },
+                    );
+                }
+                add(&mut tpl, &topic, *p, position.next(&topic, *p))?;
                 assigned.entry(topic.clone()).or_default().insert(*p);
             }
             streamed.insert(topic.clone());
