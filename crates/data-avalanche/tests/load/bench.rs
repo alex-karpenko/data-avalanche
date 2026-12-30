@@ -242,15 +242,19 @@ async fn a_failover_recovers_within_two_minutes() {
     failover("load_failover", "failover", "", o).await;
 }
 
-/// The same with the source's changes going through Kafka ([`crate::chain`]): the node that holds
-/// the pipeline reading the topics is killed, and every pipeline it held recovers. The row
-/// written after passes both pipelines.
+/// The same with the source's changes going through Kafka ([`crate::chain`]): one node holds both
+/// pipelines and is killed, so the writer's takeover (the new owner's producer fencing the old)
+/// is measured with the reader's. The row written after passes both pipelines.
+///
+/// The test's name, its pipeline's id, is `load_kafka_handover` because the ring over `n1`, `n2`
+/// and `n3` places it on `n2`, where it places [`chain::UP`]. The ring is derived from the names:
+/// `load_kafka_failover` would put the reader on `n3`.
 #[tokio::test]
 async fn a_kafka_failover_recovers_within_two_minutes() {
     require_load!();
     let (source, up) = (chain::source(), chain::up());
     let o = chain::options(&source, "");
-    failover("load_kafka_failover", "kafka_failover", &up, o).await;
+    failover("load_kafka_handover", "kafka_failover", &up, o).await;
 }
 
 async fn failover(test: &str, metric: &str, more: &str, o: Options<'_>) {
@@ -267,6 +271,11 @@ async fn failover(test: &str, metric: &str, more: &str, o: Options<'_>) {
     tokio::time::sleep(WARM_UP).await;
     let before = c.holders().await;
     let victim = before[&c.e.test].0.clone();
+    assert!(
+        before.values().all(|(holder, _)| *holder == victim) && before.len() == c.ids().len(),
+        "{test}: {victim} must hold every pipeline, and the ring moved one of them: pick another \
+         test name, which the ring places with the others. The holders: {before:?}"
+    );
     println!("acceptance: {test}: {victim} is killed; the holders: {before:?}");
     let held: Vec<(String, u64)> = before
         .into_iter()

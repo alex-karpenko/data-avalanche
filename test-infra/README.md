@@ -301,7 +301,7 @@ writes the source's changes to topics, and the test's reads them into Delta.
 | Run | What |
 |---|---|
 | `bench::kafka_lag_at_the_defaults` | the steady-state workload and knobs, both pipelines' lag sampled over the same window: the writer's p99 at most 60 s, the chain's at most the writer's plus 60 s |
-| `bench::a_kafka_failover_recovers_within_two_minutes` | the holder of the reading pipeline is killed; every pipeline it held is back within 2 minutes |
+| `bench::a_kafka_failover_recovers_within_two_minutes` | the node holding both pipelines is killed; both are back within 2 minutes on another |
 | `chaos::a_broker_outage_loses_nothing` | the broker paused (`docker pause`) for 45 s under load: every row lands, both pipelines keep their leases, neither halts |
 
 One alone is its name as the load target's filter, one run at a time with nothing else heavy beside
