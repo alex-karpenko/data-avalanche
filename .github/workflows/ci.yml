@@ -112,6 +112,7 @@ jobs:
   # builds with the feature.
   no-kafka:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -125,6 +126,10 @@ jobs:
             echo "::error::the build without the kafka feature links librdkafka"
             exit 1
           fi
+      # The documented command: alone, so that no dev-dependency's features are unified into it,
+      # as --all-targets and the tests below do.
+      - name: Check
+        run: cargo check --locked -p data-avalanche --no-default-features
       - name: Clippy
         run: cargo clippy --locked -p data-avalanche --no-default-features --all-targets -- -D warnings
       - name: Unit tests

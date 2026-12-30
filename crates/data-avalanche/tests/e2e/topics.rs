@@ -1,5 +1,6 @@
 //! The E2E suite's Kafka client (M20g): test-infra's broker and schema registry, read as a
-//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup, a failed one's at its next start.
+//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup, a failed
+//! one's at its next start.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -266,46 +267,69 @@ fn of_a_run(name: &str, test: &str) -> bool {
         })
 }
 
-/// Deletes what failed runs of `test` left: their Debezium connectors first, since a running one
-/// creates its topics again, then their topics and subjects. The E2E runs never overlap, so any
-/// is a leftover when a test starts ([`E2e::new`]).
+/// Deletes the topics and subjects failed runs of `test` left. The E2E runs never overlap, so
+/// any is a leftover when a test starts ([`E2e::new`]).
 pub async fn delete_leftovers(test: &str) {
-    delete_connectors_where(|c| of_a_run(c, test)).await;
     delete_topics_where(|t| of_a_run(t, test)).await;
     delete_subjects_where(|s| of_a_run(s, test)).await;
 }
 
-/// Deletes the connectors of test-infra's Connect that `which` picks, and waits until they're
-/// gone. Nothing when Connect doesn't answer: it runs no connector then.
-async fn delete_connectors_where(which: impl Fn(&str) -> bool) {
-    let http = reqwest::Client::builder()
+/// Deletes the Debezium connectors failed runs of `test` left: before the test's DDL and its
+/// leftover topics, since a running one may still write to them, or create them.
+pub async fn delete_leftover_connectors(test: &str) {
+    let http = http();
+    let listed = connectors(CONNECT, &http)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    for name in listed.iter().filter(|c| of_a_run(c, test)) {
+        delete_connector(CONNECT, &http, name).await;
+    }
+}
+
+/// The HTTP client of test-infra's Connect and schema registry.
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .expect("an HTTP client");
-    let Ok(listed) = http.get(format!("{CONNECT}/connectors")).send().await else {
-        return;
+        .expect("an HTTP client")
+}
+
+/// The connectors of the Connect at `base`; none when nothing listens there, as it runs none
+/// then. Any other failure is told: a connector of it may be running.
+async fn connectors(base: &str, http: &reqwest::Client) -> Result<Vec<String>, String> {
+    let url = format!("{base}/connectors");
+    let answer = match http.get(&url).send().await {
+        Ok(answer) => answer,
+        Err(e) if e.is_connect() => return Ok(vec![]),
+        Err(e) => return Err(format!("{url}: {e}")),
     };
-    let Ok(text) = listed.text().await else {
-        return;
-    };
-    let Ok(connectors) = serde_json::from_str::<Vec<String>>(&text) else {
-        return;
-    };
-    for name in connectors.iter().filter(|c| which(c)) {
-        let url = format!("{CONNECT}/connectors/{name}");
-        let _ = http.delete(&url).send().await;
-        eventually(
-            "the leftover connector is gone",
-            Duration::from_secs(30),
-            async || {
-                http.get(&url)
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
-            },
-        )
-        .await;
+    let status = answer.status();
+    let text = answer
+        .text()
+        .await
+        .map_err(|e| format!("{url}: {status}: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("{url}: {status}: {text}"));
     }
+    serde_json::from_str(&text).map_err(|e| format!("{url}: {status}: {e}: {text}"))
+}
+
+/// Deletes `name` from the Connect at `base` and waits until it's gone, sending the DELETE again
+/// while it isn't: a rebalancing Connect refuses it (409).
+pub async fn delete_connector(base: &str, http: &reqwest::Client, name: &str) {
+    let url = format!("{base}/connectors/{name}");
+    eventually(
+        "the connector is gone",
+        Duration::from_secs(30),
+        async || {
+            let _ = http.delete(&url).send().await;
+            http.get(&url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+        },
+    )
+    .await;
 }
 
 /// Deletes every topic whose name starts with `prefix`: a test's tables' and its markers topic
@@ -351,7 +375,7 @@ pub async fn delete_subjects(prefix: &str) {
 }
 
 async fn delete_subjects_where(which: impl Fn(&str) -> bool) {
-    let http = reqwest::Client::new();
+    let http = http();
     let Ok(listed) = http.get(format!("{REGISTRY}/subjects")).send().await else {
         return;
     };
@@ -384,7 +408,76 @@ pub async fn registry(path: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::of_a_run;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::{connectors, delete_connector, of_a_run};
+
+    /// A listener that answers one request with each of `answers` (a status and a body), in
+    /// order: its base URL.
+    fn listens(answers: &[(&str, &str)]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let base = format!("http://{}", listener.local_addr().expect("its address"));
+        let answers: Vec<String> = answers
+            .iter()
+            .map(|(status, body)| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("a request");
+                let _ = stream.read(&mut [0; 4096]);
+                stream.write_all(answer.as_bytes()).expect("the answer");
+            }
+        });
+        base
+    }
+
+    /// A rebalancing Connect refuses the DELETE, and the connector stays until it's sent again.
+    #[tokio::test]
+    async fn a_refused_delete_is_sent_again() {
+        let base = listens(&[
+            ("409 Conflict", ""),
+            ("200 OK", "{}"),
+            ("204 No Content", ""),
+            ("404 Not Found", ""),
+        ]);
+        delete_connector(&base, &reqwest::Client::new(), "e2e_a").await;
+    }
+
+    #[tokio::test]
+    async fn only_a_connect_that_isn_t_there_has_no_connectors() {
+        let http = reqwest::Client::new();
+        let list = async |base: String| connectors(&base, &http).await;
+        let nothing = TcpListener::bind("127.0.0.1:0")
+            .expect("a port")
+            .local_addr()
+            .expect("its address");
+        assert_eq!(list(format!("http://{nothing}")).await, Ok(vec![]));
+        assert_eq!(
+            list(listens(&[("200 OK", r#"["e2e_a"]"#)])).await,
+            Ok(vec!["e2e_a".to_owned()])
+        );
+        let refused = list(listens(&[("409 Conflict", r#"{"error_code":409}"#)])).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("409")),
+            "{refused:?}"
+        );
+        let failed = list(listens(&[("500 Internal Server Error", "[]")])).await;
+        assert!(
+            failed.as_ref().is_err_and(|e| e.contains("500")),
+            "{failed:?}"
+        );
+        let garbled = list(listens(&[("200 OK", "<html>")])).await;
+        assert!(
+            garbled.as_ref().is_err_and(|e| e.contains("<html>")),
+            "{garbled:?}"
+        );
+    }
 
     #[test]
     fn a_leftover_is_of_the_test_s_own_runs() {

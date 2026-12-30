@@ -191,6 +191,11 @@ impl E2e {
 
     /// [`Self::new`] on `source` rather than the suite's.
     pub async fn on(source: Source, test: &str, ddl: &str, o: Options<'_>) -> Self {
+        let kafka =
+            o.kafka.is_some() || o.kafka_source.is_some() || o.pipelines.contains("@TOPICS@");
+        if kafka {
+            crate::topics::delete_leftover_connectors(test).await;
+        }
         let db = Db::connect(source).await;
         let schema = format!("e2e_{test}");
         match source {
@@ -255,9 +260,7 @@ impl E2e {
             client: Client::default(),
             cleaned: false,
             sources: source_suffixes(o.pipelines),
-            kafka: o.kafka.is_some()
-                || o.kafka_source.is_some()
-                || o.pipelines.contains("@TOPICS@"),
+            kafka,
             state_apart: o.kafka.is_some(),
         };
         if e.kafka {

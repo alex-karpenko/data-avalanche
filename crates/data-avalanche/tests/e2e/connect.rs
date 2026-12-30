@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{E2e, eventually};
 use crate::source::Source;
-use crate::topics::{CONNECT, KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER};
+use crate::topics::{CONNECT, KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER, delete_connector};
 
 /// Whether this run has test-infra's Connect (`DATA_AVALANCHE_E2E_CONNECT=1`, the e2e-postgres
 /// and e2e-mysql jobs'): a Debezium scenario without it is skipped, saying so.
@@ -136,7 +136,7 @@ pub async fn debezium(
         .expect("its answer");
     let listed: Vec<String> = serde_json::from_str(&listed).expect("a list of connectors");
     for old in listed.iter().filter(|n| n.starts_with(stale)) {
-        delete(&c, old).await;
+        delete_connector(CONNECT, &c, old).await;
     }
     sweep(e).await;
     let mut config = json!({
@@ -201,26 +201,8 @@ pub async fn debezium(
 /// Deletes the test's connector and its slot and publication: before [`E2e::cleanup`], which
 /// deletes the topics.
 pub async fn remove(e: &E2e) {
-    delete(&client(), &e.topic_prefix()).await;
+    delete_connector(CONNECT, &client(), &e.topic_prefix()).await;
     drop_slot(e).await;
-}
-
-async fn delete(c: &reqwest::Client, name: &str) {
-    let _ = c
-        .delete(format!("{CONNECT}/connectors/{name}"))
-        .send()
-        .await;
-    eventually(
-        "the connector is gone",
-        Duration::from_secs(30),
-        async || {
-            c.get(format!("{CONNECT}/connectors/{name}"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
-        },
-    )
-    .await;
 }
 
 /// Drops every leftover connector slot (`e2e_*_dbz`) once no walsender holds it, and the
