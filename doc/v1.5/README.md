@@ -180,12 +180,17 @@ Collected at the release:
   is copied under `initial`, and under `never` the start warns and records a `table.gap` event, as
   it does for a table new to the pipeline. A Kafka table's repeated dumps and jobs copy what its
   topic got since the last one.
+- **Copies cut short or truncating** (M21l): an unfinished copy starts over when rows behind its
+  cursor may have changed unread, and a truncating job of a Kafka table no longer skips messages
+  after a crash.
 - **Upgrading from 1.5.0** (`runbooks/upgrade.md`, "From 1.5.0 to 1.5.1"): a MySQL or MariaDB table
   (or a PostgreSQL one under `require_existing` or `FOR ALL TABLES`) excluded and included again
   before the upgrade may lack rows, and so may a Kafka table the pipeline doesn't stream that jobs
-  or `dump_always` copied more than once: a snapshot job (for Kafka, on 1.5.1) brings them. A table
-  still excluded at the upgrade is handled by itself. `dumps.json` needs nothing at an upgrade or a
-  rollback.
+  or `dump_always` copied more than once: a snapshot job (for Kafka, on 1.5.1) brings them. So may
+  a Kafka table that a truncating job copied right after a crash, a database table whose unfinished
+  copy was left out and taken back or taken over from a job, and a `dump_initial` table whose copy
+  a lost position cut. A database table still excluded at the upgrade is handled by itself.
+  `dumps.json` needs nothing at an upgrade or a rollback.
 
 ## For the 1.5.0 release notes
 

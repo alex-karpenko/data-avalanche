@@ -117,18 +117,25 @@ are the producers'.
 Until 1.5.1 a table could lack rows with nothing said. The upgrade doesn't bring back rows already
 missed, so look for these tables:
 
-- a MySQL or MariaDB table that was excluded and then included again before the upgrade, and a
-  PostgreSQL one under `slot_management: require_existing` or a publication `FOR ALL TABLES`: it
-  may lack the changes made meanwhile;
+- a database table that was excluded and then included again before the upgrade, on MySQL or
+  MariaDB, or on PostgreSQL under `slot_management: require_existing` or a publication
+  `FOR ALL TABLES`: it may lack the changes made meanwhile;
 - a Kafka table that the pipeline doesn't stream (a `dump_*` table, or one the config doesn't
   replicate) and that was copied more than once, by snapshot jobs or `dump_always`: it may lack
-  what its topic got after the first copy.
+  what its topic got after the first copy;
+- a Kafka table that a snapshot job with `"truncate": true` copied right after a crash: it may
+  lack the changes made just before the crash;
+- a database table whose copy was not finished when the config left it out and took it back, or
+  when the config took it while a job was copying it, or a `dump_initial` table whose copy was
+  running when the position was lost (shown `copied` with part of its rows): it may lack rows, or
+  hold old versions of them.
 
 A [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) brings the rows the source still holds;
-for a Kafka table, ask it once every node runs 1.5.1. A table still excluded at the upgrade needs
-none: the first start on 1.5.1 records it, and including it later copies it (`initial`, `always`)
-or warns that its changes before now are missing (`never`). `dumps.json` needs nothing at an
-upgrade or a rollback.
+for a Kafka table, ask it once every node runs 1.5.1. A mirror keeps rows deleted meanwhile unless
+the job has `"truncate": true` (a Kafka sink's mirror refuses it). A database table still excluded
+at the upgrade needs none: the first start on 1.5.1 records it, and including it later copies it
+(`initial`, `always`) or warns that its changes before now are missing (`never`). `dumps.json`
+needs nothing at an upgrade or a rollback.
 
 ## A new config with the upgrade
 
