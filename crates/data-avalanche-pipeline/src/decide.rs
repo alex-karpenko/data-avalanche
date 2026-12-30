@@ -71,7 +71,8 @@ const FIRST_READ_GAP: &str = "the table is new to the pipeline, and snapshot mod
 /// `never`'s gap in a table whose last copy was left unfinished: the mode's own before the switch
 /// to `never` (`in_progress`, DA-SNAP-30), or a log source's that no job runs (`copy_left`).
 const UNFINISHED_GAP: &str = "the table's last copy didn't finish, and snapshot mode never takes no \
-     snapshot: rows it didn't copy may be missing; snapshot the table on demand";
+     snapshot: rows it didn't copy may be missing or hold older values; snapshot the table on \
+     demand";
 
 /// Why a job's halted keyless table isn't copied: the job clears its halt, and it streams on.
 pub(crate) const KEYLESS_HALT_CLEARED: &str = "it has no primary key, so it isn't copied: its \
@@ -259,7 +260,7 @@ mod tests {
                             w == KEYLESS_GAP
                                 || w.contains("changes before now are missing")
                                 || w.contains("resumes from are missing")
-                                || w.contains("it didn't copy may be missing"),
+                                || w.contains("it didn't copy may be missing or hold older values"),
                             "{mode:?} {plan:?} {f:?}: {w}"
                         );
                     } else {

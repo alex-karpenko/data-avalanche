@@ -169,6 +169,8 @@ Carried, not planned:
   among its writer features and needs arrow 60 (read 2026-12-30): re-run probe P12 once it is out.
 - **S-M20g.1's pause step** (a shared topic's way out pauses the pipeline first): a spec wording
   to propose separately.
+- **DA-SNAP-28 and DA-SNAP-29** (what cancelling a snapshot job leaves: a table's own unfinished
+  copy, a Kafka table's half replay) need a ruling on what a cancel does, and a plan of their own.
 - **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds.
 
 ## For the 1.5.1 release notes

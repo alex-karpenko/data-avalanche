@@ -82,7 +82,7 @@ missing.
 
 A table switched to `never` before its copy finished keeps the rows copied so far and streams on:
 the start warns and records a `table.gap` event, on every source, and a snapshot job copies the
-rest.
+rest. Until then a Kafka mirror table may also hold older values of rows the copy was replaying.
 
 ## Snapshot jobs
 

@@ -116,8 +116,9 @@ What the cancelled tables hold:
 
 In two cases a table that streams on is left wrong, with no warning and no halt:
 
-- **Its first copy, or its copy after a gap, hadn't finished when the job started.** The job's copy
-  replaced that one, so the cancel leaves the table with part of its rows.
+- **The job's copy was also the table's first copy, or its copy after a gap.** Either that copy
+  hadn't finished when the job started, and the job's copy replaced it, or the config took the table
+  while the job was copying it. The cancel leaves the table with part of its rows.
 - **It is a mirror table of a Kafka source.** The replay writes a row's past versions over its newer
   one, so the table may be left with older values of rows the replay had passed.
 

@@ -314,3 +314,42 @@ impl FakeSource { pub fn inside_config(&self, table: &TableRef); }
 - [ ] **Step 3: `doc/v1.5/README.md`**: M21j's row merged (#138); M21l's row; "For 1.5.1" in the order
   M21j, M21l, M21k, the release; the release note of Step 1's upgrade text, under the 1.5.1 notes.
 - [ ] **Step 4: Commit.** `docs: a table left out for a while, and Kafka's repeated copies (M21l)`
+
+## Deviations
+
+The reviews found more ways to the same silent loss than the plan named. Each is fixed here unless it
+says otherwise.
+
+Task 1 (`2967dee`, `670e859`, `11b9a1c`, `0cfcf91`):
+- **A table whose halt a job clears while it is left out** is recorded too: Step 4's `left_out` took only
+  tables without a halt, and the job's start removed the halt after it was computed.
+- **A table first read at a start never resumes a copy** (`by_mode`), whatever left the document. Step 4
+  asked only that a running job's copy start over; a job that had failed left its cursor behind.
+
+Task 2 (`3fe25a9`, `5c70642`, `cd1d2f7`):
+- **A copy not streamed after moves its topic's offset when it ends, and never back.** Moved at the open,
+  as in the plan's code, a topic created again shorter stopped the whole pipeline, and a copy cut short
+  left a gap under `never`.
+- **A table whose copy the pipeline halted** (a sink's rejection, `timeouts.snapshot`) is a gap under
+  `never` on Kafka too.
+- **A copy the config takes over** streams from its cursor, so a changelog doesn't hold its messages twice.
+
+Task 3 (`c4ed0a9`, `2eea0fb`):
+- The site keeps the PostgreSQL publication as a reason of `table.gap`: the start still warns of it.
+- The upgrade notes name every way a table may lack rows from before, not the two of Step 1, and
+  PostgreSQL's `require_existing` and `FOR ALL TABLES` beside MySQL and MariaDB.
+
+The whole-branch review, two fix waves (`67e7b83` to `3fbfd39`):
+- **DA-SRC-51** (new): a recovery under `re_snapshot` moved a topic the config leaves out to its end.
+- **DA-SRC-50** (new, S-M21l.5): a Kafka mirror table replayed without being emptied, its marker past the
+  checkpoint, kept old values. `SourceConnector::own_part` (new, with a default) gives a table's part of
+  a position.
+- **DA-SNAP-30** (new, S-M21l.7): a table switched to `never` with its copy unfinished said nothing.
+- A job's copy of a table outside the config starts over after a lost position or a source change.
+- **Left open, for a plan of their own:** DA-SNAP-28 (cancelling a job abandons the mode's own unfinished
+  copy) and DA-SNAP-29 (cancelling a Kafka table's copy). The first needs a fact not stored today,
+  which this milestone's constraints rule out. The runbook says what a cancel leaves.
+
+**The shared build directory.** Worktrees that share `CARGO_TARGET_DIR` overwrite each other's crates:
+cargo names them by their path inside the workspace and judges freshness by time. One new scenario first
+passed without its fix that way. Every run named above that counts was made after touching the sources.

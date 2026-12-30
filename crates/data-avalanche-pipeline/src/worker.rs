@@ -392,7 +392,8 @@ pub(crate) fn new_run(mode: WriteMode) -> Option<String> {
 enum Empty {
     /// Moves the table's marker onto `at`: the new server's position (DA-SRC-20), or the
     /// checkpoint under a log table a job just emptied (DA-SRC-48) or a mirror one the start
-    /// replays (DA-SRC-50). The marker is replaced instead of joined. A table the lake holds no marker for has nothing to move.
+    /// replays (DA-SRC-50). The marker is replaced instead of joined. A table the lake holds no
+    /// marker for has nothing to move.
     Reposition,
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
     /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
