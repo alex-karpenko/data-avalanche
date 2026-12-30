@@ -10,10 +10,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{E2e, eventually};
 use crate::source::Source;
-use crate::topics::{KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER};
-
-/// test-infra's Connect, its REST API.
-pub const CONNECT: &str = "http://127.0.0.1:58083";
+use crate::topics::{CONNECT, KAFKA_IN_DOCKER, REGISTRY_IN_DOCKER};
 
 /// Whether this run has test-infra's Connect (`DATA_AVALANCHE_E2E_CONNECT=1`, the e2e-postgres
 /// and e2e-mysql jobs'): a Debezium scenario without it is skipped, saying so.

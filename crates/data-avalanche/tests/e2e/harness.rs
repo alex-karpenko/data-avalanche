@@ -260,6 +260,9 @@ impl E2e {
                 || o.pipelines.contains("@TOPICS@"),
             state_apart: o.kafka.is_some(),
         };
+        if e.kafka {
+            crate::topics::delete_leftovers(test).await;
+        }
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
         e

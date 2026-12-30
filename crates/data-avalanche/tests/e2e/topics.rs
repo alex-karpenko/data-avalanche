@@ -1,5 +1,5 @@
 //! The E2E suite's Kafka client (M20g): test-infra's broker and schema registry, read as a
-//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup.
+//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup, a failed one's at its next start.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,7 +13,10 @@ use rdkafka::message::Message;
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::Value;
 
-use crate::harness::{E2e, KAFKA};
+use crate::harness::{E2e, KAFKA, eventually};
+
+/// test-infra's Connect (profile `connect`), its REST API.
+pub const CONNECT: &str = "http://127.0.0.1:58083";
 
 /// test-infra's schema registry.
 pub const REGISTRY: &str = "http://127.0.0.1:58081";
@@ -251,9 +254,67 @@ pub async fn cleanup_policy(topic: &str) -> String {
         .expect("a cleanup.policy")
 }
 
+/// Whether `name`, a topic, a subject or a connector, is of a run of `test`: its prefix is
+/// `e2e_<test>_<12 hex digits>` ([`E2e::topic_prefix`]), and no other test's.
+fn of_a_run(name: &str, test: &str) -> bool {
+    name.strip_prefix("e2e_")
+        .and_then(|n| n.strip_prefix(test))
+        .and_then(|n| n.strip_prefix('_'))
+        .is_some_and(|n| {
+            let run = n.bytes().take_while(u8::is_ascii_hexdigit).count();
+            run == 12 && matches!(n.as_bytes().get(12), None | Some(b'.' | b'_' | b'-'))
+        })
+}
+
+/// Deletes what failed runs of `test` left: their Debezium connectors first, since a running one
+/// creates its topics again, then their topics and subjects. The E2E runs never overlap, so any
+/// is a leftover when a test starts ([`E2e::new`]).
+pub async fn delete_leftovers(test: &str) {
+    delete_connectors_where(|c| of_a_run(c, test)).await;
+    delete_topics_where(|t| of_a_run(t, test)).await;
+    delete_subjects_where(|s| of_a_run(s, test)).await;
+}
+
+/// Deletes the connectors of test-infra's Connect that `which` picks, and waits until they're
+/// gone. Nothing when Connect doesn't answer: it runs no connector then.
+async fn delete_connectors_where(which: impl Fn(&str) -> bool) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("an HTTP client");
+    let Ok(listed) = http.get(format!("{CONNECT}/connectors")).send().await else {
+        return;
+    };
+    let Ok(text) = listed.text().await else {
+        return;
+    };
+    let Ok(connectors) = serde_json::from_str::<Vec<String>>(&text) else {
+        return;
+    };
+    for name in connectors.iter().filter(|c| which(c)) {
+        let url = format!("{CONNECT}/connectors/{name}");
+        let _ = http.delete(&url).send().await;
+        eventually(
+            "the leftover connector is gone",
+            Duration::from_secs(30),
+            async || {
+                http.get(&url)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+            },
+        )
+        .await;
+    }
+}
+
 /// Deletes every topic whose name starts with `prefix`: a test's tables' and its markers topic
 /// ([`E2e::cleanup`]).
 pub async fn delete_topics(prefix: &str) {
+    delete_topics_where(|t| t.starts_with(prefix)).await;
+}
+
+async fn delete_topics_where(which: impl Fn(&str) -> bool) {
     let consumer: BaseConsumer = client().create().expect("a client");
     let meta = consumer
         .fetch_metadata(None, Duration::from_secs(10))
@@ -262,7 +323,7 @@ pub async fn delete_topics(prefix: &str) {
         .topics()
         .iter()
         .map(|t| t.name().to_owned())
-        .filter(|t| t.starts_with(prefix))
+        .filter(|t| which(t))
         .collect();
     if topics.is_empty() {
         return;
@@ -286,6 +347,10 @@ pub async fn delete_topics(prefix: &str) {
 /// `-value`): soft, then permanently, so a run leaves none behind. What the registry doesn't
 /// answer or doesn't know is left: a test that never used it has none.
 pub async fn delete_subjects(prefix: &str) {
+    delete_subjects_where(|s| s.starts_with(prefix)).await;
+}
+
+async fn delete_subjects_where(which: impl Fn(&str) -> bool) {
     let http = reqwest::Client::new();
     let Ok(listed) = http.get(format!("{REGISTRY}/subjects")).send().await else {
         return;
@@ -296,7 +361,7 @@ pub async fn delete_subjects(prefix: &str) {
     let Ok(subjects) = serde_json::from_str::<Vec<String>>(&text) else {
         return;
     };
-    for subject in subjects.iter().filter(|s| s.starts_with(prefix)) {
+    for subject in subjects.iter().filter(|s| which(s)) {
         for suffix in ["", "?permanent=true"] {
             let _ = http
                 .delete(format!("{REGISTRY}/subjects/{subject}{suffix}"))
@@ -315,4 +380,34 @@ pub async fn registry(path: &str) -> Value {
         .await
         .expect("its answer");
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::of_a_run;
+
+    #[test]
+    fn a_leftover_is_of_the_test_s_own_runs() {
+        for name in [
+            "e2e_ksrc_0123456789ab.e2e_ksrc.items",
+            "e2e_ksrc_0123456789ab_out.e2e_ksrc.items-value",
+            "e2e_ksrc_0123456789ab._data_avalanche_markers",
+            // Debezium's record of the DDL, on MySQL and MariaDB.
+            "e2e_ksrc_0123456789ab_history",
+            "e2e_ksrc_0123456789ab-x",
+            "e2e_ksrc_0123456789ab",
+        ] {
+            assert!(of_a_run(name, "ksrc"), "{name}");
+        }
+        for name in [
+            "e2e_ksrc_up_0123456789ab.e2e_ksrc_up.items",
+            "e2e_ksrcs_0123456789ab.x.items",
+            "e2e_ksrc_0123456789abc.x.items",
+            "e2e_ksrc_0123.x.items",
+            "shop.public.orders",
+            "_schemas",
+        ] {
+            assert!(!of_a_run(name, "ksrc"), "{name}");
+        }
+    }
 }
