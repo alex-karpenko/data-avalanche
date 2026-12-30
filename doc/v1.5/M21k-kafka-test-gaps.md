@@ -9,10 +9,10 @@ resolves: []
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** the second milestone of 1.5.1 (Oleksii, 2026-12-30: "five Kafka tests gaps", then "The
+**Goal:** the third milestone of 1.5.1 (Oleksii, 2026-12-30: "five Kafka tests gaps", then "The
 S3/GCS/Azure scenario include as well"). 1.5.0 tests Kafka end to end on every PR, but never under
 load, never with Debezium's MySQL or MariaDB connector, never in the cloud or k3s jobs, and never
-without the `kafka` feature. M21k closes those six gaps:
+without the `kafka` feature. M21k closes those six gaps, and one M21l left:
 
 | # | Gap | Closed by |
 |---|---|---|
@@ -22,6 +22,7 @@ without the `kafka` feature. M21k closes those six gaps:
 | 4 | Kafka is untried from a pod, in the shipped image | Task 4: a k3s scenario |
 | 5 | No cloud scenario uses Kafka | Task 3: a fifth cloud scenario |
 | 6 | A failed test leaves its topics and subjects | Task 2: its next run deletes them |
+| 7 | M21l's DA-SRC-50 (a mirror table copied again after a crash kept old values) ran on the fakes alone | Task 1: a scenario on the broker (added 2026-12-30, Oleksii) |
 
 **Architecture:** tests, CI and test-infra only; no product code. The load, k3s and cloud runs use
 one shape: a pipeline that writes the source's changes to topics, and one that reads the topics, so
@@ -33,7 +34,7 @@ registry 8.4.1, Debezium Connect 3.8 and k3s, all in place already.
 **Spec:** D-V1.3's lag targets (`doc/research/V1_Scope_Decisions.md`); D-M20g.8 and D-M21d.9, the
 two lists of what was left out. No spec changes.
 
-**Depends on M21j, merged:** the load, k3s and Kafka-to-Kafka runs start their pipelines before the
+**Depends on M21j (#138) and M21l (#139), both merged; rebased on `71a4acf`. M21j:** the load, k3s and Kafka-to-Kafka runs start their pipelines before the
 topics exist, which only M21j finds without a restart.
 
 ## Global Constraints
@@ -93,13 +94,17 @@ topics exist, which only M21j finds without a restart.
   **Users meet it too:** a pipeline reading a data-avalanche pipeline's topics at the defaults sits
   at its `lag_target`, and `DataAvalancheReplicationLag` may fire. Task 5 adds that to the docs'
   Kafka source page: set `lag_target` to the sum, or shorten a flush. No default changes.
+- **D-M21k.10 — The crash scenario copies again by `snapshots.mode: always`, not by a job (Claude).**
+  The copy has to be asked for before the first start after the crash: that start moves the
+  checkpoint past the window. A job can only be asked of a running process. Both reach the same
+  reposition; the pipeline crate's tests cover the job.
 
 ## File map
 
 | File | Task | Change |
 |---|---|---|
 | `crates/data-avalanche/tests/e2e/connect.rs` | 1 | `source(e)`: the connector of the test's source |
-| `crates/data-avalanche/tests/e2e/kafka_source.rs` | 1, 4 | the three Debezium scenarios on every source; `PLAINTEXT` and `upstream` public |
+| `crates/data-avalanche/tests/e2e/kafka_source.rs` | 1, 4 | the three Debezium scenarios on every source; the crash before a second copy; `PLAINTEXT` and `upstream` public |
 | `crates/data-avalanche/tests/e2e/topics.rs` | 1, 2 | `KAFKA_IN_DOCKER`; `of_a_run`, `delete_leftovers`, a unit test |
 | `crates/data-avalanche/tests/e2e/harness.rs` | 2, 5 | `E2e::on` calls `delete_leftovers`; a Kafka source's state beside its lake |
 | `.github/workflows/ci.yml` | 1, 3, 4 | Connect in `e2e-mysql`; `no-kafka`; Kafka in `e2e-gcs` and `k3s` |
@@ -113,7 +118,7 @@ topics exist, which only M21j finds without a restart.
 ## Verification (where the code came from)
 
 Replayed on 2026-12-30 in a scratch worktree at `origin/main` (`f4dccb7`) with M21j's code, against
-test-infra (Docker VM of 7.65 GB).
+test-infra (Docker VM of 7.65 GB). Step 6 of Task 1 was added after, and isn't replayed.
 
 - **V1, Debezium (Task 1):** the three scenarios and the leftover test passed on MySQL 9.7 (62.7 s),
   MariaDB 12.3 (33.2 s) and PostgreSQL 19 (33.0 s). Not run: `mysql-97-nogtid`.
@@ -139,7 +144,7 @@ test-infra (Docker VM of 7.65 GB).
 
 ## Tasks
 
-### Task 1: Debezium on MySQL and MariaDB
+### Task 1: Debezium on MySQL and MariaDB, and a crash before a second copy
 
 - [ ] **Step 1: The scenarios first.** Take `postgres_only!` out of the three `debezium_*` scenarios
   and make their SQL portable: `E2e::insert_series` for `generate_series`, `CONCAT` for `||`,
@@ -157,6 +162,20 @@ test-infra (Docker VM of 7.65 GB).
   `connect`), and includes it in its logs and its `down`. The gate's row in `doc/v1.0/README.md`
   loses "and the suite on PostgreSQL".
 - [ ] **Step 5: Gates and commit.** `test(e2e): Debezium's MySQL and MariaDB connectors`
+- [ ] **Step 6: DA-SRC-50 on the broker**, `a_mirror_copied_again_after_a_crash_keeps_its_newest_rows`
+  in `kafka_source.rs`, on every source (our own Kafka sink upstream, no Debezium; a Delta mirror):
+  1. Both pipelines run (`initial`); `items` 1–3 at `'old'`, mirrored.
+  2. The reader is stopped through the API; `UPDATE items SET doc = 'new'`; the upstream writes it
+     (the topic's message count); the process ends.
+  3. It starts with `DATA_AVALANCHE_E2E_CRASH=sink_committed:1`, and the reader is resumed: its commit
+     is the first, since the upstream has nothing to write. It aborts with the table's marker past
+     the checkpoint: assert the lake holds `'new'` and the stored offset stands before the update.
+  4. It starts under `snapshots.mode: always` (the config rewritten). Every row stays `'new'`; a
+     later change arrives; no halt.
+
+  See it fail with the reposition in `phase_0` switched off (`'old'` for good), then put it back. If
+  the state can't be reached as written, say how it was reached. Commit:
+  `test(e2e): a Kafka mirror copied again after a crash keeps its newest rows (DA-SRC-50)`
 
 ### Task 2: A failed test's topics are deleted by its next run
 
