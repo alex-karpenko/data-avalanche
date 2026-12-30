@@ -105,14 +105,24 @@ curl -s -X POST https://cdc.example.internal/v1/snapshots/shop~0192f0c47b9e7c3a9
 What the cancelled tables hold:
 
 - A table the config replicates streams on when its copy didn't truncate: its rows stay as they
-  were, partly refreshed. So does a truncating job's table that was still queued: nothing was
-  emptied.
+  were, partly refreshed, except in the two cases below. So does a truncating job's table that was
+  still queued: nothing was emptied.
 - A table the job was bringing back from a halt halts again, `COPY_CANCELLED`, naming the job: its
   Delta table holds part of its rows. Copy it again, or retry the job.
 - A table a truncating job had begun to copy halts `COPY_CANCELLED` too: the job emptied its Delta
   table, which holds part of its rows. Only a table the config replicates halts.
 - A table the config doesn't replicate isn't read again, and doesn't halt: it keeps the rows the
   copy wrote.
+
+In two cases a table that streams on is left wrong, with no warning and no halt:
+
+- **The job's copy was also the table's first copy, or its copy after a gap.** Either that copy
+  hadn't finished when the job started, and the job's copy replaced it, or the config took the table
+  while the job was copying it. The cancel leaves the table with part of its rows.
+- **It is a mirror table of a Kafka source.** The replay writes a row's past versions over its newer
+  one, so the table may be left with older values of rows the replay had passed.
+
+In both, ask a new job for the table and let it finish.
 
 The cancel is recorded in the events (`action.snapshot.cancel`, with the note), and the job's end
 too (`job.cancelled`).

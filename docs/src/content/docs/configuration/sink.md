@@ -110,18 +110,17 @@ table and snapshot it again. A snapshot (the first one, or a job) appends the ta
 A changelog pipeline logs a table without a primary key too. Its log starts where the stream first
 tracks the table: the existing rows aren't copied, because a snapshot can't line a copied row up
 with the stream without a key. A start that would copy such a table warns. After a gap in the
-stream (the position lost, the source server changed), or when a PostgreSQL start adds the table to
-its publication again, the warning says its log lacks the changes made before that start that the
-stream didn't bring. MySQL and MariaDB don't warn of that gap for a table included again (under
-`always` they still warn that it isn't copied). Under a `dump_always` or `dump_initial` snapshot
-mode the table is stopped with nothing copied, with the start's warning; switched later to a mode
-that streams it, the start warns of the same gap. A snapshot job fails it with `it has no primary
-key, so it isn't copied: its changelog holds the changes the stream brought since the pipeline
-first tracked it`, and a job with `truncate: true` doesn't empty it (no `T` is appended). A job that
-names such a table while it is halted, once the table can be replicated again, clears its halt: the
-table streams from the job's start on, nothing is copied, and the job fails it with `it has no
-primary key, so it isn't copied: its halt is cleared, and its changelog lacks the changes made while
-it was halted`.
+stream (the position lost, the source server changed), when the table is included again after the
+config left it out, or when a PostgreSQL start adds it to its publication again, the warning says
+its log lacks the changes made before that start that the stream didn't bring. Under a
+`dump_always` or `dump_initial` snapshot mode the table is stopped with nothing copied, with the
+start's warning; switched later to a mode that streams it, the start warns of the same gap. A
+snapshot job fails it with `it has no primary key, so it isn't copied: its changelog holds the
+changes the stream brought since the pipeline first tracked it`, and a job with `truncate: true`
+doesn't empty it (no `T` is appended). A job that names such a table while it is halted, once the
+table can be replicated again, clears its halt: the table streams from the job's start on, nothing
+is copied, and the job fails it with `it has no primary key, so it isn't copied: its halt is
+cleared, and its changelog lacks the changes made while it was halted`.
 
 Copying the existing rows is yours to do: a one-off export of the source table, taken after the
 pipeline's first start (that start creates the lake's table, which holds the changes, not a copy

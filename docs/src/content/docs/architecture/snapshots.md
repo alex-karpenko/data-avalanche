@@ -43,6 +43,10 @@ flowchart TB
 
 - Each chunk is `chunk_size` rows (10000) in key order. The cursor is checkpointed with the flush
   that commits the chunk, so a crash resumes at the next chunk, never at the first row.
+- A copy does start over from the first row when rows before its cursor may have changed unread:
+  after a lost position or a source change, a job's copy included; and on PostgreSQL, MySQL and
+  MariaDB when the config left the table out meanwhile, or takes a table that a job is still
+  copying.
 - A row the stream changes while the snapshot runs converges: the streamed change wins over the
   chunk's older copy.
 - `parallelism` (1) tables are snapshotted at once; one table is read in order. On PostgreSQL each
@@ -59,19 +63,26 @@ flowchart TB
 
 A [Kafka source](/data-avalanche/configuration/kafka-source/) has no table to read in keyset
 chunks: its snapshot replays the table's topic from its earliest retained message, inside the
-stream and in log order, up to where the stream opened. The replay is checkpointed in chunks too,
-so a crash resumes after the last chunk committed. The copy holds what the topic still holds: a
+stream and in log order, up to where the stream opened (for a table that isn't streamed after it,
+up to the topic's end when the replay opened). The replay is checkpointed in chunks too, so a crash
+resumes after the last chunk committed. The copy holds what the topic still holds: a
 topic with time retention has lost its older messages, a compacted one keeps each key's last.
 While a table replays, its live changes wait; the other tables stream on. What halts a replay,
 and how a snapshot job copies a topic, are on the Kafka source's page
 ([Snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 
-Under `never`, a database table that a later start takes for the first time is streamed without its
-earlier rows: `initial` or a [snapshot job](#snapshot-jobs) copies them. PostgreSQL warns that they
-are missing when that start adds the table to its publication. A table the publication already
-published gets no warning, and neither does a MySQL or MariaDB table. A Kafka topic new to a
-running pipeline needs no warning: the stream reads it from its oldest retained message, so none of
-the changes it holds is missing.
+Under `never`, a database table that a later start takes for the first time, or takes back after
+the config left it out, is streamed from then on, without what came before: `initial` or a
+[snapshot job](#snapshot-jobs) copies its rows. The start warns and records a `table.gap` event, on
+every database. Under `initial` such a table is copied whole. The copy only upserts, so a row
+deleted at the source meanwhile stays in a mirror table: when the table must be exact, copy it with
+a snapshot job asked with `"truncate": true`. A Kafka topic new to a running pipeline needs no
+warning: the stream reads it from its oldest retained message, so none of the changes it holds is
+missing.
+
+A table switched to `never` before its copy finished keeps the rows copied so far and streams on:
+the start warns and records a `table.gap` event, on every source, and a snapshot job copies the
+rest. Until then a Kafka mirror table may also hold older values of rows the copy was replaying.
 
 ## Snapshot jobs
 

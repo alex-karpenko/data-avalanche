@@ -35,7 +35,7 @@ async fn ask(p: &Proc, e: &E2e, tables: &[&str]) -> (u16, Value) {
 }
 
 /// Waits until job `id` ended, and returns it.
-async fn ended(p: &Proc, id: &str) -> Value {
+pub async fn ended(p: &Proc, id: &str) -> Value {
     let path = format!("/v1/snapshots/{id}");
     eventually(
         &format!("job {id} ends"),

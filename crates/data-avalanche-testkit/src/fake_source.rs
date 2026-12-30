@@ -635,6 +635,11 @@ impl FakeSource {
         self.db().unconfigured.insert(table.clone());
     }
 
+    /// Undoes [`FakeSource::outside_config`]: the config includes the table again.
+    pub fn inside_config(&self, table: &TableRef) {
+        self.db().unconfigured.remove(table);
+    }
+
     /// `added_tables` names the catalog's tables the last start didn't resolve, as a Kafka
     /// source does; without this it names none, as a database does.
     pub fn look_for_tables(&self) {
