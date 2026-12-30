@@ -1302,6 +1302,15 @@ async fn phase_0(
             abandoned.push(table.clone());
         }
     }
+    // So does the document of a copy outside the config that this start fails, of a table never
+    // tracked: its cursor would be resumed once the config takes the table (DA-SNAP-27). A
+    // tracked one's is reset below, as the other left-out tables'.
+    abandoned.extend(
+        failed
+            .keys()
+            .filter(|t| running.contains(*t) && !configured.contains(t) && !cached.contains_key(*t))
+            .cloned(),
+    );
 
     // Persist, in this order: a restart in between redoes what follows. The gaps first: once
     // `dumps.json` drops a table or the checkpoint moves, no later start warns of its gap again,
@@ -1322,9 +1331,13 @@ async fn phase_0(
             .await?;
     }
     // The unfinished copy of a table left out starts over when the table is back: rows before its
-    // cursor change unread meanwhile. A job's running copy goes on outside the config.
+    // cursor change unread meanwhile. A job's running copy goes on outside the config, unless
+    // this start fails it.
     let mut restarted = vec![];
-    for table in left_out.iter().filter(|t| !running.contains(*t)) {
+    for table in left_out
+        .iter()
+        .filter(|t| !running.contains(*t) || failed.contains_key(*t))
+    {
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         if doc.is_some_and(|d| d.status == SnapshotStatus::InProgress && d.cursor.is_some()) {
             restarted.push(table);
@@ -1368,6 +1381,16 @@ async fn phase_0(
     let mut next = dumps.clone();
     next.extend(dumped_now);
     next.extend(left_out.iter().cloned());
+    // A table left out whose halt a job clears at this start wasn't in `left_out`, halted as it
+    // was: from here only the job's copy reads it.
+    if one_position {
+        next.extend(
+            cleared
+                .iter()
+                .filter(|t| cached.contains_key(*t) && !resolved_tables.contains_key(*t))
+                .cloned(),
+        );
+    }
     next.retain(|t| !streamed_now.contains(t));
     if next != dumps {
         core.may_write()?;
@@ -4343,6 +4366,8 @@ mod tests {
             w.ids("a"),
             st.warnings
         );
+        run_before(&w, &mysql("mode: never")).await;
+        assert_eq!(w.gaps.recorded().len(), 1, "once");
     }
 
     /// DA-SRC-47: under `never` a table a resume reads for the first time is a gap; the first
@@ -4377,6 +4402,8 @@ mod tests {
             w.ids("a"),
             st.warnings
         );
+        run_before(&w, &p).await;
+        assert_eq!(w.gaps.recorded().len(), 1, "once");
     }
 
     /// A log source keeps each table's own place, so one left out for a while isn't copied again,
@@ -4548,6 +4575,94 @@ mod tests {
         end.unwrap();
         assert!(st.halted.contains_key(&t("a")), "{:?}", st.halted);
         assert_eq!(w.source.reads(&t("a")), reads, "not copied");
+    }
+
+    /// A MySQL pipeline with the snapshot mode `m`: `a`, halted and then left out, is copied by a
+    /// job, which clears its halt; row 1 is written once the copy is done, still outside the
+    /// config, and the last start includes `a` again.
+    async fn halted_left_out_then_copied(m: &str) -> (World, Pipeline) {
+        let w = World::new(&["a", "b"]);
+        w.source.set_server(Some(server(1)));
+        let p = mysql(m);
+        run_before(&w, &p).await;
+        halted_before(&w, "a").await;
+        w.source.outside_config(&t("a"));
+        run_before(&w, &p).await;
+        w.source.load(&t("a"), rows(5..=5));
+        asked_before(&w, &["a"]).await;
+        let (end, _) = run(&w, &p, async |status| {
+            wait_until("the job's copy", || {
+                w.ids("a") == [5] && status.borrow().snapshots.is_empty()
+            })
+            .await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "s")));
+            w.source.commit(FakeTxn::new().insert(&t("b"), row(1, "b")));
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(w.docs.halts().await.unwrap().tables.is_empty(), "cleared");
+        w.source.inside_config(&t("a"));
+        run_before(&w, &p).await;
+        (w, p)
+    }
+
+    /// DA-SRC-47: the start that clears the halt of a table left out records the table, so under
+    /// `initial` it is copied when the config takes it back.
+    #[tokio::test]
+    async fn a_halt_a_job_clears_on_a_table_left_out_is_copied_under_initial() {
+        let (w, _) = halted_left_out_then_copied("mode: initial").await;
+        assert_eq!(w.ids("a"), [1, 5]);
+    }
+
+    /// DA-SRC-47: the same under `never`: the gap is recorded, once.
+    #[tokio::test]
+    async fn a_halt_a_job_clears_on_a_table_left_out_is_a_gap_under_never() {
+        let (w, p) = halted_left_out_then_copied("mode: never").await;
+        assert_eq!(w.gaps.recorded().len(), 1, "{:?}", w.ids("a"));
+        run_before(&w, &p).await;
+        assert_eq!(w.gaps.recorded().len(), 1, "once");
+    }
+
+    /// DA-SNAP-27: a job's copy that a start fails (here for its halt) leaves no cursor: the
+    /// config taking the table copies it from the first row.
+    #[tokio::test]
+    async fn a_failed_job_s_copy_starts_over_when_the_config_takes_the_table() {
+        let (w, p) = job_cut_halfway(false).await;
+        w.docs
+            .record_halt(&TableHalt {
+                table: t("a"),
+                reason: HaltReason::NotReplicable {
+                    reason: "no usable identity".into(),
+                },
+                at: w.source.wal_end(),
+                copy: true,
+            })
+            .await
+            .unwrap();
+        run_before(&w, &p).await;
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::None, "abandoned");
+        w.source.inside_config(&t("a"));
+        let p = mysql("mode: initial, chunk_size: 2");
+        assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
+    }
+
+    /// DA-SNAP-27: the same for a tracked table left out, whose job fails without a halt (here
+    /// the table is described without a key).
+    #[tokio::test]
+    async fn a_failed_job_s_copy_of_a_tracked_table_left_out_starts_over() {
+        let (w, p) = job_cut_halfway(true).await;
+        w.source.alter(&t("a"), keyless("a"));
+        run_before(&w, &p).await;
+        assert!(w.docs.halts().await.unwrap().tables.is_empty());
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        assert_eq!(doc.status, SnapshotStatus::InProgress);
+        assert!(doc.cursor.is_none(), "{doc:?}");
+        w.source.alter(&t("a"), schema("a"));
+        w.source.inside_config(&t("a"));
+        let p = mysql("mode: initial, chunk_size: 2");
+        assert_eq!(copied(&w, &p).await, [1, 2, 4, 6, 8, 10, 12]);
     }
 
     /// DA-SNAP-27: a lost position starts a `dump_initial` copy over, though the sink has the

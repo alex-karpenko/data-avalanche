@@ -376,6 +376,30 @@ mod tests {
         );
     }
 
+    /// DA-SRC-47: under `never` a table a resume reads for the first time has its own gap; a
+    /// keyless one is told it isn't copied, which is no gap.
+    #[test]
+    fn never_tells_a_first_read() {
+        let first_read = Facts {
+            first_read: true,
+            ..Facts::default()
+        };
+        assert_eq!(
+            decide(M::Never, RESUME, first_read),
+            (Decision::Stream, Some(FIRST_READ_GAP.to_owned()))
+        );
+        let keyless = Facts {
+            keyless: true,
+            ..first_read
+        };
+        let (decision, warning) = decide(M::Never, RESUME, keyless);
+        assert_eq!(
+            (decision, warning.as_deref()),
+            (Decision::Stream, Some(KEYLESS_NOT_COPIED))
+        );
+        assert!(!is_gap(KEYLESS_NOT_COPIED));
+    }
+
     /// S-M20a.6: a keyless table a dump mode stopped, streamed under another mode, is warned of
     /// its gap and isn't copied; under a dump mode it is warned as before.
     #[test]
