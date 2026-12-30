@@ -889,6 +889,59 @@ async fn a_dump_replays_and_isn_t_streamed_after() {
     delete(&topic).await;
 }
 
+/// DA-SRC-49: a table that isn't streamed after its replay (a dump, a job's copy of one outside the
+/// config) is copied to its topic's end each time, not to where its last copy ended, and the
+/// position names the new end.
+#[tokio::test]
+async fn a_second_dump_copies_what_came_since_the_first() {
+    require_it!();
+    let prefix = unique("kdump2");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 1).await;
+    let p = producer();
+    let c = connector(&pipeline(&prefix, "public.*", ""));
+    let table = TableRef::new("public", "orders");
+    let mut from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    for (round, sent) in [(1, 3), (2, 2)] {
+        for i in 0..sent {
+            send(&p, &topic, 0, json!({"op": "c", "id": round * 10 + i})).await;
+        }
+        let mut s = c
+            .open_replaying(
+                &from,
+                &[],
+                &[Replay {
+                    schema: schema_of(&table),
+                    after: None,
+                    then_stream: false,
+                    limit: 10,
+                }],
+            )
+            .await
+            .unwrap();
+        let items = take(&mut s, 2).await;
+        let end = if round == 1 { 3 } else { 5 };
+        let [
+            StreamItem::KeepAlive(position),
+            StreamItem::Replay(rows),
+            StreamItem::Replay(last),
+        ] = &items[..]
+        else {
+            panic!("round {round}: {items:#?}")
+        };
+        assert_eq!(kafka(position).next(&topic, 0), end, "round {round}");
+        assert_eq!(
+            rows.events.len() as u64,
+            end,
+            "round {round}: every message"
+        );
+        assert!(last.next.is_none());
+        s.close().await.unwrap();
+        from = Checkpoint::from(position.clone());
+    }
+    delete(&topic).await;
+}
+
 #[tokio::test]
 async fn a_restarted_replay_resumes_after_its_cursor() {
     require_it!();

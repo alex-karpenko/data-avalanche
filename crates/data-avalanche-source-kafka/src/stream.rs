@@ -232,7 +232,9 @@ impl KafkaStream {
         for r in &s.replays {
             let topic = s.template.topic(r.schema.table());
             let cursor = r.after.as_deref().map(parse_cursor).transpose()?;
-            let opened_at = s.from.topic(&topic).is_some();
+            // A table that isn't streamed after its replay (a dump, a job's copy) is copied whole:
+            // the offsets a checkpoint names it at are where its last copy ended (DA-SRC-49).
+            let opened_at = r.then_stream && s.from.topic(&topic).is_some();
             let mut rep = Replaying {
                 schema: r.schema.clone(),
                 then_stream: r.then_stream,
@@ -253,7 +255,8 @@ impl KafkaStream {
                     .copied()
                     .unwrap_or_default();
                 // The replay ends where the stream opens: the checkpoint's offset, or for a
-                // table the checkpoint doesn't name, the last stable offset now.
+                // table the checkpoint doesn't name or one that isn't streamed, the last stable
+                // offset now.
                 let end = if opened_at {
                     s.from.next(&topic, *p)
                 } else {

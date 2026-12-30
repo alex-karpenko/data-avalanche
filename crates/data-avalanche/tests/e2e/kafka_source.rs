@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::connect::{self, Converter};
 use crate::harness::{E2e, Options, Proc, eventually};
+use crate::jobs::ended;
 use crate::topics::{RegistryDown, acls, cleanup_policy, count, last, raw};
 
 /// The test broker's PLAINTEXT listener, as `source.kafka` entries.
@@ -350,6 +351,70 @@ async fn topics_created_after_the_start_are_read_without_a_restart() {
     // A start's warnings about a table (missing changes among them) are logged under its name.
     let log = p.log();
     assert!(!log.contains(&format!("table {more}:")), "{log}");
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// DA-SRC-49: each snapshot job of a topic the config excludes copies all the topic holds, what
+/// came since its last copy too, a truncating one the same.
+#[tokio::test]
+async fn a_second_job_copies_what_a_topic_got_since_the_first() {
+    require_it!();
+    let test = "ksrc_copy2";
+    let extra = format!("e2e_{test}.extra");
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a');
+         CREATE TABLE extra (id bigint PRIMARY KEY, doc text);
+         INSERT INTO extra VALUES (1, 'x'), (2, 'y');",
+        Options {
+            tables: &format!(", exclude: ['{extra}'], snapshots: {{ mode: initial }}"),
+            kafka_source: Some(&format!("{PLAINTEXT}, heartbeat: 1s")),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = e.start(&[]);
+    e.mirrored("items", &["id", "doc"]).await;
+    let topic = e.topic("extra");
+    let written = async |n: usize| {
+        eventually(
+            "the upstream wrote extra",
+            Duration::from_secs(60),
+            async || raw(&topic).len() >= n,
+        )
+        .await;
+    };
+    let copied = async |truncate: bool| {
+        let body = serde_json::json!({ "tables": [extra], "truncate": truncate }).to_string();
+        let path = format!("/v1/pipelines/{test}/snapshots");
+        let (code, _, text) = p.send(None, "POST", &path, &body).await.expect("an answer");
+        assert_eq!(code, 202, "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let job = ended(&p, v["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "completed", "{job}");
+        e.ids("extra").await
+    };
+    written(2).await;
+    assert_eq!(copied(false).await, [1, 2]);
+    e.exec("INSERT INTO extra VALUES (3, 'z')").await;
+    written(3).await;
+    assert_eq!(
+        copied(false).await,
+        [1, 2, 3],
+        "what came since the first copy"
+    );
+    e.exec("INSERT INTO extra VALUES (4, 'w')").await;
+    written(4).await;
+    assert_eq!(
+        copied(true).await,
+        [1, 2, 3, 4],
+        "emptied, then copied whole"
+    );
+    e.exec("INSERT INTO items VALUES (2, 'b')").await;
+    e.mirrored("items", &["id", "doc"]).await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

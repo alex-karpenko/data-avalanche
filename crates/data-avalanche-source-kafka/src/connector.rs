@@ -1059,8 +1059,8 @@ impl SourceConnector for KafkaConnector {
     }
 
     /// The replays run in the stream: each table's topic from its start (or after its cursor) up
-    /// to the checkpoint's offsets, or for a topic the checkpoint doesn't name, the last stable
-    /// offsets now (D-M21b.12).
+    /// to the checkpoint's offsets, or for a topic the checkpoint doesn't name or one that isn't
+    /// streamed after its replay, the last stable offsets now (D-M21b.12).
     async fn open_replaying(
         &self,
         from: &Checkpoint,

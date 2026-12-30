@@ -390,8 +390,9 @@ pub(crate) fn new_run(mode: WriteMode) -> Option<String> {
 /// A change set that carries no rows, committed at Phase 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Empty {
-    /// Moves the table's marker onto `at`, the new server's position (DA-SRC-20): the marker is
-    /// replaced instead of joined. A table the lake holds no marker for has nothing to move.
+    /// Moves the table's marker onto `at`: the new server's position (DA-SRC-20), or the
+    /// checkpoint under a log table a job just emptied (DA-SRC-48). The marker is replaced instead
+    /// of joined. A table the lake holds no marker for has nothing to move.
     Reposition,
     /// Empties the sink table before a job's copy (DA-SNAP-15): a metadata-only delete, fenced,
     /// the marker joined with `at` as any commit's. A changelog appends a `T` event whose step is
@@ -1525,23 +1526,22 @@ async fn phase_0(
         // Under the key the sink table records (`commit_empty`), which is the session's here; for
         // a sink table that records none, under the session's. The result is `true`: a keyless
         // table is never emptied (its job fails it, above), so every schema here has a key
-        // (`Ok(false)` is a reposition's).
+        // (`Ok(false)` is a reposition's of a table without one).
         // The job's id is the `T`'s step: a restart that repeats the truncate finds the table
         // holds it already (DA-SINK-23).
         // Every table to empty was picked by `truncating.contains_key`.
         let job = truncating[schema.table()].clone();
         let table = schema.table();
-        match commit_empty(
-            core,
-            &tuning,
-            table,
-            schema.identifier(),
-            &at,
-            at_seq,
-            Empty::Truncate { job },
-        )
-        .await
-        {
+        let key = schema.identifier();
+        let truncate = Empty::Truncate { job };
+        let mut emptied = commit_empty(core, &tuning, table, key, &at, at_seq, truncate).await;
+        // The emptied table holds nothing its marker names. A replay ends at the checkpoint, and
+        // the changes from there to the marker come live: the marker goes back, or the guard
+        // would skip them (DA-SRC-48). Rows read by keyset are the source's now: they need none.
+        if emptied.is_ok() && !one_position {
+            emptied = commit_empty(core, &tuning, table, key, &at, None, Empty::Reposition).await;
+        }
+        match emptied {
             Ok(_) => {}
             // A sink that refuses the truncate for good (a Kafka mirror refuses every one) halts
             // the table, its rows kept, and its job table fails; the other tables go on.
@@ -4194,6 +4194,60 @@ mod tests {
             match changelog {
                 true => assert_eq!(got[landed..], [0, 1, 2, 3, 4], "0: the truncate"),
                 false => assert_eq!(got, [1, 2, 3, 4]),
+            }
+        }
+    }
+
+    /// DA-SRC-48: a marker a crash left past the checkpoint goes back to it when a truncating job
+    /// empties a log table, so the replay and the live changes after it bring every row, a
+    /// changelog's after one `T`.
+    #[tokio::test]
+    async fn a_truncating_copy_of_a_log_table_passes_the_marker() {
+        for changelog in [false, true] {
+            let sink = match changelog {
+                true => "flush: { seconds: 0 }, write_mode: changelog",
+                false => "flush: { seconds: 0 }",
+            };
+            let p = Yaml {
+                tables: "\n      snapshots: { mode: never }",
+                sink,
+                ..Yaml::default()
+            }
+            .build();
+            let w = World::new(&["a"]);
+            w.source.replaying();
+            run_before(&w, &p).await;
+            let checkpoint = slot_lsn(&w).await;
+            for id in 1..=2 {
+                w.source
+                    .commit(FakeTxn::new().insert(&t("a"), row(id, "x")));
+            }
+            let mut crashing = deps(&w);
+            crashing.hooks = Arc::new(CrashAt(|p| matches!(p, HookPoint::SinkCommitted { .. })));
+            let end = run_with(&p, crashing, async |_| {}).await;
+            assert!(matches!(end, Err(WorkerError::Crashed(_))), "{end:?}");
+            assert_eq!(slot_lsn(&w).await, checkpoint, "behind the marker");
+            let job = SnapshotJobDoc::new(
+                "p~job1".into(),
+                vec![t("a")],
+                "ops".into(),
+                Timestamp::now(),
+            )
+            .truncating();
+            w.docs.create_snapshot_job(&job).await.unwrap();
+            let landed = events_or_ids(&w, changelog).len();
+            let (end, st) = run(&w, &p, async |status| {
+                streamed(&status, &w).await;
+                w.source.commit(FakeTxn::new().insert(&t("a"), row(4, "x")));
+                streamed(&status, &w).await;
+            })
+            .await;
+            end.unwrap();
+            assert!(st.halted.is_empty(), "{:?}", st.halted);
+            let got = events_or_ids(&w, changelog);
+            match changelog {
+                true => assert_eq!(got[landed..], [0, 1, 2, 4], "0: the truncate"),
+                false => assert_eq!(got, [1, 2, 4]),
             }
         }
     }

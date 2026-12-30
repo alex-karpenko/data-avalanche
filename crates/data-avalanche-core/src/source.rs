@@ -345,7 +345,8 @@ pub struct ReplayChunk {
     pub events: Vec<CdcEvent>,
     /// Where the replay resumes after this chunk (opaque to the pipeline, which keeps it);
     /// `None` on the last chunk, which is empty: the replay reached the position the stream
-    /// opened at, or for a table that position doesn't hold, the log's end when it opened.
+    /// opened at, or for a table that position doesn't hold or one not streamed after its
+    /// replay, the log's end when it opened.
     pub next: Option<String>,
 }
 
@@ -714,9 +715,9 @@ pub trait SourceConnector: Send + Sync {
     ) -> Result<Box<dyn ChangeStream>, SourceError>;
 
     /// [`Self::open_stream`], with `replays` run in the stream first: each table's log from its
-    /// start (or after its cursor) up to where the stream opens, as [`StreamItem::Replay`]
-    /// chunks. Called with replays only on a source whose snapshot is
-    /// [`SnapshotRead::Replay`]; a keyset source refuses them.
+    /// start (or after its cursor) up to where the stream opens (for a table not streamed after
+    /// its replay, to the log's end then), as [`StreamItem::Replay`] chunks. Called with replays
+    /// only on a source whose snapshot is [`SnapshotRead::Replay`]; a keyset source refuses them.
     ///
     /// A table's live changes come only after its last chunk (the session refuses one before).
     /// While one table replays, the source keeps the others streaming only if it compares its
