@@ -34,7 +34,7 @@ table back where it was before the job; if it can't, the table halts and says so
 **Spec:**
 - `doc/specs/Data-Flow.md`: Phase 0 step 2 (‡, §, ¶), On-Demand Snapshot ("Cancel and retry").
 - `doc/specs/System-Overview.md`: the management API's job rows.
-- **Patched** by S-M21m.1–3 below (approved by Oleksii, 2026-12-31).
+- **Patched** by S-M21m.1–4 below (approved by Oleksii, 2026-12-31).
 - The gap tracker: DA-SNAP-28, DA-SNAP-29 (§121). Evidence: V1–V9 below.
 
 ## Global Constraints
@@ -157,12 +157,12 @@ replay by reading the topic again.
   (`COPY_CANCELLED`) where it can't (Data-Flow, Cancel and retry); without a worker, the next start
   does".
 
-**S-M21m.4 — needs approval, not applied** (from fix wave 1). `Data-Flow.md`, "Cancel and retry". The
-code now keeps the record for a Kafka topic the pipeline never tracked too, which the spec doesn't say.
-From "where it left a table the pipeline had tracked incomplete" up to "tells its gap." becomes:
-> where it left a table the pipeline had tracked, or a Kafka topic, incomplete or with older row
-> versions, an unfinished snapshot stays on record, so the start that takes the table into the config
-> copies it, or, under `never`, tells its gap.
+**S-M21m.4** (from fix wave 1; approved by Oleksii, 2026-12-31, and applied). `Data-Flow.md`, "Cancel
+and retry". The code keeps the record for a Kafka topic the pipeline never tracked too. From "where it
+left a table the pipeline had tracked incomplete" up to "tells its gap." becomes:
+> where it left a table the pipeline had tracked, or a Kafka topic, incomplete, an unfinished snapshot
+> stays on record, so the start that takes the table into the config copies it, or, under `never`,
+> tells its gap.
 
 ## File map
 

@@ -2860,8 +2860,8 @@ step 2 and On-Demand Snapshot, "Cancel and retry"; `System-Overview.md`: the job
   mirror, a second copied it again, or emptied it first, and was cancelled partway: it streamed on from
   its end with old values or missing rows. (b) A job's copy of it halted, and the job was cancelled before
   it was failed. Neither told a gap. The unfinished copy now stays on record for such a topic too, and the
-  start that takes it copies it, or tells its gap. The spec's sentence names only tables the pipeline had
-  tracked: S-M21m.4 proposes the wording and **waits for approval**.
+  start that takes it copies it, or tells its gap. The spec's sentence, which named only tables the
+  pipeline had tracked, says so (S-M21m.4).
 - **Surfaced, not fixed: DA-SNAP-33** 🟡 🆕 🟥 (row in the SNAP table). A `dump_*` table left out of the
   config, copied by a job and taken back while the job still runs goes on from its cursor: rows changed
   behind it are missing, with nothing said. No cancel is in it, and the path is 1.5.1's: §121 listed it

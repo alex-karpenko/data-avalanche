@@ -1262,10 +1262,10 @@ job's tables. A queued table ends `cancelled`, as it was. A running table ends `
   halts the table too.
 
 Only a table the pipeline replicates halts. A job's copy of a table outside the config is abandoned;
-where it left a table the pipeline had tracked incomplete, an unfinished snapshot stays on record,
-so the start that takes the table back copies it, or, under `never`, tells its gap. The start that
-begins a job's copy notes on the job what a cancel would do, before the table's snapshot state
-changes.
+where it left a table the pipeline had tracked, or a Kafka topic, incomplete, an unfinished snapshot
+stays on record, so the start that takes the table into the config copies it, or, under `never`,
+tells its gap. The start that begins a job's copy notes on the job what a cancel would do, before
+the table's snapshot state changes.
 
 A table whose copy completed before the start took
 the cancel ends `completed`. With no worker running (a stopped pipeline, or one whose lease no
