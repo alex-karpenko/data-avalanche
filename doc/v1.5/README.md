@@ -189,8 +189,7 @@ Carried, not planned:
 Collected at the release:
 
 - **Cancelling a snapshot job** (M21m) puts each table back where it was before the job, or halts it
-  `COPY_CANCELLED` until a new job copies it; under `never`, a gap is told instead of the pipeline's own
-  copy. A table whose own copy the job had taken over is copied
+  `COPY_CANCELLED` until a new job copies it. A table whose own copy the job had taken over is copied
   on, or, under `never`, its gap is told; before, it streamed on with part of its rows. A Kafka table in
   a mirror that the job had half replayed halts; before, it kept old values. A table that a truncating
   job had emptied before its own copy was finished no longer halts: it is copied on.

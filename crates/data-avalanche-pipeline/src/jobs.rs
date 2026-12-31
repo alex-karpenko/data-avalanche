@@ -108,15 +108,15 @@ impl JobCopies {
         self.began.contains_key(table)
     }
 
-    /// The copy of `table` a job asks for or runs. `in_progress`: the table's snapshot document
+    /// The copy of `table` a job asks for or runs. `unfinished`: the table's snapshot document
     /// says a copy is unfinished, a job's or the pipeline's own. A job's copy that is done holds
     /// the table no more.
-    pub fn of(&self, table: &TableRef, in_progress: bool) -> JobCopy {
-        let job = self.began.get(table).filter(|_| in_progress);
-        let replays = self.asked.contains(table) || in_progress;
+    pub fn of(&self, table: &TableRef, unfinished: bool) -> JobCopy {
+        let job = self.began.get(table).filter(|_| unfinished);
+        let replays = self.asked.contains(table) || unfinished;
         JobCopy {
             before: job.and_then(|c| c.then),
-            own_unfinished: in_progress && job.is_none_or(|c| c.then == Some(IfCancelled::OwnCopy)),
+            own_unfinished: unfinished && job.is_none_or(|c| c.then == Some(IfCancelled::OwnCopy)),
             harms: self.emptied.contains(table) || (self.rewinds && replays),
         }
     }

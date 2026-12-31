@@ -460,6 +460,13 @@ Fix wave 1 (the whole-branch review and Task 3's review):
   the pipeline's own copy is unfinished, whether the job's harms). Behavior unchanged.
 - The API's `lake` keeps its words. The runbook says that an ended job shows the table as the job left it.
 
+Fix wave 2 (the re-review): **a job's copy of a Kafka topic outside the config that ran past
+`timeouts.snapshot`** into a changelog, then a second job cancelled partway, told no gap once the config
+took the topic under `never`: a start read only an `in_progress` document as an unfinished copy there, and
+now reads a `broken` one so too (`a_timed_out_copy_of_a_topic_is_owed_after_the_next_job_is_cancelled`).
+Inside the config such a copy halts its table, so the cancel halts it again
+(`a_timed_out_table_halts_again_when_its_job_is_cancelled`).
+
 **Found, not fixed: DA-SNAP-33.** A `dump_*` table left out of the config, copied by a job and taken back
 while the job runs goes on from its cursor: the changes made meanwhile to rows behind it are missing,
 with nothing said. No cancel is in it, and M21l listed it under "Not included". Measured on the crate's

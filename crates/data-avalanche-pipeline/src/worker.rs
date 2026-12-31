@@ -1330,14 +1330,18 @@ async fn phase_0(
             }
             let is_asked = asked.contains(&table);
             let doc = core.docs.table_snapshot(&table).await?.map(|v| v.doc);
-            let in_progress = doc.is_some_and(|d| d.status == SnapshotStatus::InProgress);
+            let status = doc.map(|d| d.status);
+            let in_progress = status == Some(SnapshotStatus::InProgress);
             if !is_asked && !in_progress {
                 continue;
             }
             // Nothing halts outside the config. The start that takes the table back owes it a copy
             // when its own was cut short as the config left it out, or when the job's harms it.
             let from_halt = recorded.contains(&table) || noted_from_halt.contains(&table);
-            let copy = job_copies.of(&table, in_progress);
+            // A copy that timed out is unfinished too, and its halt went with its job. Inside the
+            // config that halt stays until a job clears it, so there it is `from_halt`'s.
+            let unfinished = in_progress || status == Some(SnapshotStatus::Broken);
+            let copy = job_copies.of(&table, unfinished);
             let own = match copy.own_unfinished || copy.harms {
                 true => Decision::Snapshot {
                     resume: false,
@@ -7799,6 +7803,111 @@ mod tests {
                         assert_eq!(gaps_of_a(&w), 0, "{case}");
                     }
                 }
+            }
+        }
+    }
+
+    /// `a`'s copy ran past `timeouts.snapshot`: its document is `broken`, and the table halted, by a
+    /// job's copy outside the config (`copy`) or the table's own.
+    async fn timed_out(w: &World, copy: bool) {
+        let doc = w.docs.table_snapshot(&t("a")).await.unwrap().unwrap().doc;
+        w.docs
+            .save_table_snapshot(&TableSnapshotDoc {
+                status: SnapshotStatus::Broken,
+                ..doc
+            })
+            .await
+            .unwrap();
+        w.docs
+            .record_halt(&TableHalt {
+                table: t("a"),
+                reason: HaltReason::SnapshotTimeout { limit_secs: 1 },
+                at: w.source.wal_end(),
+                copy,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A job's copy of a topic outside the config timed out, and the source may have read the topic
+    /// to its end meanwhile. A second job takes that copy's place and is cancelled: the config
+    /// taking the topic copies it, or tells its gap, as without the second job.
+    #[tokio::test]
+    async fn a_timed_out_copy_of_a_topic_is_owed_after_the_next_job_is_cancelled() {
+        for appends in [false, true] {
+            for m in ["never", "initial"] {
+                for at_once in [false, true] {
+                    let case = format!("{m}, a changelog {appends}, at once {at_once}");
+                    let settings = format!("mode: {m}, chunk_size: 2");
+                    let p = match appends {
+                        true => changelog(&settings),
+                        false => mode(&settings),
+                    };
+                    let w = log_copy_cut_halfway(&p).await;
+                    timed_out(&w, true).await;
+                    settled(&w, &p).await;
+                    let job = w.docs.snapshot_job("p~job1").await.unwrap().unwrap().doc;
+                    assert_eq!(job.tables[0].status, JobTableStatus::Failed, "{case}");
+                    assert!(w.docs.halts().await.unwrap().tables.is_empty(), "{case}");
+                    asked_of_a(&w, "p~2", false).await;
+                    cut_at_first_commit(&w, &p).await;
+                    let job = w.docs.snapshot_job("p~2").await.unwrap().unwrap().doc;
+                    let noted = job.tables[0].if_cancelled;
+                    cancelled_before(&w, "p~2").await;
+                    if !at_once {
+                        settled(&w, &p).await;
+                    }
+                    let replays = w.source.replays().len();
+                    w.source.inside_config(&t("a"));
+                    let st = settled(&w, &p).await;
+                    assert!(st.halted.is_empty(), "{case}: {:?}", st.halted);
+                    match m {
+                        "never" => assert_eq!(gaps_of_a(&w), 1, "{case}, noted {noted:?}"),
+                        _ => {
+                            let replay = &w.source.replays()[replays][0];
+                            assert_eq!(replay.after, None, "{case}: from the log's start");
+                            assert_eq!(gaps_of_a(&w), 0, "{case}");
+                        }
+                    }
+                    assert_eq!(noted, Some(IfCancelled::OwnCopy), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Inside the config a copy that timed out halted its table, and only a job clears that halt:
+    /// the job's cancel brings a halt back, on every source and in both write modes.
+    #[tokio::test]
+    async fn a_timed_out_table_halts_again_when_its_job_is_cancelled() {
+        for log in [false, true] {
+            for appends in [false, true] {
+                let case = format!("a log {log}, a changelog {appends}");
+                let settings = "mode: initial, chunk_size: 2";
+                let p = match appends {
+                    true => changelog(settings),
+                    false => mode(settings),
+                };
+                let w = match log {
+                    true => {
+                        let w = World::new(&["a", "b"]);
+                        w.source.replaying();
+                        old_then_new(&w);
+                        w
+                    }
+                    false => even_rows(false),
+                };
+                cut_at_first_commit(&w, &p).await;
+                timed_out(&w, false).await;
+                asked_of_a(&w, "p~1", false).await;
+                cut_at_first_commit(&w, &p).await;
+                assert!(w.docs.halts().await.unwrap().tables.is_empty(), "{case}");
+                cancelled_before(&w, "p~1").await;
+                let st = settled(&w, &p).await;
+                assert_eq!(
+                    st.halted.get(&t("a")),
+                    Some(&cancelled_copy("p~1")),
+                    "{case}"
+                );
             }
         }
     }

@@ -2861,7 +2861,8 @@ step 2 and On-Demand Snapshot, "Cancel and retry"; `System-Overview.md`: the job
   its end with old values or missing rows. (b) A job's copy of it halted, and the job was cancelled before
   it was failed. Neither told a gap. The unfinished copy now stays on record for such a topic too, and the
   start that takes it copies it, or tells its gap. The spec's sentence, which named only tables the
-  pipeline had tracked, says so (S-M21m.4).
+  pipeline had tracked, says so (S-M21m.4). The re-review found, and fix wave 2 fixed, the same silence
+  for a changelog when the first job's copy had timed out (`broken`) before the second was cancelled.
 - **Surfaced, not fixed: DA-SNAP-33** 🟡 🆕 🟥 (row in the SNAP table). A `dump_*` table left out of the
   config, copied by a job and taken back while the job still runs goes on from its cursor: rows changed
   behind it are missing, with nothing said. No cancel is in it, and the path is 1.5.1's: §121 listed it
