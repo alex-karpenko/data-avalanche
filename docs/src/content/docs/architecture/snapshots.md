@@ -46,7 +46,8 @@ flowchart TB
 - A copy does start over from the first row when rows before its cursor may have changed unread:
   after a lost position or a source change, a job's copy included; and on PostgreSQL, MySQL and
   MariaDB when the config left the table out meanwhile, or takes a table that a job is still
-  copying.
+  copying (not under a `dump_*` mode: see
+  [What a job does](/data-avalanche/runbooks/snapshot-jobs/#what-a-job-does)).
 - A row the stream changes while the snapshot runs converges: the streamed change wins over the
   chunk's older copy.
 - `parallelism` (1) tables are snapshotted at once; one table is read in order. On PostgreSQL each

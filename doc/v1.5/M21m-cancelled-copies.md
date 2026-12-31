@@ -79,15 +79,28 @@ table back where it was before the job; if it can't, the table halts and says so
 - **D-M21m.5 — A job that takes a copy over answers for it (Claude).** The new job's note starts from
   the old one's: `halts` stays `halts`.
 - **D-M21m.6 — A table left out of the config keeps an unfinished snapshot (Claude)**, with no cursor,
-  when the cancelled copy left it incomplete and the pipeline knew it. The start that takes it back then
-  copies it, or tells its gap, by the rules M21l made. No new state.
+  when the cancelled copy left it incomplete and the pipeline had tracked it. The start that takes it
+  back then copies it, or tells its gap, by the rules M21l made. No new state. Nothing halts out there,
+  so the note of a copy that empties the table, or replays a log over a mirror, is `own_copy`: the
+  pipeline owes the table a copy once it is back. Only a halt the job had cleared, or a `halts` noted
+  before the config left the table out, stays `halts`.
 - **D-M21m.7 — Too much rather than too little (Claude).** Accepted, as each errs to a visible side:
   - a Kafka mirror table halts even if the cancel came before the replay's first commit, as a truncating
     job's does today;
   - after a crash between the copy's document and the job's record, a whole table may be copied once
     more, or a gap told that isn't one;
-  - for a table outside the config, the API may say `halts` where nothing will halt, as the console
-    says of a truncating job today.
+  - a table a job emptied, or replayed over a mirror, outside the config, and that the config takes back,
+    is copied once more, or its gap told, where a halt would have waited for a new job;
+  - under `never`, a truncating job that begins at the very start that takes a table into the config is
+    noted `halts`;
+  - a job that emptied a whole table inside the config still halts it when it is cancelled after the
+    config left the table out and took it back;
+  - a crash of the start that begins a second job's copy, while the first job's finished copy still reads
+    running, may note `halts` on a whole table;
+  - a truncating job 1.5.1 began on a table outside the config is noted `halts`, so its cancel halts the
+    table if the config has taken it;
+  - a dump's own first copy that a job took over starts over after the cancel, instead of going on from
+    where the job got to: `dumps.json` doesn't say whether the job read the table outside the config.
 - **D-M21m.8 — What can't be known isn't guessed (Claude).** A job begun on 1.5.1 has no note, so a
   cancel on 1.5.2 can't tell that the pipeline owed the table a copy. The upgrade page says so.
 - **D-M21m.9 — A rollback needs no step (Claude).** 1.5.1 skips a job whose document it can't decode,
@@ -366,3 +379,53 @@ impl Jobs {
 - [ ] **Step 5: `doc/v1.5/README.md`**: "For 1.5.2" (this milestone, then the release), its row, the two
   gaps out of "Carried, not planned", and the notes for 1.5.2: the rule, and the upgrade page's section.
 - [ ] **Step 6: Commit.** `docs: what cancelling a snapshot job does to its tables (M21m)`
+
+## Deviations
+
+What the reviews and the rulings changed, by task.
+
+Task 1 (`383d375`, `34ae87e`):
+- **`COPY_CANCELLED`'s text says "a job had brought it back…"**, where Step 4 has "the job": a second job
+  answers for the first (D-M21m.5).
+- `a_job_says_what_a_cancel_does` also has a job 1.5.1 began: a halt cleared, and no note.
+
+Task 2 (`8c0e09e`, `97858ec`):
+- **A table the config takes from a job is copied on, or its gap told, not halted** (`8c0e09e`), also when
+  the job had emptied it or replayed it over a mirror. Step 5 halted it, against S-M21m.1's second
+  bullet: the implementer stopped, and the spec won.
+- **`Jobs::emptied` is gone** (`8c0e09e`). What harms a table is a truncating job's queued copy, or a
+  replay over a mirror; a running truncating copy answers through `held`.
+- **A job's copy that is done holds the table no more** (`8c0e09e`): a later copy the pipeline owes isn't
+  halted by that job's cancel.
+- **The lost answer on a failed write** (Critical, found by the review, reproduced, fixed in `97858ec`).
+  The start that took a cancel together with a table kept "copy it" in memory only. One failed write
+  before the job ended, and the next start dropped the copy: rows missing, nothing said. Now the
+  cancelled job gets the `own_copy` note too, before the documents, for every table of its that the
+  start copies.
+- **Outside the config the note is `own_copy`** (`97858ec`), not `halts`: a table taken back halted or was
+  copied by the timing of the cancel. D-M21m.6 and D-M21m.7 say so now.
+- **A cancelled job's copy of a table `dumps.json` holds starts over** (`97858ec`), under a
+  `dump_*` mode too.
+- **A halt a first job cleared comes back** when the job after it is cancelled, and **a changelog table
+  taken from a cancelled replay under `never` has its gap told** (both `97858ec`).
+- **The random histories gained failing writes** (a throwaway test, as V4): one of a start's first 14 store
+  writes fails in about half the starts; a `dump_initial` variant; the log's table left out and taken
+  back. `8c0e09e`: 2 silent of 400 in one variant, both the lost answer. With the fix: none of 2,000 in
+  each of 5 variants. Their limits: the `dump_initial` variant's rows never change, and under `never`
+  any gap told in a history counts as said.
+
+Task 3:
+- **The dialog's own-copy line** covers a table outside the config, which is copied once it is back:
+  "isn't whole without the job's copy", and "A table the config leaves out waits until it is back."
+- **The dialog wraps long names** (`Joints`): three long table names in one line ran out of it at 1280 px,
+  before this milestone too.
+- **The upgrade page names more than Step 3's three cases**: a table left out that a cancelled job had
+  emptied, or was bringing back from a halt; and a job begun on 1.5.1 can still leave Step 3's (b), not
+  only its (a), when 1.5.2 takes the cancel.
+
+**Found, not fixed: DA-SNAP-33.** A `dump_*` table left out of the config, copied by a job and taken back
+while the job runs goes on from its cursor: the changes made meanwhile to rows behind it are missing,
+with nothing said. No cancel is in it, and M21l listed it under "Not included". Measured on the crate's
+fakes (a throwaway test): letting the job finish first doesn't help a `dump_initial` table, as a copy
+outside the config isn't streamed; a new job, once the config has the table, makes it whole. The
+snapshot-jobs runbook says so.

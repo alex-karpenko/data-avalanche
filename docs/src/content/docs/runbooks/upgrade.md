@@ -144,6 +144,37 @@ at the upgrade needs none: the first start on 1.5.1 records it, and including it
 (`initial`, `always`) or warns that its changes before now are missing (`never`). `dumps.json`
 needs nothing at an upgrade or a rollback.
 
+## From 1.5.1 to 1.5.2: tables a cancelled job left
+
+Until 1.5.2, cancelling a snapshot job could leave a table wrong with nothing said. Now such a table is
+copied on, or halts ([Cancel a job](/data-avalanche/runbooks/snapshot-jobs/#cancel-a-job)). The upgrade
+doesn't put right what an earlier cancel left, so look for these tables:
+
+- a table whose own copy a job without `"truncate": true` had taken over when it was cancelled: the
+  table's first copy, or its copy after a lost position, wasn't finished when the job began, or the
+  config took the table while the job was copying it. It may lack rows;
+- under `snapshots.mode: never`, a table whose job began at the start that found the position lost, and
+  was cancelled. It may lack rows, and no gap was told;
+- a table that two jobs asked for at the same moment, one of them with `"truncate": true`, both
+  cancelled. It may lack rows;
+- a Kafka table in a mirror whose job without `"truncate": true` was cancelled. Its rows may hold older
+  values;
+- a table the config left out, whose cancelled job had emptied it or was bringing it back from a halt,
+  once the config takes it back: a Kafka table, or one under `dump_initial`. It may lack rows.
+
+Once the config has the table, a new [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) that
+finishes puts it right (a Kafka table, with what its topic still holds).
+
+Let a job that runs at the upgrade finish. 1.5.1 didn't record what its cancel would do, so a cancel on
+1.5.2 can still leave a table as in the first three cases. And if the job has `"truncate": true`
+and the config takes a table that it is copying from outside the config, a cancel then halts the table
+(`COPY_CANCELLED`) until a new job copies it.
+
+A 1.5.1 node can't read a job in which 1.5.2 recorded what a cancel would do. After going back to
+1.5.1, or on a 1.5.1 node while the others roll, such a job is missing from the lists, and its tables
+are copied as their `snapshots.mode` says. Under `never` they aren't: the start warns and records a
+`table.gap` event, so copy the table again. A table the config leaves out isn't copied further.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see
