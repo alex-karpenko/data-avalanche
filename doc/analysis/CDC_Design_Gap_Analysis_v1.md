@@ -2817,6 +2817,26 @@ only: no product code, no spec change, no gap row opened or closed.
 
 Open (v1): 0, unchanged.
 
+## 123. 1.5.1 released (2026-12-31)
+
+`v1.5.1` is tagged on `ec80983` (#141's merge commit); `release.yml` run 52931947896 published the
+images (`1.5.1`, `1.5` and `latest`, amd64 and arm64), the chart and the GitHub release on 2026-12-31
+(`doc/v1.5/v1.5.1-release.md`). The release found no gap in the product. The upgrade from 1.5.0 and
+the rollback ran on Kubernetes under writes, with a Kafka source among the pipelines for the first
+time: no row missing or doubled, no pipeline in `error`, and a MySQL table left out on 1.5.0 and
+included again on 1.5.1 came back whole (DA-SRC-47). Three faults of the tests were fixed: the schema
+registry's health check ran a `python3` its 8.4.2 image no longer has, the console's browser flows
+expected PostgreSQL on every source, and five tests took a port they had let go for one nobody
+answers on.
+
+Nothing waits for the next release's refresh. The 7 open Dependabot alerts are the prototypes'.
+
+Carried past 1.5.1: DA-SNAP-28 and DA-SNAP-29 (what cancelling a snapshot job leaves; they need a
+ruling), DA-SINK-22 (waits for delta-rs's `domainMetadata`), and what `doc/v1.5/README.md` lists
+under "Carried, not planned".
+
+Open (v1): 0, unchanged.
+
 ---
 
 ### Counts (by status)
