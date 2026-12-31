@@ -113,21 +113,28 @@ pub fn unique_prefix(test: &str) -> String {
     format!("data-avalanche-it/{test}/{}", uuid::Uuid::new_v4())
 }
 
-/// Deletes every object under `prefix` (test cleanup). Panics on a storage error.
+/// Deletes every object under `prefix` (test cleanup). A storage error is tried again twice (a real
+/// cloud answers 503 now and then), then panics.
 pub async fn delete_prefix(store: &dyn ObjectStore, prefix: &str) {
     let prefix = object_store::path::Path::from(prefix);
-    let keys: Vec<_> = store
-        .list(Some(&prefix))
-        .map_ok(|m| Ok(m.location))
-        .try_collect()
-        .await
-        .expect("list for cleanup");
-    let deleted: Vec<_> = store
-        .delete_stream(Box::pin(futures_util::stream::iter(keys)))
-        .try_collect()
-        .await
-        .expect("delete for cleanup");
-    drop(deleted);
+    let delete = async || {
+        let keys: Vec<_> = store
+            .list(Some(&prefix))
+            .map_ok(|m| Ok(m.location))
+            .try_collect()
+            .await?;
+        store
+            .delete_stream(Box::pin(futures_util::stream::iter(keys)))
+            .try_collect::<Vec<_>>()
+            .await
+    };
+    for _ in 0..2 {
+        if delete().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    delete().await.expect("list and delete for cleanup");
 }
 
 /// The value of a required environment variable for a real-cloud test.
