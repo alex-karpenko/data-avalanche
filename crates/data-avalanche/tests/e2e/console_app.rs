@@ -176,10 +176,15 @@ async fn the_pipelines_pages_and_their_actions_in_a_browser() {
         &console(""),
     )
     .await;
+    let source = match e.source {
+        Source::Postgres { .. } => "PostgreSQL",
+        Source::Mysql(_) => "MySQL",
+    };
     let env = [
         ("DA_USER", "ops"),
         ("DA_PASSWORD", "s3cret"),
         ("DA_PIPELINE", e.test.as_str()),
+        ("DA_SOURCE", source),
     ];
     playwright("pipelines.spec.ts", p.port(), &env).await;
     assert!(p.terminate().await.success());
