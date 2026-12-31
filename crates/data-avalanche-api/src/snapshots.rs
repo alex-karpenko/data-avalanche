@@ -192,6 +192,7 @@ fn job_json(p: &Pipeline, j: &SnapshotJobDoc, now: Timestamp) -> Value {
             "started_at": t.started_at,
             "ended_at": t.ended_at,
             "from_halt": t.from_halt,
+            "if_cancelled": j.if_cancelled(t),
             "lake": lake(j.truncate, t),
             "error": t.error,
         })).collect::<Vec<_>>(),
@@ -413,9 +414,10 @@ fn trimmed(note: Option<String>) -> Option<String> {
 }
 
 /// `POST /v1/snapshots/{job_id}/cancel` (D-M13c.2): records who cancelled the job and why, then
-/// asks the pipeline's restart, whose start ends the job's unended tables; a copy of a table the
-/// job brought back from a halt, or one a truncating job had begun to copy, halts it,
-/// `COPY_CANCELLED`. A pipeline stopped, or whose lease no node holds, ends them at its next
+/// asks the pipeline's restart, whose start ends the job's unended tables. A table goes back to
+/// where it was before the job, or halts, `COPY_CANCELLED`, where only a whole copy puts it right:
+/// the job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a
+/// mirror. A pipeline stopped, or whose lease no node holds, ends them at its next
 /// start. 202 `cancelling`; 200 when it was cancelled already; 409 once it ended; 503 when the
 /// restart can't be asked (the cancel stays recorded).
 pub(crate) async fn cancel(
@@ -832,8 +834,8 @@ mod tests {
 
     use data_avalanche_core::TableRef;
     use data_avalanche_state::{
-        Acquired, DesiredState, Holder, JobCancel, JobStatus, JobTable, JobTableStatus,
-        PipelineDocs, SnapshotJobDoc,
+        Acquired, DesiredState, Holder, IfCancelled, JobCancel, JobStatus, JobTable,
+        JobTableStatus, PipelineDocs, SnapshotJobDoc,
     };
     use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
     use jiff::{SignedDuration, Timestamp};
@@ -940,6 +942,7 @@ mod tests {
                 "started_at": null,
                 "ended_at": null,
                 "from_halt": null,
+                "if_cancelled": null,
                 "lake": "as_before",
                 "error": null,
             })
@@ -1335,6 +1338,38 @@ mod tests {
             "partial",
             "a job a 1.0 node started records no start"
         );
+    }
+
+    /// What a cancel does to each table (S-M21m.1), as the console's dialog tells it.
+    #[tokio::test]
+    async fn a_job_says_what_a_cancel_does_to_each_table() {
+        let (addr, _lone, docs, _dir) = served().await;
+        recorded(
+            &docs,
+            "orders~01",
+            &[
+                ("orders", JobTableStatus::Running),
+                ("items", JobTableStatus::Queued),
+            ],
+        )
+        .await;
+        let said = async || {
+            let (_, one) = json_of(addr, "GET", "/v1/snapshots/orders~01").await;
+            [
+                one["tables"][0]["if_cancelled"].clone(),
+                one["tables"][1]["if_cancelled"].clone(),
+            ]
+        };
+        assert_eq!(said().await, [Value::Null, Value::Null]);
+        for (then, text) in [
+            (IfCancelled::OwnCopy, "own_copy"),
+            (IfCancelled::Halts, "halts"),
+        ] {
+            docs.update_snapshot_job("orders~01", |j| j.tables[0].if_cancelled = Some(then))
+                .await
+                .unwrap();
+            assert_eq!(said().await, [json!(text), Value::Null]);
+        }
     }
 
     #[test]

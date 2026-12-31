@@ -133,6 +133,23 @@ pub struct JobTable {
     /// The code of the halt the job's start cleared: the job was bringing the table back from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_halt: Option<String>,
+    /// What a cancel does to the table while its copy isn't done, where the copy can't just be
+    /// dropped ([`SnapshotJobDoc::if_cancelled`]). Noted by the start that begins the copy, and
+    /// dropped when the table ends: a 1.5.1 reader skips a job that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_cancelled: Option<IfCancelled>,
+}
+
+/// What cancelling a job does to a table whose copy it began, when the table can't just stream on
+/// (Data-Flow, Cancel and retry): a cancel puts the table back where it was, or halts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfCancelled {
+    /// The pipeline owed the table a copy of its own, which the job's took the place of: the copy
+    /// goes on as the pipeline's, as the table's snapshot mode has it.
+    OwnCopy,
+    /// The copy took from the table what only a whole copy gives back: the table halts.
+    Halts,
 }
 
 impl JobTable {
@@ -147,6 +164,7 @@ impl JobTable {
             ended_at: None,
             estimate: None,
             from_halt: None,
+            if_cancelled: None,
         }
     }
 
@@ -156,6 +174,7 @@ impl JobTable {
         self.status = status;
         self.error = error;
         self.ended_at = Some(now);
+        self.if_cancelled = None;
     }
 }
 
@@ -207,6 +226,20 @@ impl Document for SnapshotJobDoc {
 }
 
 impl SnapshotJobDoc {
+    /// What a cancel now does to `t`, one of this job's tables; `None` when the table streams on as
+    /// it was. A job an older release began notes nothing: its truncate and its cleared halt say.
+    pub fn if_cancelled(&self, t: &JobTable) -> Option<IfCancelled> {
+        if t.status.is_ended() {
+            return None;
+        }
+        let began = t.status == JobTableStatus::Running || t.started_at.is_some();
+        match t.if_cancelled {
+            _ if t.from_halt.is_some() => Some(IfCancelled::Halts),
+            None if self.truncate && began => Some(IfCancelled::Halts),
+            noted => noted,
+        }
+    }
+
     /// A job just asked for: it and every table queued.
     pub fn new(
         job_id: String,
@@ -871,6 +904,63 @@ mod tests {
         doc.tables.clear();
         assert!(!doc.settle(t(8)), "no tables: queued, as it was");
         assert_eq!(doc.status, JobStatus::Queued);
+    }
+
+    /// What a cancel does to a job's table: the start's note, but a table brought back from a
+    /// halt, or one a truncating job began, halts whatever the note; an ended one is left alone.
+    #[test]
+    fn a_job_says_what_a_cancel_does() {
+        let at = Timestamp::now();
+        let job = SnapshotJobDoc::new(
+            "p~1".into(),
+            vec![TableRef::new("s", "a")],
+            "ops".into(),
+            at,
+        );
+        let says = |truncate: bool, change: fn(&mut JobTable)| {
+            let mut j = job.clone();
+            j.truncate = truncate;
+            change(&mut j.tables[0]);
+            j.if_cancelled(&j.tables[0])
+        };
+        let running = |t: &mut JobTable| t.status = JobTableStatus::Running;
+        assert_eq!(says(false, |_| {}), None);
+        assert_eq!(says(false, running), None);
+        assert_eq!(says(true, |_| {}), None, "nothing emptied yet");
+        assert_eq!(says(true, running), Some(IfCancelled::Halts));
+        assert_eq!(
+            says(true, |t| t.started_at = Some(Timestamp::now())),
+            Some(IfCancelled::Halts),
+            "noted before the truncate"
+        );
+        for (then, truncate) in [(IfCancelled::OwnCopy, true), (IfCancelled::Halts, false)] {
+            let mut j = job.clone();
+            j.truncate = truncate;
+            j.tables[0].status = JobTableStatus::Running;
+            j.tables[0].if_cancelled = Some(then);
+            assert_eq!(j.if_cancelled(&j.tables[0]), Some(then));
+            j.tables[0].from_halt = Some("TABLE_DROPPED".into());
+            assert_eq!(j.if_cancelled(&j.tables[0]), Some(IfCancelled::Halts));
+            j.tables[0].end(JobTableStatus::Cancelled, None, at);
+            assert_eq!(j.if_cancelled(&j.tables[0]), None);
+            assert_eq!(j.tables[0].if_cancelled, None, "dropped at its end");
+        }
+    }
+
+    /// A job without the note is written as 1.5.1 writes it, so 1.5.1 reads it.
+    #[test]
+    fn a_job_table_without_the_note_has_no_field_of_it() {
+        let table = JobTable::queued(TableRef::new("s", "a"));
+        let json = serde_json::to_value(&table).unwrap();
+        assert!(json.get("if_cancelled").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<JobTable>(json).unwrap(), table);
+        let noted = JobTable {
+            if_cancelled: Some(IfCancelled::OwnCopy),
+            ..table
+        };
+        let json = serde_json::to_value(&noted).unwrap();
+        assert_eq!(json["if_cancelled"], "own_copy");
+        assert_eq!(serde_json::from_value::<JobTable>(json).unwrap(), noted);
     }
 
     /// A job whose table was cancelled ends cancelled once no table is queued or running,

@@ -2849,7 +2849,7 @@
         "tags": [
           "snapshots"
         ],
-        "summary": "Cancel a job: the pipeline's next start ends its unended tables; a table it was bringing back from a halt, or a truncating job had begun to copy, halts, COPY_CANCELLED",
+        "summary": "Cancel a job: the pipeline's next start ends its unended tables; a table goes back to where it was before the job, or halts, COPY_CANCELLED",
         "parameters": [
           {
             "name": "job_id",

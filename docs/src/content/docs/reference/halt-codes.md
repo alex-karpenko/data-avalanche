@@ -106,7 +106,7 @@ The table's snapshot ran past `source.timeouts.snapshot`.
 
 ### `COPY_CANCELLED`
 
-A snapshot job that was bringing the table back was cancelled before its copy completed.
+A snapshot job of the table was cancelled, and only a whole copy puts the table right: the job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a mirror.
 
 [What to do](/data-avalanche/runbooks/halted-table/#2-fix-the-cause)
 
