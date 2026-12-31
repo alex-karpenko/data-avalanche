@@ -1294,7 +1294,8 @@ async fn the_detail_shows_each_partition_and_the_offsets_are_committed_for_lag_t
     }
     let at = last_commit(&take(&mut s, 2).await);
     s.acknowledge(&at).await.unwrap();
-    // The statistics come every second (the heartbeat); the detail reads the last.
+    // The statistics come every second (the heartbeat); the detail reads the last, which may
+    // predate the two messages.
     let deadline = tokio::time::Instant::now() + T;
     let d = loop {
         tokio::select! {
@@ -1302,11 +1303,17 @@ async fn the_detail_shows_each_partition_and_the_offsets_are_committed_for_lag_t
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
         if let Some(SourceDetail::Kafka(d)) = c.detail().await.unwrap()
-            && d.topics.first().is_some_and(|t| !t.partitions.is_empty())
+            && d.topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .is_some_and(|p| p.high_watermark == Some(2))
         {
             break d;
         }
-        assert!(tokio::time::Instant::now() < deadline, "no detail");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no detail of both messages"
+        );
     };
     let group = format!("data-avalanche.{prefix}");
     assert_eq!(d.group.as_deref(), Some(group.as_str()));

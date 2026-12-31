@@ -2840,8 +2840,9 @@ Open (v1): 0, unchanged.
 ## 124. 1.5.2 M21m: cancelled copies (2026-12-31)
 
 M21m (`doc/v1.5/M21m-cancelled-copies.md`), built 2026-12-31 (`383d375`, `34ae87e`, `8c0e09e`,
-`97858ec`, `eed100f` and the docs' commit). The spec patches S-M21m.1–3 (`doc/specs/Data-Flow.md`: Phase 0
-step 2 and On-Demand Snapshot, "Cancel and retry"; `System-Overview.md`: the job rows) are applied.
+`97858ec`, `eed100f` and the docs' commit), merged 2026-12-31 (#143). The spec patches S-M21m.1–4
+(`doc/specs/Data-Flow.md`: Phase 0 step 2 and On-Demand Snapshot, "Cancel and retry";
+`System-Overview.md`: the job rows) are applied.
 - **The rule** (Oleksii, D-M21m.1): cancelling a snapshot job puts a table back where it was before the
   job; if it can't, the table halts `COPY_CANCELLED`.
 - **Fixed:** DA-SNAP-28 and DA-SNAP-29 (§121), and two more ways to the same silent loss, found by the
