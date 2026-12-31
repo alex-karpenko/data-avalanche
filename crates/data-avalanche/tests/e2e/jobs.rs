@@ -412,7 +412,9 @@ async fn a_table_s_first_copy_outlives_a_cancelled_job() {
             },
             "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
             Options {
-                tables: ", snapshots: { mode: initial, chunk_size: 50 }",
+                // 67 chunks, a MERGE each: the copy outlasts the restart that takes the cancel
+                // (2 to 3 s) several times over, and still ends within the minute a wait allows.
+                tables: ", snapshots: { mode: initial, chunk_size: 15 }",
                 ..Options::default()
             },
         )
