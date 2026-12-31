@@ -1329,10 +1329,7 @@ mod tests {
     async fn without_its_keys_no_token_verifies() {
         let idp = Issuer::start().await;
         let mut api = idp.api("roles");
-        // A port nothing listens on.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/jwks", closed.local_addr().unwrap());
-        drop(closed);
+        let url = format!("http://{}/jwks", data_avalanche_testkit::REFUSES);
         api.jwt.as_mut().unwrap().jwks_url = url;
         let auth = Auth::new(&api, &console());
         let token = bearer(&idp.token(json!(["admin"])));

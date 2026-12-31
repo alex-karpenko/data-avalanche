@@ -141,6 +141,10 @@ pub fn required_env(name: &str) -> String {
         .unwrap_or_else(|| panic!("{name} is not set (see test-infra/README.md)"))
 }
 
+/// An address that refuses connections. Its port is below any the system gives out, so no other
+/// test's server is ever there. A port that was bound and let go can be: the next server may get it.
+pub const REFUSES: &str = "127.0.0.1:1";
+
 /// Fixed endpoints from `test-infra/compose.yaml`.
 pub mod endpoints {
     pub const POSTGRES_19: &str =

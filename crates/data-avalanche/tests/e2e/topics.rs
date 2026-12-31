@@ -520,11 +520,8 @@ mod tests {
     async fn only_a_connect_that_isn_t_there_has_no_connectors() {
         let http = reqwest::Client::new();
         let list = async |base: String| connectors(&base, &http).await;
-        let nothing = TcpListener::bind("127.0.0.1:0")
-            .expect("a port")
-            .local_addr()
-            .expect("its address");
-        assert_eq!(list(format!("http://{nothing}")).await, Ok(vec![]));
+        let nothing = format!("http://{}", data_avalanche_testkit::REFUSES);
+        assert_eq!(list(nothing).await, Ok(vec![]));
         assert_eq!(
             list(listens(&[("200 OK", r#"["e2e_a"]"#)])).await,
             Ok(vec!["e2e_a".to_owned()])

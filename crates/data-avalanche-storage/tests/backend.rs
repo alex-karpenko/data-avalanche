@@ -11,6 +11,7 @@ use data_avalanche_storage::{
     Backend, BucketSpec, ObjectStoreVersioned, ObjectVersion, StoreError, Timeouts, VersionedStore,
     open_bucket,
 };
+use data_avalanche_testkit::REFUSES;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -184,13 +185,7 @@ async fn a_hung_endpoint_fails_within_the_timeout_bound() {
 
 #[tokio::test]
 async fn a_refused_connection_is_transient() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let store = open_bucket(&s3_spec(&format!("http://127.0.0.1:{port}"))).unwrap();
+    let store = open_bucket(&s3_spec(&format!("http://{REFUSES}"))).unwrap();
     let s = ObjectStoreVersioned::new(store, "").unwrap();
     let e = s.get("k").await.unwrap_err();
     assert!(matches!(e, StoreError::Transient { .. }), "{e:?}");
