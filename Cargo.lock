@@ -437,7 +437,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "time",
 ]
 
@@ -1211,7 +1211,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1435,7 +1435,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-avro",
@@ -1809,7 +1809,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-api"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -1853,7 +1853,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-cluster"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "async-trait",
@@ -1887,7 +1887,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-codec"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-avro",
@@ -1914,13 +1914,13 @@ dependencies = [
  "protox",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "uuid",
 ]
 
 [[package]]
 name = "data-avalanche-config"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "blake3",
  "data-avalanche-core",
@@ -1931,13 +1931,13 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "data-avalanche-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-row",
@@ -1947,13 +1947,13 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "uuid",
 ]
 
 [[package]]
 name = "data-avalanche-kafka"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.23.1",
  "data-avalanche-config",
@@ -1964,13 +1964,13 @@ dependencies = [
  "reqwest 0.13.6",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
 ]
 
 [[package]]
 name = "data-avalanche-pipeline"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1990,7 +1990,7 @@ dependencies = [
  "object_store 0.14.3",
  "proptest",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-sink-delta"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-sink-kafka"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-avro",
@@ -2046,14 +2046,14 @@ dependencies = [
  "reqwest 0.13.6",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "data-avalanche-sink-object"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -2075,7 +2075,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "zstd 0.14.6",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-source-kafka"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-source-mysql"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "data-avalanche-config",
@@ -2116,7 +2116,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sqlparser 0.64.0",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-source-pg"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2138,7 +2138,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-state"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2163,27 +2163,27 @@ dependencies = [
  "object_store 0.14.3",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "data-avalanche-storage"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "bytes",
  "data-avalanche-testkit",
  "futures-util",
  "object_store 0.14.3",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
 ]
 
 [[package]]
 name = "data-avalanche-telemetry"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "data-avalanche-testkit",
  "opentelemetry",
@@ -2195,7 +2195,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "data-avalanche-testkit"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-array",
  "arrow-row",
@@ -3006,7 +3006,7 @@ dependencies = [
  "bytes",
  "deltalake-core",
  "object_store 0.13.2",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "url",
 ]
@@ -3062,7 +3062,7 @@ dependencies = [
  "serde_json",
  "sqlparser 0.62.0",
  "sysinfo 0.38.4",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "url",
@@ -3094,7 +3094,7 @@ dependencies = [
  "deltalake-core",
  "futures",
  "object_store 0.13.2",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "url",
@@ -3990,7 +3990,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "windows-link 0.100.0",
 ]
 
@@ -4439,7 +4439,7 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "termcolor",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -4464,7 +4464,7 @@ dependencies = [
  "rustls",
  "serde",
  "socket2",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4497,7 +4497,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "uuid",
  "zstd 0.13.6",
 ]
@@ -4615,7 +4615,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4686,7 +4686,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "url",
@@ -4727,7 +4727,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "url",
@@ -4796,7 +4796,7 @@ dependencies = [
  "futures-sink",
  "js-sys",
  "pin-project-lite",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -4826,7 +4826,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "reqwest 0.13.6",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -4853,7 +4853,7 @@ dependencies = [
  "percent-encoding",
  "portable-atomic",
  "rand 0.9.5",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -5312,7 +5312,7 @@ dependencies = [
  "prost-reflect",
  "prost-types",
  "protox-parse",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -5324,7 +5324,7 @@ dependencies = [
  "logos",
  "miette",
  "prost-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -5377,7 +5377,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "web-time",
@@ -5400,7 +5400,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5603,7 +5603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -6453,11 +6453,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
 dependencies = [
- "thiserror-impl 2.0.27",
+ "thiserror-impl 2.0.28",
 ]
 
 [[package]]
@@ -6473,9 +6473,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7677,7 +7677,7 @@ dependencies = [
  "nom",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "time",
 ]
 
@@ -7689,7 +7689,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "arrow-schema",
  "bytes",
