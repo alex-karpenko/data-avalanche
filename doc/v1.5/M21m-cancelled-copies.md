@@ -80,7 +80,8 @@ table back where it was before the job; if it can't, the table halts and says so
   the old one's: `halts` stays `halts`.
 - **D-M21m.6 — A table left out of the config keeps an unfinished snapshot (Claude)**, with no cursor,
   when the cancelled copy left it incomplete and the pipeline had tracked it. The start that takes it
-  back then copies it, or tells its gap, by the rules M21l made. No new state. Nothing halts out there,
+  back then copies it, or tells its gap, by the rules M21l made. No new state. A Kafka topic the
+  pipeline never tracked keeps one too (fix wave 1, below; S-M21m.4). Nothing halts out there,
   so the note of a copy that empties the table, or replays a log over a mirror, is `own_copy`: the
   pipeline owes the table a copy once it is back. Only a halt the job had cleared, or a `halts` noted
   before the config left the table out, stays `halts`.
@@ -99,6 +100,15 @@ table back where it was before the job; if it can't, the table halts and says so
     running, may note `halts` on a whole table;
   - a truncating job 1.5.1 began on a table outside the config is noted `halts`, so its cancel halts the
     table if the config has taken it;
+  - the API and the dialog may say `halts` where nothing will halt: a table outside the config whose
+    halt the job had cleared, or that was noted `halts` before the config left it out;
+  - a job that cleared a halt has finished its copy but not ended; the position is lost, and the start that
+    takes the cancel too fails to write the job's end: the next start halts the table, though the
+    pipeline is copying it again;
+  - a job had emptied a whole table, and the position is lost under `initial`: a cancel then halts the
+    table, though the pipeline owes it a copy anyway;
+  - under `never`, a Kafka topic the config never had, whose only copy was a cancelled job's into a
+    mirror, has a gap told once the config takes it, though it streams from its oldest message;
   - a dump's own first copy that a job took over starts over after the cancel, instead of going on from
     where the job got to: `dumps.json` doesn't say whether the job read the table outside the config.
 - **D-M21m.8 — What can't be known isn't guessed (Claude).** A job begun on 1.5.1 has no note, so a
@@ -147,6 +157,13 @@ replay by reading the topic again.
   (`COPY_CANCELLED`) where it can't (Data-Flow, Cancel and retry); without a worker, the next start
   does".
 
+**S-M21m.4 — needs approval, not applied** (from fix wave 1). `Data-Flow.md`, "Cancel and retry". The
+code now keeps the record for a Kafka topic the pipeline never tracked too, which the spec doesn't say.
+From "where it left a table the pipeline had tracked incomplete" up to "tells its gap." becomes:
+> where it left a table the pipeline had tracked, or a Kafka topic, incomplete or with older row
+> versions, an unfinished snapshot stays on record, so the start that takes the table into the config
+> copies it, or, under `never`, tells its gap.
+
 ## File map
 
 | File | Task | Change |
@@ -176,7 +193,9 @@ PostgreSQL 19, MySQL 9.7, Kafka 4.4 and RustFS. Not run: MariaDB, which takes My
 - **V4, random histories** (a throwaway test on the crate's fakes: jobs, cancels, crashes, lost
   positions, the table left out and taken back; a database and a log source, `initial` and `never`),
   counting tables that end wrong with nothing said. Without the fix, 44 of 600. With it, none of 4,000;
-  a first version missed 1 of 2,400, which is Review Focus 1.
+  a first version missed 1 of 2,400, which is Review Focus 1. **Its limits:** no history has a topic
+  that a job copied and the config never had, where the whole-branch review found a silent loss (B1,
+  Deviations); and under `never` any gap told in a history counts as said.
 - **V5, the crates' suites with it:** pipeline 455, state 116, API 257 and cluster 224 passed.
 - **V6, the console:** `npm run check` clean, 445 tests passed.
 - **V7, a rollback:** 1.5.1's code, given a job with the new field, skips it and starts. A whole table a
@@ -411,8 +430,9 @@ Task 2 (`8c0e09e`, `97858ec`):
 - **The random histories gained failing writes** (a throwaway test, as V4): one of a start's first 14 store
   writes fails in about half the starts; a `dump_initial` variant; the log's table left out and taken
   back. `8c0e09e`: 2 silent of 400 in one variant, both the lost answer. With the fix: none of 2,000 in
-  each of 5 variants. Their limits: the `dump_initial` variant's rows never change, and under `never`
-  any gap told in a history counts as said.
+  each of 5 variants. Their limits: no history has a topic that a job copied and the config never had
+  (B1, below); the `dump_initial` variant's rows never change; and under `never` any gap told in a
+  history counts as said.
 
 Task 3:
 - **The dialog's own-copy line** covers a table outside the config, which is copied once it is back:
@@ -422,6 +442,23 @@ Task 3:
 - **The upgrade page names more than Step 3's three cases**: a table left out that a cancelled job had
   emptied, or was bringing back from a halt; and a job begun on 1.5.1 can still leave Step 3's (b), not
   only its (a), when 1.5.2 takes the cancel.
+
+Fix wave 1 (the whole-branch review and Task 3's review):
+- **B1: a Kafka topic the config never had** (Important). One job copied it whole into a mirror, which
+  moves the topic's position to its end. A second job copied it again, or emptied it first, and was
+  cancelled partway. The start that took the cancel dropped the record of the unfinished copy, as the
+  pipeline had never tracked the topic. Taken into the config later under `never`, the topic streamed
+  on from its end: old values or missing rows, with nothing said. On a log source the record is now kept
+  for such a topic too, with no cursor. A later start of a topic the config never takes leaves the
+  record alone, and a new job's copy replaces it.
+  Test: `a_topic_a_cancelled_job_copied_again_is_copied_or_its_gap_told_once_taken`. On the broker, with a
+  throwaway scenario (1,000 rows): 500 rows old with and without the fix, a `table.gap` event only with it.
+- **B-m1: a copy of such a topic that halted**, its job cancelled before the owner's poll failed it. The
+  record went, and the halt with it, so under `never` no gap was told. It is kept too, a changelog's
+  included. Test: `a_halted_copy_of_a_topic_is_kept_when_its_job_is_cancelled`.
+- `Jobs::held` is `Jobs::copies`, which gives a `JobCopy` per table (what the job before it does, whether
+  the pipeline's own copy is unfinished, whether the job's harms). Behavior unchanged.
+- The API's `lake` keeps its words. The runbook says that an ended job shows the table as the job left it.
 
 **Found, not fixed: DA-SNAP-33.** A `dump_*` table left out of the config, copied by a job and taken back
 while the job runs goes on from its cursor: the changes made meanwhile to rows behind it are missing,

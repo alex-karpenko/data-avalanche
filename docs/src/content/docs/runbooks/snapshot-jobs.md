@@ -82,6 +82,10 @@ ended, the halt the job cleared for it (`from_halt`), what a cancel would do to 
 | `empty` | nothing: a truncating job emptied it, and its copy hasn't written a row yet |
 | `partial` | part of the rows: a truncating job emptied it, and its copy didn't complete |
 
+An ended job shows each table as the job left it, not as it is now: one that a cancelled job had emptied
+stays `partial` or `empty` there, also once the pipeline has copied it. And after a cancelled copy of
+a Kafka topic over a mirror, a table that reads `as_before` may hold older values.
+
 After a minute, a running job shows its `rate` (rows a second since its first table began) and
 `eta_seconds`, from the rows its unended tables' estimates leave: an estimate moves, and so does
 the ETA. Without an estimate for each of them, there's no ETA.
@@ -113,11 +117,12 @@ curl -s -X POST https://cdc.example.internal/v1/snapshots/shop~0192f0c47b9e7c3a9
 | `own_copy` | the pipeline copies the table itself: it isn't whole without the job's copy |
 | `halts` | the table halts: only a whole copy puts it right |
 
-- **`own_copy`**: the table's own copy (its first one, or one after a lost position) hadn't finished
-  when the job took it over, or the config took the table while the job was copying it. The pipeline
-  goes on with that copy as the table's `snapshots.mode` says, also when the job had emptied the
-  table. Under `never` it copies nothing: the start warns that rows may be missing and records a
-  `table.gap` event, and a new job copies them.
+- **`own_copy`**: the pipeline owes the table a copy whatever the job does. The table's own copy (its
+  first one, or one after a lost position or a change of the source server) hadn't finished when the job
+  took it over; or the config took the table while the job was copying it; or its mode is `always` or
+  `dump_always`, which copy it at every start. The pipeline goes on with that copy as the table's
+  `snapshots.mode` says, also when the job had emptied the table. Under `never` it copies nothing: the
+  start warns that rows may be missing and records a `table.gap` event, and a new job copies them.
 - **`halts`**, for a table the config replicates:
   - the job was bringing it back from a halt;
   - it was whole, and a job with `"truncate": true` had begun to copy it: it holds part of its rows;
@@ -127,8 +132,10 @@ curl -s -X POST https://cdc.example.internal/v1/snapshots/shop~0192f0c47b9e7c3a9
   Copy the table again, or retry the job.
 - **A table the config doesn't replicate** doesn't halt: it keeps the rows the copy wrote. If the job
   had emptied it, read its Kafka topic again over a mirror, or taken over its unfinished copy, it
-  shows `own_copy`, and waits: the start that takes it back into the config copies it, or, under
-  `never`, warns and records a `table.gap` event.
+  shows `own_copy`, and waits: the start that takes it into the config copies it, or, under
+  `never`, warns and records a `table.gap` event. It can also show `halts` (the job had cleared its
+  halt, it showed `halts` before the config left it out, or a job with `"truncate": true` began on
+  1.5.1), but nothing halts while the table is outside the config.
 
 The cancel is recorded in the events (`action.snapshot.cancel`, with the note), and the job's end
 too (`job.cancelled`).

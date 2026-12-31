@@ -2855,6 +2855,13 @@ step 2 and On-Demand Snapshot, "Cancel and retry"; `System-Overview.md`: the job
 - **Found by Task 2's review,** fixed in the same milestone (the plan's Deviations): the start that took
   a cancel together with a table forgot, on one failed write, that it owed the table a copy, and the next
   start dropped it. The cancelled job gets the note too now.
+- **Found by the whole-branch review,** fixed in the same milestone (the plan's Deviations, fix wave 1), both
+  on a Kafka topic the config never had, taken into it later under `never`. (a) One job copied it whole into a
+  mirror, a second copied it again, or emptied it first, and was cancelled partway: it streamed on from
+  its end with old values or missing rows. (b) A job's copy of it halted, and the job was cancelled before
+  it was failed. Neither told a gap. The unfinished copy now stays on record for such a topic too, and the
+  start that takes it copies it, or tells its gap. The spec's sentence names only tables the pipeline had
+  tracked: S-M21m.4 proposes the wording and **waits for approval**.
 - **Surfaced, not fixed: DA-SNAP-33** 🟡 🆕 🟥 (row in the SNAP table). A `dump_*` table left out of the
   config, copied by a job and taken back while the job still runs goes on from its cursor: rows changed
   behind it are missing, with nothing said. No cancel is in it, and the path is 1.5.1's: §121 listed it
@@ -2863,14 +2870,18 @@ step 2 and On-Demand Snapshot, "Cancel and retry"; `System-Overview.md`: the job
   `a_cancel_gives_the_table_back_or_halts_it`, `a_cancelled_job_gives_the_table_s_own_copy_back`,
   `a_gap_a_cancelled_job_was_covering_is_told`,
   `a_table_a_job_emptied_halts_when_the_job_after_it_is_cancelled`,
-  `a_cancelled_replay_halts_its_mirror_table_and_a_new_job_copies_it` and
-  `a_table_taken_from_a_cancelled_job_is_copied_after_a_crash`, among others; the E2E scenarios
+  `a_cancelled_replay_halts_its_mirror_table_and_a_new_job_copies_it`,
+  `a_table_taken_from_a_cancelled_job_is_copied_after_a_crash`,
+  `a_topic_a_cancelled_job_copied_again_is_copied_or_its_gap_told_once_taken` and
+  `a_halted_copy_of_a_topic_is_kept_when_its_job_is_cancelled`, among others; the E2E scenarios
   `a_table_s_first_copy_outlives_a_cancelled_job` and
   `a_cancelled_replay_halts_a_mirror_table_and_a_retry_copies_it`, on PostgreSQL 19 and MySQL 9.7. MariaDB
   not run.
 - **Random histories on the fakes** (jobs, cancels, crashes, failed writes, lost positions, the table left
   out and taken back; five variants, a database and a log source): none of 2,000 in each ends wrong with
-  nothing said. 1.5.1's logic, in the plan's version of the test: 44 of 600.
+  nothing said. 1.5.1's logic, in the plan's version of the test: 44 of 600. The limits: no history has a
+  topic that a job copied and the config never had, which is where the review found (a) and (b); the
+  `dump_initial` variant changes no rows; and under `never` any gap told in a history counts as said.
 - **Left, accepted** (D-M21m.7): a needless halt, or a copy made once more, in a few rare orders of jobs,
   crashes and config changes. What a cancel on 1.5.1 left stays as it is: the upgrade runbook says which
   tables to look for.
