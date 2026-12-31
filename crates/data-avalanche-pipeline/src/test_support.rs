@@ -396,7 +396,8 @@ pub(crate) fn docs() -> (PipelineDocs, Arc<FlakyStore>) {
 #[derive(Debug)]
 pub(crate) struct FlakyStore {
     inner: ObjectStoreVersioned,
-    failing: Mutex<Vec<(String, usize)>>,
+    /// A key, how many of its writes pass first, and how many then fail.
+    failing: Mutex<Vec<(String, usize, usize)>>,
     /// Each write's key, the failed ones' too, in order.
     written: Mutex<Vec<String>>,
 }
@@ -406,7 +407,15 @@ impl FlakyStore {
         self.failing
             .lock()
             .expect("no test panics while holding the lock")
-            .push((key.to_owned(), times));
+            .push((key.to_owned(), 0, times));
+    }
+
+    /// One write to `key` fails, once `passing` writes to it have passed.
+    pub(crate) fn fail_write(&self, key: &str, passing: usize) {
+        self.failing
+            .lock()
+            .expect("no test panics while holding the lock")
+            .push((key.to_owned(), passing, 1));
     }
 
     /// How many writes `key` has had.
@@ -427,8 +436,12 @@ impl FlakyStore {
             .failing
             .lock()
             .expect("no test panics while holding the lock");
-        match failing.iter_mut().find(|(k, n)| k == key && *n > 0) {
-            Some((_, n)) => {
+        match failing.iter_mut().find(|(k, _, n)| k == key && *n > 0) {
+            Some((_, passing, _)) if *passing > 0 => {
+                *passing -= 1;
+                Ok(())
+            }
+            Some((_, _, n)) => {
                 *n -= 1;
                 Err(StoreError::Transient {
                     key: key.to_owned(),

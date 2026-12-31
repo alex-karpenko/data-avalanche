@@ -134,10 +134,10 @@ pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Opt
 /// `None` when the table was whole before the job and its copy takes nothing from it.
 ///
 /// `own` is [`decide`]'s answer had no job asked: the pipeline owes the table a copy, or the warning
-/// of a gap. `before` is the answer so far: of the job whose copy this one takes over, or `OwnCopy`
-/// for a table this start takes into the config. `from_halt`: a job cleared the table's halt.
-/// `harms`: the copy takes from the table before it gives back: the job empties it, or replays a
-/// log's old row versions over a mirror's newer ones.
+/// of a gap. `before` is the answer so far, of the job whose unfinished copy this one goes on with
+/// or takes over. `from_halt`: a job cleared the table's halt. `harms`: the copy takes from the
+/// table before it gives back: the job empties it, or replays a log's old row versions over a
+/// mirror's newer ones.
 pub(crate) fn if_cancelled(
     before: Option<IfCancelled>,
     from_halt: bool,

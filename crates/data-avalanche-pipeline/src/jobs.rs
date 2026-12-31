@@ -106,12 +106,10 @@ impl Jobs {
         self.tables(JobTableStatus::Running)
     }
 
-    /// The tables the unfinished jobs, a cancelled one too, note as brought back from a halt (see
-    /// [`Jobs::note_cleared`]): a restart after a crash between the clear and [`Jobs::record`] no
-    /// longer sees the halt.
+    /// The live jobs' tables noted as brought back from a halt (see [`Jobs::note_cleared`]): a
+    /// restart after a crash between the clear and [`Jobs::record`] no longer sees the halt.
     pub fn noted_from_halt(&self) -> BTreeSet<TableRef> {
-        self.jobs
-            .iter()
+        self.live()
             .flat_map(|j| &j.tables)
             .filter(|t| t.from_halt.is_some() && !t.status.is_ended())
             .map(|t| t.table.clone())
@@ -163,18 +161,24 @@ impl Jobs {
     }
 
     /// Notes, on each live job, what its cancel would do to its unended `tables`, before a start
-    /// begins their copies: a restart after a crash in between still knows. A job is written only
-    /// when one of its tables changes.
+    /// begins their copies: a restart after a crash in between still knows. That a copy is the
+    /// pipeline's own is noted on the cancelled jobs too: until [`Jobs::record`] ends their tables,
+    /// a restart asks them. A job is written only when one of its tables changes.
     pub async fn note_if_cancelled(
         &self,
         docs: &PipelineDocs,
         tables: &BTreeMap<TableRef, IfCancelled>,
     ) -> Result<(), StateError> {
-        let changes = |t: &JobTable| {
-            let then = tables.get(&t.table);
-            !t.status.is_ended() && then.is_some() && t.if_cancelled.as_ref() != then
-        };
-        for job in self.live().filter(|j| j.tables.iter().any(changes)) {
+        for job in &self.jobs {
+            let changes = |t: &JobTable| {
+                let then = tables
+                    .get(&t.table)
+                    .filter(|then| job.cancel.is_none() || **then == IfCancelled::OwnCopy);
+                !t.status.is_ended() && then.is_some() && t.if_cancelled.as_ref() != then
+            };
+            if !job.tables.iter().any(changes) {
+                continue;
+            }
             docs.update_snapshot_job(&job.job_id, |j| {
                 for t in j.tables.iter_mut().filter(|t| changes(t)) {
                     t.if_cancelled = tables.get(&t.table).copied();

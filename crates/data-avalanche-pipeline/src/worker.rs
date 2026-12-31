@@ -781,22 +781,9 @@ async fn phase_0(
     let one_position = source.capabilities().snapshot == SnapshotRead::Keyset;
     // A copy that replays a log writes a row's past versions over the newer one a mirror holds.
     let rewinds = !one_position && core.settings.write_mode == WriteMode::Mirror;
-    let noted_from_halt = jobs.noted_from_halt();
-    // The tables this start takes into the config: tracked for the first time, or streamed again
-    // after a dump or a time left out. The pipeline owes each a copy, or the warning of its gap,
-    // whatever a job did to it.
-    let taken_in: BTreeSet<TableRef> = resolved_tables
-        .keys()
-        .filter(|t| !cached.contains_key(*t) || (dumps.contains(*t) && !core.settings.is_dump(t)))
-        .cloned()
-        .collect();
-    for (table, c) in &mut cancelling {
-        if taken_in.contains(table) && !noted_from_halt.contains(table) {
-            c.then = Some(IfCancelled::OwnCopy);
-        } else if rewinds {
-            // A job an older release began doesn't say so.
-            c.then = c.then.or(Some(IfCancelled::Halts));
-        }
+    // A job an older release began doesn't say so.
+    for c in cancelling.values_mut().filter(|_| rewinds) {
+        c.then = c.then.or(Some(IfCancelled::Halts));
     }
     // A cancel that can't put a table back halts it: its job had brought it back from a halt, or
     // emptied it, or its copy rewound it (D-M13c.2, S-M13c.2, S-M21m.1).
@@ -993,7 +980,24 @@ async fn phase_0(
     // What a cancel would do to each table a job copies from here, noted on the job below.
     let held = jobs.held();
     let truncating = jobs.truncating();
+    let noted_from_halt = jobs.noted_from_halt();
     let mut if_cancelled: BTreeMap<TableRef, IfCancelled> = BTreeMap::new();
+    // `own` says what the pipeline would do with the table had no job asked, told whether a copy of
+    // its own is unfinished and whether the job's harms the table.
+    let answer = |table: &TableRef,
+                  in_progress: bool,
+                  from_halt: bool,
+                  own: &dyn Fn(bool, bool) -> (Decision, Option<String>)| {
+        // The copy in progress may be another job's, not the pipeline's. One that is done holds the
+        // table no more.
+        let before = held.get(table).copied().filter(|_| in_progress);
+        let unfinished =
+            in_progress && before.is_none_or(|then| then == Some(IfCancelled::OwnCopy));
+        let harms =
+            truncating.contains_key(table) || (rewinds && (asked.contains(table) || in_progress));
+        let own = own(unfinished, harms);
+        crate::decide::if_cancelled(before.flatten(), from_halt, &own, harms)
+    };
     let fold = source.column_names_fold();
     for (table, now) in &resolved_tables {
         // At a rerun, a table the last start had isn't at its pipeline's start (D-M21j.4). One
@@ -1017,8 +1021,9 @@ async fn phase_0(
             .is_some_and(|d| d.status == SnapshotStatus::InProgress);
         let tracked_before = cached.contains_key(table);
         let first_taken = !tracked_before && plan == Plan::Resume;
-        // A job's running copy goes on from its cursor.
-        let unfinished = !running.contains(table)
+        // A log source's table taken for the first time, with a copy of it that didn't finish.
+        let copy_left = first_taken
+            && !one_position
             && doc.as_ref().is_some_and(|d| {
                 matches!(
                     d.status,
@@ -1036,7 +1041,8 @@ async fn phase_0(
             sink_has_table: state.exists,
             added: added.contains(table),
             first_read: first_taken && one_position,
-            copy_left: first_taken && !one_position && unfinished,
+            // A job's running copy goes on from its cursor.
+            copy_left: copy_left && !running.contains(table),
             keyless: now.is_keyless(),
             dumped: dumps.contains(table),
         };
@@ -1044,24 +1050,15 @@ async fn phase_0(
         // A running copy that is done, its job not ended yet, counts too: a copy this start
         // begins of the table is the pipeline's, and the job's cancel must leave it.
         if !now.is_keyless() && (asked.contains(table) || running.contains(table)) {
-            // The copy in progress may be another job's, not the pipeline's. One that is done
-            // holds the table no more.
-            let before = match taken_in.contains(table) {
-                true => Some(Some(IfCancelled::OwnCopy)),
-                false => held.get(table).copied().filter(|_| in_progress),
-            };
-            let own = Facts {
-                in_progress: in_progress
-                    && before.is_none_or(|then| then == Some(IfCancelled::OwnCopy)),
-                ..facts
-            };
-            let then = crate::decide::if_cancelled(
-                before.flatten(),
-                cleared.contains(table) || noted_from_halt.contains(table),
-                &decide(mode, plan, own),
-                truncating.contains_key(table)
-                    || (rewinds && (asked.contains(table) || in_progress)),
-            );
+            let from_halt = cleared.contains(table) || noted_from_halt.contains(table);
+            let then = answer(table, in_progress, from_halt, &|unfinished, _| {
+                let own = Facts {
+                    in_progress: unfinished,
+                    copy_left,
+                    ..facts
+                };
+                decide(mode, plan, own)
+            });
             if_cancelled.extend(then.map(|then| (table.clone(), then)));
         }
         // A job's copy of a table outside the config isn't streamed, and this start is the first
@@ -1085,11 +1082,15 @@ async fn phase_0(
             (Decision::Snapshot { resume, dump }, None)
         } else {
             let mut decided = decide(mode, plan, facts);
-            // A cancelled job's copy that goes on as the pipeline's: the same.
+            // A copy of a cancelled job's table is the pipeline's from here, whatever brought it
+            // about: until the job ends, below, a restart finds that on the job. One that goes on
+            // starts over as above, and under a dump mode too: `dumps.json` doesn't say whether the
+            // job copied the table outside the config.
             if let (Decision::Snapshot { resume, .. }, _) = &mut decided
-                && cancelling.contains_key(table)
+                && held.contains_key(table)
             {
-                *resume &= !unread;
+                *resume &= !(facts.first_read || facts.dumped);
+                if_cancelled.insert(table.clone(), IfCancelled::OwnCopy);
             }
             decided
         };
@@ -1346,23 +1347,19 @@ async fn phase_0(
             if !is_asked && !in_progress {
                 continue;
             }
-            // As for a table of the config, but the pipeline owes it a copy only when its own was
-            // cut short as the config left the table out.
-            let before = held.get(&table).copied().filter(|_| in_progress);
-            let owed = before.is_none_or(|then| then == Some(IfCancelled::OwnCopy));
-            let own = match in_progress && owed {
-                true => Decision::Snapshot {
-                    resume: false,
-                    dump: false,
-                },
-                false => Decision::Stream,
-            };
-            let then = crate::decide::if_cancelled(
-                before.flatten(),
-                recorded.contains(&table) || noted_from_halt.contains(&table),
-                &(own, None),
-                rewinds || truncating.contains_key(&table),
-            );
+            // Nothing halts outside the config. The start that takes the table back owes it a copy
+            // when its own was cut short as the config left it out, or when the job's harms it.
+            let from_halt = recorded.contains(&table) || noted_from_halt.contains(&table);
+            let then = answer(&table, in_progress, from_halt, &|unfinished, harms| {
+                let own = match unfinished || harms {
+                    true => Decision::Snapshot {
+                        resume: false,
+                        dump: false,
+                    },
+                    false => Decision::Stream,
+                };
+                (own, None)
+            });
             if_cancelled.extend(then.map(|then| (table.clone(), then)));
             let spec = match TableSpec::new(&schema, core.settings.partition_by(&table)) {
                 Ok(spec) => spec,
@@ -7266,8 +7263,8 @@ mod tests {
         }
     }
 
-    /// The same of a table the config had before: left out, emptied by a job, and taken back. Under
-    /// a `dump_*` mode it can't be told from a dumped one, which was whole: it halts.
+    /// The same of a table the config had before: left out, emptied by a job, and taken back, by a
+    /// `dump_*` mode too.
     #[tokio::test]
     async fn a_table_taken_back_from_a_cancelled_truncating_job_is_copied_or_its_gap_told() {
         for m in ["initial", "never", "dump_initial"] {
@@ -7289,14 +7286,119 @@ mod tests {
                 cancelled_before(&w, "p~1").await;
                 let st = settled(&w, &p).await;
                 let case = format!("{m}, at once {at_once}");
-                let halt = (m == "dump_initial").then(|| cancelled_copy("p~1"));
-                assert_eq!(st.halted.get(&t("a")), halt.as_ref(), "{case}");
+                assert!(st.halted.is_empty(), "{case}: {:?}", st.halted);
                 assert_eq!(gaps_of_a(&w), usize::from(m == "never"), "{case}");
-                if m == "initial" {
+                if m != "never" {
                     let whole: Vec<i64> = [1].into_iter().chain((1..=20).map(|n| 2 * n)).collect();
                     assert_eq!(w.ids("a"), whole, "{case}");
                 }
             }
+        }
+    }
+
+    /// A start of `p` that a failed write ends.
+    async fn failing_start(w: &World, p: &Pipeline) {
+        let (worker, _handle) = PipelineWorker::new(p, deps(w), fast());
+        let end = tokio::time::timeout(Duration::from_secs(5), worker.run()).await;
+        end.expect("a write that fails").unwrap_err();
+    }
+
+    /// The start that takes the table and the cancel dies as it writes that the job ended, with
+    /// its other decisions written. The next start knows neither that the table was taken nor that
+    /// it was left out: the job says that the copy is the pipeline's.
+    #[tokio::test]
+    async fn a_table_taken_from_a_cancelled_job_is_copied_after_a_crash() {
+        for m in ["initial", "never", "dump_initial"] {
+            for (tracked, truncate) in PAIRS {
+                // A whole dump that a job only wrote over is owed nothing.
+                if m == "dump_initial" && tracked && !truncate {
+                    continue;
+                }
+                let case = format!("{m}, tracked {tracked}, truncate {truncate}");
+                let w = even_rows(true);
+                let p = mysql(&a_mode(m));
+                if tracked {
+                    settled(&w, &p).await;
+                }
+                w.source.outside_config(&t("a"));
+                run_before(&w, &p).await;
+                asked_of_a(&w, "p~1", truncate).await;
+                cut_halfway(&w, &p).await;
+                w.source.inside_config(&t("a"));
+                cancelled_before(&w, "p~1").await;
+                // A plain job's first write is the note.
+                let noted = usize::from(!truncate && m != "never");
+                w.store
+                    .fail_write(&data_avalanche_state::job_key("p~1"), noted);
+                failing_start(&w, &p).await;
+                assert!(w.docs.dumps().await.unwrap().tables.is_empty() || m == "dump_initial");
+                let job = w.docs.snapshot_job("p~1").await.unwrap().unwrap().doc;
+                assert_eq!(job.tables[0].status, JobTableStatus::Running, "{case}");
+                let st = settled(&w, &p).await;
+                assert!(st.halted.is_empty(), "{case}: {:?}", st.halted);
+                if m == "never" {
+                    assert!(gaps_of_a(&w) > 0, "{case}");
+                } else {
+                    assert_eq!(w.ids("a"), [1, 2, 4, 6, 8, 10, 12], "{case}");
+                }
+            }
+        }
+    }
+
+    /// The same of a copy that a lost position brings at the start that takes the cancel, once
+    /// the job's own was cut, or done and followed by a job that asks for the table.
+    #[tokio::test]
+    async fn a_copy_after_a_gap_outlives_a_crash_and_the_cancelled_jobs() {
+        for second in [false, true] {
+            let w = even_rows(false);
+            let p = mode("mode: initial, chunk_size: 2");
+            settled(&w, &p).await;
+            asked_of_a(&w, "p~1", second).await;
+            if second {
+                settled(&w, &p).await;
+                asked_of_a(&w, "p~2", false).await;
+            } else {
+                cut_halfway(&w, &p).await;
+            }
+            // Only a copy brings it.
+            w.source.load(&t("a"), vec![row(3, "s")]);
+            w.source.lose_slot();
+            cancelled_before(&w, "p~1").await;
+            w.store.fail_write(&data_avalanche_state::job_key("p~1"), 1);
+            failing_start(&w, &p).await;
+            if second {
+                cut_halfway(&w, &p).await;
+                cancelled_before(&w, "p~2").await;
+            }
+            let st = settled(&w, &p).await;
+            assert!(st.halted.is_empty(), "{second}: {:?}", st.halted);
+            let ids = w.ids("a");
+            assert!(ids.contains(&3) && ids.contains(&12), "{second}: {ids:?}");
+        }
+    }
+
+    /// A halt a job had cleared comes back when the job after it is cancelled, in the config or
+    /// taken back into it.
+    #[tokio::test]
+    async fn a_halt_a_job_cleared_comes_back_with_the_job_after_it() {
+        for left_out in [false, true] {
+            let w = even_rows(true);
+            let p = mysql("mode: initial, chunk_size: 2");
+            settled(&w, &p).await;
+            halted_before(&w, "a").await;
+            asked_of_a(&w, "p~1", false).await;
+            if left_out {
+                w.source.outside_config(&t("a"));
+            }
+            cut_halfway(&w, &p).await;
+            cancelled_before(&w, "p~1").await;
+            asked_of_a(&w, "p~2", false).await;
+            cut_halfway(&w, &p).await;
+            w.source.inside_config(&t("a"));
+            cancelled_before(&w, "p~2").await;
+            let st = settled(&w, &p).await;
+            let halt = cancelled_copy("p~2");
+            assert_eq!(st.halted.get(&t("a")), Some(&halt), "left out {left_out}");
         }
     }
 
@@ -7550,10 +7652,34 @@ mod tests {
         }
     }
 
-    /// A topic the config had before keeps its own offsets while it is left out: it was whole, so
-    /// a replay cancelled once the table is taken back, or as it is, halts it.
+    /// A changelog's table under `never`, taken from a job whose replay of it was cut: its log
+    /// lacks what the job didn't append, and that is told.
     #[tokio::test]
-    async fn a_table_taken_back_from_a_cancelled_replay_halts() {
+    async fn a_changelog_table_taken_from_a_cancelled_replay_has_its_gap_told() {
+        for at_once in [false, true] {
+            let w = World::new(&["a", "b"]);
+            w.source.replaying();
+            let p = changelog("mode: never, chunk_size: 2");
+            w.source.outside_config(&t("a"));
+            old_then_new(&w);
+            run_before(&w, &p).await;
+            asked_of_a(&w, "p~1", false).await;
+            cut_at_first_commit(&w, &p).await;
+            w.source.inside_config(&t("a"));
+            if !at_once {
+                cut_at_first_commit(&w, &p).await;
+            }
+            cancelled_before(&w, "p~1").await;
+            let st = settled(&w, &p).await;
+            assert!(st.halted.is_empty(), "{at_once}: {:?}", st.halted);
+            assert_eq!(gaps_of_a(&w), 1, "at once {at_once}");
+        }
+    }
+
+    /// The same of a topic the config had before, and left out: it keeps its own offsets, which
+    /// are past what the replay wrote over.
+    #[tokio::test]
+    async fn a_table_taken_back_from_a_cancelled_replay_is_copied_or_its_gap_told() {
         for m in ["initial", "never", "dump_initial"] {
             for at_once in [false, true] {
                 let first = mode("mode: initial, chunk_size: 2");
@@ -7567,12 +7693,14 @@ mod tests {
                 }
                 cancelled_before(&w, "p~1").await;
                 let st = settled(&w, &p).await;
-                let halt = cancelled_copy("p~1");
-                assert_eq!(
-                    st.halted.get(&t("a")),
-                    Some(&halt),
-                    "{m}, at once {at_once}"
-                );
+                let case = format!("{m}, at once {at_once}");
+                assert!(st.halted.is_empty(), "{case}: {:?}", st.halted);
+                if m == "never" {
+                    assert!(gaps_of_a(&w) > 0, "{case}");
+                } else {
+                    let new = vec![Some("new".to_owned()); 3];
+                    assert_eq!(w.text("a", "doc"), new, "{case}");
+                }
             }
         }
     }
