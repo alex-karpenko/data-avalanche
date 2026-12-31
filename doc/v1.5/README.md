@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-30
+updated: 2026-12-31
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -7,7 +7,8 @@ resolves: []
 
 # v1.5 planning artifacts
 
-This folder holds the plans for building 1.5.0. 1.5.0 is a minor release: the Kafka source,
+This folder holds the plans for building 1.5.0 and its patch release, 1.5.1 ("For 1.5.1" below).
+1.5.0 is a minor release: the Kafka source,
 reading Debezium's (or our own) change topics into any sink, the console's facts about each
 pipeline's sink beside its source, and an audit of the user-facing documentation. The research behind the source is
 `doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
@@ -37,7 +38,8 @@ its own PR, and nothing is tagged until the last one merges.
 | [`v1.5.0-release.md`](v1.5.0-release.md) | The release: the refresh (Rust 1.101), the Dependabot triage, the verification, the docs, the bump and the tag | **Released** 2026-12-29: merged (#135), `v1.5.0` tagged on `6f91ad8`, `release.yml` run 52615094520 published the images, the chart and the GitHub release (gap §119) |
 | [`M21j-added-topics.md`](M21j-added-topics.md) | 1.5.1: a Kafka topic created after the start is read without a restart (DA-SRC-45), and a new topic is read from its oldest message (DA-SRC-46) | Merged 2026-12-30 (#138); spec patches S-M21j.1–6 applied. Gap v1 §120 |
 | [`M21l-unread-changes.md`](M21l-unread-changes.md) | 1.5.1: changes that went by unread: a table left out for a while is copied or its gap told (DA-SRC-47), a Kafka table's repeated copies hold every message (DA-SRC-48, DA-SRC-49), an unfinished copy starts over when rows behind its cursor may have changed (DA-SNAP-27) | Merged 2026-12-30 (#139); spec patches S-M21l.1–7 applied. Gap v1 §121 |
-| [`M21k-kafka-test-gaps.md`](M21k-kafka-test-gaps.md) | 1.5.1: Kafka's test gaps: under load, across a failover and a broker outage; Debezium on MySQL and MariaDB; the build without Kafka in CI; Kafka on k3s and on the clouds; a failed test's topics deleted; M21l's DA-SRC-50 on a real broker | Built 2026-12-30; the PR is next. Gap v1 §122 |
+| [`M21k-kafka-test-gaps.md`](M21k-kafka-test-gaps.md) | 1.5.1: Kafka's test gaps: under load, across a failover and a broker outage; Debezium on MySQL and MariaDB; the build without Kafka in CI; Kafka on k3s and on the clouds; a failed test's topics deleted; M21l's DA-SRC-50 on a real broker | Merged 2026-12-31 (#140). Gap v1 §122 |
+| [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | Approved 2026-12-31; in progress |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -202,6 +204,9 @@ Collected at the release:
   table in a mirror may hold when it was copied again right after a crash without
   `"truncate": true`. A database table still excluded at the upgrade is handled by itself.
   `dumps.json` needs nothing at an upgrade or a rollback.
+- **Dependencies:** OpenSSL 4.1.1, a security release (librdkafka links it, for Kafka connections
+  alone), and the rest at their newest or held with a reason (`dependency-exceptions.yaml`). The 7
+  open Dependabot alerts are the prototypes', which never ship.
 
 ## For the 1.5.0 release notes
 

@@ -276,6 +276,8 @@ Non-trivial cases: `TINYINT(1)` boolean detection via `information_schema`; `BIG
   `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and for the E2E code
   `cargo clippy -p data-avalanche --features e2e-hooks --all-targets -- -D warnings`. Touching
+  code under the `kafka` feature:
+  `cargo clippy -p data-avalanche --no-default-features --all-targets -- -D warnings`. Touching
   `ui/`: `npm run check`, `npm test`, `npm run build` there. Touching `docs/`: `npm run build`
   there. Changing what the generated reference documents (config keys, V-rules, the API): run
   `cargo xtask docs` (a workspace test fails while a page is stale) and, for the API,
