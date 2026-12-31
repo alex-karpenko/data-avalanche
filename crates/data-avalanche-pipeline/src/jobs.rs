@@ -76,6 +76,52 @@ fn began<'a>(jobs: impl IntoIterator<Item = &'a SnapshotJobDoc>) -> BTreeMap<Tab
     out
 }
 
+/// The copies of a start's jobs, to tell what a cancel would do to each table
+/// ([`crate::decide::if_cancelled`]).
+#[derive(Debug)]
+pub(crate) struct JobCopies {
+    /// The tables whose copy an unfinished job began, a cancelled one's too.
+    began: BTreeMap<TableRef, Cancelling>,
+    /// The tables a job empties at this start.
+    emptied: BTreeSet<TableRef>,
+    /// The tables a job asks for.
+    asked: BTreeSet<TableRef>,
+    /// A copy takes rows of the sink's table back to their past versions.
+    rewinds: bool,
+}
+
+/// A job's copy of one table, as the start that begins it or goes on with it finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobCopy {
+    /// What a cancel does by the job whose unfinished copy this one goes on with or takes over: this
+    /// job answers for it from here.
+    pub before: Option<IfCancelled>,
+    /// The unfinished copy on record is one the pipeline owes the table, whatever a job does.
+    pub own_unfinished: bool,
+    /// The copy takes from the table before it gives back.
+    pub harms: bool,
+}
+
+impl JobCopies {
+    /// An unfinished job began a copy of `table`, done since or not.
+    pub fn began(&self, table: &TableRef) -> bool {
+        self.began.contains_key(table)
+    }
+
+    /// The copy of `table` a job asks for or runs. `in_progress`: the table's snapshot document
+    /// says a copy is unfinished, a job's or the pipeline's own. A job's copy that is done holds
+    /// the table no more.
+    pub fn of(&self, table: &TableRef, in_progress: bool) -> JobCopy {
+        let job = self.began.get(table).filter(|_| in_progress);
+        let replays = self.asked.contains(table) || in_progress;
+        JobCopy {
+            before: job.and_then(|c| c.then),
+            own_unfinished: in_progress && job.is_none_or(|c| c.then == Some(IfCancelled::OwnCopy)),
+            harms: self.emptied.contains(table) || (self.rewinds && replays),
+        }
+    }
+}
+
 impl Jobs {
     pub async fn load(docs: &PipelineDocs) -> Result<Self, StateError> {
         Ok(Self {
@@ -151,13 +197,15 @@ impl Jobs {
         out
     }
 
-    /// The tables whose copy an unfinished job began, a cancelled one's too, with what its cancel
-    /// does: a job that takes such a table over answers for it from then on.
-    pub fn held(&self) -> BTreeMap<TableRef, Option<IfCancelled>> {
-        began(&self.jobs)
-            .into_iter()
-            .map(|(t, c)| (t, c.then))
-            .collect()
+    /// The jobs' copies as this start finds them. `rewinds`: a replay of the source's log takes
+    /// rows of the sink's table back to their past versions.
+    pub fn copies(&self, rewinds: bool) -> JobCopies {
+        JobCopies {
+            began: began(&self.jobs),
+            emptied: self.truncating().into_keys().collect(),
+            asked: self.asked(),
+            rewinds,
+        }
     }
 
     /// Notes, on each live job, what its cancel would do to its unended `tables`, before a start

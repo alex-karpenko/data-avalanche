@@ -123,6 +123,10 @@ pub(crate) fn status_name(j: &SnapshotJobDoc) -> &'static str {
 /// while a truncating job's copy of it began and hasn't completed, `empty` before its first
 /// rows and `partial` after; else `as_before`, the rows it held before the job (a copy that
 /// doesn't truncate writes over them).
+///
+/// An ended job shows the table as the job left it. A cancelled truncating job's stays `empty` or
+/// `partial` though the pipeline copies it on (`own_copy`); a cancelled replay of a Kafka topic
+/// over a mirror reads `as_before` though some rows may hold older values.
 pub(crate) fn lake(truncate: bool, t: &JobTable) -> &'static str {
     let began = t.started_at.is_some()
         || matches!(
