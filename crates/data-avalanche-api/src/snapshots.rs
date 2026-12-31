@@ -416,7 +416,7 @@ fn trimmed(note: Option<String>) -> Option<String> {
 /// `POST /v1/snapshots/{job_id}/cancel` (D-M13c.2): records who cancelled the job and why, then
 /// asks the pipeline's restart, whose start ends the job's unended tables. A table goes back to
 /// where it was before the job, or halts, `COPY_CANCELLED`, where only a whole copy puts it right:
-/// the job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a
+/// a job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a
 /// mirror. A pipeline stopped, or whose lease no node holds, ends them at its next
 /// start. 202 `cancelling`; 200 when it was cancelled already; 409 once it ended; 503 when the
 /// restart can't be asked (the cancel stays recorded).

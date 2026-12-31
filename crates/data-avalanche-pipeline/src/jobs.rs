@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use data_avalanche_core::TableRef;
-use data_avalanche_state::{JobTable, JobTableStatus, PipelineDocs, SnapshotJobDoc, StateError};
+use data_avalanche_state::{
+    IfCancelled, JobTable, JobTableStatus, PipelineDocs, SnapshotJobDoc, StateError,
+};
 use jiff::Timestamp;
 
 /// The unfinished jobs, as a start read them.
@@ -38,12 +40,40 @@ pub(crate) struct Taken {
 /// A cancelled job's running copy of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cancelling {
+    /// The job a halt names.
     pub job: String,
-    /// The job's start cleared a halt of the table: stopped, the table halts again.
-    pub from_halt: bool,
-    /// The job empties its sink tables first: a copy it began leaves the table holding part of
-    /// its rows, so a stopped copy halts it too (S-M13c.2).
-    pub truncate: bool,
+    /// What the cancel does to the table; `None`: it streams on.
+    pub then: Option<IfCancelled>,
+}
+
+/// The tables whose copy `jobs` began. Of two jobs copying one table, the one whose cancel halts it
+/// answers.
+fn began<'a>(jobs: impl IntoIterator<Item = &'a SnapshotJobDoc>) -> BTreeMap<TableRef, Cancelling> {
+    let mut out: BTreeMap<TableRef, Cancelling> = BTreeMap::new();
+    for j in jobs {
+        for t in &j.tables {
+            let began = match t.status {
+                JobTableStatus::Running => true,
+                // Queued, but a start noted it: it came back from a halt, or a truncating
+                // job's start emptied it (or was about to) and crashed before recording it.
+                JobTableStatus::Queued => {
+                    t.from_halt.is_some() || (j.truncate && t.started_at.is_some())
+                }
+                _ => false,
+            };
+            let halts = |c: &Cancelling| c.then == Some(IfCancelled::Halts);
+            if !began || out.get(&t.table).is_some_and(halts) {
+                continue;
+            }
+            let then = j.if_cancelled(t);
+            if then.is_none() && out.contains_key(&t.table) {
+                continue;
+            }
+            let job = j.job_id.clone();
+            out.insert(t.table.clone(), Cancelling { job, then });
+        }
+    }
+    out
 }
 
 impl Jobs {
@@ -76,10 +106,12 @@ impl Jobs {
         self.tables(JobTableStatus::Running)
     }
 
-    /// The live jobs' tables noted as brought back from a halt (see [`Jobs::note_cleared`]): a
-    /// restart after a crash between the clear and [`Jobs::record`] no longer sees the halt.
+    /// The tables the unfinished jobs, a cancelled one too, note as brought back from a halt (see
+    /// [`Jobs::note_cleared`]): a restart after a crash between the clear and [`Jobs::record`] no
+    /// longer sees the halt.
     pub fn noted_from_halt(&self) -> BTreeSet<TableRef> {
-        self.live()
+        self.jobs
+            .iter()
             .flat_map(|j| &j.tables)
             .filter(|t| t.from_halt.is_some() && !t.status.is_ended())
             .map(|t| t.table.clone())
@@ -109,36 +141,48 @@ impl Jobs {
     }
 
     /// The running tables of the cancelled jobs that no live job asks for or runs (D-M13c.2):
-    /// their copy stops at this start; one of a truncating job, or one brought back from a
-    /// halt, halts its table. A queued table counts when a start noted it: the halt it cleared
+    /// their copy stops at this start, goes on as the pipeline's own, or halts its table
+    /// ([`IfCancelled`]). A queued table counts when a start noted it: the halt it cleared
     /// (see [`Jobs::note_cleared`]), or, of a truncating job, the copy's start before the truncate
     /// (see [`Jobs::note_truncating`]); that start crashed before it recorded the job, so the copy
     /// may have begun.
     pub fn cancelling(&self) -> BTreeMap<TableRef, Cancelling> {
         let (asked, running) = (self.asked(), self.running());
-        self.jobs
-            .iter()
-            .filter(|j| j.cancel.is_some())
-            .flat_map(|j| j.tables.iter().map(move |t| (j, t)))
-            .filter(|(j, t)| match t.status {
-                JobTableStatus::Running => true,
-                // Queued, but a start noted it: it came back from a halt, or a truncating
-                // job's start emptied it (or was about to) and crashed before recording it.
-                JobTableStatus::Queued => {
-                    t.from_halt.is_some() || (j.truncate && t.started_at.is_some())
-                }
-                _ => false,
-            })
-            .filter(|(_, t)| !asked.contains(&t.table) && !running.contains(&t.table))
-            .map(|(j, t)| {
-                let c = Cancelling {
-                    job: j.job_id.clone(),
-                    from_halt: t.from_halt.is_some(),
-                    truncate: j.truncate,
-                };
-                (t.table.clone(), c)
-            })
+        let mut out = began(self.jobs.iter().filter(|j| j.cancel.is_some()));
+        out.retain(|t, _| !asked.contains(t) && !running.contains(t));
+        out
+    }
+
+    /// The tables whose copy an unfinished job began, a cancelled one's too, with what its cancel
+    /// does: a job that takes such a table over answers for it from then on.
+    pub fn held(&self) -> BTreeMap<TableRef, Option<IfCancelled>> {
+        began(&self.jobs)
+            .into_iter()
+            .map(|(t, c)| (t, c.then))
             .collect()
+    }
+
+    /// Notes, on each live job, what its cancel would do to its unended `tables`, before a start
+    /// begins their copies: a restart after a crash in between still knows. A job is written only
+    /// when one of its tables changes.
+    pub async fn note_if_cancelled(
+        &self,
+        docs: &PipelineDocs,
+        tables: &BTreeMap<TableRef, IfCancelled>,
+    ) -> Result<(), StateError> {
+        let changes = |t: &JobTable| {
+            let then = tables.get(&t.table);
+            !t.status.is_ended() && then.is_some() && t.if_cancelled.as_ref() != then
+        };
+        for job in self.live().filter(|j| j.tables.iter().any(changes)) {
+            docs.update_snapshot_job(&job.job_id, |j| {
+                for t in j.tables.iter_mut().filter(|t| changes(t)) {
+                    t.if_cancelled = tables.get(&t.table).copied();
+                }
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Notes, on each live job, the halt a start clears for its queued table (`cleared` maps

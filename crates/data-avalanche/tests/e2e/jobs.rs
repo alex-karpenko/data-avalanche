@@ -397,3 +397,59 @@ async fn a_cancelled_copy_halts_its_table_and_a_retry_copies_it() {
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
+
+/// DA-SNAP-28: a job asked while a table's first copy runs takes the copy over, and is cancelled
+/// partway: the first copy goes on, and every row lands. Truncating or not, nothing halts.
+#[tokio::test]
+async fn a_table_s_first_copy_outlives_a_cancelled_job() {
+    require_it!();
+    for truncate in [false, true] {
+        let e = E2e::new(
+            if truncate {
+                "jobs_first_t"
+            } else {
+                "jobs_first"
+            },
+            "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
+            Options {
+                tables: ", snapshots: { mode: initial, chunk_size: 50 }",
+                ..Options::default()
+            },
+        )
+        .await;
+        e.insert_series("items", 1_000, Doc::Row).await;
+        let mut p = e.start(&[]);
+        p.ready().await;
+        eventually("the first copy runs", Duration::from_secs(60), async || {
+            !e.ids("items").await.is_empty()
+        })
+        .await;
+        let body = serde_json::json!({ "tables": [key(&e, "items")], "truncate": truncate });
+        let path = format!("/v1/pipelines/{}/snapshots", e.test);
+        let (code, v) = post(&p, &path, &body.to_string()).await;
+        assert_eq!(code, 202, "{v}");
+        let id = v["job_id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/snapshots/{id}");
+        eventually(
+            "the job copies, partway",
+            Duration::from_secs(60),
+            async || {
+                let job = p.call("GET", &path).await.1;
+                assert_ne!(job["status"], "completed", "too late to cancel: {job}");
+                job["tables"][0]["rows_done"].as_u64().unwrap_or(0) > 0
+            },
+        )
+        .await;
+        let job = p.call("GET", &path).await.1;
+        assert_eq!(job["tables"][0]["if_cancelled"], "own_copy", "{job}");
+        let (code, v) = post(&p, &format!("{path}/cancel"), "").await;
+        assert_eq!(code, 202, "{v}");
+        let job = ended(&p, &id).await;
+        assert_eq!(job["status"], "cancelled", "{job}");
+        e.converged("items").await;
+        assert_eq!(e.ids("items").await.len(), 1_000);
+        assert!(e.halts().await.tables.is_empty());
+        assert!(p.terminate().await.success());
+        e.cleanup().await;
+    }
+}
