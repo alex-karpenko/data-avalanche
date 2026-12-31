@@ -84,8 +84,8 @@ jobs:
           umask 077
           printf '%s' "$GCP_SA_KEY" > "$RUNNER_TEMP/gcs-key.json"
           echo "GOOGLE_SERVICE_ACCOUNT_PATH=$RUNNER_TEMP/gcs-key.json" >> "$GITHUB_ENV"
-      - name: Start the source
-        run: docker compose -f test-infra/compose.yaml up -d --wait ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-97' }}
+      - name: Start the source and Kafka
+        run: docker compose -f test-infra/compose.yaml up -d --wait kafka ${{ matrix.source == 'postgres' && 'postgres-19' || 'mysql-97' }}
       - name: Cloud E2E
         env:
           AWS_ACCESS_KEY_ID: ${{ matrix.store == 's3' && secrets.AWS_ACCESS_KEY_ID || '' }}

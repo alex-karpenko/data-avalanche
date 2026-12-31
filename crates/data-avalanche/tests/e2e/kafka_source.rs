@@ -1,9 +1,11 @@
 //! M21d (D-M21d.1, D-M21d.2): pipelines that read Kafka (`source.type: kafka`), on test-infra's
-//! broker and schema registry. Debezium (test-infra's Connect, PostgreSQL only) writes JSON with
-//! its schemas into a Delta mirror across a crash, Avro with a column added while the pipeline
-//! reads behind on two partitions, and Protobuf at its converter's defaults with a NULL decimal.
-//! Our own Kafka sink writes an upsert topic into an object-store changelog, Avro while the
-//! registry is down and back, and JSON read past a consumer group the broker denies.
+//! broker and schema registry. Debezium (test-infra's Connect, on the suite's PostgreSQL, MySQL or
+//! MariaDB) writes JSON with its schemas into a Delta mirror across a crash, Avro with a column
+//! added while the pipeline reads behind on two partitions, and Protobuf at its converter's
+//! defaults with a NULL decimal. Our own Kafka sink writes an upsert topic into an object-store
+//! changelog, Avro while the registry is down and back, and JSON read past a consumer group the
+//! broker denies.
+//! M21k: a mirror copied again after a crash keeps its newest rows (DA-SRC-50).
 //! M21h: a Kafka source into our Kafka sink, as a changelog across a crash and as a mirror.
 
 use std::collections::BTreeMap;
@@ -13,16 +15,16 @@ use data_avalanche_testkit::require_it;
 use serde_json::{Value, json};
 
 use crate::connect::{self, Converter};
-use crate::harness::{E2e, Options, Proc, eventually};
+use crate::harness::{Doc, E2e, Options, Proc, eventually};
 use crate::jobs::ended;
 use crate::topics::{RegistryDown, acls, cleanup_policy, count, last, raw};
 
 /// The test broker's PLAINTEXT listener, as `source.kafka` entries.
-const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
+pub const PLAINTEXT: &str = r#"brokers: ["127.0.0.1:59092"], security_protocol: plaintext"#;
 
 /// A pipeline `<test>_up` from the test's database into Kafka topics of the run's prefix
 /// (`@TOPICS@`), with these more `sink.kafka` entries and `sink` keys.
-fn upstream(test: &str, kafka: &str, sink: &str) -> String {
+pub fn upstream(test: &str, kafka: &str, sink: &str) -> String {
     format!(
         r#"  {test}_up:
     id: {test}_up
@@ -61,8 +63,7 @@ where
     Fut: Future<Output = bool>,
 {
     eventually(what, Duration::from_secs(60), async || {
-        let halts = e.halts().await.tables;
-        assert!(halts.is_empty(), "halted before {what}: {halts:?}");
+        e.assert_chain_unhalted(&format!("before {what}")).await;
         cond().await
     })
     .await;
@@ -74,14 +75,12 @@ where
 #[tokio::test]
 async fn debezium_json_into_a_delta_mirror_across_a_crash() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available("debezium_json_into_a_delta_mirror_across_a_crash") {
         return;
     }
     let e = E2e::new(
         "ksrc_json",
-        "CREATE TABLE items (id bigint PRIMARY KEY, doc text, n numeric(10,2));
-         INSERT INTO items SELECT g, 'row ' || g, g / 4.0 FROM generate_series(1, 20) g;",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text, n numeric(10,2));",
         Options {
             tables: ", snapshots: { mode: initial }",
             kafka_source: Some(PLAINTEXT),
@@ -89,6 +88,8 @@ async fn debezium_json_into_a_delta_mirror_across_a_crash() {
         },
     )
     .await;
+    e.insert_series("items", 20, Doc::Row).await;
+    e.exec("UPDATE items SET n = id / 4.0").await;
     connect::debezium(&e, Converter::Json, 1, json!({}), &["items"]).await;
     e.exec(
         "UPDATE items SET doc = 'changed' WHERE id % 3 = 0;
@@ -119,14 +120,12 @@ async fn debezium_json_into_a_delta_mirror_across_a_crash() {
 #[tokio::test]
 async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available("debezium_avro_adds_a_column_read_behind_on_two_partitions") {
         return;
     }
     let e = E2e::new(
         "ksrc_avro",
-        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
-         INSERT INTO items SELECT g, 'row ' || g FROM generate_series(1, 40) g;",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
         Options {
             tables: ", snapshots: { mode: initial }",
             kafka_source: Some(&format!(
@@ -137,6 +136,7 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
         },
     )
     .await;
+    e.insert_series("items", 40, Doc::Row).await;
     connect::debezium(&e, Converter::Avro, 2, json!({}), &["items"]).await;
     let mut p = e.start(&[]);
     p.ready().await;
@@ -145,7 +145,7 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
     e.exec(
         "UPDATE items SET doc = 'before' WHERE id % 2 = 0;
          ALTER TABLE items ADD COLUMN notes text;
-         UPDATE items SET doc = 'after', notes = 'n' || id WHERE id % 2 = 1;",
+         UPDATE items SET doc = 'after', notes = CONCAT('n', id) WHERE id % 2 = 1;",
     )
     .await;
     let topic = e.topic("items");
@@ -181,7 +181,6 @@ async fn debezium_avro_adds_a_column_read_behind_on_two_partitions() {
 #[tokio::test]
 async fn debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null() {
     require_it!();
-    crate::postgres_only!();
     if !connect::available(
         "debezium_protobuf_at_the_converter_s_defaults_reads_a_null_decimal_as_null",
     ) {
@@ -305,7 +304,7 @@ async fn an_upsert_topic_into_an_object_store_changelog() {
         .find(|v| v["_op"] == "U")
         .expect("the update");
     assert_eq!(changed["doc"], "changed");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -344,7 +343,7 @@ async fn topics_created_after_the_start_are_read_without_a_restart() {
         .await;
     e.mirrored("more", &["id", "n"]).await;
     e.mirrored("items", &["id", "doc"]).await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     let (code, v) = p.call("GET", "/v1/events?kind=table.gap").await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["events"].as_array().map(Vec::len), Some(0), "{v}");
@@ -415,6 +414,101 @@ async fn a_second_job_copies_what_a_topic_got_since_the_first() {
     );
     e.exec("INSERT INTO items VALUES (2, 'b')").await;
     e.mirrored("items", &["id", "doc"]).await;
+    e.assert_chain_unhalted("by the end").await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
+/// DA-SRC-50 on the broker: a crash between a commit and its checkpoint leaves a mirror table's
+/// marker past the checkpoint. The next start, under `snapshots.mode: always`, replays the topic
+/// up to the checkpoint, writing older row versions over newer ones: the marker goes back there,
+/// so the changes after it land again.
+#[tokio::test]
+async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
+    require_it!();
+    let test = "ksrc_again";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'old'), (2, 'old'), (3, 'old');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(PLAINTEXT),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let p = started_after_the_topic(&e, "items").await;
+    e.mirrored("items", &["id", "doc"]).await;
+    // The first copy is done, and the marker is past the `old` rows.
+    let copied = e.completed("items", None).await;
+    let old = e.marker("items").await;
+
+    // The update reaches the topic while the reader is stopped, and the upstream is done with it.
+    let (code, body) = p.ask(&e.test, "stop").await;
+    assert_eq!(code, 202, "{body}");
+    p.shows(&e.test, "stopped").await;
+    e.exec("UPDATE items SET doc = 'new'").await;
+    let topic = e.topic("items");
+    eventually(
+        "the upstream wrote the update",
+        Duration::from_secs(60),
+        async || raw(&topic).len() >= 6,
+    )
+    .await;
+    assert!(p.terminate().await.success());
+
+    // The process's one commit is the reader's: it crashes before the checkpoint.
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_CRASH", "sink_committed:1")]);
+    p.ready().await;
+    let (code, body) = p.ask(&e.test, "resume").await;
+    assert_eq!(code, 202, "{body}");
+    let status = p.exit().await;
+    assert!(!status.success(), "aborted at the crash point: {status}");
+    assert_eq!(
+        e.rows("items", &["id", "doc"]).await,
+        [["1", "new"], ["2", "new"], ["3", "new"]]
+    );
+    let stored = e.docs().position().await.expect("the position reads");
+    let stored = stored.expect("a checkpoint").doc.position;
+    let marker = e.marker("items").await;
+    // Between the two, so the next copy replays the `old` rows and stops before the `new` ones.
+    assert!(
+        stored.covers(&old).expect("two Kafka positions"),
+        "the checkpoint {stored} is past the `old` rows at {old}"
+    );
+    assert!(
+        !stored.covers(&marker).expect("two Kafka positions"),
+        "the marker {marker} is past the checkpoint {stored}"
+    );
+
+    // The next start copies the table again, its first step past the crash: a restart alone runs
+    // the generation in `globals.state`, not the file.
+    // The first `initial` is the reader's: its pipeline comes before the upstream's.
+    let always = e.config().replacen(
+        "snapshots: { mode: initial }",
+        "snapshots: { mode: always }",
+        1,
+    );
+    e.write_config(&always);
+    e.publish_config().await;
+    let p = e.start(&[]);
+    let again = e.completed("items", Some(&copied)).await;
+    assert_eq!(
+        again.row_count,
+        Some(3),
+        "the three `old` versions replayed"
+    );
+    e.exec("INSERT INTO items VALUES (4, 'later')").await;
+    // The later change follows the replay and the update in the stream: once it is in, so is all
+    // before it.
+    e.converged("items").await;
+    assert_eq!(
+        e.rows("items", &["id", "doc"]).await,
+        [["1", "new"], ["2", "new"], ["3", "new"], ["4", "later"]]
+    );
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -471,10 +565,7 @@ async fn the_registry_down_and_back_loses_nothing() {
             async || p.log().contains("the schema registry at"),
         )
         .await;
-        assert!(
-            e.halts().await.tables.is_empty(),
-            "no halt while it is down"
-        );
+        e.assert_chain_unhalted("while the registry is down").await;
         assert_eq!(
             e.ids("items").await,
             [1, 2],
@@ -482,7 +573,7 @@ async fn the_registry_down_and_back_loses_nothing() {
         );
     }
     e.mirrored("items", &["id", "doc", "notes"]).await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -528,7 +619,7 @@ async fn a_denied_consumer_group_doesn_t_stop_the_reads() {
         async || p.log().contains("Group authorization failed"),
     )
     .await;
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     acls(&[
         "--remove",
@@ -643,7 +734,7 @@ async fn a_kafka_source_into_a_kafka_changelog_names_each_message() {
         .map(|(_, _, source)| source["offset"].as_i64().expect("an offset"))
         .collect();
     assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
@@ -688,7 +779,7 @@ async fn a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row() {
     let want = BTreeMap::from([(1, doc("a")), (2, doc("changed")), (3, None)]);
     without_a_halt(&e, "the update and the delete", async || docs() == want).await;
     assert_eq!(cleanup_policy(&e.out_topic("items")).await, "compact");
-    assert!(e.halts().await.tables.is_empty(), "no halt");
+    e.assert_chain_unhalted("by the end").await;
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }

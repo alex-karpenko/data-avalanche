@@ -1,8 +1,9 @@
 //! The Helm chart on Kubernetes (roadmap §4 M11a; the 3-node run moved from M8, Q-M8-4): three
 //! pods of the chart's StatefulSet find each other through the headless Service, run one
-//! pipeline end to end, and a deleted pod hands it to the others. The cluster is test-infra's
-//! `k3s` service, beside PostgreSQL 19 and RustFS on the compose network; the pods reach those by
-//! the chart's `hostAliases`, since k3s's DNS doesn't forward to Docker's. Needs
+//! pipeline end to end, and a deleted pod hands it to the others; and write Kafka topics and read
+//! them back (M21k). The cluster is test-infra's `k3s` service, beside PostgreSQL 19, RustFS and
+//! Kafka on the compose network; the pods reach those by the chart's `hostAliases`, since k3s's
+//! DNS doesn't forward to Docker's. Needs
 //! `DATA_AVALANCHE_K3S=1` and `test-infra/k3s.sh` (k3s, the image imported).
 
 use std::process::Command;
@@ -10,7 +11,9 @@ use std::time::Duration;
 
 use data_avalanche_testkit::{require_it, require_k3s};
 
-use crate::harness::{E2e, Options, eventually, get_json};
+use crate::harness::{E2e, KAFKA, Options, eventually, get_json};
+use crate::kafka_source::{PLAINTEXT, upstream};
+use crate::topics::KAFKA_IN_DOCKER;
 
 const RELEASE: &str = "smoke";
 /// The chart's API Service, as the node's port 30080 maps it on the host (compose.yaml).
@@ -64,11 +67,76 @@ fn uid(pod: &str) -> Option<String> {
     (out.status.success() && !uid.is_empty()).then_some(uid)
 }
 
-/// Uninstalls the release when the scenario ends, failed or not.
+/// Uninstalls the release when the scenario ends, failed or not; a failed one prints its pods'
+/// logs first, which go with them.
 struct Release;
+
+impl Release {
+    /// The chart's three pods on `e`'s config, ready.
+    fn install(e: &E2e) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, in_cluster(&e.config())).unwrap();
+        let more = dir.path().join("addresses.yaml");
+        std::fs::write(&more, addresses()).unwrap();
+
+        let release = Self;
+        run(
+            "helm",
+            &[
+                "upgrade",
+                "--install",
+                RELEASE,
+                &repo("deploy/helm/data-avalanche"),
+                "-f",
+                &repo("test-infra/k3s/values.yaml"),
+                "-f",
+                &more.display().to_string(),
+                "--set-file",
+                &format!("config={}", config.display()),
+                "--wait",
+                "--timeout",
+                "5m",
+            ],
+        );
+        release
+    }
+
+    /// Uninstalled, its pods gone.
+    fn uninstalled(self) {
+        drop(self);
+        Self::clear();
+    }
+
+    /// No release, and none of its pods. A scenario starts with it, before [`E2e::new`]: the pods
+    /// of one a failed or killed run left still hold the slot it drops.
+    fn clear() {
+        run(
+            "helm",
+            &["uninstall", RELEASE, "--ignore-not-found", "--wait"],
+        );
+        // `helm uninstall --wait` returns once the StatefulSet is gone, its pods perhaps still
+        // leaving: one takes the pipeline over from the others, and its slot, while the cleanup
+        // drops them.
+        run(
+            "kubectl",
+            &[
+                "wait",
+                "--for=delete",
+                "pod",
+                "-l",
+                &format!("app.kubernetes.io/instance={RELEASE}"),
+                "--timeout=120s",
+            ],
+        );
+    }
+}
 
 impl Drop for Release {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            print_logs();
+        }
         let _ = Command::new("helm")
             .args(["uninstall", RELEASE, "--wait"])
             .env("KUBECONFIG", repo("test-infra/.k3s/kubeconfig.yaml"))
@@ -76,8 +144,37 @@ impl Drop for Release {
     }
 }
 
-/// The scenario's config as the pods run it: the source by its service name, the API on every
-/// address, the peers from the headless Service, each pod named by itself.
+/// Prints the end of each pod's log. It runs while a failed test unwinds, where a panic would
+/// abort: a failure of its own is only told.
+fn print_logs() {
+    let out = Command::new("kubectl")
+        .args([
+            "logs",
+            "-l",
+            "app.kubernetes.io/name=data-avalanche",
+            "--prefix",
+            "--tail=200",
+            "--request-timeout=30s",
+        ])
+        .env("KUBECONFIG", repo("test-infra/.k3s/kubeconfig.yaml"))
+        .output();
+    match out {
+        Ok(out) => {
+            eprintln!("the pods' logs:\n{}", String::from_utf8_lossy(&out.stdout));
+            if !out.status.success() {
+                eprintln!(
+                    "the pods' logs weren't all read: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        Err(e) => eprintln!("the pods' logs weren't read: kubectl: {e}"),
+    }
+}
+
+/// The scenario's config as the pods run it: the source and the broker by their service names (the
+/// broker on its DOCKER listener), the API on every address, the peers from the headless Service,
+/// each pod named by itself.
 fn in_cluster(config: &str) -> String {
     let mut out = String::new();
     for line in config.lines() {
@@ -98,7 +195,7 @@ fn in_cluster(config: &str) -> String {
         } else if trimmed == "port: 55419" {
             format!("{indent}port: 5432")
         } else {
-            line.to_owned()
+            line.replace(KAFKA, KAFKA_IN_DOCKER)
         };
         out.push_str(&line);
         out.push('\n');
@@ -112,15 +209,18 @@ fn in_cluster(config: &str) -> String {
     ] {
         assert!(out.contains(moved), "{moved} isn't in:\n{out}");
     }
+    assert!(!out.contains(KAFKA), "a broker wasn't moved:\n{out}");
     out
 }
 
-/// The values the scenario adds: where postgres-19 and rustfs are, RustFS as the S3 endpoint.
+/// The values the scenarios add: where postgres-19, rustfs and kafka are, RustFS as the S3
+/// endpoint.
 fn addresses() -> String {
     format!(
         "hostAliases:
   - {{ ip: \"{pg}\", hostnames: [postgres-19] }}
   - {{ ip: \"{rustfs}\", hostnames: [rustfs] }}
+  - {{ ip: \"{kafka}\", hostnames: [kafka] }}
 env:
   - {{ name: AWS_ACCESS_KEY_ID, value: avalanche }}
   - {{ name: AWS_SECRET_ACCESS_KEY, value: avalanche-secret }}
@@ -131,6 +231,7 @@ env:
 ",
         pg = address("postgres-19"),
         rustfs = address("rustfs"),
+        kafka = address("kafka"),
     )
 }
 
@@ -152,6 +253,7 @@ async fn three_pods_run_a_pipeline_and_a_deleted_pod_hands_it_off() {
     require_it!();
     require_k3s!();
     crate::postgres_only!();
+    Release::clear();
     let e = E2e::new(
         "k3s",
         "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
@@ -162,31 +264,7 @@ async fn three_pods_run_a_pipeline_and_a_deleted_pod_hands_it_off() {
         },
     )
     .await;
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.yaml");
-    std::fs::write(&config, in_cluster(&e.config())).unwrap();
-    let more = dir.path().join("addresses.yaml");
-    std::fs::write(&more, addresses()).unwrap();
-
-    let release = Release;
-    run(
-        "helm",
-        &[
-            "upgrade",
-            "--install",
-            RELEASE,
-            &repo("deploy/helm/data-avalanche"),
-            "-f",
-            &repo("test-infra/k3s/values.yaml"),
-            "-f",
-            &more.display().to_string(),
-            "--set-file",
-            &format!("config={}", config.display()),
-            "--wait",
-            "--timeout",
-            "5m",
-        ],
-    );
+    let release = Release::install(&e);
     let pods = [0, 1, 2].map(|i| format!("{RELEASE}-data-avalanche-{i}"));
     eventually("three members", Duration::from_secs(120), async || {
         let mut m = members().await;
@@ -241,19 +319,40 @@ async fn three_pods_run_a_pipeline_and_a_deleted_pod_hands_it_off() {
             "--timeout=120s",
         ],
     );
-    drop(release);
-    // `helm uninstall --wait` returns once the StatefulSet is gone, its pods perhaps still leaving:
-    // one takes the pipeline over from the others, and its slot, while the cleanup drops them.
-    run(
-        "kubectl",
-        &[
-            "wait",
-            "--for=delete",
-            "pod",
-            "-l",
-            &format!("app.kubernetes.io/instance={RELEASE}"),
-            "--timeout=120s",
-        ],
-    );
+    release.uninstalled();
+    e.cleanup().await;
+}
+
+/// The image's own Kafka client, in the pods (M21k): one pipeline writes PostgreSQL's changes to
+/// a topic, another reads the topic into Delta, each on the pod the ring gives it.
+#[tokio::test]
+async fn the_pods_write_and_read_kafka() {
+    require_it!();
+    require_k3s!();
+    crate::postgres_only!();
+    Release::clear();
+    let test = "k3s_kafka";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            kafka_source: Some(&format!("{PLAINTEXT}, heartbeat: 1s")),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    let release = Release::install(&e);
+    e.mirrored("items", &["id", "doc"]).await;
+    e.exec(
+        "INSERT INTO items VALUES (3, 'c'); UPDATE items SET doc = 'A' WHERE id = 1;
+         DELETE FROM items WHERE id = 2",
+    )
+    .await;
+    e.mirrored("items", &["id", "doc"]).await;
+    e.assert_chain_unhalted("by the end").await;
+    release.uninstalled();
     e.cleanup().await;
 }

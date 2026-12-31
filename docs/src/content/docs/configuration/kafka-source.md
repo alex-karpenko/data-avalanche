@@ -85,6 +85,20 @@ markers topic, is never a table.
 - **Partitions added** to a topic are found at each `heartbeat` (60 s) and read from their start.
 - **A topic deleted** is the table dropped: it halts `TABLE_DROPPED`.
 
+## Lag behind a pipeline that writes the topics
+
+A pipeline's lag counts from the source database's commit, which a change event in Debezium's
+envelope carries. Reading another data-avalanche pipeline's changelog topics, its lag therefore
+includes that pipeline's. At the default 30 s flush on both it peaks at about 60 s, the default
+`lag_target`: the console may show its tables stale for moments, and
+[`DataAvalancheReplicationLag`](/data-avalanche/runbooks/alerts/#dataavalanchereplicationlag), which
+fires once the lag stays above the target for 5 minutes, has less room to spare than on a single
+pipeline. Set the reading pipeline's `lag_target` to the sum of what the two pipelines may each
+take, or shorten a `sink.flush`.
+
+An upsert topic's message carries no commit time: there the lag counts from when the message was
+written to the topic, and leaves out what the writing pipeline took.
+
 ## Into a Kafka sink
 
 A Kafka source goes into a [Kafka sink](/data-avalanche/configuration/kafka/) in either write mode:

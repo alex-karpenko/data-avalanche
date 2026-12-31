@@ -169,13 +169,15 @@ DATA_AVALANCHE_IT=1 DATA_AVALANCHE_SKIP_GCS=1 DATA_AVALANCHE_PG_REPLICA=55420:55
 
 ## The smoke deploy (k3s)
 
-The Helm chart's scenario (`crates/data-avalanche/tests/e2e/k3s.rs`, M11a) installs the chart
-with three pods on a one-node k3s, runs a pipeline from `postgres-19` into RustFS, and deletes the
-pod that holds it. `test-infra/k3s.sh` starts the `k3s` service (profile `k3s`), waits for its
-node, builds the image from `deploy/docker/Dockerfile` (about 20 minutes the first time) and
-imports it; k3s writes its kubeconfig to `test-infra/.k3s/` (git-ignored). The pods reach
-`postgres-19` and `rustfs` through the chart's `hostAliases`, which the scenario sets from
-`docker inspect`: k3s's DNS doesn't forward to Docker's.
+The Helm chart's scenarios (`crates/data-avalanche/tests/e2e/k3s.rs`) install the chart with three
+pods on a one-node k3s. One (M11a) runs a pipeline from `postgres-19` into RustFS and deletes the
+pod that holds it; the other (M21k) runs a pipeline from `postgres-19` to topics on `kafka` and one
+from those topics into RustFS, with the image's own Kafka client. `test-infra/k3s.sh` starts the
+`k3s` service (profile `k3s`), waits for its node, builds the image from `deploy/docker/Dockerfile`
+(about 20 minutes the first time) and imports it; k3s writes its kubeconfig to `test-infra/.k3s/`
+(git-ignored). The pods reach `postgres-19`, `rustfs` and `kafka` (its DOCKER listener,
+`kafka:19094`) through the chart's `hostAliases`, which the scenario sets from `docker inspect`:
+k3s's DNS doesn't forward to Docker's.
 
 ```sh
 test-infra/up.sh && test-infra/k3s.sh
@@ -225,14 +227,14 @@ Bucket requirements:
 
 `ci.yml` runs on pull requests only: opening a PR and every push to its head branch run it; a push
 to a branch with no open PR runs nothing. A merge to `main` runs `cache.yml`, which builds what
-`ci.yml`'s jobs build and runs no tests: it saves the Rust build cache under `main`, the one ref
-every pull request can restore from, and `ci.yml`'s jobs restore it and save nothing. Pull requests from forks receive no
-secrets. The workflow detects the empty secret, sets `DATA_AVALANCHE_SKIP_GCS=1` and emits a notice,
-so fork PRs test S3/Azure only; a maintainer re-runs GCS from a same-repository branch before
-merging. On a same-repository pull request, a missing `GCP_SA_KEY` secret or
-`DATA_AVALANCHE_GCS_BUCKET` variable is a misconfiguration, not a fork limitation: the workflow
-prints an `::error::` and fails the integration job. S3 and Azure need no CI secrets because they
-run on the emulators above.
+`ci.yml`'s jobs build (but not `no-kafka`'s builds) and runs no tests: it saves the Rust build cache
+under `main`, the one ref every pull request can restore from, and `ci.yml`'s jobs restore it and
+save nothing. Pull requests from forks receive no secrets. The workflow detects the empty secret,
+sets `DATA_AVALANCHE_SKIP_GCS=1` and emits a notice, so fork PRs test S3/Azure only; a maintainer
+re-runs GCS from a same-repository branch before merging. On a same-repository pull request, a
+missing `GCP_SA_KEY` secret or `DATA_AVALANCHE_GCS_BUCKET` variable is a misconfiguration, not a
+fork limitation: the workflow prints an `::error::` and fails the integration job. S3 and Azure need
+no CI secrets because they run on the emulators above.
 
 ## Real S3 and Azure (`cloud.yml`)
 
@@ -262,9 +264,10 @@ through the bucket variable and the credentials of the tables above (`DATA_AVALA
 and `GOOGLE_SERVICE_ACCOUNT_PATH` for GCS). The binary gets the credentials from the test's
 environment. A run writes under `data-avalanche-it/e2e-<test>/<uuid>/` and deletes it at the end.
 
-The cloud subset is the four scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
+The cloud subset is the five scenarios `cloud-e2e.txt` names (Q-M12c-4). `ci.yml`'s `e2e-gcs` runs
 it on GCS on every PR, on PostgreSQL 19 and MySQL 9.7; `cloud.yml`'s `e2e` runs it on S3, GCS and
-Azure weekly and on manual dispatch. By hand, with the source's container up:
+Azure weekly and on manual dispatch. One of them reads and writes Kafka, so by hand, with the
+source's container and `kafka` up:
 
 ```sh
 DATA_AVALANCHE_IT=1 DATA_AVALANCHE_E2E_STORE=gcs DATA_AVALANCHE_GCS_BUCKET=<bucket> \
@@ -282,8 +285,8 @@ suite.
 
 | Run | What | Default length |
 |---|---|---|
-| `bench` | D-V1.3's lag in steady state (p99 at most 60 s) and across a holder's loss (back within 2 minutes), at the product's defaults; MERGE's cost under random-key churn | about 1 h 30 |
-| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder | about 25 min |
+| `bench` | D-V1.3's lag in steady state (p99 at most 60 s) and across a holder's loss (back within 2 minutes), at the product's defaults, each again through Kafka (below); MERGE's cost under random-key churn | about 2 h 5 |
+| `chaos` | under load: a storage outage shorter and longer than the lease (RustFS through a proxy), a restart of the source's container (`docker compose restart`), a partition of the holder, a Kafka broker outage (below) | about 28 min |
 | `soak` | three nodes, three pipelines, churn every 10 minutes (a column added, a pause, a leave, a job, a `kill -9`), the lakes checked every hour, `n1`'s memory at most twice its first reading | 24 h |
 
 The knobs, each optional: `DATA_AVALANCHE_LOAD_RATE` (changes a second, 1000; chaos takes a
@@ -291,6 +294,29 @@ quarter, the soak a fifth), `DATA_AVALANCHE_LOAD_KEYS` (keys a table, 100 000),
 `DATA_AVALANCHE_LOAD_MINUTES` (the steady window, 30), `DATA_AVALANCHE_CHURN_KEYS` (1 000 000),
 `DATA_AVALANCHE_CHURN_MINUTES` (10), `DATA_AVALANCHE_SOAK_MINUTES` (1440),
 `DATA_AVALANCHE_SOAK_CHURN_MINUTES` (10), `DATA_AVALANCHE_SOAK_CHECK_MINUTES` (60).
+
+The Kafka runs (M21k) put two pipelines on the test broker and schema registry, through Avro: `b`
+writes the source's changes to topics, and the test's reads them into Delta.
+
+| Run | What |
+|---|---|
+| `bench::kafka_lag_at_the_defaults` | the steady-state workload and knobs, both pipelines' lag sampled over the same window: the writer's p99 at most 60 s, the chain's at most the writer's plus 60 s |
+| `bench::a_kafka_failover_recovers_within_two_minutes` | the node holding both pipelines is killed; both are back within 2 minutes on another |
+| `chaos::a_broker_outage_loses_nothing` | the broker paused (`docker pause`) for 45 s under load: every row lands, both pipelines keep their leases, neither halts |
+
+One alone is its name as the load target's filter, one run at a time with nothing else heavy beside
+it (`cargo xtask bench` and `chaos` run them with the others):
+
+```sh
+DATA_AVALANCHE_IT=1 DATA_AVALANCHE_LOAD=1 DATA_AVALANCHE_SKIP_GCS=1 \
+  cargo test --release --locked -p data-avalanche --features e2e-hooks --test load -- \
+  --test-threads=1 --nocapture bench::kafka_lag_at_the_defaults
+```
+
+For MySQL 9.7 add `DATA_AVALANCHE_E2E_SOURCE=mysql`. A run shortened by
+`DATA_AVALANCHE_LOAD_MINUTES` or `_KEYS` proves the run, not the figures. The outage run leaves the
+broker unpaused even when it fails; a run killed outright leaves it paused (`docker unpause
+data-avalanche-test-kafka-1`).
 
 ## Lease conformance T1–T10 (M2)
 

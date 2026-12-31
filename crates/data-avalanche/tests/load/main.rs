@@ -33,6 +33,7 @@ mod store;
 mod topics;
 
 mod bench;
+mod chain;
 mod chaos;
 mod report;
 mod soak;

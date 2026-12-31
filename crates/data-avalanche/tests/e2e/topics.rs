@@ -1,8 +1,9 @@
 //! The E2E suite's Kafka client (M20g): test-infra's broker and schema registry, read as a
-//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup.
+//! consumer reads them (`read_committed`), and each test's topics deleted at its cleanup, a failed
+//! one's at its next start.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -15,11 +16,21 @@ use serde_json::Value;
 
 use crate::harness::{E2e, KAFKA};
 
+/// test-infra's Connect (profile `connect`), its REST API.
+pub const CONNECT: &str = "http://127.0.0.1:58083";
+
+/// How long Connect is asked again before its error is taken, and each attempt's time.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(30);
+const CONNECT_ATTEMPT: Duration = Duration::from_secs(5);
+
 /// test-infra's schema registry.
 pub const REGISTRY: &str = "http://127.0.0.1:58081";
 
 /// test-infra's schema registry as its other containers reach it (Debezium's converters).
 pub const REGISTRY_IN_DOCKER: &str = "http://schema-registry:8081";
+
+/// test-infra's broker as its other containers reach it (Debezium).
+pub const KAFKA_IN_DOCKER: &str = "kafka:19094";
 
 /// test-infra's broker and registry containers.
 pub const KAFKA_CONTAINER: &str = "data-avalanche-test-kafka-1";
@@ -248,9 +259,127 @@ pub async fn cleanup_policy(topic: &str) -> String {
         .expect("a cleanup.policy")
 }
 
+/// Whether `name`, a topic, a subject or a connector, is of a run of `test`: its prefix is
+/// `e2e_<test>_<12 hex digits>` ([`E2e::topic_prefix`]), and no other test's.
+fn of_a_run(name: &str, test: &str) -> bool {
+    name.strip_prefix("e2e_")
+        .and_then(|n| n.strip_prefix(test))
+        .and_then(|n| n.strip_prefix('_'))
+        .is_some_and(|n| {
+            let run = n.bytes().take_while(u8::is_ascii_hexdigit).count();
+            run == 12 && matches!(n.as_bytes().get(12), None | Some(b'.' | b'_' | b'-'))
+        })
+}
+
+/// Deletes the topics and subjects failed runs of `test` left. The E2E runs never overlap, so
+/// any is a leftover when a test starts ([`E2e::new`]).
+pub async fn delete_leftovers(test: &str) {
+    delete_topics_where(|t| of_a_run(t, test)).await;
+    delete_subjects_where(|s| of_a_run(s, test)).await;
+}
+
+/// Deletes the Debezium connectors failed runs of `test` left: before the test's DDL and its
+/// leftover topics, since a running one may still write to them, or create them. A test that
+/// uses no Connect starts here too, so what Connect doesn't do in time is told, never fatal.
+pub async fn delete_leftover_connectors(test: &str) {
+    let listed = match listed_connectors(CONNECT, CONNECT_WAIT).await {
+        Ok(listed) => listed,
+        Err(e) => return eprintln!("leftover connectors aren't looked for: {e}"),
+    };
+    let http = http_within(CONNECT_ATTEMPT);
+    for name in listed.iter().filter(|c| of_a_run(c, test)) {
+        if !try_delete_connector(CONNECT, &http, name, CONNECT_WAIT).await {
+            eprintln!("the leftover connector {name} isn't deleted");
+        }
+    }
+}
+
+/// The HTTP client of test-infra's Connect and schema registry.
+fn http() -> reqwest::Client {
+    http_within(Duration::from_secs(30))
+}
+
+fn http_within(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .expect("an HTTP client")
+}
+
+/// The connectors of the Connect at `base`; none when nothing listens there, as it runs none
+/// then. Any other failure is told: a connector of it may be running.
+async fn connectors(base: &str, http: &reqwest::Client) -> Result<Vec<String>, String> {
+    let url = format!("{base}/connectors");
+    let answer = match http.get(&url).send().await {
+        Ok(answer) => answer,
+        Err(e) if e.is_connect() => return Ok(vec![]),
+        Err(e) => return Err(format!("{url}: {e}")),
+    };
+    let status = answer.status();
+    let text = answer
+        .text()
+        .await
+        .map_err(|e| format!("{url}: {status}: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("{url}: {status}: {text}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("{url}: {status}: {e}: {text}"))
+}
+
+/// The connectors of the Connect at `base` ([`connectors`]), asked again while it errs, as a
+/// starting one does (docker's proxy takes the connection and closes it) and a rebalancing one
+/// (409), for as long as `within`: then its last error.
+pub async fn listed_connectors(base: &str, within: Duration) -> Result<Vec<String>, String> {
+    let http = http_within(CONNECT_ATTEMPT);
+    let until = Instant::now() + within;
+    loop {
+        match connectors(base, &http).await {
+            Err(_) if Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+            listed => return listed,
+        }
+    }
+}
+
+/// Deletes `name` from the Connect at `base` and waits until it's gone ([`try_delete_connector`]).
+pub async fn delete_connector(base: &str, http: &reqwest::Client, name: &str) {
+    assert!(
+        try_delete_connector(base, http, name, CONNECT_WAIT).await,
+        "timed out waiting until the connector {name} is gone"
+    );
+}
+
+/// Deletes `name` from the Connect at `base`, sending the DELETE again while it's still there (a
+/// rebalancing Connect refuses it, 409), for as long as `within`: whether it's gone.
+async fn try_delete_connector(
+    base: &str,
+    http: &reqwest::Client,
+    name: &str,
+    within: Duration,
+) -> bool {
+    let url = format!("{base}/connectors/{name}");
+    let until = Instant::now() + within;
+    loop {
+        let _ = http.delete(&url).send().await;
+        let there = http.get(&url).send().await;
+        if there.is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Deletes every topic whose name starts with `prefix`: a test's tables' and its markers topic
 /// ([`E2e::cleanup`]).
 pub async fn delete_topics(prefix: &str) {
+    delete_topics_where(|t| t.starts_with(prefix)).await;
+}
+
+async fn delete_topics_where(which: impl Fn(&str) -> bool) {
     let consumer: BaseConsumer = client().create().expect("a client");
     let meta = consumer
         .fetch_metadata(None, Duration::from_secs(10))
@@ -259,7 +388,7 @@ pub async fn delete_topics(prefix: &str) {
         .topics()
         .iter()
         .map(|t| t.name().to_owned())
-        .filter(|t| t.starts_with(prefix))
+        .filter(|t| which(t))
         .collect();
     if topics.is_empty() {
         return;
@@ -283,7 +412,11 @@ pub async fn delete_topics(prefix: &str) {
 /// `-value`): soft, then permanently, so a run leaves none behind. What the registry doesn't
 /// answer or doesn't know is left: a test that never used it has none.
 pub async fn delete_subjects(prefix: &str) {
-    let http = reqwest::Client::new();
+    delete_subjects_where(|s| s.starts_with(prefix)).await;
+}
+
+async fn delete_subjects_where(which: impl Fn(&str) -> bool) {
+    let http = http();
     let Ok(listed) = http.get(format!("{REGISTRY}/subjects")).send().await else {
         return;
     };
@@ -293,7 +426,7 @@ pub async fn delete_subjects(prefix: &str) {
     let Ok(subjects) = serde_json::from_str::<Vec<String>>(&text) else {
         return;
     };
-    for subject in subjects.iter().filter(|s| s.starts_with(prefix)) {
+    for subject in subjects.iter().filter(|s| which(s)) {
         for suffix in ["", "?permanent=true"] {
             let _ = http
                 .delete(format!("{REGISTRY}/subjects/{subject}{suffix}"))
@@ -312,4 +445,129 @@ pub async fn registry(path: &str) -> Value {
         .await
         .expect("its answer");
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use super::{connectors, delete_connector, listed_connectors, of_a_run, try_delete_connector};
+
+    /// A listener that answers one request with each of `answers` (a status and a body), in
+    /// order: its base URL.
+    fn listens(answers: &[(&str, &str)]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let base = format!("http://{}", listener.local_addr().expect("its address"));
+        let answers: Vec<String> = answers
+            .iter()
+            .map(|(status, body)| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("a request");
+                let _ = stream.read(&mut [0; 4096]);
+                stream.write_all(answer.as_bytes()).expect("the answer");
+            }
+        });
+        base
+    }
+
+    /// A rebalancing Connect refuses the DELETE, and the connector stays until it's sent again.
+    #[tokio::test]
+    async fn a_refused_delete_is_sent_again() {
+        let base = listens(&[
+            ("409 Conflict", ""),
+            ("200 OK", "{}"),
+            ("204 No Content", ""),
+            ("404 Not Found", ""),
+        ]);
+        delete_connector(&base, &reqwest::Client::new(), "e2e_a").await;
+    }
+
+    /// A starting Connect closes the connection, a rebalancing one answers 409: the list is asked
+    /// again, for as long as given.
+    #[tokio::test]
+    async fn a_connect_that_errs_is_asked_again() {
+        let base = listens(&[("409 Conflict", ""), ("200 OK", r#"["e2e_a"]"#)]);
+        let within = Duration::from_secs(30);
+        assert_eq!(
+            listed_connectors(&base, within).await,
+            Ok(vec!["e2e_a".to_owned()])
+        );
+        let base = listens(&[("500 Internal Server Error", "")]);
+        let failed = listed_connectors(&base, Duration::ZERO).await;
+        assert!(
+            failed.as_ref().is_err_and(|e| e.contains("500")),
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_never_succeeds_is_given_up() {
+        let base = listens(&[("409 Conflict", ""), ("200 OK", "{}")]);
+        let http = reqwest::Client::new();
+        assert!(!try_delete_connector(&base, &http, "e2e_a", Duration::ZERO).await);
+    }
+
+    #[tokio::test]
+    async fn only_a_connect_that_isn_t_there_has_no_connectors() {
+        let http = reqwest::Client::new();
+        let list = async |base: String| connectors(&base, &http).await;
+        let nothing = TcpListener::bind("127.0.0.1:0")
+            .expect("a port")
+            .local_addr()
+            .expect("its address");
+        assert_eq!(list(format!("http://{nothing}")).await, Ok(vec![]));
+        assert_eq!(
+            list(listens(&[("200 OK", r#"["e2e_a"]"#)])).await,
+            Ok(vec!["e2e_a".to_owned()])
+        );
+        let refused = list(listens(&[("409 Conflict", r#"{"error_code":409}"#)])).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("409")),
+            "{refused:?}"
+        );
+        let failed = list(listens(&[("500 Internal Server Error", "[]")])).await;
+        assert!(
+            failed.as_ref().is_err_and(|e| e.contains("500")),
+            "{failed:?}"
+        );
+        let garbled = list(listens(&[("200 OK", "<html>")])).await;
+        assert!(
+            garbled.as_ref().is_err_and(|e| e.contains("<html>")),
+            "{garbled:?}"
+        );
+    }
+
+    #[test]
+    fn a_leftover_is_of_the_test_s_own_runs() {
+        for name in [
+            "e2e_ksrc_0123456789ab.e2e_ksrc.items",
+            "e2e_ksrc_0123456789ab_out.e2e_ksrc.items-value",
+            "e2e_ksrc_0123456789ab._data_avalanche_markers",
+            // Debezium's record of the DDL, on MySQL and MariaDB.
+            "e2e_ksrc_0123456789ab_history",
+            "e2e_ksrc_0123456789ab-x",
+            "e2e_ksrc_0123456789ab",
+        ] {
+            assert!(of_a_run(name, "ksrc"), "{name}");
+        }
+        for name in [
+            "e2e_ksrc_up_0123456789ab.e2e_ksrc_up.items",
+            "e2e_ksrcs_0123456789ab.x.items",
+            "e2e_ksrc_0123456789abc.x.items",
+            "e2e_ksrc_0123.x.items",
+            "shop.public.orders",
+            "_schemas",
+        ] {
+            assert!(!of_a_run(name, "ksrc"), "{name}");
+        }
+    }
 }

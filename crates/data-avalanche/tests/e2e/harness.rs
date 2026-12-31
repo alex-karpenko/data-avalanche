@@ -16,13 +16,15 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use data_avalanche_core::{Sink, SourcePosition, TableRef};
 use data_avalanche_sink_delta::{DeltaLocation, DeltaSink, DeltaSinkConfig};
 use data_avalanche_state::{
-    DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError, TableSnapshotDoc, Versioned,
+    ConfigGenerations, DocStore, HaltsDoc, LeaseDoc, Leases, PipelineDocs, StateError,
+    TableSnapshotDoc, Versioned,
 };
 use data_avalanche_storage::{
     ObjectStoreVersioned, StoreError, colocated_state, explicit_state, table_root,
 };
 use data_avalanche_testkit::{delete_prefix, unique_prefix};
 use futures_util::TryStreamExt;
+use jiff::Timestamp;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
@@ -168,6 +170,9 @@ pub struct E2e {
     /// The test's pipelines write or read Kafka topics ([`Options::kafka`],
     /// [`Options::kafka_source`], `@TOPICS@`): [`Self::cleanup`] deletes them.
     kafka: bool,
+    /// The pipeline writes Kafka ([`Options::kafka`]), so its documents are at an explicit
+    /// `state.prefix`; a Kafka source with another sink keeps them beside its lake.
+    state_apart: bool,
 }
 
 /// How a test reaches a node's API: plain HTTP, or TLS trusting one certificate.
@@ -186,6 +191,11 @@ impl E2e {
 
     /// [`Self::new`] on `source` rather than the suite's.
     pub async fn on(source: Source, test: &str, ddl: &str, o: Options<'_>) -> Self {
+        let kafka =
+            o.kafka.is_some() || o.kafka_source.is_some() || o.pipelines.contains("@TOPICS@");
+        if kafka {
+            crate::topics::delete_leftover_connectors(test).await;
+        }
         let db = Db::connect(source).await;
         let schema = format!("e2e_{test}");
         match source {
@@ -250,10 +260,12 @@ impl E2e {
             client: Client::default(),
             cleaned: false,
             sources: source_suffixes(o.pipelines),
-            kafka: o.kafka.is_some()
-                || o.kafka_source.is_some()
-                || o.pipelines.contains("@TOPICS@"),
+            kafka,
+            state_apart: o.kafka.is_some(),
         };
+        if e.kafka {
+            crate::topics::delete_leftovers(test).await;
+        }
         e.template = e.yaml(&o);
         std::fs::write(e.config_path(), &e.template).expect("the config file");
         e
@@ -272,6 +284,21 @@ impl E2e {
     /// Rewrites the config file: what the next reload publishes (Clustering §9.2).
     pub fn write_config(&self, text: &str) {
         std::fs::write(self.config_path(), text).expect("the config file");
+    }
+
+    /// Publishes the config file as the cluster's next generation in `globals.state`, as a
+    /// reload does, with no node running: the next start runs it from its first step.
+    pub async fn publish_config(&self) {
+        let generations = ConfigGenerations::new(self.docs_at(&format!("{}/globals", self.prefix)));
+        let current = generations
+            .current()
+            .await
+            .expect("the generation reads")
+            .expect("a node published one");
+        generations
+            .publish(&current.pointer, &self.config(), "e2e", Timestamp::now())
+            .await
+            .expect("the generation published");
     }
 
     /// The `source` block of a pipeline named `test` (on PostgreSQL the slot and publication
@@ -887,9 +914,9 @@ pipelines:
     }
 
     /// Where the pipeline's own documents are: beside its lake (`<sink.prefix>/.pipeline-state`),
-    /// or a Kafka pipeline's explicit `state.prefix` ([`Options::kafka`]).
+    /// or a Kafka sink's explicit `state.prefix` ([`Options::kafka`]).
     fn state_root(&self) -> String {
-        if self.kafka {
+        if self.state_apart {
             explicit_state(
                 &self.store.bucket(),
                 None,
@@ -908,6 +935,26 @@ pipelines:
             .await
             .expect("the snapshot document reads")
             .map(|v| v.doc)
+    }
+
+    /// [`Self::snapshot`] of the pipeline whose state is under `<prefix>/<state>`; `None` before it
+    /// wrote one.
+    #[allow(dead_code)] // the load target's
+    pub async fn snapshot_in(&self, state: &str, table: &str) -> Option<TableSnapshotDoc> {
+        self.docs_apart(state)
+            .1
+            .table_snapshot(&self.table(table))
+            .await
+            .expect("the snapshot document reads")
+            .map(|v| v.doc)
+    }
+
+    /// The documents of the pipeline whose state is under `<prefix>/<state>`, and their root.
+    fn docs_apart(&self, state: &str) -> (String, PipelineDocs) {
+        let prefix = format!("{}/{state}", self.prefix);
+        let root = explicit_state(&self.store.bucket(), None, &prefix).root;
+        let docs = PipelineDocs::new(self.docs_at(&root));
+        (root, docs)
     }
 
     /// Waits until the table's snapshot is completed (`completed_at` set, and not `before`'s),
@@ -934,9 +981,25 @@ pipelines:
         }
     }
 
-    /// The pipeline's halt registry.
+    /// The pipeline's halt registry, once the pipeline has opened ([`halts_under`]).
     pub async fn halts(&self) -> HaltsDoc {
-        self.docs().halts().await.expect("the halts read")
+        halts_under(&self.state_root(), &self.docs()).await
+    }
+
+    /// Neither pipeline of a chain has a halted table: the test's, and the one writing its topics,
+    /// whose state is under `<prefix>/state_up` ([`crate::kafka_source::upstream`]). `when` names
+    /// the moment in the failure.
+    pub async fn assert_chain_unhalted(&self, when: &str) {
+        let own = self.halts().await.tables;
+        assert!(own.is_empty(), "halted {when}: {own:?}");
+        let up = self.halts_at("state_up").await.tables;
+        assert!(up.is_empty(), "the upstream halted {when}: {up:?}");
+    }
+
+    /// The halts of the pipeline whose state is under `<prefix>/<state>` ([`halts_under`]).
+    async fn halts_at(&self, state: &str) -> HaltsDoc {
+        let (root, docs) = self.docs_apart(state);
+        halts_under(&root, &docs).await
     }
 
     /// The Delta table's commits in version order, each its actions.
@@ -1161,6 +1224,16 @@ async fn read_again<T>(
             Err(e) => panic!("{what} doesn't read, tried {tried} of {READS}: {e}"),
         }
     }
+}
+
+/// The halts `docs` holds, a pipeline's documents under `root`. A missing registry reads as no
+/// halt, so the pipeline's state document must be there: the root is right.
+async fn halts_under(root: &str, docs: &PipelineDocs) -> HaltsDoc {
+    assert!(
+        docs.state().await.expect("the state reads").is_some(),
+        "no pipeline state under {root}"
+    );
+    docs.halts().await.expect("the halts read")
 }
 
 /// Drops the slot, waiting for a walsender still holding it to go.

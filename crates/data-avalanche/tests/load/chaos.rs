@@ -1,6 +1,7 @@
 //! Chaos under load, at the product's defaults (roadmap §4 M12c): a storage outage shorter than
 //! the lease and one longer, a restart of the source's server (Q-M12c-3: `docker compose
-//! restart`, in this opt-in run only), and a partition of the holder from the other nodes. Each
+//! restart`, in this opt-in run only), a partition of the holder from the other nodes, and an
+//! outage of the Kafka broker between two pipelines. Each
 //! ends with the lake holding the source's rows, each key once, its owner epochs never going
 //! back.
 
@@ -11,9 +12,10 @@ use data_avalanche_testkit::endpoints::RUSTFS_URL;
 use crate::harness::{Db, E2e, Options, Store, eventually, free_port};
 use crate::nodes::Cluster;
 use crate::proxy::Proxy;
-use crate::report::{knob, record};
+use crate::report::{knob, lag, record};
+use crate::topics::{KAFKA_CONTAINER, docker};
 use crate::workload::Workload;
-use crate::{lands, require_load, snapshotted};
+use crate::{chain, lands, require_load, snapshotted};
 
 const RUN: &str = "chaos";
 /// The product's `lease_duration`.
@@ -229,4 +231,95 @@ async fn a_partition_under_load_loses_nothing() {
     }
     assert_eq!(after, before, "the partition moved the pipeline");
     c.stop().await;
+}
+
+/// The broker unpaused on every path out of the test.
+struct BrokerPaused;
+
+impl BrokerPaused {
+    fn new() -> Self {
+        docker(&["pause", KAFKA_CONTAINER]);
+        Self
+    }
+}
+
+impl Drop for BrokerPaused {
+    fn drop(&mut self) {
+        // Dropped while a test's assertion unwinds, a panic here would abort the whole binary:
+        // then best effort, and say what failed.
+        let unwinding = std::thread::panicking();
+        let unpaused = std::process::Command::new("docker")
+            .args(["unpause", KAFKA_CONTAINER])
+            .output();
+        if !unpaused.as_ref().is_ok_and(|o| o.status.success()) {
+            let message = format!("{KAFKA_CONTAINER} didn't unpause: {unpaused:?}");
+            if unwinding {
+                eprintln!("{message}");
+                return;
+            }
+            panic!("{message}");
+        }
+    }
+}
+
+/// The broker stops answering for three leases, with one pipeline writing its topics and another
+/// reading them ([`crate::chain`]): both keep their leases and catch up. The writer's lag at the
+/// end of the pause shows that rows waited for the broker. Paused, not restarted: test-infra's
+/// broker keeps its log in memory.
+#[tokio::test]
+async fn a_broker_outage_loses_nothing() {
+    require_load!();
+    let w = workload();
+    let (source, up) = (chain::source(), chain::up());
+    let e = E2e::new("chaos_broker", &w.ddl(), chain::options(&source, &up)).await;
+    w.prefill(&e).await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    chain::snapshotted(&e, &w.tables, Duration::from_secs(600)).await;
+    let writer = w.start(&e);
+    tokio::time::sleep(AROUND).await;
+    let mut before = vec![];
+    for id in chain::pipelines(&e) {
+        before.push(e.lease_of(&id).await.expect("a lease").doc.owner_epoch);
+    }
+    let paused = BrokerPaused::new();
+    tokio::time::sleep(LEASE * 3).await;
+    // Rows written since the pause wait in the writer, which can't send them. A healthy one
+    // flushes every 30 s, so no change waits this long.
+    let waiting = lag(&p, chain::UP)
+        .await
+        .expect("the writing pipeline's lag");
+    println!("acceptance: chaos_broker: {waiting} s of lag at the end of the pause");
+    assert!(
+        waiting >= (LEASE * 3 - Duration::from_secs(5)).as_secs_f64(),
+        "the broker's pause held nothing back: {waiting} s of lag"
+    );
+    drop(paused);
+    tokio::time::sleep(AROUND).await;
+    let counts = writer.stop().await;
+    assert!(counts.changes > 0, "broker: the writer wrote nothing");
+    assert_eq!(
+        counts.failed, 0,
+        "broker: {} statements failed",
+        counts.failed
+    );
+    let back = Instant::now();
+    for t in &w.tables {
+        lands(&e, "lake", t, Duration::from_secs(300)).await;
+    }
+    record(
+        RUN,
+        "broker_outage_landed",
+        back.elapsed().as_secs_f64(),
+        "s",
+        None,
+    );
+    let mut after = vec![];
+    for id in chain::pipelines(&e) {
+        after.push(e.lease_of(&id).await.expect("a lease").doc.owner_epoch);
+    }
+    assert_eq!(after, before, "a broker outage keeps the leases");
+    e.assert_chain_unhalted("after the outage").await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
 }
