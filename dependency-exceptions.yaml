@@ -6,6 +6,8 @@
 # version boundary, so "59" matches 59.3.2; or "*" for every version of that name), and why. A hold
 # that no longer holds anything back (the newest version is the one in use, or nothing pins that
 # name any more; "*" holds never go stale) is stale and fails the check: delete it.
+- { kind: crate, name: deltalake, held: "1.1", reason: "2.0.0 (2026-12-31) changes the sink's API and loads the table's state lazily, which the fence and the marker read: it moves in a milestone of its own, with the Delta probes, bench and chaos" }
+- { kind: crate, name: deltalake-core, held: "1.1", reason: "2.0.0 (2026-12-31) changes the sink's API and loads the table's state lazily, which the fence and the marker read: it moves in a milestone of its own, with the Delta probes, bench and chaos" }
 - { kind: crate, name: arrow-array, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
 - { kind: crate, name: arrow-buffer, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
 - { kind: crate, name: arrow-cast, held: "59", reason: "deltalake-core 1.1.5 requires arrow ^59; one arrow major workspace-wide, D-MS.14" }
