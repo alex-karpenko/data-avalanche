@@ -317,8 +317,9 @@ impl Jobs {
   And `a_start_notes_what_a_cancel_does_before_it_begins_the_copy`: a copy cut halfway, a job asked, the
   table's snapshot document failing its writes: the start fails, and the job's table is `queued` with
   `if_cancelled: own_copy`.
-- [ ] **Step 2: Write the failing scenarios** (`chunk_size: 50`, 1,000 rows: at 10 a copy takes longer
-  than the 60 s a scenario waits):
+- [ ] **Step 2: Write the failing scenarios** (1,000 rows; `chunk_size: 50`, and 15 for the database one
+  since the pull request's first CI run, see Deviations; at 10 a copy takes longer than the 60 s a
+  scenario waits):
   - `jobs.rs`, `a_table_s_first_copy_outlives_a_cancelled_job`: `initial`; a job asked while the first
     copy runs, truncating and not; once the job shows rows, its table reads `if_cancelled: own_copy`; it
     is cancelled. The table converges, nothing is halted.
@@ -466,6 +467,13 @@ took the topic under `never`: a start read only an `in_progress` document as an 
 now reads a `broken` one so too (`a_timed_out_copy_of_a_topic_is_owed_after_the_next_job_is_cancelled`).
 Inside the config such a copy halts its table, so the cancel halts it again
 (`a_timed_out_table_halts_again_when_its_job_is_cancelled`).
+
+The pull request (#143): its first CI run failed three tests, and no product code changed for them.
+- **`a_table_s_first_copy_outlives_a_cancelled_job` runs at `chunk_size: 15`.** On a fast runner the 20
+  chunks of 50 ended before the restart that takes the cancel.
+- **`topics::count` reads a partition without a settled leader as empty** (`NotLeaderForPartition`,
+  `LeaderNotAvailable`), as a topic just created has.
+- **The testkit's `delete_prefix` tries again twice**: GCS answered 503 to a test's cleanup.
 
 **Found, not fixed: DA-SNAP-33.** A `dump_*` table left out of the config, copied by a job and taken back
 while the job runs goes on from its cursor: the changes made meanwhile to rows behind it are missing,

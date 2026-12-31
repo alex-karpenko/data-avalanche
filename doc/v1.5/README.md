@@ -40,7 +40,8 @@ its own PR, and nothing is tagged until the last one merges.
 | [`M21l-unread-changes.md`](M21l-unread-changes.md) | 1.5.1: changes that went by unread: a table left out for a while is copied or its gap told (DA-SRC-47), a Kafka table's repeated copies hold every message (DA-SRC-48, DA-SRC-49), an unfinished copy starts over when rows behind its cursor may have changed (DA-SNAP-27) | Merged 2026-12-30 (#139); spec patches S-M21l.1–7 applied. Gap v1 §121 |
 | [`M21k-kafka-test-gaps.md`](M21k-kafka-test-gaps.md) | 1.5.1: Kafka's test gaps: under load, across a failover and a broker outage; Debezium on MySQL and MariaDB; the build without Kafka in CI; Kafka on k3s and on the clouds; a failed test's topics deleted; M21l's DA-SRC-50 on a real broker | Merged 2026-12-31 (#140). Gap v1 §122 |
 | [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#141), `v1.5.1` tagged on `ec80983`, `release.yml` run 52931947896 published the images, the chart and the GitHub release (gap §123) |
-| [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Built 2026-12-31, not merged yet; spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
+| [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Merged 2026-12-31 (#143); spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
+| [`v1.5.2-release.md`](v1.5.2-release.md) | 1.5.2's release: the refresh (`deltalake` 2.0.0 held), the Dependabot triage, the verification (an upgrade from 1.5.1 and back among it), the docs, the bump and the tag | In progress: the branch `feat/claude/v1.5.2-release` |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -171,12 +172,17 @@ A patch release from `main` (Oleksii, 2026-12-30), each milestone on its own bra
 A patch release from `main` (Oleksii, 2026-12-31):
 
 1. **M21m, cancelled copies** (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32).
-2. **The release**, by the checklist.
+2. **The release** (`v1.5.2-release.md`), by the checklist.
+
+Next, to plan: **`deltalake` 2.0.0** (released 2026-12-31; Arrow 60, DataFusion 56). It changes the API the
+Delta sink is built on and loads a table's state lazily, which the sink's fence and marker read, so it
+moves in a milestone of its own, with the Delta probes, bench and chaos (Q-1.5.2-1). The nine arrow holds
+go with it.
 
 Carried, not planned:
 - **DA-SINK-22** (a changelog append halts when the Delta log no longer holds its marker) waits
-  for delta-rs to write the `domainMetadata` feature. delta-rs's `main` (2.0.0, unreleased) lists it
-  among its writer features and needs arrow 60 (read 2026-12-30): re-run probe P12 once it is out.
+  for delta-rs to write the `domainMetadata` feature. Its `main` listed the feature among its writer's
+  before 2.0.0 came out (read 2026-12-30): probe P12 runs again with the move above.
 - **S-M20g.1's pause step** (a shared topic's way out pauses the pipeline first): a spec wording
   to propose separately.
 - **DA-SNAP-33** (a `dump_*` table left out of the config, copied by a job and taken back while the
@@ -198,6 +204,9 @@ Collected at the release:
 - **Upgrading from 1.5.1** (`runbooks/upgrade.md`, "From 1.5.1 to 1.5.2"): which tables an earlier
   cancel may have left without rows or with old values, and what happens to a running job at the
   upgrade and at a rollback.
+- **Dependencies:** the newest, or held with a reason (`dependency-exceptions.yaml`). `deltalake` 2.0.0,
+  out on 2026-12-31, is held for a milestone of its own. The 7 open Dependabot alerts are the
+  prototypes', which never ship.
 
 ## For the 1.5.1 release notes
 

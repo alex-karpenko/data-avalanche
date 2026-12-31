@@ -175,8 +175,8 @@ job is copying (`COPY_CANCELLED`) until a new job copies it: a Kafka table in a 
 the job has `"truncate": true`.
 
 A 1.5.1 node can't read a job in which 1.5.2 recorded what a cancel would do. After going back to
-1.5.1, or on a 1.5.1 node while the others roll, such a job is missing from the lists. A copy it had begun
-goes on as the table's `snapshots.mode` says; tables it hadn't begun aren't copied, so ask for them again.
+1.5.1, or on a 1.5.1 node while the others roll, such a job is missing from the lists, and asking for it by
+its id answers 503. A copy it had begun goes on as the table's `snapshots.mode` says; tables it hadn't begun aren't copied, so ask for them again.
 Under `never` the copy doesn't go on: the start warns and records a `table.gap` event, so copy the table
 again. A table the config leaves out isn't copied further.
 

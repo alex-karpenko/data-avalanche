@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-29
+updated: 2026-12-31
 domain: Architecture
 tags: [admin-console, web-ui, management-api, auth, sessions, audit, metrics-history, prometheus, v1.1, v1.5]
 ---
@@ -218,10 +218,12 @@ Claude's calls (`doc/v1.1/M16c-console-tables.md`), on mockups 07 and 08:
   a second and the pipeline's lag from 10 min before the job, its parameters (the job it retries
   and those retrying it, who cancelled it), its events, its full id to copy.
 - **Job actions.** Cancel (running or waiting) and Retry (ended), an operator's. The cancel's
-  dialog says what becomes of each table: copied stays copied; one being brought back from a
-  halt, or emptied first, halts (`COPY_CANCELLED`) and lake readers see it partly copied until a
-  new job copies it; the rest stay as they were; the pipeline restarts on its node to end the job
-  and keeps streaming. The retry copies the tables not copied (or all), truncating as the job
+  dialog says what becomes of each table (the API's `if_cancelled`, from 1.5.2): copied stays copied;
+  one being brought back from a halt, or emptied first, halts (`COPY_CANCELLED`) and lake readers see
+  it partly copied until a new job copies it; a Kafka table replayed partway over a mirror halts too,
+  as its rows may be missing or old; one whose own copy the job had taken over is copied on by the
+  pipeline, or, under `never`, its gap is told; the rest stay as they were; the pipeline restarts on
+  its node to end the job and keeps streaming. The retry copies the tables not copied (or all), truncating as the job
   did unless changed, and is blocked when nothing is left to copy; its page opens.
 - **Where the mockups and the server differ.** The server gives a job's rate and ETA, not each
   table's; the list's schema chip covers a day (the schema events read), not a week; a column's
@@ -405,7 +407,7 @@ and need a second confirmation where they can't be undone.
 | Pipeline | pause, resume, stop, restart, flush | operator | yes |
 | Pipeline | start a snapshot job (tables, options) | operator | yes |
 | Pipelines (several) | the same actions on a selection | operator | composed |
-| Snapshot job | cancel (a table the job was bringing back from a halt halts again, reason "copy cancelled", Oleksii) | operator | **new** |
+| Snapshot job | cancel (a table the job was bringing back from a halt halts again, reason "copy cancelled", Oleksii; from 1.5.2 also one it emptied or half replayed over a mirror, and a table whose own copy it took over is copied on) | operator | **new** |
 | Snapshot job | retry (a new job with the same parameters) | operator | **new** (or composed from the existing create) |
 | Node | leave, shut down | admin | only on the node receiving the call: **new**, any node forwards to the target |
 | Config | validate, reload (with `?restart=accept`) | operator | yes |
