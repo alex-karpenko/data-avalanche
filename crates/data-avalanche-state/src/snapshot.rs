@@ -933,6 +933,11 @@ mod tests {
             Some(IfCancelled::Halts),
             "noted before the truncate"
         );
+        assert_eq!(
+            says(false, |t| t.from_halt = Some("TABLE_DROPPED".into())),
+            Some(IfCancelled::Halts),
+            "a job 1.5.1 began: no note, but the halt it cleared"
+        );
         for (then, truncate) in [(IfCancelled::OwnCopy, true), (IfCancelled::Halts, false)] {
             let mut j = job.clone();
             j.truncate = truncate;

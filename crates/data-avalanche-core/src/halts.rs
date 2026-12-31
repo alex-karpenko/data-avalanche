@@ -114,7 +114,7 @@ pub const HALT_CODES: &[HaltCode] = &[
     ),
     table(
         "COPY_CANCELLED",
-        "a snapshot job of the table was cancelled, and only a whole copy puts the table right: the job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a mirror",
+        "a snapshot job of the table was cancelled, and only a whole copy puts the table right: a job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a mirror",
     ),
     pipeline(
         WAL_SOURCE_CHANGED,

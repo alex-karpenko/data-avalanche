@@ -147,7 +147,7 @@ pub enum HaltReason {
     )]
     #[serde(rename = "SNAPSHOT_TIMEOUT")]
     SnapshotTimeout { limit_secs: u64 },
-    /// A snapshot job of the table was cancelled, and only a whole copy puts the table right: the
+    /// A snapshot job of the table was cancelled, and only a whole copy puts the table right: a
     /// job had brought it back from a halt, emptied it, or replayed part of its Kafka topic over a
     /// mirror (Data-Flow, Cancel and retry). The table stays halted.
     #[error("snapshot job {job} was cancelled before it copied the table; copy it again")]
