@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-30
+updated: 2026-12-31
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -87,7 +87,8 @@ On worker start (or when a pipeline is assigned via the consistent hash ring), t
      unread: after a lost position or a source change (a `dump_initial` copy too), and, where one
      position stands for every table (PostgreSQL, MySQL, MariaDB), when the table was left out
      meanwhile or the config takes a table a job is still copying. A Kafka topic's copy goes on: the
-     topic still holds what follows its cursor.
+     topic still holds what follows its cursor. A copy a cancelled job gives back to
+     the pipeline follows the same rule.
 
 3. Apply table include/exclude glob filters → resolved table set
    └── per resolved table: a source column named like a lineage column → halt that table
@@ -1243,13 +1244,30 @@ cursors, like the Phase-1 snapshot does after a crash.
 **Cancel and retry.** `POST /v1/snapshots/{job_id}/cancel` records the cancel in the job (who,
 their role, when, why) and asks the pipeline's worker to restart, as a job does; the job reads
 `cancelling` until a start takes the cancel. That start's Phase 0 neither starts nor resumes the
-job's tables. A queued table ends `cancelled`. A running table's snapshot state is abandoned, as a
-snapshot its mode no longer asks for is: the table streams on, and ends `cancelled`. A table the
-job's start had brought back from a halt halts again, `COPY_CANCELLED`, naming the job: its sink
-table holds part of its rows, and its stream position may predate them, so copying it again takes
-a new job. So does a table a truncating job had begun to copy: the job emptied its sink table,
-which now holds part of its rows. Only a table the pipeline replicates halts; a job's copy of a
-table outside the config is only abandoned. A table whose copy completed before the start took
+job's tables. A queued table ends `cancelled`, as it was. A running table ends `cancelled` too, and
+**a cancel puts it back where it was before the job; where it can't, the table halts**,
+`COPY_CANCELLED`, naming the job, until a new job copies it:
+
+- A table that was whole, and that the copy only wrote over, streams on. Its snapshot state is
+  abandoned.
+- A table the pipeline owed a copy of its own is copied on as its snapshot mode has it, from where
+  the job got to (Phase 0 step 2 ¶), also when the job had emptied it. That is a first copy, or one
+  after a gap, unfinished when the job took it over, or a table the config took while the job copied
+  it. Under `never` its gap is told (§).
+- A table whose copy took what only a whole copy gives back halts: one the job's start had brought
+  back from a halt (its stream position may predate its rows); one that was whole and that a
+  truncating job had begun to copy; and, in mirror mode on a source whose log is the table's
+  history, one that was whole and that the job had begun to replay, which writes a row's past
+  versions over its newer one. A second job that takes such a copy over answers for it: its cancel
+  halts the table too.
+
+Only a table the pipeline replicates halts. A job's copy of a table outside the config is abandoned;
+where it left a table the pipeline had tracked incomplete, an unfinished snapshot stays on record,
+so the start that takes the table back copies it, or, under `never`, tells its gap. The start that
+begins a job's copy notes on the job what a cancel would do, before the table's snapshot state
+changes.
+
+A table whose copy completed before the start took
 the cancel ends `completed`. With no worker running (a stopped pipeline, or one whose lease no
 node holds), the next start takes the cancel. `POST /v1/snapshots/{job_id}/retry` asks a new job
 of an ended job's tables, those that didn't complete unless it asks for all, and records the job

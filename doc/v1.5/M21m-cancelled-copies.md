@@ -34,7 +34,7 @@ table back where it was before the job; if it can't, the table halts and says so
 **Spec:**
 - `doc/specs/Data-Flow.md`: Phase 0 step 2 (‡, §, ¶), On-Demand Snapshot ("Cancel and retry").
 - `doc/specs/System-Overview.md`: the management API's job rows.
-- **Patched** by S-M21m.1–3 below.
+- **Patched** by S-M21m.1–3 below (approved by Oleksii, 2026-12-31).
 - The gap tracker: DA-SNAP-28, DA-SNAP-29 (§121). Evidence: V1–V9 below.
 
 ## Global Constraints
@@ -98,7 +98,7 @@ table back where it was before the job; if it can't, the table halts and says so
 **Not included:** a pause of the pipeline instead of a halt; a cancel that waits for a chunk; undoing a
 replay by reading the topic again.
 
-## Spec patches (need approval; applied in the spec commit after the plan's)
+## Spec patches (approved by Oleksii, 2026-12-31; applied in the spec commit after the plan's)
 
 - **S-M21m.1 — `Data-Flow.md`, "Cancel and retry".** From "A queued table ends `cancelled`. A running
   table's snapshot state is abandoned" up to "outside the config is only abandoned." becomes:
