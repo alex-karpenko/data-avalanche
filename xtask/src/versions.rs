@@ -554,7 +554,7 @@ mod tests {
                 s.name
             );
         }
-        assert!(page.contains("on the Confluent Platform 8.4.1 base image"));
+        assert!(page.contains("on the Confluent Platform 8.4.2 base image"));
     }
 
     #[test]

@@ -919,12 +919,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_registry_that_isnt_there_is_unreachable() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let url = format!("http://127.0.0.1:{port}");
+        let url = format!("http://{}", data_avalanche_testkit::REFUSES);
         let r = SchemaRegistry::new(&RegistryConfig::new(&url)).unwrap();
         let e = r
             .register("s", SchemaType::Avro, "\"int\"")

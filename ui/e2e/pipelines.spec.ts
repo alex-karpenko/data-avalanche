@@ -4,6 +4,8 @@ import { env, signIn } from './common';
 const user = env('DA_USER');
 const password = env('DA_PASSWORD');
 const pipeline = env('DA_PIPELINE');
+// The source's name in the console: the suite runs on PostgreSQL or on MySQL.
+const source = env('DA_SOURCE');
 
 /** Signs in on the way to `path`, and waits for the page to be live. */
 async function signedIn(page: Page, path: string): Promise<void> {
@@ -25,7 +27,7 @@ test('the list keeps its filters in the address, opens a row from the keyboard, 
   await expect(page.locator('h2')).toHaveText('Pipelines');
   const row = page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${pipeline}"]`) });
   // Its source and sink, named without their addresses.
-  await expect(row.locator('.end').nth(0)).toHaveText(/^PostgreSQL \S+$/);
+  await expect(row.locator('.end').nth(0)).toHaveText(new RegExp(`^${source} \\S+$`));
   await expect(row.locator('.end').nth(1)).toHaveText(/^Delta /);
   await page.selectOption('select[name="sink"]', 'delta');
   await expect(page).toHaveURL(/\/ui\/pipelines\?sink=delta$/);
@@ -51,14 +53,15 @@ test("a pipeline's page: its tables, source and lag chart; paused and resumed th
   page,
 }) => {
   await signedIn(page, `/ui/pipelines/${pipeline}`);
-  await expect(page.locator('.where')).toContainText('PostgreSQL');
+  await expect(page.locator('.where')).toContainText(source);
   await expect(page.locator(`a[href^="/ui/tables/${pipeline}/"]`).first()).toBeVisible();
-  // The worker reads its slot at its first heartbeat (60 s by default): until then the page says so.
-  await expect(page.locator('aside')).toContainText(/Slot|Not read yet/);
+  // The worker reads its slot, or its binlogs, at its first heartbeat (60 s by default): until then
+  // the page says so.
+  await expect(page.locator('aside')).toContainText(/Slot|Binlogs kept|Not read yet/);
   // uPlot draws under the console's Content-Security-Policy.
   await expect(page.locator('figure.chart canvas')).toBeVisible();
   await fits(page);
-  await expect(page.locator('aside h3').nth(0)).toHaveText('Source · PostgreSQL');
+  await expect(page.locator('aside h3').nth(0)).toHaveText(`Source · ${source}`);
   await expect(page.locator('aside h3').nth(1)).toHaveText('Sink · Delta');
   await page.click('.actions >> text=Pause');
   await expect(dialog(page)).toContainText(`Recorded as: paused by ${user} (admin)`);
@@ -104,9 +107,9 @@ test("with names as long as real ones, neither the list nor the pipeline's page 
   await signedIn(page, '/ui/pipelines');
   const row = page.locator('tbody tr', { has: page.locator(`a.open[href="/ui/pipelines/${pipeline}"]`) });
   await expect(row.locator('.chip')).toHaveText('running', { timeout: 15_000 });
-  const source = row.locator('.end').first();
-  await expect(source).toHaveAttribute('title', `PostgreSQL ${DB}`);
-  expect(await source.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
+  const from = row.locator('.end').first();
+  await expect(from).toHaveAttribute('title', `${source} ${DB}`);
+  expect(await from.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
   await fits(page);
   // At this width the lag is under its line, and a row is as tall whatever the value: the live one
   // is replaced, so the check doesn't depend on it.

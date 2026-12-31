@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-30
+updated: 2026-12-31
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -2652,7 +2652,7 @@ Open (v1): 0, unchanged.
 ## 120. 1.5.1 M21j: topics created after the start are read without a restart (2026-12-30)
 
 M21j (`doc/v1.5/M21j-added-topics.md`), built 2026-12-30 (`d0a989d`, `05ce8d1`, `c004e0a`,
-`20d065b` and the docs' commit), its whole-branch review's findings fixed; the PR is next. The
+`20d065b` and the docs' commit), its whole-branch review's findings fixed; merged 2026-12-30 (#138). The
 spec patches S-M21j.1–3, .5 and .6 (`doc/specs/Data-Flow.md`, Phases 0 and 2c) and S-M21j.4
 (`doc/specs/Configuration_Specification.md` §9.2.3, `heartbeat`) are applied.
 - **The findings:** DA-SRC-45 (§113.1), planned for 1.5.1; and DA-SRC-46, found by the plan's
@@ -2724,7 +2724,7 @@ are 1.5.1 rows, not counted.
 
 M21l (`doc/v1.5/M21l-unread-changes.md`), built 2026-12-30 (`2967dee`, `670e859`, `11b9a1c`,
 `0cfcf91`, `3fe25a9`, `5c70642`, `cd1d2f7`, the docs' commits and the whole-branch review's fixes);
-the PR is next. The spec patches S-M21l.1–7 (`doc/specs/Data-Flow.md`: Phase 0 step 2, Phase 1,
+merged 2026-12-30 (#139). The spec patches S-M21l.1–7 (`doc/specs/Data-Flow.md`: Phase 0 step 2, Phase 1,
 Phase 4 and On-Demand Snapshot) are applied.
 - **The findings:** four ways a table lacked rows with nothing said, all older than M21j:
   DA-SRC-47, DA-SRC-48 and DA-SRC-49 (§120), and DA-SNAP-27, found by the plan's probe. The probe
@@ -2786,7 +2786,7 @@ DA-SNAP-27 and DA-SNAP-30 (🆕 ✅), and DA-SNAP-28 and DA-SNAP-29 (🆕 🟥) 
 
 ## 122. 1.5.1 M21k: Kafka's test gaps (2026-12-30)
 
-M21k (`doc/v1.5/M21k-kafka-test-gaps.md`), built 2026-12-30; the PR is next. Tests, CI and docs
+M21k (`doc/v1.5/M21k-kafka-test-gaps.md`), built 2026-12-30; merged 2026-12-31 (#140). Tests, CI and docs
 only: no product code, no spec change, no gap row opened or closed.
 - **What is covered now, and wasn't:**
   - **Load:** a chain (the database to Kafka, Kafka to Delta) at the product's defaults, its lag, a

@@ -297,13 +297,8 @@ async fn a_schema_the_registry_refuses_halts_the_table_and_writes_nothing() {
 #[tokio::test]
 async fn a_registry_that_doesnt_answer_is_retried_and_nothing_is_written() {
     require_it!();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let prefix = unique("avrodown");
-    let registry = RegistryConfig::new(&format!("http://127.0.0.1:{port}"));
+    let registry = RegistryConfig::new(&format!("http://{}", data_avalanche_testkit::REFUSES));
     let s = bound(avro_config(&prefix, registry));
     s.ensure_table(&spec(true)).await.unwrap();
     let e = append(&s, log(&[(10, &[(INS, 1, "a")])]), 1)

@@ -41,8 +41,8 @@ Beside each server's default mode (GTIDs), the MySQL source is tested in these m
 | Server | Tested |
 |---|---|
 | Apache Kafka (the broker) 4.4.0 | every change |
-| Confluent Schema Registry 8.4.1 | every change |
-| Debezium Connect 3.8.0, on the Confluent Platform 8.4.1 base image | every change |
+| Confluent Schema Registry 8.4.2 | every change |
+| Debezium Connect 3.8.0, on the Confluent Platform 8.4.2 base image | every change |
 
 ## Storage
 
