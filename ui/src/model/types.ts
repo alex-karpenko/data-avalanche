@@ -270,6 +270,9 @@ export interface JobTable {
   ended_at: string | null;
   /** The halt the job brings it back from. */
   from_halt: string | null;
+  /** What a cancel does to it now: the pipeline copies it itself, once the config has it, or it
+   * halts; `null` when it goes on as before the job. */
+  if_cancelled: 'own_copy' | 'halts' | null;
   lake: 'complete' | 'partial' | 'empty' | 'as_before';
   error: string | null;
 }

@@ -292,11 +292,13 @@ options, the job it retries or that retried it, who cancelled it), and its event
 runs the page reads it again every 5 s.
 
 An `operator` or an `admin` can cancel a job that runs or waits, and retry one that ended. The
-cancel's dialog says what becomes of each table: one copied stays copied, one the job was bringing
-back from a halt or had emptied first halts again (`COPY_CANCELLED`) until a new job copies it, and
-the rest stay as they were; the pipeline restarts on its node to end the job, and keeps streaming.
-The retry copies the tables not copied (or all of them), truncated first or not, as a new job that
-names the one it retries; its page opens.
+cancel's dialog says what becomes of each table. One copied stays copied. One that isn't whole
+without the job's copy is copied on by the pipeline, once the config has it, or, under snapshot mode
+`never`, gets a gap warning. Of the other tables, one that the job was bringing back from a halt, had
+emptied, or was reading again from its Kafka topic over a mirror halts (`COPY_CANCELLED`) until a new
+job copies it. The rest stay as they were. The pipeline restarts on its node to end the job, and keeps
+streaming. The retry copies the tables not copied (or all of them), truncated first or not, as a new
+job that names the one it retries; its page opens.
 
 ### Events
 

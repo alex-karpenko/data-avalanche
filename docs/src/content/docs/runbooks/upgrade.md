@@ -144,6 +144,42 @@ at the upgrade needs none: the first start on 1.5.1 records it, and including it
 (`initial`, `always`) or warns that its changes before now are missing (`never`). `dumps.json`
 needs nothing at an upgrade or a rollback.
 
+## From 1.5.1 to 1.5.2: tables a cancelled job left
+
+Until 1.5.2, cancelling a snapshot job could leave a table wrong with nothing said. Now such a table is
+copied on, or halts; under `snapshots.mode: never`, a gap is told instead of the copy
+([Cancel a job](/data-avalanche/runbooks/snapshot-jobs/#cancel-a-job)). The upgrade doesn't put right
+what an earlier cancel left. Look for these tables, which may lack rows or hold old values:
+
+- a table whose own copy a job without `"truncate": true` had taken over when it was cancelled: the
+  table's first copy, or its copy after a lost position, wasn't finished when the job began, or the
+  config took the table while the job was copying it;
+- under `snapshots.mode: never`, a table whose job began at the start that found the position lost, and
+  was cancelled: no gap was told;
+- a table that two jobs asked for at the same moment, one of them with `"truncate": true`, both
+  cancelled;
+- a Kafka table in a mirror whose job without `"truncate": true` was cancelled;
+- a table the config left out, whose cancelled job had emptied it or was bringing it back from a halt,
+  once the config takes it back: a Kafka table, or one under `dump_initial`;
+- a Kafka table that the config took for the first time, under `never`, after a job copying it from
+  outside the config was cancelled: if an earlier job had copied it whole, or if the cancelled copy had
+  halted.
+
+Once the config has the table, a new [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) that
+finishes puts it right (a Kafka table, with what its topic still holds). A mirror keeps rows deleted
+meanwhile unless the job has `"truncate": true` (a Kafka sink's mirror refuses it).
+
+Let a job that runs at the upgrade finish. 1.5.1 didn't record what its cancel would do, so a cancel on
+1.5.2 can still leave a table as in the first three cases. A cancel can also halt a table that such a
+job is copying (`COPY_CANCELLED`) until a new job copies it: a Kafka table in a mirror, or any table if
+the job has `"truncate": true`.
+
+A 1.5.1 node can't read a job in which 1.5.2 recorded what a cancel would do. After going back to
+1.5.1, or on a 1.5.1 node while the others roll, such a job is missing from the lists. A copy it had begun
+goes on as the table's `snapshots.mode` says; tables it hadn't begun aren't copied, so ask for them again.
+Under `never` the copy doesn't go on: the start warns and records a `table.gap` event, so copy the table
+again. A table the config leaves out isn't copied further.
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

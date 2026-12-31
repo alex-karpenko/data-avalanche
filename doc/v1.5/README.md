@@ -7,8 +7,8 @@ resolves: []
 
 # v1.5 planning artifacts
 
-This folder holds the plans for building 1.5.0 and its patch release, 1.5.1 ("For 1.5.1" below).
-1.5.0 is a minor release: the Kafka source,
+This folder holds the plans for building 1.5.0 and its patch releases, 1.5.1 and
+1.5.2 ("For 1.5.1" and "For 1.5.2" below). 1.5.0 is a minor release: the Kafka source,
 reading Debezium's (or our own) change topics into any sink, the console's facts about each
 pipeline's sink beside its source, and an audit of the user-facing documentation. The research behind the source is
 `doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
@@ -40,6 +40,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`M21l-unread-changes.md`](M21l-unread-changes.md) | 1.5.1: changes that went by unread: a table left out for a while is copied or its gap told (DA-SRC-47), a Kafka table's repeated copies hold every message (DA-SRC-48, DA-SRC-49), an unfinished copy starts over when rows behind its cursor may have changed (DA-SNAP-27) | Merged 2026-12-30 (#139); spec patches S-M21l.1–7 applied. Gap v1 §121 |
 | [`M21k-kafka-test-gaps.md`](M21k-kafka-test-gaps.md) | 1.5.1: Kafka's test gaps: under load, across a failover and a broker outage; Debezium on MySQL and MariaDB; the build without Kafka in CI; Kafka on k3s and on the clouds; a failed test's topics deleted; M21l's DA-SRC-50 on a real broker | Merged 2026-12-31 (#140). Gap v1 §122 |
 | [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#141), `v1.5.1` tagged on `ec80983`, `release.yml` run 52931947896 published the images, the chart and the GitHub release (gap §123) |
+| [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Built 2026-12-31, not merged yet; spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -165,15 +166,38 @@ A patch release from `main` (Oleksii, 2026-12-30), each milestone on its own bra
 4. **The release** (`v1.5.1-release.md`), by the checklist; `svelte` 5.63.1 and `amazon/aws-cli`
    2.44.10 came out between 1.5.0's refresh and its tag.
 
+## For 1.5.2
+
+A patch release from `main` (Oleksii, 2026-12-31):
+
+1. **M21m, cancelled copies** (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32).
+2. **The release**, by the checklist.
+
 Carried, not planned:
 - **DA-SINK-22** (a changelog append halts when the Delta log no longer holds its marker) waits
   for delta-rs to write the `domainMetadata` feature. delta-rs's `main` (2.0.0, unreleased) lists it
   among its writer features and needs arrow 60 (read 2026-12-30): re-run probe P12 once it is out.
 - **S-M20g.1's pause step** (a shared topic's way out pauses the pipeline first): a spec wording
   to propose separately.
-- **DA-SNAP-28 and DA-SNAP-29** (what cancelling a snapshot job leaves: a table's own unfinished
-  copy, a Kafka table's half replay) need a ruling on what a cancel does, and a plan of their own.
+- **DA-SNAP-33** (a `dump_*` table left out of the config, copied by a job and taken back while the
+  job still runs goes on from its cursor, and misses rows changed behind it) needs a fact not stored
+  today: whether the copy was read outside the config. The snapshot-jobs runbook warns of it.
 - **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds.
+
+## For the 1.5.2 release notes
+
+Collected at the release:
+
+- **Cancelling a snapshot job** (M21m) puts each table back where it was before the job, or halts it
+  `COPY_CANCELLED` until a new job copies it. A table whose own copy the job had taken over is copied
+  on, or, under `never`, its gap is told; before, it streamed on with part of its rows. A Kafka table in
+  a mirror that the job had half replayed halts; before, it kept old values. A table that a truncating
+  job had emptied before its own copy was finished no longer halts: it is copied on.
+- **What a cancel would do** to each table is in the job's answer (`if_cancelled`) and in the console's
+  cancel dialog.
+- **Upgrading from 1.5.1** (`runbooks/upgrade.md`, "From 1.5.1 to 1.5.2"): which tables an earlier
+  cancel may have left without rows or with old values, and what happens to a running job at the
+  upgrade and at a rollback.
 
 ## For the 1.5.1 release notes
 

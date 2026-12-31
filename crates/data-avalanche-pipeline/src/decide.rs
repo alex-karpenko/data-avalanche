@@ -3,6 +3,7 @@
 
 use data_avalanche_config::SnapshotMode;
 use data_avalanche_core::SnapshotReason;
+use data_avalanche_state::IfCancelled;
 
 /// How the stream starts, as `prepare` decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +128,35 @@ pub(crate) fn decide(mode: SnapshotMode, plan: Plan, f: Facts) -> (Decision, Opt
         KEYLESS_NOT_COPIED
     };
     (decision, Some(why.to_owned()))
+}
+
+/// What a cancel would do to a table a job copies from this start (Data-Flow, Cancel and retry):
+/// `None` when the table was whole before the job and its copy takes nothing from it.
+///
+/// `own` is [`decide`]'s answer had no job asked: the pipeline owes the table a copy, or the warning
+/// of a gap. `before` is the answer so far, of the job whose unfinished copy this one goes on with
+/// or takes over. `from_halt`: a job cleared the table's halt. `harms`: the copy takes from the
+/// table before it gives back: the job empties it, or replays a log's old row versions over a
+/// mirror's newer ones.
+pub(crate) fn if_cancelled(
+    before: Option<IfCancelled>,
+    from_halt: bool,
+    own: &(Decision, Option<String>),
+    harms: bool,
+) -> Option<IfCancelled> {
+    use IfCancelled::{Halts, OwnCopy};
+    let copies = matches!(own.0, Decision::Snapshot { .. });
+    let gap = own.1.as_deref().is_some_and(is_gap);
+    if from_halt {
+        return Some(Halts);
+    }
+    match before {
+        Some(OwnCopy) if copies || gap => Some(OwnCopy),
+        Some(Halts) => Some(Halts),
+        _ if copies => Some(OwnCopy),
+        _ if harms => Some(Halts),
+        _ => gap.then_some(OwnCopy),
+    }
 }
 
 /// The start follows a gap in the stream: the position lost, an orphan adopted, the source
@@ -597,5 +627,57 @@ mod tests {
         assert!(w.unwrap().contains("added to the stream"));
         assert_eq!(decide(M::Never, FIRST, Facts::default()).1, None);
         assert_eq!(decide(M::Initial, LOST, known).1, None);
+    }
+
+    /// S-M21m.1: what a cancel does. A cleared halt outweighs the rest; then the answer so far,
+    /// `OwnCopy` only while the pipeline still owes the table something; then a copy it owes; then
+    /// harm; then a gap to tell.
+    #[test]
+    fn a_cancel_gives_the_table_back_or_halts_it() {
+        use IfCancelled::{Halts, OwnCopy};
+        let copy = Decision::Snapshot {
+            resume: true,
+            dump: false,
+        };
+        let gap = Some("changes before now are missing".to_owned());
+        let says = |before, from_halt, own: Decision, warning: &Option<String>, harms| {
+            if_cancelled(before, from_halt, &(own, warning.clone()), harms)
+        };
+        let none = None;
+        assert_eq!(says(None, false, Decision::Stream, &none, false), None);
+        assert_eq!(
+            says(None, false, Decision::Stream, &none, true),
+            Some(Halts)
+        );
+        assert_eq!(
+            says(None, false, Decision::Stream, &gap, false),
+            Some(OwnCopy)
+        );
+        assert_eq!(says(None, false, Decision::Stream, &gap, true), Some(Halts));
+        for harms in [false, true] {
+            assert_eq!(
+                says(Some(OwnCopy), false, Decision::Stream, &gap, harms),
+                Some(OwnCopy)
+            );
+            assert_eq!(
+                says(Some(Halts), false, Decision::Stream, &gap, harms),
+                Some(Halts)
+            );
+            assert_eq!(
+                says(Some(OwnCopy), true, Decision::Stream, &gap, harms),
+                Some(Halts)
+            );
+            assert_eq!(
+                says(Some(OwnCopy), false, Decision::Stream, &none, harms),
+                harms.then_some(Halts)
+            );
+            assert_eq!(says(None, false, copy, &none, harms), Some(OwnCopy));
+            assert_eq!(
+                says(Some(OwnCopy), false, copy, &none, harms),
+                Some(OwnCopy)
+            );
+            assert_eq!(says(Some(Halts), false, copy, &none, harms), Some(Halts));
+            assert_eq!(says(None, true, copy, &none, harms), Some(Halts));
+        }
     }
 }

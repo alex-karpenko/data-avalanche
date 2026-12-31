@@ -626,7 +626,7 @@ fn v1() -> Vec<(Route, MethodRouter<Api>)> {
                         "POST",
                         "/v1/snapshots/{job_id}/cancel",
                         Operator,
-                        "Cancel a job: the pipeline's next start ends its unended tables; a table it was bringing back from a halt, or a truncating job had begun to copy, halts, COPY_CANCELLED",
+                        "Cancel a job: the pipeline's next start ends its unended tables; a table goes back to where it was before the job, or halts, COPY_CANCELLED",
                         &[
                             (200, "cancelled already"),
                             (

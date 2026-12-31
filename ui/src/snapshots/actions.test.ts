@@ -23,6 +23,38 @@ describe("a job's actions", () => {
     ]);
   });
 
+  it("cancel names a table the pipeline goes on copying, and one the job's copy left with older rows", () => {
+    const j = running();
+    const [copied, entries, balances] = j.tables;
+    // A table the pipeline owes a copy: also when the job emptied it.
+    const own = { ...entries, if_cancelled: 'own_copy' as const };
+    expect(cancelLines({ ...j, tables: [copied, own, balances] }, 'n1').slice(1, 4)).toEqual([
+      'public.accounts stays copied.',
+      "public.entries isn't whole without the job's copy: the pipeline goes on copying it, or, under snapshot mode never, warns of the gap. A table the config leaves out waits until it is back.",
+      'public.balances stays as it was before the job.',
+    ]);
+    // A Kafka topic replayed over a mirror.
+    const halts = { ...entries, if_cancelled: 'halts' as const };
+    const replay = { ...j, truncate: false, tables: [copied, halts, balances] };
+    expect(cancelLines(replay, 'n1', sinkWords('kafka', 'mirror')).slice(2, 4)).toEqual([
+      'public.entries halts (COPY_CANCELLED): until a new job copies it, rows may be missing or hold older values.',
+      'public.balances stays as it was before the job.',
+    ]);
+    // Several of each, and each table in one line only: a cleared halt or a truncate says why it halts.
+    const two = (t: typeof entries) => [t, { ...t, table: 'public.balances' }];
+    expect(cancelLines({ ...j, tables: two(own) }, 'n1').slice(1, -1)).toEqual([
+      "public.entries, public.balances aren't whole without the job's copy: the pipeline goes on copying them, or, under snapshot mode never, warns of the gap. A table the config leaves out waits until it is back.",
+    ]);
+    expect(cancelLines({ ...replay, tables: two(halts) }, 'n1').slice(1, -1)).toEqual([
+      'public.entries, public.balances halt (COPY_CANCELLED): until a new job copies them, rows may be missing or hold older values.',
+    ]);
+    const back = { ...halts, table: 'public.balances', from_halt: 'TABLE_DROPPED' };
+    expect(cancelLines({ ...j, tables: [halts, back] }, 'n1').slice(1, -1)).toEqual([
+      'public.balances halts again (COPY_CANCELLED): the job was bringing it back from a halt.',
+      'public.entries halts (COPY_CANCELLED): the job emptied it first, so lake readers see it partly copied until a new job copies it.',
+    ]);
+  });
+
   it('retry copies the tables not copied, or all, truncating as the job did unless asked', () => {
     const cancelled = jobs()[4];
     expect(retryTables(running(), 'not_copied')).toEqual(['public.entries', 'public.balances']);

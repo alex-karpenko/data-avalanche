@@ -4,6 +4,7 @@
   // when the action fails.
   import { onMount, type Snippet } from 'svelte';
   import { NOTE_MAX } from './actions';
+  import Joints from './Joints.svelte';
 
   interface Props {
     title: string;
@@ -65,7 +66,7 @@
 <div class="scrim">
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
     <h3 id="dialog-title">{title}</h3>
-    {#each lines as l (l)}<p>{l}</p>{/each}
+    {#each lines as l (l)}<p><Joints text={l} /></p>{/each}
     {@render children?.()}
     <label>
       Note (optional, kept with the event)
@@ -100,6 +101,9 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 16px 18px;
+    /* A line may name tables longer than the dialog is wide: they wrap at their joints (`Joints`),
+       and anywhere only in a part wider than it. */
+    overflow-wrap: anywhere;
   }
   h3 {
     margin: 0 0 8px;

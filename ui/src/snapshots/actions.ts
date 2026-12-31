@@ -30,8 +30,10 @@ export function cancelLines(j: Job, node: string | null, words: SinkWords = sink
   const copied = j.tables.filter((t) => t.status === 'completed');
   const open = j.tables.filter((t) => t.status !== 'completed');
   const back = open.filter((t) => t.from_halt !== null);
-  const emptied = open.filter((t) => t.from_halt === null && j.truncate && began(t));
-  const kept = open.filter((t) => !back.includes(t) && !emptied.includes(t));
+  const own = open.filter((t) => t.from_halt === null && t.if_cancelled === 'own_copy');
+  const emptied = open.filter((t) => t.from_halt === null && !own.includes(t) && j.truncate && began(t));
+  const changed = open.filter((t) => t.from_halt === null && !emptied.includes(t) && t.if_cancelled === 'halts');
+  const kept = open.filter((t) => ![back, own, emptied, changed].some((ts) => ts.includes(t)));
   const one = (ts: JobTable[], single: string, many: string) => (ts.length === 1 ? single : many);
   const out = [
     node === null
@@ -47,6 +49,16 @@ export function cancelLines(j: Job, node: string | null, words: SinkWords = sink
   if (emptied.length > 0) {
     out.push(
       `${list(emptied)} ${one(emptied, 'halts', 'halt')} (COPY_CANCELLED): ${words.emptied(emptied.length > 1)}.`,
+    );
+  }
+  if (changed.length > 0) {
+    out.push(
+      `${list(changed)} ${one(changed, 'halts', 'halt')} (COPY_CANCELLED): until a new job copies ${one(changed, 'it', 'them')}, rows may be missing or hold older values.`,
+    );
+  }
+  if (own.length > 0) {
+    out.push(
+      `${list(own)} ${one(own, "isn't", "aren't")} whole without the job's copy: the pipeline goes on copying ${one(own, 'it', 'them')}, or, under snapshot mode never, warns of the gap. A table the config leaves out waits until it is back.`,
     );
   }
   if (kept.length > 0) {

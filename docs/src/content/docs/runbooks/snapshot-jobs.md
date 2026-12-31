@@ -72,7 +72,8 @@ parameter.
 For each table a job shows its rows copied, the source's estimate of its rows when the copy began
 (PostgreSQL's `pg_class.reltuples`, which is `-1`, so absent, until the table was analyzed;
 MySQL's `information_schema.TABLES.TABLE_ROWS`, approximate on InnoDB), when the copy began and
-ended, the halt the job cleared for it (`from_halt`), and what lake readers see of it:
+ended, the halt the job cleared for it (`from_halt`), what a cancel would do to it now
+(`if_cancelled`, [below](#cancel-a-job)), and what lake readers see of it:
 
 | `lake` | Lake readers see |
 |---|---|
@@ -80,6 +81,10 @@ ended, the halt the job cleared for it (`from_halt`), and what lake readers see 
 | `as_before` | the rows it held before the job: the copy writes over them, or hasn't begun |
 | `empty` | nothing: a truncating job emptied it, and its copy hasn't written a row yet |
 | `partial` | part of the rows: a truncating job emptied it, and its copy didn't complete |
+
+An ended job shows each table as the job left it, not as it is now: one that a cancelled job had emptied
+stays `partial` or `empty` there, also once the pipeline has copied it. And after a cancelled copy of
+a Kafka topic over a mirror, a table that reads `as_before` may hold older values.
 
 After a minute, a running job shows its `rate` (rows a second since its first table began) and
 `eta_seconds`, from the rows its unended tables' estimates leave: an estimate moves, and so does
@@ -102,27 +107,35 @@ curl -s -X POST https://cdc.example.internal/v1/snapshots/shop~0192f0c47b9e7c3a9
 - A job whose tables had all completed before the start took the cancel settles `completed`, its
   cancel kept.
 
-What the cancelled tables hold:
+**A cancel puts each table back where it was before the job. Where it can't, the table halts**,
+`COPY_CANCELLED`, naming the job, until a new job copies it. Until a job's table ends, its
+`if_cancelled` says which it would be:
 
-- A table the config replicates streams on when its copy didn't truncate: its rows stay as they
-  were, partly refreshed, except in the two cases below. So does a truncating job's table that was
-  still queued: nothing was emptied.
-- A table the job was bringing back from a halt halts again, `COPY_CANCELLED`, naming the job: its
-  Delta table holds part of its rows. Copy it again, or retry the job.
-- A table a truncating job had begun to copy halts `COPY_CANCELLED` too: the job emptied its Delta
-  table, which holds part of its rows. Only a table the config replicates halts.
-- A table the config doesn't replicate isn't read again, and doesn't halt: it keeps the rows the
-  copy wrote.
+| `if_cancelled` | What a cancel does |
+|---|---|
+| `null` | the table goes on as before the job. The rows the copy wrote, if it had begun, stay |
+| `own_copy` | the pipeline copies the table itself: it isn't whole without the job's copy |
+| `halts` | the table halts: only a whole copy puts it right |
 
-In two cases a table that streams on is left wrong, with no warning and no halt:
+- **`own_copy`**: the pipeline owes the table a copy whatever the job does. The table's own copy (its
+  first one, or one after a lost position or a change of the source server) hadn't finished when the job
+  took it over; or the config took the table while the job was copying it; or its mode is `always` or
+  `dump_always`, which copy it at every start. The pipeline goes on with that copy as the table's
+  `snapshots.mode` says, also when the job had emptied the table. Under `never` it copies nothing: the
+  start warns that rows may be missing and records a `table.gap` event, and a new job copies them.
+- **`halts`**, for a table the config replicates:
+  - the job was bringing it back from a halt;
+  - it was whole, and a job with `"truncate": true` had begun to copy it: it holds part of its rows;
+  - it was whole, and the job had begun to read its Kafka topic again over a mirror: rows may hold
+    older values, as the copy writes a row's past versions over its newer one.
 
-- **The job's copy was also the table's first copy, or its copy after a gap.** Either that copy
-  hadn't finished when the job started, and the job's copy replaced it, or the config took the table
-  while the job was copying it. The cancel leaves the table with part of its rows.
-- **It is a mirror table of a Kafka source.** The replay writes a row's past versions over its newer
-  one, so the table may be left with older values of rows the replay had passed.
-
-In both, ask a new job for the table and let it finish.
+  Copy the table again, or retry the job.
+- **A table the config doesn't replicate** doesn't halt: it keeps the rows the copy wrote. If the job
+  had emptied it, read its Kafka topic again over a mirror, or taken over its unfinished copy, it
+  shows `own_copy`, and waits: the start that takes it into the config copies it, or, under
+  `never`, warns and records a `table.gap` event. It can also show `halts` (the job had cleared its
+  halt, it showed `halts` before the config left it out, or a job with `"truncate": true` began on
+  1.5.1), but nothing halts while the table is outside the config.
 
 The cancel is recorded in the events (`action.snapshot.cancel`, with the note), and the job's end
 too (`job.cancelled`).
@@ -153,6 +166,9 @@ job holds one of the tables.
   table again once it's copied.
 - For a table the config doesn't replicate: copies it once, and doesn't stream it. If that copy
   fails, the job fails with the reason; the table isn't counted as a halted table of the pipeline.
+  If the config takes back a database table under a `dump_*` mode while the job is still copying it,
+  the copy goes on and misses, with no warning, the changes made meanwhile to the rows it had passed:
+  let the job finish, then ask a new one for the table.
 
 ## What it doesn't do
 

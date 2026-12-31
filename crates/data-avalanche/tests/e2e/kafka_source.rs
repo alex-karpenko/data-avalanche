@@ -513,6 +513,73 @@ async fn a_mirror_copied_again_after_a_crash_keeps_its_newest_rows() {
     e.cleanup().await;
 }
 
+/// DA-SNAP-29 on the broker: a job replays a mirror table's topic, writing each row's `old`
+/// version over its `new` one, and is cancelled partway. The table halts, `COPY_CANCELLED`, and a
+/// retry of the job copies it whole.
+#[tokio::test]
+async fn a_cancelled_replay_halts_a_mirror_table_and_a_retry_copies_it() {
+    require_it!();
+    let test = "ksrc_cancel";
+    let e = E2e::new(
+        test,
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);",
+        Options {
+            tables: ", snapshots: { mode: initial, chunk_size: 50 }",
+            kafka_source: Some(PLAINTEXT),
+            pipelines: &upstream(test, "", ""),
+            ..Options::default()
+        },
+    )
+    .await;
+    e.insert_series("items", 1_000, Doc::Row).await;
+    e.exec("UPDATE items SET doc = 'old'").await;
+    let p = started_after_the_topic(&e, "items").await;
+    e.mirrored("items", &["id", "doc"]).await;
+    e.exec("UPDATE items SET doc = 'new'").await;
+    e.mirrored("items", &["id", "doc"]).await;
+
+    let body = json!({ "tables": [format!("e2e_{test}.items")] }).to_string();
+    let ask = async |path: &str, body: &str| {
+        let (code, _, text) = p.send(None, "POST", path, body).await.expect("an answer");
+        assert_eq!(code, 202, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let job = ask(&format!("/v1/pipelines/{test}/snapshots"), &body).await;
+    let id = job["job_id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/snapshots/{id}");
+    eventually(
+        "the replay runs, partway",
+        Duration::from_secs(60),
+        async || {
+            let job = p.call("GET", &path).await.1;
+            assert_ne!(job["status"], "completed", "too late to cancel: {job}");
+            job["tables"][0]["rows_done"].as_u64().unwrap_or(0) > 0
+        },
+    )
+    .await;
+    let job = p.call("GET", &path).await.1;
+    assert_eq!(job["tables"][0]["if_cancelled"], "halts", "{job}");
+    ask(&format!("{path}/cancel"), "").await;
+    let job = ended(&p, &id).await;
+    assert_eq!(job["status"], "cancelled", "{job}");
+    let halts = e.halts().await.tables;
+    assert_eq!(halts.len(), 1, "{halts:?}");
+    assert_eq!(halts[0].reason.code(), "COPY_CANCELLED", "{halts:?}");
+    let rows = e.rows("items", &["id", "doc"]).await;
+    assert!(
+        rows.iter().any(|r| r[1] == "old"),
+        "the replay's `old` rows"
+    );
+
+    let retry = ask(&format!("{path}/retry"), "").await;
+    let job = ended(&p, retry["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    e.mirrored("items", &["id", "doc"]).await;
+    e.assert_chain_unhalted("after the retry").await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}
+
 /// Avro through the registry while the registry is down: the pipeline, paused, meets the value's
 /// next schema (a column added) when it resumes, and can't read it. It halts nothing and lands
 /// nothing of it; once the registry is back, the rows land with the column.

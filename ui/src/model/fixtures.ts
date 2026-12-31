@@ -31,6 +31,7 @@ export function jobTable(table: string, over: Partial<JobTable> = {}): JobTable 
     started_at: null,
     ended_at: null,
     from_halt: null,
+    if_cancelled: null,
     lake: 'as_before',
     error: null,
     ...over,

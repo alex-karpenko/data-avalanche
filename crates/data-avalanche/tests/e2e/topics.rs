@@ -182,7 +182,7 @@ fn read_once(topic: &str) -> Option<Vec<Raw>> {
 
 /// The messages `topic` holds over all its partitions, by their high watermarks: a count for a
 /// topic written without transactions (Debezium's), whose offsets hold no commit markers. `0`
-/// while it doesn't exist.
+/// while it doesn't exist, and for a partition whose leader isn't settled yet, as a new topic's.
 pub fn count(topic: &str) -> i64 {
     let consumer: BaseConsumer = client().create().expect("a client");
     let meta = consumer
@@ -194,10 +194,19 @@ pub fn count(topic: &str) -> i64 {
     t.partitions()
         .iter()
         .map(|p| {
-            let (low, high) = consumer
-                .fetch_watermarks(topic, p.id(), Duration::from_secs(10))
-                .expect("the watermarks");
-            high - low
+            use RDKafkaErrorCode::{LeaderNotAvailable, NotLeaderForPartition};
+            match consumer.fetch_watermarks(topic, p.id(), Duration::from_secs(10)) {
+                Ok((low, high)) => high - low,
+                Err(e)
+                    if matches!(
+                        e.rdkafka_error_code(),
+                        Some(LeaderNotAvailable | NotLeaderForPartition)
+                    ) =>
+                {
+                    0
+                }
+                Err(e) => panic!("the watermarks: {e}"),
+            }
         })
         .sum()
 }
