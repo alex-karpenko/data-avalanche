@@ -192,7 +192,8 @@ services:
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:19094
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c 'import urllib.request as u; u.urlopen(\"http://localhost:8081/subjects\")'"]
+      # Confluent's own tool: from 8.4.2 the image has no python3, and it never had curl.
+      test: ["CMD", "ub", "sr-ready", "localhost", "8081", "1"]
       start_period: 20s
       interval: 2s
       retries: 60
