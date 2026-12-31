@@ -2819,7 +2819,7 @@ Open (v1): 0, unchanged.
 
 ## 123. 1.5.1 released (2026-12-31)
 
-`v1.5.1` is tagged on `ec80983` (#141's squash commit); `release.yml` run 52931947896 published the
+`v1.5.1` is tagged on `ec80983` (#141's merge commit); `release.yml` run 52931947896 published the
 images (`1.5.1`, `1.5` and `latest`, amd64 and arm64), the chart and the GitHub release on 2026-12-31
 (`doc/v1.5/v1.5.1-release.md`). The release found no gap in the product. The upgrade from 1.5.0 and
 the rollback ran on Kubernetes under writes, with a Kafka source among the pipelines for the first
