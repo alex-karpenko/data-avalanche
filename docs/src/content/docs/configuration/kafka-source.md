@@ -199,8 +199,12 @@ things to know:
   an empty array); a NULL decimal stays null. Set `optional.for.nullables=true` for nullable
   columns.
 - **Debezium's placeholder** for a value it didn't read (a PostgreSQL TOAST column under
-  `REPLICA IDENTITY DEFAULT`, `__debezium_unavailable_value`) keeps the sink's earlier value.
-  `toast_strategy: re_query` is refused (V-168): a Kafka source can't read rows back.
+  `REPLICA IDENTITY DEFAULT`, `__debezium_unavailable_value`) keeps the sink's earlier value, in
+  every form Debezium gives it. `toast_strategy: re_query` is refused (V-168): a Kafka source
+  can't read rows back.
+- **Debezium itself sends NULL** for some unchanged values: an array of `smallint`, `numeric`,
+  `real`, `double precision`, `boolean` or a timestamp, and a `varbit`. Nothing tells it from a
+  real NULL, so the sink's value becomes NULL. `REPLICA IDENTITY FULL` on the table avoids it.
 
 ## Schemas and their changes
 

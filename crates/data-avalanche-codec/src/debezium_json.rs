@@ -818,6 +818,36 @@ pub(crate) mod tests {
         assert_eq!(after["d"], Value::Null, "no placeholder K7 measured");
     }
 
+    /// A `uuid` or `bytea` array left out of an update, in the form Debezium writes: it was
+    /// null, which a consumer reads as the value being gone.
+    #[test]
+    fn an_unchanged_uuid_or_bytea_array_is_the_placeholder() {
+        let list = |name: &str, t: V, ty: &str| ColumnSchema::new(name, V::Array(Box::new(t)), ty);
+        let schema = TableSchema::new(
+            TableRef::new("public", "t"),
+            vec![
+                ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                list("u", V::Uuid, "uuid[]"),
+                list("b", V::Bytes, "bytea[]"),
+                list("f", V::Float64, "double precision[]"),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+        let after = Row(vec![
+            ("id".into(), C::Int64(1)),
+            ("u".into(), C::Unchanged),
+            ("b".into(), C::Unchanged),
+            ("f".into(), C::Unchanged),
+        ]);
+        let l = log(schema, vec![event(O::Update, None, Some(after))], false);
+        let m = debezium_json(&l, &pg(), &opts(false, true)).unwrap();
+        let after = &parse(&m[0].value).unwrap()["after"];
+        assert_eq!(after["u"], json!(["b68a35a7-17ad-35b3-af2a-ae46edb4545a"]));
+        assert_eq!(after["b"], json!([B64.encode(UNAVAILABLE_BYTES)]));
+        assert_eq!(after["f"], Value::Null, "as Debezium writes it");
+    }
+
     const UNAVAILABLE_BYTES: &[u8] = b"__debezium_unavailable_value";
 
     #[test]
@@ -918,11 +948,14 @@ pub(crate) mod tests {
         let v = parse(&m[0].value).unwrap();
         assert_eq!(v["op"], "u");
         assert_eq!(v["after"]["k"], "__debezium_unavailable_value");
-        // No before-image: the key isn't known, and the update isn't split.
+        // No before-image: the key isn't known. A message keyed by the placeholder would be
+        // another row's, so the log is refused.
         let none = log(text_key(), vec![event(O::Update, None, Some(r(2)))], false);
-        let m = debezium_json(&key_masked(none), &pg(), &opts(false, true)).unwrap();
-        assert_eq!(m.len(), 1, "no split: {m:?}");
-        assert_eq!(parse(&m[0].value).unwrap()["op"], "u");
+        let e = debezium_json(&key_masked(none), &pg(), &opts(false, true)).unwrap_err();
+        assert!(
+            matches!(&e, CodecError::Value { column, .. } if column == "k"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -99,7 +99,10 @@ fn fill(
         }
         Part::Schema | Part::Table => {
             for end in 1..=rest.len() {
-                let (name, r) = rest.split_at(end);
+                // Inside a character (a name isn't ASCII only): no name ends here.
+                let Some((name, r)) = rest.split_at_checked(end) else {
+                    continue;
+                };
                 if *first == Part::Schema {
                     fill(more, r, Some(name), table, out);
                 } else {
@@ -139,5 +142,15 @@ mod tests {
             "cdc-orders-sales"
         );
         assert_eq!(t.text(), "cdc-{table}-{schema}");
+    }
+
+    /// A topic name that isn't ASCII: every split is between characters.
+    #[test]
+    fn a_name_that_isnt_ascii_fills_the_template() {
+        let t = TopicTemplate::new("{prefix}.{schema}.{table}", Some("shop"));
+        assert_eq!(
+            t.tables("shop.público.órdenes"),
+            vec![TableRef::new("público", "órdenes")]
+        );
     }
 }

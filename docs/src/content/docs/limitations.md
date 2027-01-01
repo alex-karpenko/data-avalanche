@@ -52,8 +52,12 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
   ([snapshots](/data-avalanche/configuration/kafka-source/#snapshots)).
 - **No `toast_strategy: re_query`.** It can't read rows back by key, so the setting is refused
   ([V-168](/data-avalanche/reference/validation-rules/#v-168)). A value Debezium left out
-  (`__debezium_unavailable_value`) keeps the table's earlier value
-  ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
+  (`__debezium_unavailable_value`) keeps the table's earlier value, in every form Debezium gives
+  it ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
+- **Debezium itself sends NULL** for an unchanged array of `smallint`, `numeric`, `real`,
+  `double precision`, `boolean` or a timestamp, and for an unchanged `varbit`. Nothing tells it
+  from a real NULL, so the table's value becomes NULL. `REPLICA IDENTITY FULL` on the upstream
+  table avoids it.
 
 PostgreSQL, MySQL and MariaDB resolve their tables when the pipeline starts:
 

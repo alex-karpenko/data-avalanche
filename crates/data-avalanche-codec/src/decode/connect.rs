@@ -11,6 +11,12 @@ use data_avalanche_core::{
 };
 
 use super::{DecodeError, DecodeOptions, NumericOverflow};
+use crate::debezium::UNAVAILABLE_UUID;
+
+/// The scales a `VariableScaleDecimal` may have: PostgreSQL's `numeric` limits (131072 digits
+/// before the point, 16383 after), the widest of Debezium's sources. A message's own scale pads
+/// the text with that many zeros, so another is refused before it is written.
+const SCALES: std::ops::RangeInclusive<i64> = -131_072..=16_383;
 
 /// Debezium's placeholder for a value the source didn't send (unchanged TOAST).
 pub const UNAVAILABLE: &str = "__debezium_unavailable_value";
@@ -233,13 +239,9 @@ fn json_text(values: Vec<ColumnValue>) -> serde_json::Value {
                 C::Int16(i) => i.into(),
                 C::Int32(i) => i.into(),
                 C::Int64(i) => i.into(),
-                // The f32's own shortest digits, not its widening (1.1, not 1.100000023841858).
-                C::Float32(f) => f
-                    .to_string()
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .map_or(J::Null, J::Number),
+                C::Float32(f) => {
+                    serde_json::Number::from_f64(widened(f)).map_or(J::Null, J::Number)
+                }
                 C::Float64(f) => serde_json::Number::from_f64(f).map_or(J::Null, J::Number),
                 C::Array { values, .. } => json_text(values),
                 C::Json(j) => j,
@@ -387,14 +389,25 @@ pub(crate) fn convert(column: &str, conv: &Conv, d: Datum) -> Result<ColumnValue
 }
 
 /// Whether `d` is Debezium's placeholder in the column type's own form (`Type_Mapping.md`'s
-/// unchanged TOAST: text, its bytes, a one-element list of the text, the bytes as numbers).
+/// unchanged TOAST): a text form of it ([`placeholder`]); its bytes; an `hstore`'s map of one pair
+/// of it; a one-element list of a text form, its bytes or its UUID; the bytes as numbers. A
+/// Protobuf column has no semantic type, so a text form counts in any text column.
 fn unavailable(conv: &Conv, d: &Datum) -> bool {
     match (conv, d) {
         (Conv::Convert { from: inner, .. } | Conv::AsText(inner), d) => unavailable(inner, d),
-        (Conv::Text | Conv::Json, Datum::String(s)) => s == UNAVAILABLE,
+        (Conv::Text | Conv::Json, Datum::String(s)) => placeholder(s),
         (Conv::Bytes, Datum::Bytes(b)) => b == UNAVAILABLE.as_bytes(),
+        (Conv::JsonOf(_), Datum::Map(pairs)) => match pairs.as_slice() {
+            [(Datum::String(k), Datum::String(v))] => k == UNAVAILABLE && v == UNAVAILABLE,
+            _ => false,
+        },
+        // A list of `json` or `jsonb`.
+        (Conv::JsonOf(_), Datum::Array(items)) => {
+            matches!(items.as_slice(), [Datum::String(s)] if placeholder(s))
+        }
         (Conv::Array(_), Datum::Array(items)) => match items.as_slice() {
-            [Datum::String(s)] => s == UNAVAILABLE,
+            [Datum::String(s)] => placeholder(s) || placeholder_uuid(s),
+            [Datum::Bytes(b)] => b == UNAVAILABLE.as_bytes(),
             items if items.len() == UNAVAILABLE.len() => items
                 .iter()
                 .zip(UNAVAILABLE.bytes())
@@ -403,6 +416,28 @@ fn unavailable(conv: &Conv, d: &Datum) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether a text is the placeholder: bare, as a JSON string (a `jsonb` array's element), or as an
+/// `hstore`'s JSON object of one pair.
+fn placeholder(s: &str) -> bool {
+    use serde_json::Value as J;
+    // Parsed only when it can be one: as short as the longest form, and naming the placeholder.
+    s == UNAVAILABLE
+        || (s.len() <= 3 * UNAVAILABLE.len()
+            && s.contains(UNAVAILABLE)
+            && match serde_json::from_str(s) {
+                Ok(J::String(t)) => t == UNAVAILABLE,
+                Ok(J::Object(o)) => {
+                    o.len() == 1 && o.get(UNAVAILABLE).and_then(J::as_str) == Some(UNAVAILABLE)
+                }
+                _ => false,
+            })
+}
+
+/// Whether a `uuid` array's element is the placeholder's.
+fn placeholder_uuid(s: &str) -> bool {
+    s.len() == 36 && s.parse() == Ok(uuid::Uuid::from_bytes(UNAVAILABLE_UUID))
 }
 
 fn mismatch(column: &str, conv: &Conv, d: &Datum) -> DecodeError {
@@ -468,6 +503,12 @@ fn cell(column: &str, conv: &Conv, d: Datum) -> Result<ColumnValue, DecodeError>
         Conv::VariableDecimal { scale, value } => match d {
             Datum::Struct(f) => match (f.get(*scale), f.get(*value)) {
                 (Some(Datum::Int(scale)), Some(Datum::Bytes(v))) => {
+                    if !SCALES.contains(scale) {
+                        return Err(DecodeError::Value {
+                            column: column.to_owned(),
+                            detail: format!("a VariableScaleDecimal of scale {scale}"),
+                        });
+                    }
                     C::Text(big_decimal_text(v, *scale))
                 }
                 _ => return Err(fit("a VariableScaleDecimal")),
@@ -631,7 +672,7 @@ fn to_json(s: &ConnectSchema, d: Datum) -> serde_json::Value {
         (Datum::Null, _) => J::Null,
         (Datum::Bool(b), _) => J::Bool(b),
         (Datum::Int(i), _) => J::from(i),
-        (Datum::Float32(f), _) => float_json(f64::from(f)),
+        (Datum::Float32(f), _) => float_json(widened(f)),
         (Datum::Float64(f), _) => float_json(f),
         (Datum::String(t), _) => J::String(t),
         (Datum::Bytes(b), _) => J::String(B64.encode(b)),
@@ -659,6 +700,11 @@ fn to_json(s: &ConnectSchema, d: Datum) -> serde_json::Value {
         ),
         (d, _) => J::String(format!("{d:?}")),
     }
+}
+
+/// `f` as the `f64` of its own shortest digits, not its widening (1.1, not 1.100000023841858).
+fn widened(f: f32) -> f64 {
+    f.to_string().parse().unwrap_or(f64::from(f))
 }
 
 fn float_json(f: f64) -> serde_json::Value {
@@ -725,5 +771,40 @@ mod tests {
         assert_eq!(micros(1_999, -1_000), Some(1));
         assert_eq!(micros(-1, -1_000), Some(-1));
         assert_eq!(micros(5, 1_000), Some(5_000));
+    }
+
+    fn plain(kind: ConnectType) -> ConnectSchema {
+        ConnectSchema::new(kind)
+    }
+
+    /// A 32-bit float inside JSON prints its own digits, in a struct, a map or a list.
+    #[test]
+    fn a_float32_in_json_prints_its_own_digits() {
+        let list = plain(ConnectType::Array(Box::new(plain(ConnectType::Float32))));
+        let d = Datum::Array(vec![Datum::Float32(1.1), Datum::Float32(f32::NAN)]);
+        assert_eq!(to_json(&list, d), serde_json::json!([1.1, "NaN"]));
+        for f in [0.1f32, f32::MAX, f32::MIN_POSITIVE, 16_777_216.0] {
+            assert_eq!(widened(f) as f32, f);
+        }
+    }
+
+    /// A message's own scale can't make its text gigabytes long.
+    #[test]
+    fn a_variable_decimal_s_scale_is_bounded() {
+        let conv = Conv::VariableDecimal { scale: 0, value: 1 };
+        let read = |scale: i64| {
+            let d = Datum::Struct(vec![Datum::Int(scale), Datum::Bytes(vec![5])]);
+            convert("n", &conv, d)
+        };
+        assert_eq!(read(3), Ok(ColumnValue::Text("0.005".into())));
+        for scale in [-131_072, 16_383] {
+            assert!(read(scale).is_ok(), "{scale}");
+        }
+        for scale in [-131_073, 16_384, i64::MAX, i64::MIN] {
+            assert!(
+                matches!(read(scale), Err(DecodeError::Value { .. })),
+                "{scale}"
+            );
+        }
     }
 }

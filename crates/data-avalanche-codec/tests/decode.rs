@@ -374,6 +374,78 @@ fn a_placeholder_is_unchanged() {
     }
 }
 
+/// The forms Debezium 3.8 gives the placeholder in the other types (measured against a real
+/// connector): `hstore` as JSON text and as a map, and arrays of `uuid`, `bytea`, `jsonb`.
+/// Protobuf has no semantic types, so its `uuid[]` and `hstore` are plain strings.
+#[test]
+fn every_type_s_placeholder_is_unchanged() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(UNAVAILABLE);
+    let uuid = "b68a35a7-17ad-35b3-af2a-ae46edb4545a";
+    let pair = json!({ UNAVAILABLE: UNAVAILABLE });
+    let named =
+        |f: &str, name: &str| json!({"type": "string", "optional": true, "field": f, "name": name});
+    let plain = |f: &str| json!({"type": "string", "optional": true, "field": f});
+    let list = |f: &str, items: Value| json!({"type": "array", "optional": true, "field": f, "items": items});
+    let item = |t: &str, name: Option<&str>| {
+        let mut i = json!({"type": t, "optional": true});
+        if let Some(n) = name {
+            i["name"] = json!(n);
+        }
+        i
+    };
+    let (json_type, uuid_type) = ("io.debezium.data.Json", "io.debezium.data.Uuid");
+    let quoted = json!(UNAVAILABLE).to_string();
+    let value = upsert_row(&[
+        (named("hstore_json", json_type), json!(pair.to_string())),
+        (plain("hstore_text"), json!(pair.to_string())),
+        (
+            json!({
+                "type": "map", "optional": true, "field": "hstore_map",
+                "keys": {"type": "string", "optional": false},
+                "values": {"type": "string", "optional": true},
+            }),
+            pair.clone(),
+        ),
+        (
+            list("uuids", item("string", Some(uuid_type))),
+            json!([uuid]),
+        ),
+        (list("uuid_texts", item("string", None)), json!([uuid])),
+        (list("byteas", item("bytes", None)), json!([b64])),
+        (
+            list("jsonbs", item("string", Some(json_type))),
+            json!([UNAVAILABLE]),
+        ),
+        (
+            list("jsonbs_quoted", item("string", Some(json_type))),
+            json!([quoted]),
+        ),
+    ]);
+    let m = json_message(None, Some(&value), &upsert_opts()).unwrap();
+    let row = after(&m);
+    for (c, v) in &row.0 {
+        assert_eq!(v, &ColumnValue::Unchanged, "{c}");
+    }
+    assert_eq!(row.0.len(), 8);
+}
+
+/// A value that only holds the placeholder's text is data.
+#[test]
+fn a_value_that_names_the_placeholder_is_data() {
+    let json_field =
+        json!({"type": "string", "optional": true, "field": "j", "name": "io.debezium.data.Json"});
+    for data in [
+        json!({ UNAVAILABLE: "x" }),
+        json!({ UNAVAILABLE: UNAVAILABLE, "k": "v" }),
+        json!([UNAVAILABLE]),
+    ] {
+        let value = upsert_row(&[(json_field.clone(), json!(data.to_string()))]);
+        let m = json_message(None, Some(&value), &upsert_opts()).unwrap();
+        assert_eq!(after(&m).get("j"), Some(&ColumnValue::Json(data)));
+    }
+}
+
 fn decimal(precision: Option<&str>) -> Vec<u8> {
     let mut parameters = json!({"scale": "0"});
     if let Some(p) = precision {

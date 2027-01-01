@@ -393,7 +393,7 @@ impl KafkaStream {
             partition: h.partition,
             offset: h.offset,
         };
-        let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
+        let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(micros)).unwrap_or(0);
         // A change's or a truncate's writer columns are compared; a skip's change no schema, as
         // a skip sends no signal. A writer the table's schema holds is read into it (DA-SRC-44).
         let mut signal = None;
@@ -644,9 +644,7 @@ impl KafkaStream {
                     source_pos: SourcePosition::Kafka(one),
                     change_seq: seq,
                     xid: 0,
-                    commit_ts_micros: commit_ts_micros
-                        .or(h.timestamp_ms.map(|m| m * 1000))
-                        .unwrap_or(0),
+                    commit_ts_micros: commit_ts_micros.or(h.timestamp_ms.map(micros)).unwrap_or(0),
                 });
                 None
             }
@@ -693,7 +691,7 @@ impl KafkaStream {
     ) {
         let xid = self.next_xid();
         let position = SourcePosition::Kafka(self.position.clone());
-        let commit_ts = timestamp_ms.map_or(0, |m| m * 1000);
+        let commit_ts = timestamp_ms.map_or(0, micros);
         self.pending.push_back(StreamItem::Begin {
             xid,
             commit_ts_micros: commit_ts,
@@ -1258,6 +1256,11 @@ impl KafkaStream {
     }
 }
 
+/// A message's timestamp in microseconds. The producer sets it: one past the range saturates.
+fn micros(ms: i64) -> i64 {
+    ms.saturating_mul(1000)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1267,7 +1270,7 @@ mod tests {
         TableRef, TableSchema,
     };
 
-    use super::{holds, parse_cursor, project, signalled};
+    use super::{holds, micros, parse_cursor, project, signalled};
 
     /// DA-SRC-44 (S-M21d.3): the table's columns hold an older writer's (a subset, lacking any
     /// non-identifier column, NOT NULL or not; a narrower integer or float; NOT NULL where they're
@@ -1465,5 +1468,13 @@ mod tests {
                 other => panic!("{text}: {other:?}"),
             }
         }
+    }
+
+    /// A producer's timestamp past the range of microseconds saturates.
+    #[test]
+    fn a_message_s_timestamp_saturates() {
+        assert_eq!(micros(1_700_000_000_000), 1_700_000_000_000_000);
+        assert_eq!(micros(i64::MAX), i64::MAX);
+        assert_eq!(micros(i64::MIN), i64::MIN);
     }
 }
