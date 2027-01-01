@@ -61,6 +61,7 @@ fn sampled(per_table: bool) -> Metrics {
             files_rewritten: 1,
             rows_copied: 1,
             merge_wait: Duration::from_millis(1),
+            rows_missing: 1,
         },
         Duration::from_millis(1),
     );

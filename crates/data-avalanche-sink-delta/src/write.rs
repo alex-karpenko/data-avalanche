@@ -4,7 +4,8 @@
 use std::ops::Not;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, new_null_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema};
 use data_avalanche_core::{SinkError, TableChangeSet, UNCHANGED_MASK_PREFIX};
 use deltalake::DeltaTable;
@@ -314,6 +315,35 @@ pub async fn merge(
             i
         })?
         .await
+}
+
+/// The rows a MERGE that inserted `inserted` rows left without a value the source didn't send
+/// ([`data_avalanche_core::CommitCost::rows_missing`]): the moved rows, or the inserts past the
+/// upserts that came whole, whichever is more. Both are bounds from below.
+pub fn rows_missing(cs: &TableChangeSet, inserted: u64) -> u64 {
+    let masked: u64 = cs.upserts.iter().map(masked_rows).sum();
+    let whole = cs.upsert_rows() as u64 - masked;
+    (cs.moved_unchanged as u64)
+        .min(inserted)
+        .max(inserted.saturating_sub(whole))
+}
+
+/// The rows of an upsert batch with a value masked unchanged.
+fn masked_rows(b: &RecordBatch) -> u64 {
+    let schema = b.schema_ref();
+    let masks: Vec<&BooleanArray> = schema
+        .fields()
+        .iter()
+        .zip(b.columns())
+        .filter(|(f, _)| f.name().starts_with(UNCHANGED_MASK_PREFIX))
+        .filter_map(|(_, c)| c.as_boolean_opt())
+        .collect();
+    if masks.is_empty() {
+        return 0;
+    }
+    (0..b.num_rows())
+        .filter(|&i| masks.iter().any(|m| m.is_valid(i) && m.value(i)))
+        .count() as u64
 }
 
 /// Removes every row (a TRUNCATE): metadata-only, one commit. The metrics count the removed

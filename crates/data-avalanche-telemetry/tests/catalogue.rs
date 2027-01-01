@@ -47,6 +47,7 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     ),
     ("data_avalanche_sink_merge_files_rewritten_total", Some(&[])),
     ("data_avalanche_sink_merge_rows_copied_total", Some(&[])),
+    ("data_avalanche_sink_rows_missing_values_total", Some(&[])),
     ("data_avalanche_sink_merge_wait_seconds_total", Some(&[])),
     ("data_avalanche_sink_soft_dropped_columns", Some(&[])),
     // Clustering
@@ -87,6 +88,7 @@ const PER_TABLE: &[(&str, &[&str])] = &[
         &["table"],
     ),
     ("data_avalanche_sink_merge_rows_copied_total", &["table"]),
+    ("data_avalanche_sink_rows_missing_values_total", &["table"]),
     ("data_avalanche_sink_merge_wait_seconds_total", &["table"]),
 ];
 
@@ -146,6 +148,7 @@ fn everything(per_table: bool) -> Metrics {
             files_rewritten: 1,
             rows_copied: 1,
             merge_wait: Duration::from_millis(1),
+            rows_missing: 1,
         },
         Duration::from_millis(1),
     );
@@ -593,7 +596,7 @@ fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashbo
 #[test]
 fn the_catalogue_has_every_family_with_its_labels() {
     let families = data_avalanche_telemetry::catalogue();
-    assert_eq!(families.len(), 41);
+    assert_eq!(families.len(), 42);
     for f in &families {
         assert!(
             matches!(f.kind.as_str(), "counter" | "gauge" | "histogram"),

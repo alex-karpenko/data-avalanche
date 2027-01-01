@@ -258,6 +258,8 @@ pub struct Written {
     pub rows_copied: u64,
     /// How long its MERGE waited for the node's `merge_concurrency` (config §6.9).
     pub merge_wait: Duration,
+    /// Rows inserted with NULL for a large value the source left out of the update.
+    pub rows_missing: u64,
 }
 
 #[derive(Debug)]
@@ -290,6 +292,7 @@ struct Families {
     reconcile_log_keys: Family<Labels, Gauge>,
     sink_merge_files_rewritten: Family<Labels, Counter>,
     sink_merge_rows_copied: Family<Labels, Counter>,
+    sink_rows_missing_values: Family<Labels, Counter>,
     sink_merge_wait_seconds: Family<Labels, Counter<f64, AtomicU64>>,
     replication_lag: Family<Labels, Seconds>,
     lag_target: Family<Labels, Seconds>,
@@ -387,6 +390,7 @@ impl Metrics {
             reconcile_log_keys: Family::default(),
             sink_merge_files_rewritten: Family::default(),
             sink_merge_rows_copied: Family::default(),
+            sink_rows_missing_values: Family::default(),
             sink_merge_wait_seconds: Family::default(),
             replication_lag: Family::default(),
             lag_target: Family::default(),
@@ -602,6 +606,14 @@ impl Metrics {
             "sink_merge_rows_copied",
             "Rows a MERGE rewrote unchanged because they share a file with a changed row",
             f.sink_merge_rows_copied.clone(),
+        );
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
+            "sink_rows_missing_values",
+            "Rows inserted with NULL for an unchanged large value the source left out and the table doesn't hold (at least this many)",
+            f.sink_rows_missing_values.clone(),
         );
         add(
             &mut names,
@@ -1200,6 +1212,9 @@ impl PipelineMetrics {
         f.sink_merge_rows_copied
             .get_or_create(&counted)
             .inc_by(written.rows_copied);
+        f.sink_rows_missing_values
+            .get_or_create(&counted)
+            .inc_by(written.rows_missing);
         f.sink_merge_wait_seconds
             .get_or_create(&counted)
             .inc_by(written.merge_wait.as_secs_f64());
@@ -1300,6 +1315,7 @@ impl PipelineMetrics {
             &f.source_reconnects,
             &f.sink_merge_files_rewritten,
             &f.sink_merge_rows_copied,
+            &f.sink_rows_missing_values,
             &f.rows_written,
         ] {
             family.remove(&base);
@@ -1325,6 +1341,7 @@ impl PipelineMetrics {
                 &f.rows_written,
                 &f.sink_merge_files_rewritten,
                 &f.sink_merge_rows_copied,
+                &f.sink_rows_missing_values,
             ] {
                 family.remove(&labels);
             }

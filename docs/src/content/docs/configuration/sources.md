@@ -96,6 +96,13 @@ says; the other tables stream on.
 `toast_strategy: carry_forward` (the default) the pipeline keeps the value it wrote last;
 `re_query` reads the row again from the database.
 
+With `carry_forward` there is sometimes no value to keep: the Delta table doesn't hold the row
+(under `snapshots.mode: never`, an update of a row that was never copied), or the update changed
+the row's key. The row then gets NULL for the large value. The pipeline's status warns, and
+`data_avalanche_sink_rows_missing_values_total` counts such rows (at least this many). To avoid
+it, set `REPLICA IDENTITY FULL` on the table, or use `re_query`. A
+[snapshot job](/data-avalanche/runbooks/snapshot-jobs/) fills the rows that already hold NULL.
+
 **The WAL a slot holds.** A slot keeps the server's WAL until the pipeline confirms it, so a
 stopped or failing pipeline grows the server's disk. `data_avalanche_wal_lag_bytes` measures it;
 `source.postgres.max_wal_lag_bytes` halts the pipeline when it passes a bound (the slot stays).

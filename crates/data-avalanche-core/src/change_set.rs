@@ -76,6 +76,11 @@ pub struct TableChangeSet {
     /// table (DA-SRC-48) or, in mirror mode, when the marker is past it (DA-SRC-50). The guard
     /// never skips it; it carries no rows, no truncate and no split.
     pub reposition: bool,
+    /// The upserts of a row whose key an UPDATE changed, with a value still masked: the target
+    /// holds no row under the new key, so there is no value to keep. A key the same buffer
+    /// deleted or moved away from isn't counted, since the target may hold it. The sink reports
+    /// the rows it wrote so ([`crate::CommitCost::rows_missing`]).
+    pub moved_unchanged: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -310,6 +315,7 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            moved_unchanged: 0,
         }
     }
 

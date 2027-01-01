@@ -416,6 +416,7 @@ async fn a_callers_bug_is_refused_before_any_connection() {
         split: None,
         snapshot: false,
         reposition: false,
+        moved_unchanged: 0,
     };
     let e = s.commit(cs, marker(1, &l)).await.unwrap_err();
     assert!(e.to_string().contains("needs write_mode mirror"), "{e}");

@@ -292,6 +292,7 @@ fn written(rows: u64, files_rewritten: u64, rows_copied: u64, wait_ms: u64) -> W
         files_rewritten,
         rows_copied,
         merge_wait: Duration::from_millis(wait_ms),
+        rows_missing: files_rewritten,
     }
 }
 
@@ -325,6 +326,7 @@ fn flushes_and_commits_are_timed_and_counted() {
         format!("data_avalanche_rows_written_total{{{L}}} 40"),
         format!("data_avalanche_sink_merge_files_rewritten_total{{{L}}} 4"),
         format!("data_avalanche_sink_merge_rows_copied_total{{{L}}} 107"),
+        format!("data_avalanche_sink_rows_missing_values_total{{{L}}} 4"),
         format!("data_avalanche_sink_merge_wait_seconds_total{{{L}}} 2.0"),
         format!("data_avalanche_sink_commit_duration_seconds_count{{{L},{s}}} 2"),
         format!("data_avalanche_sink_commit_failures_total{{{L},{s}}} 1"),
@@ -564,6 +566,7 @@ fn per_table_counts_each_tables_writes_and_their_cost() {
         ("data_avalanche_rows_written_total", 30, 15),
         ("data_avalanche_sink_merge_files_rewritten_total", 5, 1),
         ("data_avalanche_sink_merge_rows_copied_total", 100, 7),
+        ("data_avalanche_sink_rows_missing_values_total", 5, 1),
     ] {
         assert_eq!(
             samples(&text, name),

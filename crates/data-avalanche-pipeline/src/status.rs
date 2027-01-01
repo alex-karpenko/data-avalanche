@@ -349,6 +349,13 @@ impl WorkerStatus {
 
     /// A commit the writer made: the table's figures take it.
     pub fn committed(&mut self, c: &TableCommit) {
+        if c.cost.rows_missing > 0 {
+            // Without the count: the same warning again moves to the end.
+            self.warn(format!(
+                "table {}: rows hold NULL for a large value the source left out of their update, which the table didn't hold either (the update changed the key, or the row was never copied): set REPLICA IDENTITY FULL on the PostgreSQL table (or, on a PostgreSQL source, source.toast_strategy: re_query), then copy the table again to fill them",
+                c.table
+            ));
+        }
         self.tables.entry(c.table.clone()).or_default().add(c);
     }
 
@@ -636,5 +643,19 @@ mod tests {
         assert_eq!(st.warnings.len(), MAX_WARNINGS);
         assert_eq!(st.warnings.first().map(String::as_str), Some("w2"));
         assert_eq!(st.warnings_dropped, 2);
+    }
+
+    /// Rows left without a value warn once a table, however many commits leave them.
+    #[test]
+    fn rows_without_a_value_warn_once_a_table() {
+        let mut st = WorkerStatus::default();
+        for (secs, missing) in [(1, 0), (2, 3), (3, 1)] {
+            let mut c = commit(5, false, secs);
+            c.cost.rows_missing = missing;
+            st.committed(&c);
+        }
+        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
+        assert!(st.warnings[0].starts_with("table public.t: rows hold NULL"));
+        assert!(st.warnings[0].contains("REPLICA IDENTITY FULL"));
     }
 }

@@ -32,6 +32,9 @@ pub struct CollapsedRow {
     /// Commit position of the event's transaction (the `_lsn` lineage column).
     pub position: SourcePosition,
     pub seq: SourceSeq,
+    /// An UPDATE in the buffer gave the row a key the buffer held nothing under: the target holds
+    /// no value under it for an unchanged one to keep.
+    pub moved: bool,
 }
 
 /// A key: the identifier values, compared exactly. Identifier columns are never float, array or
@@ -367,6 +370,7 @@ impl TableBuffer {
             commit_ts_micros: e.commit_ts_micros,
             position: e.source_pos.clone(),
             seq: e.change_seq,
+            moved: false,
         }
     }
 
@@ -427,17 +431,25 @@ impl TableBuffer {
                     }
                     // A value still unchanged stays masked: the sink keeps the target's value, or
                     // writes NULL for a moved key the target doesn't have yet (Data-Flow TOAST
-                    // step 4; its metric comes with a later milestone).
+                    // step 4), and counts the row (`CommitCost::rows_missing`).
                 }
                 self.ordered(&key, event)?;
                 if let Some(old) = &moved {
                     self.ordered(old, event)?;
                 }
+                // Does the target hold a row under this key? The buffer's own image of the key
+                // answers first: a row moved here earlier still isn't there, while a key this
+                // buffer deleted or moved away from may be.
+                let new_key = match self.latest(&key) {
+                    Some(image) => image.kind == RowKind::Upsert && image.moved,
+                    None => moved.is_some(),
+                };
                 if let (Some(old), Some((_, before))) = (moved, before) {
                     let row = self.row(RowKind::Delete, before, event);
                     self.put_open(old, row);
                 }
-                let row = self.row(RowKind::Upsert, after, event);
+                let mut row = self.row(RowKind::Upsert, after, event);
+                row.moved = new_key;
                 self.put_open(key, row);
             }
         }
@@ -612,6 +624,10 @@ impl TableBuffer {
         split: Option<SplitInfo>,
     ) -> TableChangeSet {
         let rows = self.take_committed();
+        let moved_unchanged = rows
+            .iter()
+            .filter(|r| r.moved && r.values.contains(&ColumnValue::Unchanged))
+            .count();
         let (upserts, deletes) = batch::build(
             &self.schema,
             &self.delete_columns,
@@ -630,6 +646,7 @@ impl TableBuffer {
             split,
             snapshot: false,
             reposition: false,
+            moved_unchanged,
         }
     }
 }
@@ -1431,6 +1448,54 @@ mod tests {
         assert_eq!(
             identity(&s, &Row(vec![("k".into(), ColumnValue::Null)])),
             None
+        );
+    }
+
+    /// A row moved to a new key with a value still unchanged is counted, whatever unmasked
+    /// or masked update follows it in the buffer; one whose value the buffer or the before-image
+    /// has isn't.
+    #[test]
+    fn a_moved_row_still_masked_is_counted() {
+        let moved = |seq, from, to| {
+            event(
+                Op::Update,
+                seq,
+                Some(row(from, ColumnValue::Unchanged)),
+                Some(row(to, ColumnValue::Unchanged)),
+            )
+        };
+        let count = |events: &[CdcEvent]| {
+            let mut b = buffer();
+            for e in events {
+                b.apply(e).unwrap();
+            }
+            b.commit_txn();
+            b.flush(&lineage(), range(), None).moved_unchanged
+        };
+        assert_eq!(count(&[moved(1, 1, 2)]), 1);
+        assert_eq!(
+            count(&[moved(1, 1, 2), update(2, 2, ColumnValue::Unchanged)]),
+            1
+        );
+        assert_eq!(
+            count(&[moved(1, 1, 2), moved(2, 2, 3)]),
+            1,
+            "one row, moved twice"
+        );
+        assert_eq!(count(&[moved(1, 1, 2), update(2, 2, text("whole"))]), 0);
+        assert_eq!(count(&[insert(1, 1, "a"), moved(2, 1, 2)]), 0, "buffered");
+        assert_eq!(
+            count(&[update(1, 1, ColumnValue::Unchanged)]),
+            0,
+            "not moved"
+        );
+        // The target may hold a row under a key the buffer moved away from or deleted: a value
+        // still unchanged isn't NULL there, so the row isn't counted.
+        assert_eq!(count(&[moved(1, 1, 2), moved(2, 2, 1)]), 0, "moved back");
+        assert_eq!(
+            count(&[delete(1, 1), moved(2, 2, 1)]),
+            0,
+            "onto a deleted key"
         );
     }
 }

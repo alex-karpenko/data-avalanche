@@ -10,7 +10,7 @@ sidebar:
 
 Every pipeline series has the labels `pipeline`, `source_host` and `source_db`. A family's own labels follow them in the table.
 
-With `sink.metrics.per_table` a `table` label is added to `data_avalanche_rows_written_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total`, `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`. Without it the label is absent and each series is the pipeline's total.
+With `sink.metrics.per_table` a `table` label is added to `data_avalanche_rows_written_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total`, `data_avalanche_sink_rows_missing_values_total`, `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`. Without it the label is absent and each series is the pipeline's total.
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
@@ -38,6 +38,7 @@ With `sink.metrics.per_table` a `table` label is added to `data_avalanche_rows_w
 | `data_avalanche_reconcile_log_keys` | gauge | `pipeline`, `source_host`, `source_db` | Keys the snapshot reconciler's transactions wrote |
 | `data_avalanche_sink_merge_files_rewritten_total` | counter | `pipeline`, `source_host`, `source_db`, `table` (with `per_table`) | Files a MERGE replaced or a truncate removed |
 | `data_avalanche_sink_merge_rows_copied_total` | counter | `pipeline`, `source_host`, `source_db`, `table` (with `per_table`) | Rows a MERGE rewrote unchanged because they share a file with a changed row |
+| `data_avalanche_sink_rows_missing_values_total` | counter | `pipeline`, `source_host`, `source_db`, `table` (with `per_table`) | Rows inserted with NULL for an unchanged large value the source left out and the table doesn't hold (at least this many) |
 | `data_avalanche_sink_merge_wait_seconds_total` | counter | `pipeline`, `source_host`, `source_db`, `table` (with `per_table`) | Time MERGEs waited for the node's merge_concurrency limit |
 | `data_avalanche_replication_lag_seconds` | gauge | `pipeline`, `source_host`, `source_db` | Age of the oldest change read and not yet in the sink; 0 when none waits |
 | `data_avalanche_lag_target_seconds` | gauge | `pipeline`, `source_host`, `source_db` | The pipeline's lag_target: the lag it should stay under |

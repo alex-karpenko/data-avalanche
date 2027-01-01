@@ -1200,6 +1200,7 @@ async fn a_mirror_commit_is_refused() {
         split: None,
         snapshot: false,
         reposition: false,
+        moved_unchanged: 0,
     };
     let e = s.commit(cs, marker(1, &l)).await.unwrap_err();
     assert_eq!(
