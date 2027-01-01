@@ -204,8 +204,14 @@ impl Offsets {
             self.inner -= size;
             return Ok(self.end);
         }
+        let counted = self.end + size;
+        // `log_pos` is 32-bit and wraps past 4 GiB, which one large transaction's file passes: the
+        // count goes on where the header agrees with its low half.
+        #[expect(clippy::cast_possible_truncation, reason = "the low half is compared")]
+        let low = counted as u32;
         self.end = match log_pos {
-            0 => self.end + size,
+            0 => counted,
+            set if set == low => counted,
             set => u64::from(set),
         };
         Ok(self.end)
@@ -551,5 +557,18 @@ mod tests {
         block.extend(compressed);
 
         assert!(inflate(&block).unwrap_err().contains("the header says 3"));
+    }
+
+    /// The header's `log_pos` is 32-bit: in a file past 4 GiB (one large transaction's) it wraps,
+    /// and the count goes on, so a later event's offset stays above an earlier one's.
+    #[test]
+    fn offsets_go_on_past_4_gib() {
+        let mut o = Offsets::new("b.000001", 4_294_967_200);
+        assert_eq!(o.event(4_294_967_290, 90), Ok(4_294_967_290));
+        assert_eq!(o.event(94, 100), Ok(4_294_967_390), "wrapped");
+        assert_eq!(o.event(0, 10), Ok(4_294_967_400), "unset: counted");
+        assert_eq!(o.event(114, 10), Ok(4_294_967_410));
+        // A header the count disagrees with is the file's own word.
+        assert_eq!(o.event(5_000, 10), Ok(5_000));
     }
 }

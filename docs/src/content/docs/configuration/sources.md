@@ -171,6 +171,8 @@ a `tables.primary_key` override, except in a changelog pipeline (see
     `BINLOG_SOURCE_CHANGED`. `re_snapshot` starts from the new server's position and copies the
     tables as `snapshots.mode` says; found at a reconnect, the pipeline runs its start again to
     do so (see [A lost position](/data-avalanche/runbooks/position-lost/#the-server-changed-binlog_source_changed)).
+  - a position past 4 GiB in a file, which only a transaction that large makes, can't be resumed
+    from: the server takes a file position in 32 bits. `binlog_purge_action` decides.
   - MariaDB's InnoDB-based binlog has no file offsets, so it takes `gtid` only (see
     [MariaDB](#mariadb)).
 
