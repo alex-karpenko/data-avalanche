@@ -35,7 +35,7 @@ key or a wrong order in the lake, and the inputs that stop a pipeline where they
 
 **Spec:**
 - `doc/specs/Data-Flow.md` (TOAST columns; Phase 2b), `System-Overview.md` (metrics),
-  `Schema_Change_Detection_and_Evolution.md` (§7.1, §8.2). **Patches S-M21n.1–4 below are approved and applied.**
+  `Schema_Change_Detection_and_Evolution.md` (§7.1, §8.2). **Patches S-M21n.1–7 below are approved and applied.**
 - `doc/research/Type_Mapping.md` (the placeholder's forms).
 - `doc/reviews/code-review-full-20261231.md` and its triage: the findings. Evidence: V1–V9 below.
 
@@ -444,9 +444,9 @@ container wasn't running; with it running, that test passed on all three, on the
 (`1d9f00f`). The second wave changes only a halt's text, comments and documents, so the suite wasn't
 repeated whole.
 
-## Spec patches proposed, not applied
+## Spec patches found in execution
 
-Proposed to Oleksii 2027-01-01, all in `doc/specs/Data-Flow.md`. Waiting for an answer.
+Proposed 2027-01-01, approved by Oleksii and applied 2027-01-02, all in `doc/specs/Data-Flow.md`.
 - **S-M21n.5**, TOAST columns, step 3, appended:
   > The target's row must be the changed row: where the same flush deletes the key and moves another row onto
   > it, the column is written NULL, and counted by the Delta sink as in step 4.

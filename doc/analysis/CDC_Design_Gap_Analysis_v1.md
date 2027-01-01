@@ -2941,7 +2941,7 @@ Open (v1): 0, unchanged. These are 1.5.3 rows, not counted.
 ### 126.1 Execution (2027-01-01)
 
 M21n was built 2027-01-01 (`3269df2` to `1576943`, 16 commits). Each task was reviewed and approved. The spec
-patches S-M21n.1–4 are applied (`af97b47`); S-M21n.5–7 are proposed.
+patches S-M21n.1–4 are applied (`af97b47`), and S-M21n.5–7, found in execution, 2027-01-02.
 - **The whole-branch review** found nothing critical and three important points, and one fix wave closed them:
   without GTIDs, a new binlog position past 4 GiB made the pipeline recover again and again without a delay (now
   it waits for the server's next file); the upgrade page gave its steps in the wrong order and missed the other
