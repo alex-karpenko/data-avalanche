@@ -180,6 +180,23 @@ its id answers 503. A copy it had begun goes on as the table's `snapshots.mode` 
 Under `never` the copy doesn't go on: the start warns and records a `table.gap` event, so copy the table
 again. A table the config leaves out isn't copied further.
 
+## From 1.5.2 to 1.5.3: PostgreSQL keys with `INCLUDE` columns
+
+Until 1.5.3 an index's included columns were taken for key columns, so an update of one added a row
+beside the old one. The first start on 1.5.3 halts such a table (`UNSAFE_DDL`). Find them before the
+upgrade:
+
+```sql
+SELECT i.indrelid::regclass FROM pg_index i WHERE i.indisprimary AND i.indnatts > i.indnkeyatts;
+```
+
+Then move the sink table aside and copy it
+([Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)). A table with
+`tables.primary_key` isn't affected, unless the entry names an included column: such a column isn't
+part of the replica identity, so the table halts (`IDENTIFIER_NOT_IN_REPLICA_IDENTITY`). A table
+that halted `IDENTIFIER_NOT_USABLE` for a nullable included column only needs a
+[snapshot job](/data-avalanche/runbooks/snapshot-jobs/).
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

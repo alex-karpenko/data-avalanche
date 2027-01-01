@@ -433,6 +433,17 @@ fn same_columns(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
             })
 }
 
+/// Whether a cached schema's identifier is the catalog's now, its names compared as
+/// [`same_columns`] compares them.
+fn same_key(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
+    let (a, b) = (cached.identifier(), now.identifier());
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match fold {
+            true => x.to_lowercase() == y.to_lowercase(),
+            false => x == y,
+        })
+}
+
 /// DA-SRC-33: the highest position the lake's markers name, at least `checkpoint`: every table
 /// the sink holds, `tracked` too (a reposition's set), for the source to decide whether its
 /// stream continues on another server. A marker another source kind wrote doesn't compare and
@@ -1200,6 +1211,27 @@ async fn phase_0(
                 };
             }
             Some(_) if cleared.contains(table) => {}
+            // The same columns under another key (C-12): the sink's rows are keyed by the cached
+            // one, and a changed key halts wherever it is found (`Schema_Change…` §7.1). Found
+            // here, it halts before another row is written under the wrong key.
+            Some(c)
+                if matches!(plan, Plan::Resume)
+                    && same_columns(c, now, fold)
+                    && !same_key(c, now, fold) =>
+            {
+                halts.push((
+                    table.clone(),
+                    HaltReason::UnsafeDdl {
+                        detail: format!(
+                            "its identifier is ({}) now, and the sink's rows are keyed by ({}): start the table afresh",
+                            now.identifier().join(", "),
+                            c.identifier().join(", ")
+                        ),
+                    },
+                ));
+                tracked.insert(table.clone());
+                continue;
+            }
             Some(c) if matches!(plan, Plan::Resume) && !same_columns(c, now, fold) => {
                 drifted.insert(table.clone());
                 let idle = match core.settings.rescan_interval {
@@ -5759,6 +5791,52 @@ mod tests {
             missing_columns(&sink, &cased("id", "ÄRGER"), false),
             Err(HaltReason::SchemaMismatch { column, .. }) if column == "ÄRGER"
         ));
+    }
+
+    /// The cached key isn't the catalog's, the columns alike (C-12: 1.5.2 took a primary key's
+    /// `INCLUDE` columns for key columns): the table halts at the start, before a row is written
+    /// under the wrong key, and the other table streams on.
+    #[tokio::test]
+    async fn a_changed_identifier_halts_at_the_start() {
+        let w = World::new(&["a", "b"]);
+        let keyed = |by: &[&str]| {
+            TableSchema::new(
+                t("a"),
+                vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                    ColumnSchema::new("doc", V::Text, "text").not_null(),
+                ],
+                by.iter().map(ToString::to_string).collect(),
+            )
+            .unwrap()
+        };
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        w.source.alter(&t("a"), keyed(&["id"]));
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(7, "halted"))
+                .insert(&t("b"), row(8, "streamed")),
+        );
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(!w.ids("a").contains(&7), "nothing more under the old key");
+        assert!(w.ids("b").contains(&8));
+        let halts = w.docs.halts().await.unwrap();
+        let halt = halts.tables.iter().find(|h| h.table == t("a")).unwrap();
+        assert!(
+            matches!(&halt.reason, HaltReason::UnsafeDdl { detail }
+                if detail.contains("(id) now") && detail.contains("(id, doc)")),
+            "{:?}",
+            halt.reason
+        );
     }
 
     #[tokio::test]
