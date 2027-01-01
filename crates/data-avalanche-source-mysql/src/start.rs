@@ -195,7 +195,8 @@ fn off_boundary(
 /// Why the checkpoint's file position isn't the connected server's, from one `SHOW BINARY LOGS`
 /// on `c` (and on MariaDB, `BINLOG_GTID_POS`): the file was never on the server ([`never_held`]),
 /// or the position isn't an event's boundary in it ([`at_boundary`], asked up to 4 GiB). `None`
-/// for a position the server holds or purged since. One sequence for the start's `prepare` and the dump's open.
+/// for a position the server holds or purged since. One sequence for the start's `prepare` and the
+/// dump's open.
 pub(crate) async fn foreign_position(
     c: &mut mysql_async::Conn,
     flavour: Flavour,
@@ -282,7 +283,7 @@ impl MySqlConnector {
         let Some(cp) = checkpoint else {
             return Ok(Prepared {
                 plan: StartPlan::Snapshot {
-                    from: self.position_now().await?,
+                    from: self.new_position().await?,
                     reason: SnapshotReason::FirstStart,
                 },
                 added: vec![],
@@ -308,7 +309,7 @@ impl MySqlConnector {
             if self.live().binlog_purge_action == BinlogPurgeAction::ReSnapshot {
                 return Ok(Prepared {
                     plan: StartPlan::Snapshot {
-                        from: self.position_now().await?,
+                        from: self.new_position().await?,
                         reason: SnapshotReason::PositionLost,
                     },
                     added: vec![],
@@ -346,7 +347,7 @@ impl MySqlConnector {
         }
         Ok(Prepared {
             plan: StartPlan::Snapshot {
-                from: self.position_now().await?,
+                from: self.new_position().await?,
                 reason: SnapshotReason::SourceChanged,
             },
             added: vec![],
