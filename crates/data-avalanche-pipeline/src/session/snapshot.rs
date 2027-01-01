@@ -52,6 +52,8 @@ struct Snap {
     done: bool,
     /// After a failed read: not before this, and how many failed in a row.
     retry: Option<(Instant, u32)>,
+    /// How many chunks in a row the reconciler sent back to be read again.
+    sent_back: u32,
 }
 
 /// A finished chunk read.
@@ -196,6 +198,7 @@ impl Snapshots {
                             reading: false,
                             done: false,
                             retry: None,
+                            sent_back: 0,
                         },
                     );
                 }
@@ -684,11 +687,26 @@ impl Session<'_> {
                 .reconciler
                 .reconcile(ticket, &table, chunk.visibility.as_ref(), keyed)
         else {
-            // The read missed a change made before the table's columns changed. It sees it once
-            // the change is visible: not at once when its commit waits for a standby.
+            // The read missed a change the stream brought before the table's columns changed. That
+            // is rare: a source that locks the table before the read's snapshot waits for an
+            // `ALTER TABLE`, which waited for the change. The next read sees the change when this
+            // chunk was on its way while the columns changed and changed back, or when it was read
+            // without that lock (the role has grants on the columns alone) and waited, its snapshot
+            // taken, for a transaction that changed a row and dropped a column. Reads go on missing
+            // it only while its commit waits for a standby and the columns' change locked no table
+            // (a type was renamed).
             snap.retry = Some((Instant::now() + self.core.tuning.source_backoff.delay(0), 0));
+            snap.sent_back = snap.sent_back.saturating_add(1);
+            if snap.sent_back == 2 {
+                self.core.update(|st| {
+                    st.warn(format!(
+                        "table {table}: two snapshot chunk reads in a row missed a change made before the table's columns changed: the chunk is read again until a read sees that change, and the snapshot goes no further until then; a commit that waits for a synchronous standby can hold it up"
+                    ));
+                });
+            }
             return Ok(None);
         };
+        snap.sent_back = 0;
         let read = chunk.rows.len() as u64;
         self.core.rows_read.count(Op::Snapshot, read);
         let rows_done = snap.doc.cursor.as_ref().map_or(0, |c| c.rows_done) + read;
@@ -979,7 +997,7 @@ impl Session<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use data_avalanche_config::Pipeline;
@@ -1369,53 +1387,90 @@ mod tests {
         );
     }
 
+    /// Makes the source's stalled transaction visible once `reads` chunks were read.
+    #[derive(Debug)]
+    struct ReleaseAfter {
+        source: FakeSource,
+        xid: AtomicU64,
+        reads: AtomicUsize,
+    }
+
+    impl Hooks for ReleaseAfter {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            if matches!(point, HookPoint::ChunkRead { .. })
+                && self.reads.fetch_sub(1, Ordering::SeqCst) == 1
+            {
+                self.source.release(self.xid.load(Ordering::SeqCst));
+            }
+            HookAction::Continue
+        }
+    }
+
     /// A masked update no read sees yet, then a column added: the chunk read under the new schema
     /// can't be completed from an image of the old one, so it is read again until it sees the
-    /// update.
+    /// update. One such read is ordinary; from the second in a row the status says so, once.
     #[tokio::test]
     async fn a_chunk_that_misses_a_masked_update_before_a_schema_change_is_read_again() {
-        let w = docs_and_v();
-        w.started(&["a"]).await;
-        w.source.load(&t("a"), documents(1..=3));
-        w.request(&["a"]).await;
-        w.source.hold_reads();
-        let (core, control, status) = w.core(&chunks_of(10), &["a"]);
-        run(core, control, status, async |status| {
-            wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
-            let xid = w
-                .source
-                .commit_stalled(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
-            let mut columns = w.source.schema(&t("a")).columns().to_vec();
-            columns.push(ColumnSchema::new("note", V::Text, "text"));
-            w.source.alter(
-                &t("a"),
-                TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
-            );
-            let mut r = with_v(3, ColumnValue::Unchanged, "1");
-            r.0.push(("note".into(), ColumnValue::Text("n".into())));
-            w.source.commit(FakeTxn::new().update(&t("a"), r));
-            let end = w.source.wal_end();
-            wait_until("the change is read", || {
-                status.borrow().read.as_ref() == Some(&end)
+        for (misses, warned) in [(1, 0), (2, 1), (4, 1)] {
+            let w = docs_and_v();
+            w.started(&["a"]).await;
+            w.source.load(&t("a"), documents(1..=3));
+            w.request(&["a"]).await;
+            w.source.hold_reads();
+            let (mut core, control, status) = w.core(&chunks_of(10), &["a"]);
+            // The read under the old schema comes first.
+            let release = Arc::new(ReleaseAfter {
+                source: w.source.clone(),
+                xid: AtomicU64::new(0),
+                reads: AtomicUsize::new(1 + misses),
+            });
+            core.hooks = release.clone();
+            let (_, st) = run(core, control, status, async |status| {
+                wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
+                let xid = w
+                    .source
+                    .commit_stalled(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
+                release.xid.store(xid, Ordering::SeqCst);
+                let mut columns = w.source.schema(&t("a")).columns().to_vec();
+                columns.push(ColumnSchema::new("note", V::Text, "text"));
+                w.source.alter(
+                    &t("a"),
+                    TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
+                );
+                let mut r = with_v(3, ColumnValue::Unchanged, "1");
+                r.0.push(("note".into(), ColumnValue::Text("n".into())));
+                w.source.commit(FakeTxn::new().update(&t("a"), r));
+                let end = w.source.wal_end();
+                wait_until("the change is read", || {
+                    status.borrow().read.as_ref() == Some(&end)
+                })
+                .await;
+                w.source.release_reads();
+                snapshot_done(&w, &status, "a").await;
             })
             .await;
-            w.source.release_reads();
-            // The read under the old schema, then two more that miss the update.
-            wait_until("it is read again", || w.source.reads(&t("a")) >= 4).await;
-            assert_eq!(w.ids("a"), [2, 3], "no chunk is in");
-            w.source.release(xid);
-            snapshot_done(&w, &status, "a").await;
-        })
-        .await;
-        assert_eq!(
-            mirrored(&w),
-            mirror(&[
-                (1, Some("doc 1"), "0"),
-                (2, Some("doc 2"), "1"),
-                (3, Some("doc 3"), "1"),
-            ])
-        );
-        assert_eq!(w.text("a", "note"), [None, None, Some("n".to_owned())]);
+            assert_eq!(
+                w.source.reads(&t("a")),
+                1 + misses + 2,
+                "{misses} misses: then the read that sees it, and the empty one"
+            );
+            assert_eq!(
+                mirrored(&w),
+                mirror(&[
+                    (1, Some("doc 1"), "0"),
+                    (2, Some("doc 2"), "1"),
+                    (3, Some("doc 3"), "1"),
+                ]),
+                "{misses} misses"
+            );
+            assert_eq!(w.text("a", "note"), [None, None, Some("n".to_owned())]);
+            let said = st
+                .warnings
+                .iter()
+                .filter(|m| m.contains("public.a") && m.contains("is read again"))
+                .count();
+            assert_eq!(said, warned, "{misses} misses: {:?}", st.warnings);
+        }
     }
 
     /// `re_query` fetched the document after the chunk was read: the chunk's older one doesn't

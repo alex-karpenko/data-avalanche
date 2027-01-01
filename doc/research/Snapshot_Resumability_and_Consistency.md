@@ -82,7 +82,8 @@ The chunk loop the pipeline runs instead (Data-Flow Phase 1 step 2, spec edit S-
    be invisible to a read. A table's chunks are read only once none of its writers listed by
    `in_flight()` (PG: `pg_locks`) is still in flight, re-checked with backoff 0.5 s → 10 s (Q-M6a-2).
 2. **The read records what it saw.** Each chunk is read in a short REPEATABLE READ transaction that
-   first takes `pg_current_snapshot()` (`xmin`, `xmax`, `xip`).
+   locks the table (`ACCESS SHARE`, DA-SNAP-36; not with grants on the columns alone), then takes
+   `pg_current_snapshot()` (`xmin`, `xmax`, `xip`).
 3. **Reconcile at emission**, between stream transactions. Every stream transaction applied while a
    table is being snapshotted is logged with the keys it wrote in those tables, and its TRUNCATEs. A
    chunk row whose key a logged transaction wrote, where the chunk's snapshot doesn't see that
@@ -117,7 +118,14 @@ chunk's other rows, in every write mode.
 - After another row moved onto the key with values left out, only a read that saw the move completes
   the row. A read that missed it read the key's old row, which is dropped: the value stays NULL.
 - After a change of the table's columns, a chunk whose read missed a logged change made before it is
-  read again: matching the two rows by name would put an older value in a renamed column.
+  read again: matching the two rows by name would put an older value in a renamed column. This is
+  rare. A chunk takes `ACCESS SHARE` on its table before its snapshot (DA-SNAP-36), so it waits for
+  an `ALTER TABLE`, which waited for every writer before it, a commit waiting for its standby
+  included. What is left: a chunk on its way while the columns changed and changed back; a chunk
+  read without the lock (a role with grants on the columns alone) that waited, its snapshot taken,
+  for a transaction that changed a row and dropped a column; and a commit that waits for its standby
+  while a type is renamed, which locks no table. In the first two the next read sees the change. In
+  the last, reads miss it until the wait ends; the status warns from the second in a row.
 - `re_query`: the fetched row is whole, so nothing is missing and the chunk's older value doesn't
   replace it.
 

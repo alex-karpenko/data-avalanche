@@ -103,7 +103,9 @@ the row's key. The row then gets NULL for the large value. The pipeline's status
 happens when one flush deletes a key and then moves another row to it. To avoid
 it, set `REPLICA IDENTITY FULL` on the table, or use `re_query`. A
 [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) fills the rows that already hold NULL.
-Nothing is counted or warned of for a table while it is being copied.
+Nothing is counted or warned of for a table while it is being copied. An update that changes a row's
+key during the copy can leave NULL for a large value it left out, and nothing counts it;
+`REPLICA IDENTITY FULL`, or `toast_strategy: re_query` when its read succeeds, avoids it.
 
 **The WAL a slot holds.** A slot keeps the server's WAL until the pipeline confirms it, so a
 stopped or failing pipeline grows the server's disk. `data_avalanche_wal_lag_bytes` measures it;

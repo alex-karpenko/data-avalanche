@@ -29,7 +29,8 @@
 //! - A chunk's row completes an image only when it is the same row, under the same columns. After
 //!   a move onto the key, or a change of the table's columns, that holds only for a read that saw
 //!   it happen: one that missed the move read another row there, which is only dropped; one
-//!   that missed the change is read again.
+//!   that missed the change is read again. That is rare where the source locks the table before
+//!   the read's snapshot, as PostgreSQL's does when the role may.
 //!
 //! The images are all that the log keeps of the rows, so they bound its memory beyond the keys:
 //! one per key whose writers all left a value out, without that value, until a read proves
