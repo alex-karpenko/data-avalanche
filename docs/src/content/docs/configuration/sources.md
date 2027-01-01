@@ -171,10 +171,6 @@ a `tables.primary_key` override, except in a changelog pipeline (see
     `BINLOG_SOURCE_CHANGED`. `re_snapshot` starts from the new server's position and copies the
     tables as `snapshots.mode` says; found at a reconnect, the pipeline runs its start again to
     do so (see [A lost position](/data-avalanche/runbooks/position-lost/#the-server-changed-binlog_source_changed)).
-  - a position past 4 GiB in a file, which only a transaction that large makes, can't be resumed
-    from: the server takes a file position in 32 bits. `binlog_purge_action` decides. On MariaDB,
-    offsets past 4 GiB can still wrap when the statement texts of one transaction
-    (`binlog_annotate_row_events`), which the server doesn't send, pass 2 GiB.
   - MariaDB's InnoDB-based binlog has no file offsets, so it takes `gtid` only (see
     [MariaDB](#mariadb)).
 
@@ -193,6 +189,16 @@ server's replicas.
 `re_snapshot` starts again from the server's current position and snapshots the tables as
 `snapshots.mode` says: under `never`, the default, none, and the log warns, so start a snapshot
 job for the tables.
+
+**A binlog file past 4 GiB.** Only a transaction that large makes one.
+
+- With `binlog`, a position past 4 GiB in a file can't be resumed from: the server takes a file
+  position in 32 bits. `binlog_purge_action` decides.
+- With `gtid`, the position is unaffected. But a stream that reconnects past 4 GiB in such a file,
+  between transactions committed together with the large one, numbers the `_seq` offsets of the
+  changes there short by 4 GiB or more: lower than those it read before.
+- On MariaDB, offsets past 4 GiB can also wrap when the statement texts of one transaction
+  (`binlog_annotate_row_events`), which the server doesn't send, pass 2 GiB.
 
 **`TINYINT(1)`** is read as a boolean (`tinyint1_as_bool: true`); set it `false` to keep the
 number.

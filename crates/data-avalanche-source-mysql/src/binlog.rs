@@ -205,7 +205,7 @@ impl Offsets {
             self.inner -= size;
             return Ok(self.end);
         }
-        let counted = self.end + size;
+        let counted = self.end.saturating_add(size);
         // The header gives the end's low 32 bits, the count only its high part, for a file past
         // 4 GiB: the end is the value nearest to the count with those bits. Nearest, not equal,
         // because events left out of a dump leave the count short (by less than 2 GiB, or this
@@ -592,6 +592,14 @@ mod tests {
         assert_eq!(o.event(5_000, 31), Ok(4_294_972_296), "across");
         assert_eq!(o.event(0, 100), Ok(4_294_972_396));
         assert_eq!(o.event(9_000, 31), Ok(4_294_976_296), "past");
+    }
+
+    /// The count starts at a recorded position, which is input: it stops at the top, without
+    /// overflow.
+    #[test]
+    fn a_count_at_the_top_does_not_overflow() {
+        let mut o = Offsets::new("b.000001", u64::MAX - 1);
+        assert_eq!(o.event(0, 10), Ok(u64::MAX));
     }
 
     /// Below 4 GiB the header is the end offset, however far ahead of the count it is. The one
