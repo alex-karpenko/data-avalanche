@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-30
+updated: 2027-01-01
 domain: Architecture
 tags: [kafka, object-store, changelog, serialization, debezium, sources, sinks, research]
 resolves: [DA-SINK-15, DA-SINK-16, DA-SINK-17, DA-SINK-18, DA-SINK-19, DA-SRC-42, DA-SRC-43, DA-DEP-7, DA-CFG-11]
@@ -404,9 +404,13 @@ sink:
 - **Failures** (D-M21c.9): a malformed message halts `TABLE_NOT_REPLICABLE`; a value its column
   can't take, `SCHEMA_MISMATCH`; a decimal past 38 digits under `error`, `NUMERIC_OVERFLOW`. A
   registry that refuses (4xx but 408 and 429, an unknown id, a read's 2xx that isn't its JSON)
-  halts the table, and the refused id is kept, not asked again; one that can't answer ends the
-  stream `Transient`, reopened from the durable position. A received message is kept until it is
-  decoded (cancel safe). The halt's text is the registry error's own.
+  halts the table; one that can't answer ends the stream `Transient`, reopened from the durable
+  position. A received message is kept until it is decoded (cancel safe). The halt's text is the
+  registry error's own. Since 1.5.3 (M21n) the decoder keeps no registry refusal by id, only why
+  a schema doesn't parse: an id the registry doesn't hold yet, or credentials since repaired,
+  would else stay refused for every table. The stream keeps a halted topic's reason instead and
+  doesn't decode its later messages, so they cost no request and can't end the stream. A new
+  stream asks again.
 - **KS-P1 keeps the halt** (D-M21c.12).
 - **A Kafka source into a `debezium` Kafka sink writes a `source` block of our own** (D-M21h.2,
   1.5.0 M21h, which supersedes D-M21c.13's "no `source` block"):

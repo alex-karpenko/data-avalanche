@@ -822,6 +822,69 @@ pub(crate) mod tests {
     /// null, which a consumer reads as the value being gone.
     #[test]
     fn an_unchanged_uuid_or_bytea_array_is_the_placeholder() {
+        let m = debezium_json(&unchanged_arrays(), &pg(), &opts(false, true)).unwrap();
+        let after = &parse(&m[0].value).unwrap()["after"];
+        assert_eq!(after["u"], json!(["b68a35a7-17ad-35b3-af2a-ae46edb4545a"]));
+        assert_eq!(after["b"], json!([B64.encode(UNAVAILABLE_BYTES)]));
+        assert_eq!(after["f"], Value::Null, "as Debezium writes it");
+    }
+
+    /// The same two forms in Avro and in Protobuf, read back with our own decoder.
+    #[test]
+    fn an_unchanged_uuid_or_bytea_array_reads_back_from_avro_and_protobuf() {
+        use crate::decode::{
+            AvroSchema, Body, ChangeMessage, DecodeOptions, ProtobufSchema, avro_message,
+            protobuf_message,
+        };
+        use crate::{DebeziumAvro, DebeziumProtobuf};
+        let after = |m: ChangeMessage| match m.body {
+            Body::Change {
+                after: Some(row), ..
+            } => row,
+            other => panic!("{other:?}"),
+        };
+        let log = unchanged_arrays();
+        let opts = DecodeOptions::default();
+
+        let texts = crate::debezium_avro_schemas(&log, &pg(), false).unwrap();
+        let value = AvroSchema::parse_with(&texts.value, &[]).unwrap();
+        let avro = DebeziumAvro {
+            tombstones: true,
+            now_micros: 0,
+            key_schema_id: 1,
+            value_schema_id: 2,
+            table_in_key: false,
+        };
+        let m = crate::debezium_avro(&log, &pg(), &avro).unwrap();
+        let bytes = m[0].value.as_deref().unwrap();
+        let read = after(avro_message(None, Some((&value, bytes)), &opts).unwrap());
+        assert_eq!(read.get("u"), Some(&C::Unchanged), "Avro");
+        assert_eq!(read.get("b"), Some(&C::Unchanged), "Avro");
+        assert_eq!(read.get("f"), Some(&C::Null), "Avro");
+
+        let texts = crate::debezium_protobuf_schemas(&log, &pg(), false).unwrap();
+        let value = ProtobufSchema::parse(&texts.value, &[]).unwrap();
+        let protobuf = DebeziumProtobuf {
+            tombstones: true,
+            now_micros: 0,
+            key_schema_id: 1,
+            value_schema_id: 2,
+            table_in_key: false,
+        };
+        let m = crate::debezium_protobuf(&log, &pg(), &protobuf).unwrap();
+        let bytes = m[0].value.as_deref().unwrap();
+        let read = after(protobuf_message(None, Some((&value, bytes)), &opts).unwrap());
+        assert_eq!(read.get("u"), Some(&C::Unchanged), "Protobuf");
+        assert_eq!(read.get("b"), Some(&C::Unchanged), "Protobuf");
+        // No presence for a repeated field: the null list reads as an empty one.
+        assert!(
+            matches!(read.get("f"), Some(C::Array { values, .. }) if values.is_empty()),
+            "{read:?}"
+        );
+    }
+
+    /// An update that left a `uuid[]`, a `bytea[]` and a `double precision[]` out.
+    fn unchanged_arrays() -> TableChangeLog {
         let list = |name: &str, t: V, ty: &str| ColumnSchema::new(name, V::Array(Box::new(t)), ty);
         let schema = TableSchema::new(
             TableRef::new("public", "t"),
@@ -840,12 +903,7 @@ pub(crate) mod tests {
             ("b".into(), C::Unchanged),
             ("f".into(), C::Unchanged),
         ]);
-        let l = log(schema, vec![event(O::Update, None, Some(after))], false);
-        let m = debezium_json(&l, &pg(), &opts(false, true)).unwrap();
-        let after = &parse(&m[0].value).unwrap()["after"];
-        assert_eq!(after["u"], json!(["b68a35a7-17ad-35b3-af2a-ae46edb4545a"]));
-        assert_eq!(after["b"], json!([B64.encode(UNAVAILABLE_BYTES)]));
-        assert_eq!(after["f"], Value::Null, "as Debezium writes it");
+        log(schema, vec![event(O::Update, None, Some(after))], false)
     }
 
     const UNAVAILABLE_BYTES: &[u8] = b"__debezium_unavailable_value";

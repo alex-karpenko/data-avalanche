@@ -191,8 +191,8 @@ schema maps the column to, `string` (the value's text), a `decimal(P,S)` on a de
 lossless conversion (`int32` → `int64`, `float32` → `float64`, a `date` → `timestamp_tz`, …). Any
 other halts the table (`SCHEMA_MISMATCH`): a string can't be read as a `uuid` or a `json`. How
 each Kafka Connect type lands in a column is the
-[type mapping](/data-avalanche/reference/type-mapping/#kafka-source)'s "Kafka source" table. Two
-things to know:
+[type mapping](/data-avalanche/reference/type-mapping/#kafka-source)'s "Kafka source" table. Things to
+know:
 - **Protobuf loses Debezium's semantic types:** a `date` arrives as an integer, timestamps as
   integers, and `timestamptz`, `uuid` and `jsonb` as strings, and they land as those types. At the
   converter's default `optional.for.nullables=false` a NULL becomes its type's default (`0`, `""`,
@@ -200,11 +200,15 @@ things to know:
   columns.
 - **Debezium's placeholder** for a value it didn't read (a PostgreSQL TOAST column under
   `REPLICA IDENTITY DEFAULT`, `__debezium_unavailable_value`) keeps the sink's earlier value, in
-  every form Debezium gives it. `toast_strategy: re_query` is refused (V-168): a Kafka source
-  can't read rows back.
+  every form Debezium gives it. Only Debezium's default `unavailable.value.placeholder` is
+  recognised: leave that connector setting alone. `toast_strategy: re_query` is refused (V-168): a
+  Kafka source can't read rows back.
 - **Debezium itself sends NULL** for some unchanged values: an array of `smallint`, `numeric`,
   `real`, `double precision`, `boolean` or a timestamp, and a `varbit`. Nothing tells it from a
-  real NULL, so the sink's value becomes NULL. `REPLICA IDENTITY FULL` on the table avoids it.
+  real NULL, so the sink's value becomes NULL (from Protobuf, which can't say a list is null, an
+  array becomes an empty one). So does an unchanged `bytea` under the connector's
+  `binary.handling.mode: base64`, and a `bytea[]` under `base64` or `hex`. `REPLICA IDENTITY FULL`
+  on the table avoids it.
 
 ## Schemas and their changes
 

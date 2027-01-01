@@ -166,6 +166,11 @@ pub(crate) struct KafkaStream {
     /// A message received and not decoded yet (D-M21c.9): kept until its decode returns, so a
     /// `next` cancelled while the decoder waits (for the registry) leaves it for the next call.
     undecoded: Option<OwnedMessage>,
+    /// The topics whose message the decoder halted, and why: their later messages carry the same
+    /// halt without asking it. A halted table's changes are dropped, and one the registry refuses
+    /// would else cost a request per message, and a registry that fails one of them would end the
+    /// stream for every table. Only a new stream brings a halted table back, so it starts empty.
+    refused: BTreeMap<String, HaltReason>,
     /// The topics whose changes the stream delivers live now.
     streamed: BTreeSet<String>,
     replays: BTreeMap<String, Replaying>,
@@ -343,6 +348,7 @@ impl KafkaStream {
             schemas,
             compared: BTreeMap::new(),
             undecoded: None,
+            refused: BTreeMap::new(),
             streamed,
             replays,
             assigned,
@@ -1232,10 +1238,16 @@ impl KafkaStream {
             key: m.key(),
             value: m.payload(),
         };
-        let decoded = match self.decoder.decode(schema, &raw).await {
-            Ok(r) => Ok(r),
-            Err(DecodeFailure::Halt(reason)) => Err(reason),
-            Err(DecodeFailure::Retry(e)) => return Err(e),
+        let decoded = match self.refused.get(&topic) {
+            Some(reason) => Err(reason.clone()),
+            None => match self.decoder.decode(schema, &raw).await {
+                Ok(r) => Ok(r),
+                Err(DecodeFailure::Halt(reason)) => {
+                    self.refused.insert(topic.clone(), reason.clone());
+                    Err(reason)
+                }
+                Err(DecodeFailure::Retry(e)) => return Err(e),
+            },
         };
         let held = Held {
             partition,

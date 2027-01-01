@@ -955,6 +955,10 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   - a one-element list of a text form, of its bytes, or of its UUID (`uuid[]`);
   - the bytes as numbers.
 
+  Under `binary.handling.mode` there is no encoded form to recognise (measured 2027-01-01, Debezium
+  3.8, PostgreSQL 19, JSON converter): `base64` sends NULL for an unchanged `bytea` and `bytea[]`;
+  `hex` sends the plain placeholder for `bytea` and NULL for `bytea[]`.
+
   A text form counts in any text column, as Protobuf has no semantic types (D-M21n.4). A value that
   only names the placeholder is data.
 - **The envelopes** (`source.kafka.envelope`, D-M21c.3). `debezium`: `c` Insert, `u` Update, `d`

@@ -56,8 +56,10 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
   it ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
 - **Debezium itself sends NULL** for an unchanged array of `smallint`, `numeric`, `real`,
   `double precision`, `boolean` or a timestamp, and for an unchanged `varbit`. Nothing tells it
-  from a real NULL, so the table's value becomes NULL. `REPLICA IDENTITY FULL` on the upstream
-  table avoids it.
+  from a real NULL, so the table's value becomes NULL (from Protobuf, which can't say a list is
+  null, an array becomes an empty one). The same goes for an unchanged `bytea` under the
+  connector's `binary.handling.mode: base64`, and a `bytea[]` under `base64` or `hex`.
+  `REPLICA IDENTITY FULL` on the upstream table avoids it.
 
 PostgreSQL, MySQL and MariaDB resolve their tables when the pipeline starts:
 

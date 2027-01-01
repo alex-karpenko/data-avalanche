@@ -927,12 +927,12 @@ mod tests {
         }
     }
 
-    /// A schema that doesn't parse never will: it is asked for once. One read after a refusal
+    /// A schema that doesn't parse never will: its refusal is kept. One read after a refusal
     /// decodes.
     #[tokio::test]
     async fn a_schema_that_doesnt_parse_is_kept() {
         let framed = [0u8, 0, 0, 0, 1, 2];
-        let (url, requests) = data_avalanche_testkit::fake_http(
+        let (url, _requests) = data_avalanche_testkit::fake_http(
             Box::new(|_| (200, json!({"schema": "{\"type\": \"nope\"}"}).to_string())),
             None,
         );
@@ -941,7 +941,8 @@ mod tests {
             let r = d.decode(&orders(), &raw(None, &framed)).await;
             assert!(matches!(r, Err(DecodeFailure::Halt(_))), "{r:?}");
         }
-        assert_eq!(requests.try_iter().count(), 1);
+        // The registry's client keeps the text itself, so the request count says nothing.
+        assert!(matches!(d.kept(1), Some(Err(_))), "the refusal is kept");
 
         let schema = json!({"type": "record", "name": "Value", "fields": [
             {"name": "id", "type": "long"}]});
