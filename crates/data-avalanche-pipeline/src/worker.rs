@@ -444,6 +444,24 @@ fn same_key(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
         })
 }
 
+/// The detail of the halt of a table whose key changed: the key `now`, the one its rows are
+/// `cached` under, and the ways out. A Kafka topic whose writers use different key schemas needs the
+/// second: a fresh table would halt again at the other writer's message.
+fn key_changed(cached: &[String], now: &[String]) -> String {
+    let now = match now {
+        [] => "it has no identifier now".to_owned(),
+        k => format!("its identifier is ({}) now", k.join(", ")),
+    };
+    match cached {
+        [] => format!("{now}, and the sink's rows have no key: start the table afresh"),
+        k => format!(
+            "{now}, and the sink's rows are keyed by ({}): start the table afresh, or name the old \
+             key in tables.primary_key and copy the table again",
+            k.join(", ")
+        ),
+    }
+}
+
 /// DA-SRC-33: the highest position the lake's markers name, at least `checkpoint`: every table
 /// the sink holds, `tracked` too (a reposition's set), for the source to decide whether its
 /// stream continues on another server. A marker another source kind wrote doesn't compare and
@@ -1213,7 +1231,7 @@ async fn phase_0(
                 };
             }
             Some(_) if cleared.contains(table) => {}
-            // The same columns under another key (C-12): the sink's rows are keyed by the cached
+            // The same columns under another key: the sink's rows are keyed by the cached
             // one, and a changed key halts wherever it is found (`Schema_Change…` §7.1). Found
             // here, it halts before another row is written under the wrong key.
             Some(c)
@@ -1224,11 +1242,7 @@ async fn phase_0(
                 halts.push((
                     table.clone(),
                     HaltReason::UnsafeDdl {
-                        detail: format!(
-                            "its identifier is ({}) now, and the sink's rows are keyed by ({}): start the table afresh",
-                            now.identifier().join(", "),
-                            c.identifier().join(", ")
-                        ),
+                        detail: key_changed(c.identifier(), now.identifier()),
                     },
                 ));
                 tracked.insert(table.clone());
@@ -5795,7 +5809,7 @@ mod tests {
         ));
     }
 
-    /// The cached key isn't the catalog's, the columns alike (C-12: 1.5.2 took a primary key's
+    /// The cached key isn't the catalog's, the columns alike (DA-SRC-52: 1.5.2 took a primary key's
     /// `INCLUDE` columns for key columns): the table halts at the start, before a row is written
     /// under the wrong key, and the other table streams on.
     #[tokio::test]
@@ -5838,6 +5852,75 @@ mod tests {
                 if detail.contains("(id) now") && detail.contains("(id, doc)")),
             "{:?}",
             halt.reason
+        );
+    }
+
+    /// A Kafka topic whose writers use different key schemas: a start finds the other writer's key
+    /// and halts the table. The way out moves nothing aside: with the key its rows are written
+    /// under named in `tables.primary_key`, the catalog has that key again, a job copies the table,
+    /// with the change made while it was halted, and the starts after it halt nothing.
+    #[tokio::test]
+    async fn a_halted_key_named_in_the_config_is_copied_again() {
+        let w = World::new(&["a"]);
+        let keyed = |by: &[&str]| {
+            TableSchema::new(
+                t("a"),
+                vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                    ColumnSchema::new("doc", V::Text, "text").not_null(),
+                ],
+                by.iter().map(ToString::to_string).collect(),
+            )
+            .unwrap()
+        };
+        let p = mode("mode: never");
+        let halted = async || {
+            let halts = w.docs.halts().await.unwrap();
+            halts.tables.iter().any(|h| h.table == t("a"))
+        };
+        let start = async || {
+            let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+            end.unwrap();
+        };
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(1, "before")));
+        start().await;
+        w.source.alter(&t("a"), keyed(&["id"]));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(7, "while halted")));
+        start().await;
+        assert!(halted().await);
+        // The config names the recorded key.
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        asked_of_a(&w, "p~1", false).await;
+        start().await;
+        assert!(!halted().await, "the job cleared the halt");
+        assert_eq!(w.ids("a"), [1, 7]);
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(8, "after")));
+        start().await;
+        assert!(!halted().await);
+        assert_eq!(w.ids("a"), [1, 7, 8]);
+    }
+
+    /// What the halt says of the two keys, and of a table without one.
+    #[test]
+    fn a_changed_key_s_halt_names_both_keys_and_the_ways_out() {
+        let key = |by: &[&str]| by.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            key_changed(&key(&["id", "name"]), &key(&["id"])),
+            "its identifier is (id) now, and the sink's rows are keyed by (id, name): start the \
+             table afresh, or name the old key in tables.primary_key and copy the table again"
+        );
+        assert_eq!(
+            key_changed(&[], &key(&["id"])),
+            "its identifier is (id) now, and the sink's rows have no key: start the table afresh"
+        );
+        assert_eq!(
+            key_changed(&key(&["id"]), &[]),
+            "it has no identifier now, and the sink's rows are keyed by (id): start the table \
+             afresh, or name the old key in tables.primary_key and copy the table again"
         );
     }
 

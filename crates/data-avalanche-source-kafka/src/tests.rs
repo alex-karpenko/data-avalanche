@@ -2692,6 +2692,29 @@ async fn a_message_that_doesn_t_decode_mid_replay_halts_the_table_and_the_replay
     delete(&topic).await;
 }
 
+/// [`Json`], telling when it refused a message.
+struct Refusals(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Decoder for Refusals {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        let r = Json.decode(s, m).await;
+        if r.is_err() {
+            self.0.notify_one();
+        }
+        r
+    }
+}
+
 /// A message past a replaying partition's end is the stream's, not the replay's: one that doesn't
 /// decode halts the table once the replay is over, and the other partitions' rows are replayed.
 #[tokio::test]
@@ -2706,10 +2729,17 @@ async fn a_bad_message_past_a_partition_s_end_leaves_the_replay_whole() {
     txn.begin_transaction().unwrap();
     send(&txn, &topic, 0, json!({"op": "c", "id": 0})).await;
     txn.commit_transaction(T).unwrap();
+    // The marker lands after the commit returns: without the wait the message could come before it.
+    committed(&topic, 1).await;
     let p = producer();
     send_garbage(&p, &topic, 0).await;
-    let mut c = connector(&pipeline(&prefix, "public.*", ""));
-    c.replay_poll = Duration::from_secs(3);
+    let refused = Arc::new(tokio::sync::Notify::new());
+    let mut c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(Refusals(Arc::clone(&refused))),
+    )
+    .unwrap();
+    c.replay_poll = Duration::from_secs(10);
     let table = TableRef::new("public", "orders");
     // The checkpoint is past the marker, and past partition 1's rows, which arrive below.
     let mut from = KafkaOffsets::new();
@@ -2729,9 +2759,14 @@ async fn a_bad_message_past_a_partition_s_end_leaves_the_replay_whole() {
         .await
         .unwrap();
     let mut got = items(&mut s, 1).await;
-    // The bad message is read now: it is held, and gives nothing.
-    while let Ok(item) = tokio::time::timeout(Duration::from_millis(500), s.next()).await {
-        got.push(item.unwrap());
+    // The bad message is read now: it is held, and gives nothing. The stream is polled first, so it
+    // has done with the message when the refusal is seen.
+    loop {
+        tokio::select! {
+            biased;
+            item = s.next() => got.push(item.unwrap()),
+            () = refused.notified() => break,
+        }
     }
     for i in 1..=3 {
         send(&p, &topic, 1, json!({"op": "c", "id": i})).await;

@@ -873,7 +873,7 @@
       "gridPos": {"h": 8, "w": 8, "x": 16, "y": 40},
       "type": "timeseries",
       "title": "Rows missing a value",
-      "description": "Rows inserted with NULL for a large value PostgreSQL left out of the update (at least this many), by table with sink.metrics.per_table. Any is worth a look: REPLICA IDENTITY FULL, or toast_strategy: re_query.",
+      "description": "Rows written with NULL for a large value PostgreSQL left out of the update (at least this many), by table with sink.metrics.per_table. Any is worth a look: REPLICA IDENTITY FULL, or toast_strategy: re_query.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
         "defaults": {

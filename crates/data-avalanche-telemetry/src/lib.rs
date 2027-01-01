@@ -258,7 +258,7 @@ pub struct Written {
     pub rows_copied: u64,
     /// How long its MERGE waited for the node's `merge_concurrency` (config §6.9).
     pub merge_wait: Duration,
-    /// Rows inserted with NULL for a large value the source left out of the update.
+    /// Rows written with NULL for a large value the source left out of the update.
     pub rows_missing: u64,
 }
 
@@ -612,7 +612,7 @@ impl Metrics {
             r,
             "data_avalanche_",
             "sink_rows_missing_values",
-            "Rows inserted with NULL for an unchanged large value the source left out and the table doesn't hold (at least this many)",
+            "Rows written with NULL for a large value their update left out, where the sink table had no value of that row's to keep (Delta sink; at least this many)",
             f.sink_rows_missing_values.clone(),
         );
         add(

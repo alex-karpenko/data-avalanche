@@ -740,6 +740,44 @@ mod tests {
         assert_eq!(keyed.identifier(), ["id"]);
     }
 
+    /// A table's key comes from its newest message, unless `tables.primary_key` names it: with
+    /// writers of different key schemas only the entry keeps the key the same at every start.
+    #[tokio::test]
+    async fn a_configured_key_wins_over_the_newest_message_s() {
+        let field = |name: &str| json!({"type": "int64", "optional": false, "field": name});
+        let value = json!({
+            "schema": {"type": "struct", "optional": false, "name": "dbz.public.orders.Envelope", "fields": [
+                {"type": "struct", "optional": true, "field": "after", "name": "dbz.public.orders.Value",
+                 "fields": [field("id"), field("region")]},
+                {"type": "string", "optional": false, "field": "op"},
+            ]},
+            "payload": {"after": {"id": 1, "region": 2}, "op": "c"},
+        })
+        .to_string();
+        let key = json!({
+            "schema": {"type": "struct", "optional": false, "name": "dbz.public.orders.Key",
+                       "fields": [field("id"), field("region")]},
+            "payload": {"id": 1, "region": 2},
+        })
+        .to_string();
+        let table = TableRef::new("public", "orders");
+        for (configured, want) in [
+            (&[][..], &["id", "region"][..]),
+            (&[("public.orders", &["id"][..])][..], &["id"][..]),
+        ] {
+            let newest = Newest {
+                value: Some(raw(Some(key.as_bytes()), value.as_bytes())),
+                keyed: None,
+            };
+            let schema = decoder(Encoding::Json, false, configured)
+                .schema(&table, "dbz.public.orders", newest)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(schema.identifier(), want);
+        }
+    }
+
     fn upsert_decoder(
         encoding: Encoding,
         keyless: bool,

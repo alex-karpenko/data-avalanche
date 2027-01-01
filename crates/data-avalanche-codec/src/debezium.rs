@@ -619,7 +619,8 @@ pub(crate) const UNAVAILABLE_UUID: [u8; 16] =
 /// the text in a string or `json` column, its UTF-8 bytes in a binary one, the list of the text
 /// in a list of strings, its bytes in a list of binaries, its UUID in a list of uuids, and the
 /// bytes as numbers in a list of 32- or 64-bit integers or of dates (its day numbers). Every other
-/// type is null, as Debezium writes it; the column is optional in the value's schema.
+/// type is null, as Debezium writes each one measured (lists of `smallint`, `numeric`, floats,
+/// `boolean`, times and timestamps); the column is optional in the value's schema.
 pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
     match field.data_type() {
         DataType::Utf8 => Cell::Text(UNAVAILABLE),

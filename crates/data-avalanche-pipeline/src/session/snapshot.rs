@@ -52,7 +52,8 @@ struct Snap {
     done: bool,
     /// After a failed read: not before this, and how many failed in a row.
     retry: Option<(Instant, u32)>,
-    /// How many chunks in a row the reconciler sent back to be read again.
+    /// How many reads in a row the reconciler sent back to be read again: a read that fails, or
+    /// whose chunk is dropped, ends the count as a good one does.
     sent_back: u32,
 }
 
@@ -634,6 +635,7 @@ impl Session<'_> {
             Ok(_) => {
                 // The table's schema changed while the chunk was read: read it again.
                 self.snaps.reconciler.cancel(ticket);
+                snap.sent_back = 0;
                 return Ok(None);
             }
             Err(SourceError::TableHalt { reason, .. }) => {
@@ -646,6 +648,7 @@ impl Session<'_> {
                 let failed = snap.retry.map_or(0, |(_, n)| n);
                 let delay = self.core.tuning.source_backoff.delay(failed);
                 snap.retry = Some((Instant::now() + delay, failed + 1));
+                snap.sent_back = 0;
                 self.snaps.rescan = true;
                 // The first failure of the table's streak warns; a read that succeeds ends it.
                 let streak = self.core.read_failing.entry(table.clone()).or_default();
@@ -1470,6 +1473,115 @@ mod tests {
                 .filter(|m| m.contains("public.a") && m.contains("is read again"))
                 .count();
             assert_eq!(said, warned, "{misses} misses: {:?}", st.warnings);
+        }
+    }
+
+    /// What a test does as a chunk read ends, by the read's number (from 1).
+    struct OnRead {
+        reads: AtomicUsize,
+        act: Box<dyn Fn(usize) + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for OnRead {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OnRead").finish_non_exhaustive()
+        }
+    }
+
+    impl Hooks for OnRead {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            if matches!(point, HookPoint::ChunkRead { .. }) {
+                (self.act)(self.reads.fetch_add(1, Ordering::SeqCst) + 1);
+            }
+            HookAction::Continue
+        }
+    }
+
+    /// Two reads that miss a change, but not in a row: a good chunk comes between them, or a read
+    /// that fails. Nothing is said.
+    #[tokio::test]
+    async fn misses_with_another_read_between_them_arent_in_a_row() {
+        for fails_between in [false, true] {
+            let w = docs_and_v();
+            w.started(&["a"]).await;
+            w.source.load(&t("a"), documents(1..=4));
+            w.request(&["a"]).await;
+            w.source.hold_reads();
+            let chunk = if fails_between { 10 } else { 2 };
+            let (mut core, control, status) = w.core(&chunks_of(chunk), &["a"]);
+            let stalled: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+            // Read 1 is under the old schema, and 2 misses the first change.
+            let act: Box<dyn Fn(usize) + Send + Sync> = {
+                let (source, stalled) = (w.source.clone(), Arc::clone(&stalled));
+                Box::new(move |read| {
+                    let release = |i: usize| source.release(stalled.lock().unwrap()[i]);
+                    match (fails_between, read) {
+                        // Read 3 is good, and 4 misses the second change, in the second chunk.
+                        (false, 2) => release(0),
+                        (false, 4) => release(1),
+                        // The read after 2 fails, and the next one misses the change again.
+                        (true, 2) => source.fail(
+                            Method::ReadChunk,
+                            SourceError::Transient("the connection is gone".into()),
+                        ),
+                        (true, 3) => {
+                            release(0);
+                            release(1);
+                        }
+                        _ => {}
+                    }
+                })
+            };
+            core.hooks = Arc::new(OnRead {
+                reads: AtomicUsize::new(0),
+                act,
+            });
+            let (_, st) = run(core, control, status, async |status| {
+                wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
+                for id in [2, 4] {
+                    let xid = w
+                        .source
+                        .commit_stalled(FakeTxn::new().update(&t("a"), sets_v(id, "1")));
+                    stalled.lock().unwrap().push(xid);
+                }
+                let mut columns = w.source.schema(&t("a")).columns().to_vec();
+                columns.push(ColumnSchema::new("note", V::Text, "text"));
+                w.source.alter(
+                    &t("a"),
+                    TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
+                );
+                let mut r = with_v(3, ColumnValue::Unchanged, "1");
+                r.0.push(("note".into(), ColumnValue::Text("n".into())));
+                w.source.commit(FakeTxn::new().update(&t("a"), r));
+                let end = w.source.wal_end();
+                wait_until("the change is read", || {
+                    status.borrow().read.as_ref() == Some(&end)
+                })
+                .await;
+                w.source.release_reads();
+                snapshot_done(&w, &status, "a").await;
+            })
+            .await;
+            let reads = if fails_between { 5 } else { 6 };
+            assert_eq!(
+                w.source.reads(&t("a")),
+                reads,
+                "fails between: {fails_between}"
+            );
+            assert_eq!(
+                mirrored(&w),
+                mirror(&[
+                    (1, Some("doc 1"), "0"),
+                    (2, Some("doc 2"), "1"),
+                    (3, Some("doc 3"), "1"),
+                    (4, Some("doc 4"), "1"),
+                ]),
+            );
+            assert!(
+                !st.warnings.iter().any(|m| m.contains("is read again")),
+                "fails between: {fails_between}: {:?}",
+                st.warnings
+            );
         }
     }
 
