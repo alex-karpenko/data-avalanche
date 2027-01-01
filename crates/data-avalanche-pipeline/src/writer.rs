@@ -43,8 +43,8 @@ pub(crate) struct Job {
     pub snapshots: Vec<TableSnapshotDoc>,
     /// Schemas whose change this flush's checkpoint covers.
     pub schemas: Vec<TableSchema>,
-    /// The tables being copied when the flush was handed on: a row inserted without a value is
-    /// filled by a later chunk, so their commits report none missing.
+    /// The tables being copied in chunks when the flush was handed on: a row inserted without a
+    /// value is filled by a later chunk, so their commits report none missing.
     pub copying: BTreeSet<TableRef>,
     /// The rows this job holds of `buffer_capacity_rows`; released once it is durable.
     pub permit: Option<OwnedSemaphorePermit>,

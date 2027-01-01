@@ -262,11 +262,12 @@ impl Snapshots {
         self.tables.keys()
     }
 
-    /// The tables whose copy still has chunks to come.
+    /// The tables whose copy in chunks still has chunks to come: a later one fills a row
+    /// inserted without a value meanwhile. A replay reads its log in order and fills nothing.
     pub(super) fn copying(&self) -> BTreeSet<TableRef> {
         self.tables
             .iter()
-            .filter(|(_, s)| !s.done)
+            .filter(|(_, s)| !self.replay && !s.done)
             .map(|(t, _)| t.clone())
             .collect()
     }
@@ -2597,6 +2598,51 @@ mod tests {
                 .delete(&t("a"), row(3, "x")),
         );
         w
+    }
+
+    /// A replay reads its log in order and no chunk fills a row later: one it leaves without a
+    /// value (its earlier message gone from the log) is counted and warned of. A healthy replay
+    /// counts nothing: a whole message then a masked one, in one flush or two, and a masked one
+    /// held until the replay's end.
+    #[tokio::test]
+    async fn a_replay_counts_only_the_rows_it_leaves_without_a_value() {
+        let unchanged = |id| {
+            Row(vec![
+                ("id".into(), ColumnValue::Int64(id)),
+                ("doc".into(), ColumnValue::Unchanged),
+            ])
+        };
+        for (chunk_size, lost) in [(1, false), (10, false), (1, true), (10, true)] {
+            let case = format!("chunk {chunk_size}, lost {lost}");
+            let w = World::new(&["a"]);
+            w.source.replaying();
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), unchanged(1)));
+            if lost {
+                w.source
+                    .commit(FakeTxn::new().update(&t("a"), unchanged(2)));
+            }
+            w.started(&["a"]).await;
+            w.request(&["a"]).await;
+            let (core, control, status) = w.core(&chunks_of(chunk_size), &["a"]);
+            let (_, st) = run(core, control, status, async |status| {
+                // Past the replay's end: held, and delivered after its last chunk.
+                w.source
+                    .commit(FakeTxn::new().update(&t("a"), unchanged(1)));
+                let end = w.source.wal_end();
+                snapshot_done(&w, &status, "a").await;
+                wait_until("the held update is durable", || {
+                    status.borrow().checkpoint.as_ref() == Some(&end)
+                })
+                .await;
+            })
+            .await;
+            assert_eq!(w.text("a", "doc")[0].as_deref(), Some("x"), "{case}");
+            assert_eq!(w.ears.rows_missing(), u64::from(lost), "{case}");
+            let warned = st.warnings.iter().any(|w| w.contains("rows hold NULL"));
+            assert_eq!(warned, lost, "{case}: {:?}", st.warnings);
+        }
     }
 
     /// D-M21c.14: an unchanged value in a replayed update keeps the replay's earlier image's

@@ -202,7 +202,8 @@ know:
   `REPLICA IDENTITY DEFAULT`, `__debezium_unavailable_value`) keeps the sink's earlier value, in
   every form Debezium gives it. Only Debezium's default `unavailable.value.placeholder` is
   recognised: leave that connector setting alone. `toast_strategy: re_query` is refused (V-168): a
-  Kafka source can't read rows back.
+  Kafka source can't read rows back. A row whose earlier message is gone from the topic
+  (compacted or expired) gets NULL, and `data_avalanche_sink_rows_missing_values_total` counts it.
 - **Debezium itself sends NULL** for some unchanged values: an array of `smallint`, `numeric`,
   `real`, `double precision`, `boolean` or a timestamp, and a `varbit`. Nothing tells it from a
   real NULL, so the sink's value becomes NULL (from Protobuf, which can't say a list is null, an
