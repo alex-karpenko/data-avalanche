@@ -172,7 +172,9 @@ a `tables.primary_key` override, except in a changelog pipeline (see
     tables as `snapshots.mode` says; found at a reconnect, the pipeline runs its start again to
     do so (see [A lost position](/data-avalanche/runbooks/position-lost/#the-server-changed-binlog_source_changed)).
   - a position past 4 GiB in a file, which only a transaction that large makes, can't be resumed
-    from: the server takes a file position in 32 bits. `binlog_purge_action` decides.
+    from: the server takes a file position in 32 bits. `binlog_purge_action` decides. On MariaDB,
+    offsets past 4 GiB can still wrap when the statement texts of one transaction
+    (`binlog_annotate_row_events`), which the server doesn't send, pass 2 GiB.
   - MariaDB's InnoDB-based binlog has no file offsets, so it takes `gtid` only (see
     [MariaDB](#mariadb)).
 

@@ -758,3 +758,87 @@ async fn generated_and_invisible_columns_are_read() {
     shut(s).await;
     cleanup(&n).await;
 }
+
+/// A commit's offset is the one the server's binlog has, also on MariaDB, which leaves the
+/// `Annotate_rows` events out of a dump: the events between are counted short, the commit's header
+/// sets them right.
+#[tokio::test]
+async fn commits_end_where_the_servers_binlog_does() {
+    require_it!();
+    if target().innodb_binlog {
+        eprintln!("skipped: the InnoDB binlog has no file offsets");
+        return;
+    }
+    let mariadb = target().flavour == Flavour::Mariadb;
+    let (n, mut a) = fresh(
+        "stream_offsets",
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);",
+    )
+    .await;
+    if mariadb {
+        let on: Option<u8> = a
+            .query_first("SELECT @@binlog_annotate_row_events")
+            .await
+            .unwrap();
+        assert_eq!(on, Some(1), "the server's default");
+    }
+    let c = connector(&pipeline(&n, &["t"], "", ""));
+    let tables = c.resolve_tables().await.expect("resolve").tables;
+    let mut s = open(&c, &tables).await;
+    let start: mysql_async::Row = a
+        .query_first(target().flavour.status_statement())
+        .await
+        .unwrap()
+        .expect("the binlog status");
+    let (file, from): (String, u64) = (start.get(0).unwrap(), start.get(1).unwrap());
+    for id in [1, 2] {
+        let long = "x".repeat(3_000);
+        a.query_drop(format!("INSERT INTO t VALUES ({id}, '{long}')"))
+            .await
+            .expect("a row");
+    }
+    let got = items(&mut s, 2).await;
+    // Another test may rotate the binlog meanwhile: each commit is looked up in its own file.
+    let logs: Vec<mysql_async::Row> = a.query("SHOW BINARY LOGS").await.unwrap();
+    let logs: Vec<String> = logs.iter().map(|r| r.get(0).unwrap()).collect();
+    let mut commits = 0;
+    for item in &got {
+        let StreamItem::Commit(b) = item else {
+            continue;
+        };
+        let Some(SourceSeq::Binlog {
+            file_index,
+            end_log_pos,
+            ..
+        }) = b.commit_seq
+        else {
+            panic!("no offset: {b:?}");
+        };
+        let log = logs
+            .iter()
+            .find(|l| {
+                l.rsplit_once('.')
+                    .is_some_and(|(_, i)| i.parse() == Ok(file_index))
+            })
+            .expect("the commit's file");
+        let at = if *log == file { from } else { 4 };
+        let events: Vec<mysql_async::Row> = a
+            .query(format!("SHOW BINLOG EVENTS IN '{log}' FROM {at}"))
+            .await
+            .unwrap();
+        let of = |kind: &'static str| {
+            events
+                .iter()
+                .filter(move |r| r.get::<String, _>(2).as_deref() == Some(kind))
+        };
+        assert!(
+            of("Xid").any(|r| r.get::<u64, _>(4) == Some(end_log_pos)),
+            "no commit ends at {log}:{end_log_pos}"
+        );
+        assert!(!mariadb || of("Annotate_rows").next().is_some());
+        commits += 1;
+    }
+    assert_eq!(commits, 2);
+    shut(s).await;
+    cleanup(&n).await;
+}
