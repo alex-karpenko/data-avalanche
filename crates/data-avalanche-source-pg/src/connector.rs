@@ -528,8 +528,13 @@ impl SourceConnector for PgConnector {
         PgConnector::read_chunk(self, table, after, limit).await
     }
 
-    async fn fetch_rows(&self, table: &TableSchema, keys: &[Row]) -> Result<Vec<Row>, SourceError> {
-        PgConnector::fetch_rows(self, table, keys).await
+    async fn fetch_rows(
+        &self,
+        table: &TableSchema,
+        keys: &[Row],
+        xid: Option<u64>,
+    ) -> Result<Vec<Row>, SourceError> {
+        PgConnector::fetch_rows(self, table, keys, xid).await
     }
 
     async fn open_stream(

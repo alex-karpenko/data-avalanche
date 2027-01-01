@@ -711,7 +711,16 @@ pub trait SourceConnector: Send + Sync {
 
     /// The current rows with these identifier values (`toast_strategy: re_query`). A key with no
     /// row is left out.
-    async fn fetch_rows(&self, table: &TableSchema, keys: &[Row]) -> Result<Vec<Row>, SourceError>;
+    ///
+    /// With `xid`, a transaction the stream delivered as committed, the rows must show it: a
+    /// source whose reads can lag its stream (PostgreSQL, a synchronous commit waiting for its
+    /// standby) fails with a transient error until they do, rather than return older rows.
+    async fn fetch_rows(
+        &self,
+        table: &TableSchema,
+        keys: &[Row],
+        xid: Option<u64>,
+    ) -> Result<Vec<Row>, SourceError>;
 
     /// Opens the change stream after `from`'s position, for `tables` as of that position. A
     /// source that records the server (MySQL file/position mode) refuses another one.
@@ -1007,7 +1016,12 @@ mod tests {
                 visibility: None,
             })
         }
-        async fn fetch_rows(&self, _: &TableSchema, _: &[Row]) -> Result<Vec<Row>, SourceError> {
+        async fn fetch_rows(
+            &self,
+            _: &TableSchema,
+            _: &[Row],
+            _: Option<u64>,
+        ) -> Result<Vec<Row>, SourceError> {
             Ok(vec![])
         }
         async fn open_stream(

@@ -365,8 +365,11 @@ async fn simple_query(
 ) -> Result<Vec<SimpleQueryMessage>, SourceError> {
     let client = c.conn.client().await?;
     let command = c.conn.timeouts.command;
+    // READ COMMITTED whatever the role or database defaults to: a REPEATABLE READ `SELECT` takes
+    // its snapshot before it waits for its table's lock, and sees a table rewritten meanwhile as
+    // empty.
     let sql = format!(
-        "SET LOCAL statement_timeout = {}; {sql}",
+        "SET LOCAL statement_timeout = {}; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; {sql}",
         server_millis(command)
     );
     c.conn
@@ -399,6 +402,18 @@ async fn rows(
 ) -> Result<Vec<Row>, SourceError> {
     let messages = simple_query(c, what, schema, sql).await?;
     decode_rows(schema, columns, &messages)
+}
+
+/// The snapshot a `SELECT pg_current_snapshot()::text` returned.
+fn snapshot_row(messages: &[SimpleQueryMessage]) -> Result<XidSnapshot, SourceError> {
+    let text = messages
+        .iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => r.get(0),
+            _ => None,
+        })
+        .ok_or_else(|| SourceError::Permanent("no pg_current_snapshot() row".into()))?;
+    parse_snapshot(text)
 }
 
 /// A `pg_snapshot` in its text form, `xmin:xmax:xip,…` (`735:740:736,738`).
@@ -646,16 +661,7 @@ impl PgConnector {
                 s.iter()
                     .any(|m| matches!(m, SimpleQueryMessage::RowDescription(_)))
             });
-        let snapshot = selects
-            .next()
-            .and_then(|s| {
-                s.iter().find_map(|m| match m {
-                    SimpleQueryMessage::Row(r) => r.get(0),
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| SourceError::Permanent("no pg_current_snapshot() row".into()))?;
-        let visibility = ChunkVisibility::Xids(parse_snapshot(snapshot)?);
+        let visibility = ChunkVisibility::Xids(snapshot_row(selects.next().unwrap_or_default())?);
         same_types(table, columns, selects.next().unwrap_or_default())?;
         let rows = decode_rows(table, columns, selects.next().unwrap_or_default())?;
         let next = match rows.last() {
@@ -711,10 +717,16 @@ impl PgConnector {
 
     /// The current rows of these keys (`toast_strategy: re_query`, Q-M5-6), [`FETCH_BATCH`] keys
     /// per statement. A key with no row is left out; rows come in no particular order.
+    ///
+    /// With `xid`, fails transiently while the reads don't see that transaction (DA-SRC-59): the
+    /// stream can deliver a commit before other sessions see it, as with a synchronous standby
+    /// that hasn't confirmed, and the rows would be the ones from before it. A transaction seen
+    /// once stays seen, so one check before the reads covers them all.
     pub async fn fetch_rows(
         &self,
         table: &TableSchema,
         keys: &[Row],
+        xid: Option<u64>,
     ) -> Result<Vec<Row>, SourceError> {
         if keys.is_empty() {
             return Ok(vec![]);
@@ -725,6 +737,17 @@ impl PgConnector {
             .iter()
             .map(|c| format!("{ALIAS}.{}", ident(&c.name)))
             .collect();
+        if let Some(xid) = xid {
+            let sql = "SELECT pg_catalog.pg_current_snapshot()::text";
+            let seen = simple_query(self, "check what a re-read sees", table, sql).await?;
+            if !snapshot_row(&seen)?.sees(xid) {
+                // No transaction id in the text: a repeated warning shows once only if it is
+                // the same.
+                return Err(SourceError::Transient(
+                    "a read doesn't see the transaction's commit yet".into(),
+                ));
+            }
+        }
         let mut out = vec![];
         for batch in keys.chunks(FETCH_BATCH) {
             let tuples = batch

@@ -9,7 +9,9 @@ mod common;
 
 use std::time::Duration;
 
-use data_avalanche_core::{ChangeStream, ChunkVisibility, ColumnValue as V, StreamItem};
+use data_avalanche_core::{
+    ChangeStream, ChunkVisibility, ColumnValue as V, Row, SourceError, StreamItem,
+};
 use data_avalanche_testkit::require_it;
 use tokio_postgres::NoTls;
 
@@ -18,7 +20,7 @@ use crate::common::{admin, cleanup, connector, first_stream, fresh, pipeline, po
 type Fallible<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
-async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
+async fn a_stalled_synchronous_commit_is_streamed_before_a_read_sees_it() {
     require_it!();
     let a = admin().await;
     let n = fresh(
@@ -88,6 +90,9 @@ async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
             }
         }
         let chunk = c.read_chunk(&t, None, 10).await?;
+        let key = [Row(vec![("id".into(), V::Int32(1))])];
+        // DA-SRC-59: a keyed re-read for that commit fails rather than return the old row.
+        let waiting = c.fetch_rows(&t, &key, Some(xid)).await;
         let in_flight = c.in_flight().await?.ok_or("in_flight is None")?;
         a.batch_execute(
             "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'",
@@ -95,11 +100,12 @@ async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
         .await?;
         writer.await??;
         let after = c.read_chunk(&t, None, 10).await?;
-        Ok((xid, chunk, in_flight, after))
+        let fetched = c.fetch_rows(&t, &key, Some(xid)).await?;
+        Ok((xid, chunk, in_flight, after, waiting, fetched))
     }
     .await;
     standby(None).await.unwrap();
-    let (xid, chunk, in_flight, after) = run.unwrap();
+    let (xid, chunk, in_flight, after, waiting, fetched) = run.unwrap();
 
     let Some(ChunkVisibility::Xids(s)) = &chunk.visibility else {
         panic!("{chunk:?}")
@@ -116,6 +122,11 @@ async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
     };
     assert!(s.sees(xid));
     assert_eq!(after.rows[0].get("v"), Some(&V::Int32(1)));
+    assert!(
+        matches!(&waiting, Err(SourceError::Transient(m)) if m.contains("doesn't see")),
+        "{waiting:?}"
+    );
+    assert_eq!(fetched[0].get("v"), Some(&V::Int32(1)));
     stream.close().await.unwrap();
     cleanup(&a, &n).await;
 }

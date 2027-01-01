@@ -562,6 +562,7 @@ impl SourceConnector for MySqlConnector {
         &self,
         table: &TableSchema,
         _keys: &[Row],
+        _: Option<u64>,
     ) -> Result<Vec<Row>, SourceError> {
         Err(SourceError::Permanent(format!(
             "table {}: a MySQL source doesn't re-query rows (toast_strategy is PostgreSQL's)",

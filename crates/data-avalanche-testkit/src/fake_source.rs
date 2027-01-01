@@ -7,7 +7,8 @@
 //! - Tests commit transactions ([`FakeTxn`]): the rows change and the log grows; an open stream
 //!   delivers them. [`FakeSource::commit_stalled`] commits one that the stream delivers but a
 //!   chunk doesn't see until [`FakeSource::release`], like a synchronous commit waiting for its
-//!   standby (DA-SNAP-9); [`FakeSource::open_writer`] is a transaction still running.
+//!   standby (DA-SNAP-9), and a fetch of rows that must show it fails until then (DA-SRC-59);
+//!   [`FakeSource::open_writer`] is a transaction still running.
 //! - The slot follows `Postgres_Slot…` §1 in short: a first start creates it, a checkpoint the slot
 //!   is past (or a lost slot) recreates it, and `acknowledge` moves it.
 //! - [`FakeSource::alter`] changes a table's schema: the stream signals it before the table's next
@@ -1626,7 +1627,12 @@ impl SourceConnector for FakeSource {
         })
     }
 
-    async fn fetch_rows(&self, table: &TableSchema, keys: &[Row]) -> Result<Vec<Row>, SourceError> {
+    async fn fetch_rows(
+        &self,
+        table: &TableSchema,
+        keys: &[Row],
+        xid: Option<u64>,
+    ) -> Result<Vec<Row>, SourceError> {
         if !self.db().capabilities.fetch_rows {
             return Err(SourceError::Permanent(
                 "the fake log source reads no row back".into(),
@@ -1634,6 +1640,11 @@ impl SourceConnector for FakeSource {
         }
         *self.db().fetches.entry(table.table().clone()).or_default() += 1;
         self.take_fault(Method::FetchRows)?;
+        if xid.is_some_and(|x| !self.db().snapshot().sees(x)) {
+            return Err(SourceError::Transient(
+                "a read doesn't see the transaction's commit yet".into(),
+            ));
+        }
         let visible = self.db().visible(table.table());
         Ok(keys
             .iter()
