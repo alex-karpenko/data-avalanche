@@ -1,5 +1,5 @@
 ---
-updated: 2027-01-01
+updated: 2027-01-02
 domain: Architecture
 tags: [gap-analysis, design, re-derivation, spec-readiness, blockers, open-decisions]
 resolves: []
@@ -2948,6 +2948,8 @@ patches S-M21n.1–4 are applied (`af97b47`); S-M21n.5–7 are proposed.
   keys that halt at the first start (a Kafka topic whose writers use different key schemas among them); and the
   user docs left out known wrong values (DA-SNAP-35, a role with grants on the columns alone). The wave also
   makes `re_query` wait for a commit that is about to become visible, and closes what the task reviews had put off.
+  A second wave, texts only, says when a changed key's old key is safe to name.
+- **E2E**, whole: PostgreSQL 19, MySQL 9.7, MariaDB 12.3; the plan's "Tests run" has the results.
 - **Fixed:** the nine rows above (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9).
 - **Found while executing, and fixed**, each also in 1.5.2 and older: **DA-SRC-58** 🟡 (Task 3), **DA-FLOW-12**
   🟡 (Task 4), **DA-SNAP-34** 🟡 (Task 4b), **DA-SNAP-36** 🟡 (Task 4c), **DA-SRC-59** 🟡 (Task 4d). Tasks

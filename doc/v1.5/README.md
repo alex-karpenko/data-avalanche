@@ -1,5 +1,5 @@
 ---
-updated: 2027-01-01
+updated: 2027-01-02
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -42,7 +42,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#141), `v1.5.1` tagged on `ec80983`, `release.yml` run 52931947896 published the images, the chart and the GitHub release (gap §123) |
 | [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Merged 2026-12-31 (#143); spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
 | [`v1.5.2-release.md`](v1.5.2-release.md) | 1.5.2's release: the refresh (`deltalake` 2.0.0 held), the Dependabot triage, the verification (an upgrade from 1.5.1 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#144), `v1.5.2` tagged on `b81b5cc`, `release.yml` run 53026180800 published the images, the chart and the GitHub release (gap §125) |
-| [`M21n-wrong-data.md`](M21n-wrong-data.md) | 1.5.3: what the code review of 1.5.2 found that puts a wrong value, key or order in the lake (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9), and what execution found (DA-SRC-58, DA-SRC-59, DA-FLOW-12, DA-SNAP-34, DA-SNAP-36) | In progress: plan and spec patches S-M21n.1–4 approved 2027-01-01; built the same day; the whole-branch review and the PR are to come. S-M21n.5–7 proposed. Gap v1 §126 |
+| [`M21n-wrong-data.md`](M21n-wrong-data.md) | 1.5.3: what the code review of 1.5.2 found that puts a wrong value, key or order in the lake (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9), and what execution found (DA-SRC-58, DA-SRC-59, DA-FLOW-12, DA-SNAP-34, DA-SNAP-36) | In progress: plan and spec patches S-M21n.1–4 approved 2027-01-01; built the same day; the whole-branch review is done, with two fix waves; its PR waits for the merge. S-M21n.5–7 proposed. Gap v1 §126 |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -257,7 +257,8 @@ Collected at the release:
   least).
 
 1.5.3 doesn't repair what is already in the lake. Run a snapshot job for each table one of these bugs may
-have touched.
+have touched. A copy doesn't remove the duplicate rows a key with `INCLUDE` columns left: for those tables,
+follow `runbooks/upgrade.md`.
 
 ## For the 1.5.2 release notes
 

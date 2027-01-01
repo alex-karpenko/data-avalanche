@@ -1,5 +1,5 @@
 ---
-updated: 2027-01-01
+updated: 2027-01-02
 domain: Data Flow
 tags: [v1.5, implementation-plan, m21n, code-review, postgresql, mysql, kafka-source, toast]
 resolves: [DA-SRC-52, DA-SRC-53, DA-SRC-54, DA-SRC-55, DA-SRC-56, DA-SRC-57, DA-SRC-58, DA-SRC-59, DA-FLOW-11, DA-FLOW-12, DA-SINK-27, DA-TYPE-9, DA-SNAP-34, DA-SNAP-36]
@@ -432,11 +432,17 @@ The whole-branch review's fix wave:
 - Debezium's NULLs, measured: arrays of `time` too, and `base64-url-safe` behaves as `base64`. An `interval[]`
   column isn't in Debezium's messages.
 
-**Tests run** (the task reports). The last workspace run, after the fix wave: 2,681 passed, and
+**Tests run** (the task reports). The last workspace run, after both fix waves: 2,681 passed, and
 `cargo test -p data-avalanche --features e2e-hooks --lib` 43, which the gates now count beside it. Not run
 locally: PostgreSQL 16 and 17, and 15 and 18 after Task 1 (`weekly.yml` runs 15–18, not the pull request);
-`promtool` (`ci.yml` runs it); the TLS and Azurite tests (`ci.yml`'s `integration` job runs them); the
-E2E suite whole, and from MySQL or MariaDB (`ci.yml` runs both); a real binlog file past 4 GiB.
+`promtool` (`ci.yml` runs it); the TLS and Azurite tests (`ci.yml`'s `integration` job runs them); a real
+binlog file past 4 GiB.
+
+**The E2E suite**, whole, on the first fix wave's code (`ab6ec32`, 2027-01-01): PostgreSQL 19, MySQL 9.7 and
+MariaDB 12.3, 106 of 107 passed on each. The one that failed each time sends its traces to Jaeger, whose
+container wasn't running; with it running, that test passed on all three, on the second wave's code
+(`1d9f00f`). The second wave changes only a halt's text, comments and documents, so the suite wasn't
+repeated whole.
 
 ## Spec patches proposed, not applied
 
