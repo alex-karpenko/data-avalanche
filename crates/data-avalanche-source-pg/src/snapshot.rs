@@ -60,12 +60,20 @@ impl KeyCollation {
     }
 }
 
+/// How to read a table.
+struct ReadPlan {
+    columns: Vec<ReadColumn>,
+    /// The role may `SELECT` the whole table, so it may `LOCK TABLE` it; grants on its columns
+    /// alone don't allow that.
+    lockable: bool,
+}
+
 /// The read plan of a table, checked against `schema`: the table is still the one the schema
 /// describes, and every column still exists and decodes to the type the schema says. A table gone,
 /// or another under its name, halts it; a key column that became nullable halts it (a NULL key
 /// sorts after every cursor, so its rows would be skipped). Another difference is transient: the
 /// stream's schema signal hasn't caught up with the catalog yet.
-async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColumn>, SourceError> {
+async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<ReadPlan, SourceError> {
     let client = c.conn.client().await?;
     // NULL when the table or its schema is gone: `to_regclass` doesn't raise (§2.1).
     let found = c
@@ -73,7 +81,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
         .command(
             "find the table",
             client.query_one(
-                "SELECT pg_catalog.to_regclass($1)::oid",
+                "SELECT t.oid, pg_catalog.has_table_privilege(t.oid, 'SELECT')
+                   FROM (SELECT pg_catalog.to_regclass($1)::oid) AS t(oid)",
                 &[&qualified(schema.table())],
             ),
         )
@@ -85,6 +94,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
     if schema.source_id().is_some_and(|id| id != u64::from(oid)) {
         return Err(halt_dropped(schema));
     }
+    // NULL only for a table dropped since the lookup; its read then says so.
+    let lockable = found.get::<_, Option<bool>>(1).unwrap_or(false);
     let names: Vec<&str> = schema.columns().iter().map(|c| c.name.as_str()).collect();
     let rows = c
         .conn
@@ -171,7 +182,10 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
             identifier: schema.identifier().contains(&col.name),
         });
     }
-    Ok(out)
+    Ok(ReadPlan {
+        columns: out,
+        lockable,
+    })
 }
 
 /// The table's alias in snapshot queries. Columns are qualified with it.
@@ -474,6 +488,12 @@ impl PgConnector {
     /// One chunk: `SELECT … WHERE (key) > (cursor) ORDER BY key LIMIT n` in a REPEATABLE READ
     /// transaction, after `pg_current_snapshot()`: the chunk's [`ChunkVisibility`] is the snapshot
     /// its rows were read in (DA-SNAP-9).
+    ///
+    /// The transaction locks the table (`ACCESS SHARE`, as the `SELECT` does) before it takes that
+    /// snapshot. A table-rewriting `ALTER TABLE` isn't MVCC-safe: a snapshot from before it sees
+    /// the rewritten table empty, and an empty chunk ends the table's copy (DA-SNAP-36). A role
+    /// with grants on the columns alone may not lock the table: its chunks are read without the
+    /// lock, and a rewrite during the copy can lose rows.
     pub async fn read_chunk(
         &self,
         table: &TableSchema,
@@ -486,7 +506,7 @@ impl PgConnector {
                 "a snapshot chunk of 0 rows: chunk_size is at least 1 (V-108)".into(),
             ));
         }
-        let columns = read_plan(self, table).await?;
+        let ReadPlan { columns, lockable } = read_plan(self, table).await?;
         let keys = key_columns(table, &columns);
         let collation = cursor_collation(&keys);
         let mut sql = format!(
@@ -519,10 +539,18 @@ impl PgConnector {
         }
         let order: Vec<String> = keys.iter().map(|c| key_expr(c)).collect();
         sql += &format!(" ORDER BY {} LIMIT {limit}", order.join(", "));
-        // The first query of a REPEATABLE READ transaction takes its snapshot; the chunk reads in
-        // the same one.
+        // The first query of a REPEATABLE READ transaction takes its snapshot (`LOCK TABLE` takes
+        // none); the chunk reads in the same one.
+        let lock = if lockable {
+            format!(
+                "LOCK TABLE {} IN ACCESS SHARE MODE;",
+                qualified(table.table())
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; {lock}
              SELECT pg_catalog.pg_current_snapshot()::text; {sql}"
         );
         let command = self.conn.timeouts.command;
@@ -614,7 +642,7 @@ impl PgConnector {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        let columns = read_plan(self, table).await?;
+        let columns = read_plan(self, table).await?.columns;
         let key_cols = key_columns(table, &columns);
         let left: Vec<String> = key_cols
             .iter()

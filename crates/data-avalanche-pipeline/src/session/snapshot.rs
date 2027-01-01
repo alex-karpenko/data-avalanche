@@ -529,6 +529,7 @@ impl Session<'_> {
             let ticket = self.snaps.reconciler.issue();
             let source = Arc::clone(&self.core.source);
             let observer = Arc::clone(&self.core.observer);
+            let hooks = Arc::clone(&self.core.hooks);
             let after = snap.cursor.clone();
             let limit = self.core.settings.chunk_size;
             let table = table.clone();
@@ -547,6 +548,9 @@ impl Session<'_> {
                 if let Ok(chunk) = &result {
                     observer.chunk_read(started.elapsed());
                     tracing::Span::current().record("rows", chunk.rows.len());
+                    hooks.at(&HookPoint::ChunkRead {
+                        table: table.clone(),
+                    });
                 }
                 Read {
                     table,

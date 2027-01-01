@@ -78,6 +78,10 @@ and later) halts itself: publish it whole in one transaction, then copy it again
 `publish_generated_columns = stored` is refused for the whole pipeline when a replicated table has
 a stored generated column.
 
+Grant `SELECT` on each replicated table as a whole: with grants on its columns only, a table that
+is rewritten during its copy (by an `ALTER TABLE` that adds a column with a volatile default, or
+changes a column's type) can lose rows in the lake.
+
 A privilege lost later halts the table it was lost on (MySQL: see its tab), when a snapshot chunk reads it; the other
 tables run on. `SELECT` revoked on one table is the case (PostgreSQL error 42501; MySQL and
 MariaDB show it otherwise, see their tab). A revoke on the whole role or schema gives every table the same error, so every table

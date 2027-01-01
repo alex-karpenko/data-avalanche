@@ -1,13 +1,42 @@
-//! E2E crash points (feature `e2e-hooks`, Q-M6b-5): `DATA_AVALANCHE_E2E_CRASH=<point>[:<n>]`
-//! aborts the process at the `n`th time (default 1) the worker reaches `point`, as a `kill -9`
-//! there would. Points: `sink_committed`, `checkpoint_persisted`, `chunk_emitted`,
-//! `schemas_cached`. Never built into a release.
+//! E2E hooks (feature `e2e-hooks`), never built into a release.
+//!
+//! Crash points (Q-M6b-5): `DATA_AVALANCHE_E2E_CRASH=<point>[:<n>]` aborts the process at the
+//! `n`th time (default 1) the worker reaches `point`, as a `kill -9` there would. Points:
+//! `sink_committed`, `chunk_read`, `checkpoint_persisted`, `chunk_emitted`, `schemas_cached`.
+//!
+//! A held chunk: with `DATA_AVALANCHE_E2E_HOLD=<file>`, a snapshot chunk that was read waits for
+//! as long as the file exists before it goes to the worker.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use data_avalanche_pipeline::{HookAction, HookPoint, Hooks};
 
 pub const CRASH_VAR: &str = "DATA_AVALANCHE_E2E_CRASH";
+
+pub const HOLD_VAR: &str = "DATA_AVALANCHE_E2E_HOLD";
+
+/// Holds every chunk read while its file exists.
+#[derive(Debug)]
+pub struct HoldChunks(pub PathBuf);
+
+impl Hooks for HoldChunks {
+    fn at(&self, point: &HookPoint) -> HookAction {
+        if let HookPoint::ChunkRead { table } = point
+            && self.0.exists()
+        {
+            eprintln!("data-avalanche: {HOLD_VAR}: holding a chunk of {table}");
+            // The read's task blocks its thread; the runtime moves its other tasks away.
+            tokio::task::block_in_place(|| {
+                while self.0.exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+        HookAction::Continue
+    }
+}
 
 #[derive(Debug)]
 pub struct CrashAt {
@@ -19,6 +48,7 @@ pub struct CrashAt {
 fn name(point: &HookPoint) -> &'static str {
     match point {
         HookPoint::SinkCommitted { .. } => "sink_committed",
+        HookPoint::ChunkRead { .. } => "chunk_read",
         HookPoint::CheckpointPersisted { .. } => "checkpoint_persisted",
         HookPoint::ChunkEmitted { .. } => "chunk_emitted",
         HookPoint::SchemasCached => "schemas_cached",
@@ -41,6 +71,7 @@ impl CrashAt {
         };
         let point = [
             "sink_committed",
+            "chunk_read",
             "checkpoint_persisted",
             "chunk_emitted",
             "schemas_cached",
