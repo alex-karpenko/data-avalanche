@@ -617,50 +617,60 @@ async fn a_timed_out_chunk_frees_the_connection() {
     cleanup(&a, &n).await;
 }
 
-/// Starts `ALTER TABLE t ADD COLUMN … DEFAULT gen_random_uuid()`, which rewrites the table and its
-/// partitions, reads a chunk of each of `tables` while its locks are held, and commits once every
-/// read waits for one.
-async fn read_across_a_rewrite(
+/// Runs `ddl` in the test's schema in a transaction, reads a chunk of each of `tables` after
+/// `after` while its locks are held, and commits once every read waits for one.
+async fn read_across(
     a: &tokio_postgres::Client,
     n: &Names,
     c: &std::sync::Arc<PgConnector>,
+    ddl: &str,
     tables: &[TableSchema],
-) -> Vec<Chunk> {
-    let rewriter = admin().await;
-    rewriter
+    after: Option<&KeysetCursor>,
+) -> Vec<Result<Chunk, SourceError>> {
+    // Looked up before `ddl` runs: it may drop them.
+    let mut oids = vec![];
+    for t in tables {
+        let name = format!("{}.{}", n.schema, t.table().name);
+        let row = a
+            .query_one("SELECT $1::text::regclass::oid", &[&name])
+            .await
+            .unwrap();
+        oids.push(row.get::<_, u32>(0));
+    }
+    let other = admin().await;
+    other
         .batch_execute(&format!(
-            "BEGIN; ALTER TABLE {}.t ADD COLUMN u uuid DEFAULT gen_random_uuid()",
+            "BEGIN; SET LOCAL search_path = {}; {ddl}",
             n.schema
         ))
         .await
         .unwrap();
     let mut reads = vec![];
-    for t in tables {
-        let (c, t) = (c.clone(), t.clone());
-        let waits = format!(
-            "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks \
-             WHERE relation = '{}.{}'::regclass AND NOT granted)",
-            n.schema,
-            t.table().name
-        );
-        reads.push(tokio::spawn(
-            async move { c.read_chunk(&t, None, 100).await },
-        ));
+    for (t, oid) in tables.iter().zip(oids) {
+        let (c, t, after) = (c.clone(), t.clone(), after.cloned());
+        reads.push(tokio::spawn(async move {
+            c.read_chunk(&t, after.as_ref(), 100).await
+        }));
         tokio::time::timeout(Duration::from_secs(20), async {
-            while !a.query_one(&waits, &[]).await.unwrap().get::<_, bool>(0) {
+            let waits = "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks \
+                         WHERE relation = $1 AND NOT granted)";
+            while !a.query_one(waits, &[&oid]).await.unwrap().get::<_, bool>(0) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the chunk read waits for the rewrite");
+        .expect("the chunk read waits for the lock");
     }
-    rewriter.batch_execute("COMMIT").await.unwrap();
+    other.batch_execute("COMMIT").await.unwrap();
     let mut chunks = vec![];
     for read in reads {
-        chunks.push(read.await.unwrap().unwrap());
+        chunks.push(read.await.unwrap());
     }
     chunks
 }
+
+/// An `ALTER` that rewrites the table and its partitions.
+const REWRITE: &str = "ALTER TABLE t ADD COLUMN u uuid DEFAULT gen_random_uuid()";
 
 /// DA-SNAP-36: a chunk that waits for a table rewrite takes its snapshot after it. With a snapshot
 /// from before, PostgreSQL sees the rewritten table empty, and an empty chunk ends the table's
@@ -678,9 +688,11 @@ async fn a_chunk_that_waited_for_a_rewrite_reads_the_rows() {
     .await;
     let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
     let tables = resolved(&c).await.tables;
-    let chunks = read_across_a_rewrite(&a, &n, &c, &tables).await;
-    assert_eq!(chunks[0].rows.len(), 100);
-    assert!(chunks[0].next.is_some(), "the copy goes on");
+    for chunk in read_across(&a, &n, &c, REWRITE, &tables, None).await {
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.rows.len(), 100);
+        assert!(chunk.next.is_some(), "the copy goes on");
+    }
     cleanup(&a, &n).await;
 }
 
@@ -708,11 +720,104 @@ async fn a_partitioned_table_s_chunks_that_waited_for_a_rewrite_read_the_rows() 
         leaf.identifier().to_vec(),
     )
     .unwrap();
-    for chunk in read_across_a_rewrite(&a, &n, &c, &[leaf, root]).await {
+    for chunk in read_across(&a, &n, &c, REWRITE, &[leaf, root], None).await {
+        let chunk = chunk.unwrap();
         assert_eq!(chunk.rows.len(), 100);
         assert!(chunk.next.is_some(), "the copy goes on");
     }
     cleanup(&a, &n).await;
+}
+
+/// A chunk decodes with the plan read before it. A column's type changed by the time the chunk
+/// read the table, in a way the old plan fails on or reads as another value, makes the read
+/// transient: it is read again once the stream's schema caught up.
+#[tokio::test]
+async fn a_chunk_that_waited_for_a_type_change_is_read_again() {
+    require_it!();
+    let a = admin().await;
+    let mut wrong = vec![];
+    for (test, column, alter) in [
+        // The old plan fails on these.
+        ("retype_text", "v int", "v TYPE text USING 'x' || v"),
+        (
+            "retype_tz",
+            "v timestamp DEFAULT '2020-01-01 10:00'",
+            "v TYPE timestamptz",
+        ),
+        // The old plan reads these: `05` as 5, and `0.1234567890123` as a rounded float4.
+        ("retype_silent", "v int", "v TYPE text USING '0' || v"),
+        (
+            "retype_float",
+            "v real",
+            "v TYPE float8 USING 0.1234567890123",
+        ),
+        (
+            "retype_bpchar",
+            "v char(8) DEFAULT 'ab'",
+            "v TYPE text USING v || '  '",
+        ),
+        // The key: the cursor's literal is cast to the old type, which fails the read itself.
+        ("retype_key", "v int", "id TYPE text"),
+    ] {
+        let n = fresh(
+            &a,
+            test,
+            &format!(
+                "CREATE TABLE t (id int PRIMARY KEY, {column});
+                 INSERT INTO t (id) SELECT generate_series(1, 300);
+                 UPDATE t SET v = DEFAULT;"
+            ),
+        )
+        .await;
+        if column == "v int" {
+            a.batch_execute(&format!("UPDATE {}.t SET v = 5", n.schema))
+                .await
+                .unwrap();
+        }
+        let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
+        let tables = resolved(&c).await.tables;
+        let first = c.read_chunk(&tables[0], None, 100).await.unwrap();
+        let ddl = format!("ALTER TABLE t ALTER COLUMN {alter}");
+        let read = read_across(&a, &n, &c, &ddl, &tables, first.next.as_ref()).await;
+        match &read[0] {
+            Err(SourceError::Transient(m)) if m.contains("changed under the snapshot") => {}
+            Err(e) => wrong.push(format!("{test}: {e:?}")),
+            Ok(chunk) => wrong.push(format!("{test}: read {:?}", chunk.rows.first())),
+        }
+        cleanup(&a, &n).await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A table, or its schema, dropped while a chunk waits for its lock halts the table.
+#[tokio::test]
+async fn a_chunk_that_waited_for_a_drop_halts_its_table() {
+    require_it!();
+    let a = admin().await;
+    for (test, drop) in [
+        ("waited_drop_table", "DROP TABLE t"),
+        (
+            "waited_drop_schema",
+            "DROP SCHEMA it_waited_drop_schema CASCADE",
+        ),
+    ] {
+        let n = fresh(&a, test, "CREATE TABLE t (id int PRIMARY KEY);").await;
+        let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
+        let tables = resolved(&c).await.tables;
+        let read = read_across(&a, &n, &c, drop, &tables, None).await;
+        assert!(
+            matches!(
+                read[0],
+                Err(SourceError::TableHalt {
+                    reason: HaltReason::TableDropped,
+                    ..
+                })
+            ),
+            "{test}: {:?}",
+            read[0]
+        );
+        cleanup(&a, &n).await;
+    }
 }
 
 /// A role needs no `SELECT` on a whole table to copy it: grants on its columns are enough. A chunk

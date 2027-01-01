@@ -28,7 +28,7 @@ use crate::value::{self, Decode, ValueError, text_of};
 pub const FETCH_BATCH: usize = 1000;
 
 /// How to read one column of a table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReadColumn {
     name: String,
     decode: Decode,
@@ -38,6 +38,8 @@ pub(crate) struct ReadColumn {
     collation: Option<KeyCollation>,
     /// One of the table's identifier columns: a value that clamps halts the table (Q-M5-18).
     identifier: bool,
+    /// The catalog's `atttypid`, `atttypmod` and `attcollation` the plan was made from.
+    catalog: (u32, i32, u32),
 }
 
 /// The collation a text key column is ordered and compared in (Snapshot_Resumability §2): one
@@ -105,7 +107,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<ReadPlan, So
                 &format!(
                     "SELECT a.attname, a.atttypid, a.atttypmod,
                             pg_catalog.format_type(a.atttypid, a.atttypmod), co.collname::text,
-                            co.collisdeterministic, {NOT_NULL}, cn.nspname::text
+                            co.collisdeterministic, {NOT_NULL}, cn.nspname::text,
+                            a.attcollation
                        FROM pg_catalog.pg_attribute a
                        LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
                        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
@@ -180,12 +183,59 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<ReadPlan, So
             type_text: r.get(3),
             collation,
             identifier: schema.identifier().contains(&col.name),
+            catalog: (r.get(1), r.get(2), r.get(8)),
         });
     }
     Ok(ReadPlan {
         columns: out,
         lockable,
     })
+}
+
+/// A halt met reading with `plan` may come of the plan's age, not of the table: a column's type
+/// changed after the plan was read. `Some` is the transient error to return instead: the plan, read
+/// again, differs or can't be made yet.
+async fn outdated(c: &PgConnector, schema: &TableSchema, plan: &ReadPlan) -> Option<SourceError> {
+    match read_plan(c, schema).await {
+        Err(e @ SourceError::Transient(_)) => Some(e),
+        Ok(again) if again.columns != plan.columns => Some(changed(
+            schema,
+            "its columns changed during the read".into(),
+        )),
+        _ => None,
+    }
+}
+
+/// Whether the columns are still typed as the plan read them, by the rows of a catalog query in the
+/// chunk's own transaction. A value of another type can decode with the old plan, as another value:
+/// `05`, a text now, reads as the integer 5.
+fn same_types(
+    schema: &TableSchema,
+    columns: &[ReadColumn],
+    catalog: &[SimpleQueryMessage],
+) -> Result<(), SourceError> {
+    let now: Vec<&tokio_postgres::SimpleQueryRow> = catalog
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    for c in columns {
+        let (oid, typmod, collation) = c.catalog;
+        let planned = [oid.to_string(), typmod.to_string(), collation.to_string()];
+        let same = now.iter().any(|r| {
+            r.get(0) == Some(c.name.as_str())
+                && (1..).zip(&planned).all(|(i, p)| r.get(i) == Some(p))
+        });
+        if !same {
+            return Err(changed(
+                schema,
+                format!("column {} was altered during the read", c.name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The table's alias in snapshot queries. Columns are qualified with it.
@@ -494,6 +544,10 @@ impl PgConnector {
     /// the rewritten table empty, and an empty chunk ends the table's copy (DA-SNAP-36). A role
     /// with grants on the columns alone may not lock the table: its chunks are read without the
     /// lock, and a rewrite during the copy can lose rows.
+    ///
+    /// The rows are decoded with a plan read from the catalog before the transaction. A column
+    /// altered in between makes the read transient, whether the old plan fails on the new values
+    /// or reads them as other ones.
     pub async fn read_chunk(
         &self,
         table: &TableSchema,
@@ -506,12 +560,29 @@ impl PgConnector {
                 "a snapshot chunk of 0 rows: chunk_size is at least 1 (V-108)".into(),
             ));
         }
-        let ReadPlan { columns, lockable } = read_plan(self, table).await?;
-        let keys = key_columns(table, &columns);
+        let plan = read_plan(self, table).await?;
+        match self.planned_chunk(table, &plan, after, limit).await {
+            Err(halt @ SourceError::TableHalt { .. }) => {
+                Err(outdated(self, table, &plan).await.unwrap_or(halt))
+            }
+            read => read,
+        }
+    }
+
+    /// [`Self::read_chunk`] with the table's read plan.
+    async fn planned_chunk(
+        &self,
+        table: &TableSchema,
+        plan: &ReadPlan,
+        after: Option<&KeysetCursor>,
+        limit: usize,
+    ) -> Result<Chunk, SourceError> {
+        let ReadPlan { columns, lockable } = plan;
+        let keys = key_columns(table, columns);
         let collation = cursor_collation(&keys);
         let mut sql = format!(
             "SELECT {} FROM {} AS {ALIAS}",
-            select_list(&columns),
+            select_list(columns),
             qualified(table.table())
         );
         if let Some(cursor) = after {
@@ -541,7 +612,7 @@ impl PgConnector {
         sql += &format!(" ORDER BY {} LIMIT {limit}", order.join(", "));
         // The first query of a REPEATABLE READ transaction takes its snapshot (`LOCK TABLE` takes
         // none); the chunk reads in the same one.
-        let lock = if lockable {
+        let lock = if *lockable {
             format!(
                 "LOCK TABLE {} IN ACCESS SHARE MODE;",
                 qualified(table.table())
@@ -551,7 +622,11 @@ impl PgConnector {
         };
         let sql = format!(
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; {lock}
-             SELECT pg_catalog.pg_current_snapshot()::text; {sql}"
+             SELECT pg_catalog.pg_current_snapshot()::text;
+             SELECT attname, atttypid, atttypmod, attcollation FROM pg_catalog.pg_attribute
+              WHERE attrelid = {}::pg_catalog.regclass AND NOT attisdropped;
+             {sql}",
+            quote(&qualified(table.table()))
         );
         let command = self.conn.timeouts.command;
         let sql = format!(
@@ -563,7 +638,8 @@ impl PgConnector {
             .read("read a snapshot chunk", command + SERVER_FIRST, &sql)
             .await
             .map_err(|e| chunk_error(table, e))?;
-        // Each SELECT's rows follow its row description: the snapshot's, then the chunk's.
+        // Each SELECT's rows follow its row description: the snapshot's, the columns', then the
+        // chunk's.
         let mut selects = messages
             .split_inclusive(|m| matches!(m, SimpleQueryMessage::CommandComplete(_)))
             .filter(|s| {
@@ -580,7 +656,8 @@ impl PgConnector {
             })
             .ok_or_else(|| SourceError::Permanent("no pg_current_snapshot() row".into()))?;
         let visibility = ChunkVisibility::Xids(parse_snapshot(snapshot)?);
-        let rows = decode_rows(table, &columns, selects.next().unwrap_or_default())?;
+        same_types(table, columns, selects.next().unwrap_or_default())?;
+        let rows = decode_rows(table, columns, selects.next().unwrap_or_default())?;
         let next = match rows.last() {
             None => None,
             Some(last) => Some(KeysetCursor {
@@ -791,6 +868,7 @@ mod tests {
             type_text: type_text.into(),
             collation,
             identifier: false,
+            catalog: (0, -1, 0),
         }
     }
 
