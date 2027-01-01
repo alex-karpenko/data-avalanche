@@ -19,7 +19,7 @@ use tokio_postgres::SimpleQueryMessage;
 use crate::catalog::{NOT_NULL, load_types, table_key};
 use crate::connect::{SERVER_FIRST, server_millis};
 use crate::connector::PgConnector;
-use crate::error::sqlstate;
+use crate::error::SqlFailure;
 use crate::slot::{ident, qualified};
 use crate::types::plan_column;
 use crate::value::{self, Decode, ValueError, text_of};
@@ -406,27 +406,24 @@ fn changed(schema: &TableSchema, detail: String) -> SourceError {
 /// finding come late: dropped after the plan's catalog read and before the query took its lock,
 /// it is transient the same way. Any other permanent error ends the session; the chunk read alone
 /// narrows it further ([`chunk_error`]).
-fn dropped(schema: &TableSchema, e: SourceError) -> SourceError {
-    let SourceError::Permanent(m) = &e else {
-        return e;
-    };
-    match sqlstate(m) {
-        Some("42P01" | "3F000") => halt_dropped(schema),
-        Some("42703") => changed(schema, m.clone()),
-        _ => e,
+fn dropped(schema: &TableSchema, f: SqlFailure) -> SourceError {
+    match (f.code.as_deref(), f.error) {
+        (Some("42P01" | "3F000"), _) => halt_dropped(schema),
+        (Some("42703"), SourceError::Permanent(m)) => changed(schema, m),
+        (_, e) => e,
     }
 }
 
-/// A snapshot chunk read's error after [`dropped`] (DA-SRC-19): an error of this table's read
-/// alone halts the table (`TABLE_NOT_REPLICABLE`), since a restart reads it the same way: its key
-/// no longer compares with the cursor (42883 no such operator, 42804 a datatype mismatch, 42P22 an
-/// indeterminate collation, 42704 the cursor's collation gone), a value or a cursor literal its
-/// type refuses (class 22), or the role lost `SELECT` on it (42501). Any other permanent error
-/// ends the pipeline. Only the chunk read: a `re_query` fetch's permanent error ends the session
-/// (Data-Flow, `toast_strategy`).
-fn chunk_error(schema: &TableSchema, e: SourceError) -> SourceError {
-    match &e {
-        SourceError::Permanent(m) if sqlstate(m).is_some_and(table_scoped) => {
+/// A snapshot chunk read's error (DA-SRC-19): an error of this table's read alone halts the table
+/// (`TABLE_NOT_REPLICABLE`), since a restart reads it the same way: its key no longer compares with
+/// the cursor (42883 no such operator, 42804 a datatype mismatch, 42P22 an indeterminate
+/// collation, 42704 the cursor's collation gone), a value or a cursor literal its type refuses
+/// (class 22), or the role lost `SELECT` on it (42501). Any other is [`dropped`]'s to judge, and a
+/// permanent one it keeps ends the pipeline. Only the chunk read: a `re_query` fetch's permanent
+/// error ends the session (Data-Flow, `toast_strategy`).
+fn chunk_error(schema: &TableSchema, f: SqlFailure) -> SourceError {
+    match &f.error {
+        SourceError::Permanent(m) if f.code.as_deref().is_some_and(table_scoped) => {
             SourceError::TableHalt {
                 table: schema.table().clone(),
                 reason: HaltReason::NotReplicable {
@@ -434,7 +431,7 @@ fn chunk_error(schema: &TableSchema, e: SourceError) -> SourceError {
                 },
             }
         }
-        _ => e,
+        _ => dropped(schema, f),
     }
 }
 
@@ -537,7 +534,6 @@ impl PgConnector {
             .conn
             .read("read a snapshot chunk", command + SERVER_FIRST, &sql)
             .await
-            .map_err(|e| dropped(table, e))
             .map_err(|e| chunk_error(table, e))?;
         // Each SELECT's rows follow its row description: the snapshot's, then the chunk's.
         let mut selects = messages
@@ -656,6 +652,7 @@ mod tests {
     use data_avalanche_core::{ColumnSchema, ColumnValueType, TableRef};
 
     use super::*;
+    use crate::error::server_error;
 
     /// `s.t`: `id bigint` (the key) and `extra text`.
     fn schema() -> TableSchema {
@@ -670,13 +667,29 @@ mod tests {
         .unwrap()
     }
 
+    fn failed(code: &str, message: &str) -> SqlFailure {
+        server_error(code, message, None, None)
+    }
+
+    /// The code decides, not the text: a failure of the client's own that quotes one isn't the
+    /// server's, and a server's that quotes another keeps its own (A-4).
+    #[test]
+    fn a_quoted_sqlstate_isnt_the_errors_own() {
+        let quoted = || SourceError::Permanent("TLS: a proxy said (SQLSTATE 42501)".into());
+        assert_eq!(chunk_error(&schema(), quoted().into()), quoted());
+        let other = server_error("XX000", "boom", None, Some("see (SQLSTATE 42P01)"));
+        assert!(matches!(
+            chunk_error(&schema(), other),
+            SourceError::Permanent(_)
+        ));
+    }
+
     /// A chunk query that meets a column dropped after its read plan (SQLSTATE 42703) is the plan's
     /// own finding come late: transient, so the pipeline rescans and reads again (owner ruling,
     /// Batch F concern 4). A table gone still halts it; other errors pass as they are.
     #[test]
     fn a_column_gone_under_the_query_is_transient() {
-        let gone =
-            SourceError::Permanent("column src.extra does not exist (SQLSTATE 42703)".into());
+        let gone = failed("42703", "column src.extra does not exist");
         match dropped(&schema(), gone) {
             SourceError::Transient(m) => assert!(
                 m.contains("changed under the snapshot")
@@ -685,8 +698,7 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        let table =
-            SourceError::Permanent("relation \"s.t\" does not exist (SQLSTATE 42P01)".into());
+        let table = failed("42P01", "relation \"s.t\" does not exist");
         assert!(matches!(
             dropped(&schema(), table),
             SourceError::TableHalt {
@@ -696,14 +708,14 @@ mod tests {
         ));
         // An error of our own SQL, or the server's, ends the pipeline.
         for code in ["42601", "XX000", "28000"] {
-            let other = SourceError::Permanent(format!("boom (SQLSTATE {code})"));
+            let other = failed(code, "boom");
             assert!(
                 matches!(dropped(&schema(), other), SourceError::Permanent(_)),
                 "{code}"
             );
         }
         assert!(matches!(
-            dropped(&schema(), SourceError::Transient("reset".into())),
+            dropped(&schema(), SourceError::Transient("reset".into()).into()),
             SourceError::Transient(_)
         ));
     }
@@ -715,8 +727,7 @@ mod tests {
         for code in [
             "42883", "42804", "42P22", "42704", "42501", "22P02", "22003", "22021",
         ] {
-            let e = SourceError::Permanent(format!("it failed (SQLSTATE {code})"));
-            match chunk_error(&schema(), dropped(&schema(), e)) {
+            match chunk_error(&schema(), failed(code, "it failed")) {
                 SourceError::TableHalt {
                     table,
                     reason: HaltReason::NotReplicable { reason },
@@ -737,7 +748,7 @@ mod tests {
     #[test]
     fn a_requery_error_of_the_table_ends_the_session() {
         for code in ["42501", "22P02", "42883"] {
-            let e = SourceError::Permanent(format!("it failed (SQLSTATE {code})"));
+            let e = failed(code, "it failed");
             assert!(
                 matches!(dropped(&schema(), e), SourceError::Permanent(_)),
                 "{code}"

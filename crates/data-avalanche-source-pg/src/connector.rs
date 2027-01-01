@@ -353,6 +353,7 @@ impl PgConnector {
         self.conn
             .command("list tables", catalog::relations(&client))
             .await
+            .map_err(Into::into)
     }
 
     /// `pg_class.reltuples` of `tables`, once the table was analyzed or vacuumed: before that it

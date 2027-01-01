@@ -2,7 +2,9 @@
 //! PostgreSQL's output functions print under the pinned session settings
 //! ([`crate::SESSION_OPTIONS`]): the same for a pgoutput tuple and a snapshot `::text` column.
 
-use data_avalanche_core::{ColumnValue, ColumnValueType, Decimal, DecimalError};
+use data_avalanche_core::{
+    ColumnValue, ColumnValueType, Decimal, DecimalError, civil_from_days, days_from_civil,
+};
 
 /// How one column's text becomes a value. Planned once per column from its type
 /// ([`crate::types`]).
@@ -221,32 +223,6 @@ fn bits(text: &str) -> Result<Vec<u8>, ValueError> {
     Ok(out)
 }
 
-/// Days from 1970-01-01 to the proleptic Gregorian date (astronomical year numbering).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The inverse of [`days_from_civil`] (Howard Hinnant's algorithm): `(year, month, day)`,
-/// astronomical year numbering.
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
 /// A date as PostgreSQL's ISO input reads it: `YYYY-MM-DD`, ` BC` before year 1.
 fn date_text(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
@@ -317,9 +293,9 @@ fn civil_days(date: &str, bc: bool, text: &str) -> Result<i64, ValueError> {
         digits(m, "not an ISO date:", text)?,
         digits(d, "not an ISO date:", text)?,
     );
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let (Ok(m @ 1..=12), Ok(d @ 1..=31)) = (u32::try_from(m), u32::try_from(d)) else {
         return Err(bad("not an ISO date:", text));
-    }
+    };
     // PostgreSQL's years end at 5874897 (`date`) and 4714 BC; a longer one is crafted text, and
     // would overflow the day count (DA-SRC-17).
     if y > if bc { 4714 } else { 5_874_897 } {
