@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-31
+updated: 2027-01-01
 domain: Architecture
 tags: [architecture, data-flow, pipeline, cdc, iceberg, delta-lake, multi-sink, arrow, snapshot, replication]
 sources: []
@@ -316,10 +316,12 @@ Start with a checkpoint
   3. A column still masked at commit is written from the target: the Delta MERGE updates it with
      `CASE WHEN <mask> THEN t.col ELSE s.col END`, so the stored value is kept.
   4. An insert whose masked column cannot be resolved (no target row, e.g. `snapshot_mode: never`)
-     writes NULL and increments a metric. This includes an UPDATE that changes the key when the old
-     image is no longer buffered and the before-image doesn't carry the column (REPLICA IDENTITY
-     DEFAULT or USING INDEX): the value is not copied from the old key's row. A table whose key can
-     change and that has TOAST columns needs REPLICA IDENTITY FULL or `toast_strategy: re_query`.
+     writes NULL; `data_avalanche_sink_rows_missing_values_total` counts such rows, at least (a
+     MERGE counts its inserts, not which rows they were), and the status warns once per table. This
+     includes an UPDATE that changes the key when the old image is no longer buffered and the
+     before-image doesn't carry the column (REPLICA IDENTITY DEFAULT or USING INDEX): the value is
+     not copied from the old key's row. A table whose key can change and that has TOAST columns
+     needs REPLICA IDENTITY FULL or `toast_strategy: re_query`.
 - **`re_query`** re-fetches the row over the control connection (V-077 warns on heavy snapshots).
   A fetch that fails is tried three times in all, with backoff. If every attempt fails, the
   columns stay masked and are written as under `carry_forward` (steps 3–4: the sink keeps the
@@ -416,6 +418,8 @@ Connect
 │   │         reset (Phase 4, reposition), the tables snapshotted as snapshots.mode says
 │   ├─► file no longer in SHOW BINARY LOGS, before the server's oldest → purged:
 │   │     binlog_purge_action (error | re_snapshot, G-26)
+│   ├─► <pos> past 4 GiB: the command holds 32 bits, so the server can't serve it:
+│   │     binlog_purge_action
 │   └─► COM_BINLOG_DUMP at <file>:<pos>; the dump's connection checks the same (identity,
 │         file, boundary) first, so a reconnect to another server is caught: under error it
 │         halts as above; under re_snapshot the pipeline reruns Phase 0, which plans the

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-25
+updated: 2027-01-01
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -418,7 +418,9 @@ rather than a file rewrite (in both Iceberg and Delta).
 At pipeline start (channel A): create absent tables from the queried baseline (at a replayable
 resume, a table tracked before from the cached schema, which in-order replay then evolves); for an
 existing replayable table, defer to in-order replay (B+C) and treat the startup query as a
-drift check only (§0, §3-A). If the resume point is **non-replayable** (PG slot invalidated /
+drift check only (§0, §3-A). One drift halts the table there and then: the same columns under
+another identifier. The change is Unsafe wherever it is found (§7.1), and until then rows would go
+on under the old key. If the resume point is **non-replayable** (PG slot invalidated /
 WAL recycled; MySQL binlog purged), the intervening DDL and rows are unrecoverable from the
 stream: baseline the target to the queried schema and run a **re-snapshot** of T (Phase 1),
 resuming streaming from the new snapshot point. This is also the recovery when channel D

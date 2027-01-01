@@ -35,7 +35,7 @@ key or a wrong order in the lake, and the inputs that stop a pipeline where they
 
 **Spec:**
 - `doc/specs/Data-Flow.md` (TOAST columns; Phase 2b), `System-Overview.md` (metrics),
-  `Schema_Change_Detection_and_Evolution.md` (§7.1, §8.2). **Patches S-M21n.1–4 below need approval.**
+  `Schema_Change_Detection_and_Evolution.md` (§7.1, §8.2). **Patches S-M21n.1–4 below are approved and applied.**
 - `doc/research/Type_Mapping.md` (the placeholder's forms).
 - `doc/reviews/code-review-full-20261231.md` and its triage: the findings. Evidence: V1–V9 below.
 
@@ -97,7 +97,7 @@ key or a wrong order in the lake, and the inputs that stop a pipeline where they
 **Not included:** M21o's and M21p's findings; row values in error texts (A-5, M21p); copying a moved row's
 value inside the lake; Debezium's own NULLs, which no reader can tell from real ones (D-9: documented).
 
-## Spec patches (for approval)
+## Spec patches (approved 2027-01-01, applied)
 
 - **S-M21n.1 — `Data-Flow.md`, TOAST columns, step 4.** "writes NULL and increments a metric. This includes"
   becomes:
