@@ -455,8 +455,9 @@ fn key_changed(cached: &[String], now: &[String]) -> String {
     match cached {
         [] => format!("{now}, and the sink's rows have no key: start the table afresh"),
         k => format!(
-            "{now}, and the sink's rows are keyed by ({}): start the table afresh, or name the old \
-             key in tables.primary_key and copy the table again",
+            "{now}, and the sink's rows are keyed by ({}): start the table afresh, or, if the old \
+             key's columns still identify each row, name them in tables.primary_key and copy the \
+             table again",
             k.join(", ")
         ),
     }
@@ -5911,7 +5912,8 @@ mod tests {
         assert_eq!(
             key_changed(&key(&["id", "name"]), &key(&["id"])),
             "its identifier is (id) now, and the sink's rows are keyed by (id, name): start the \
-             table afresh, or name the old key in tables.primary_key and copy the table again"
+             table afresh, or, if the old key's columns still identify each row, name them in \
+             tables.primary_key and copy the table again"
         );
         assert_eq!(
             key_changed(&[], &key(&["id"])),
@@ -5920,7 +5922,8 @@ mod tests {
         assert_eq!(
             key_changed(&key(&["id"]), &[]),
             "it has no identifier now, and the sink's rows are keyed by (id): start the table \
-             afresh, or name the old key in tables.primary_key and copy the table again"
+             afresh, or, if the old key's columns still identify each row, name them in \
+             tables.primary_key and copy the table again"
         );
     }
 

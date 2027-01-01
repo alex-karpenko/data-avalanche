@@ -110,8 +110,9 @@ changelog mode the value is NULL too, and `__data_avalanche_unchanged` names its
 
 While a table is being copied, nothing is counted or warned of for it. An update that changes a row's
 key during the copy, and leaves a large value out, can leave NULL in the row, or, rarely, another
-row's value. `REPLICA IDENTITY FULL` avoids both; `re_query` does when its read succeeds. A snapshot
-job cancelled in the middle of its copy leaves such rows as they are: copy the table again.
+row's value. `REPLICA IDENTITY FULL` avoids both; `re_query` does when its read succeeds. Until the
+copy reaches a row the table doesn't hold yet, an update of it can leave NULL too. If the job is
+cancelled first, that NULL stays, uncounted: copy the table again.
 
 **The WAL a slot holds.** A slot keeps the server's WAL until the pipeline confirms it, so a
 stopped or failing pipeline grows the server's disk. `data_avalanche_wal_lag_bytes` measures it;

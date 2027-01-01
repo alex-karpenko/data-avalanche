@@ -223,9 +223,10 @@ Collected at the release:
   `runbooks/upgrade.md`, "From 1.5.2 to 1.5.3", says how to find them before the upgrade and what to do.
 - **A changed table key halts at the start** (any source): if a table's primary key, or its
   `tables.primary_key` entry, no longer matches the key its rows were written under, the first start halts
-  the table (`UNSAFE_DDL`) instead of writing on under the old key. Start the table afresh, or name the old
-  key in `tables.primary_key` and copy the table again. A Kafka topic whose writers use different key schemas
-  halts so too, and there the second way is the right one.
+  the table (`UNSAFE_DDL`) instead of writing on under the old key. Start the table afresh, or, if the old
+  key's columns still identify each row, name them in `tables.primary_key` and copy the table again. A Kafka
+  topic whose writers use different key schemas halts so too: there the second way is the right one, if those
+  columns identify each row.
 - **Going back to 1.5.2:** a table with `INCLUDE` columns that was copied again on 1.5.3 halts there
   (`UNSAFE_DDL`) at the next rescan.
 - **Values lost during a copy** (PostgreSQL): an update that left a large value out while its row was being
@@ -255,8 +256,8 @@ Collected at the release:
   NULL for a large value the source left out, where the Delta table had no value of that row's to keep (at
   least).
 
-Tables already affected stay so: run a snapshot job for a table that was copied or rewritten under 1.5.2 or
-earlier and may be short.
+1.5.3 doesn't repair what is already in the lake. Run a snapshot job for each table one of these bugs may
+have touched.
 
 ## For the 1.5.2 release notes
 
