@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-31
+updated: 2027-01-01
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -7,8 +7,8 @@ resolves: []
 
 # v1.5 planning artifacts
 
-This folder holds the plans for building 1.5.0 and its patch releases, 1.5.1 and
-1.5.2 ("For 1.5.1" and "For 1.5.2" below). 1.5.0 is a minor release: the Kafka source,
+This folder holds the plans for building 1.5.0 and its patch releases, 1.5.1, 1.5.2 and
+1.5.3 ("For 1.5.1", "For 1.5.2" and "For 1.5.3" below). 1.5.0 is a minor release: the Kafka source,
 reading Debezium's (or our own) change topics into any sink, the console's facts about each
 pipeline's sink beside its source, and an audit of the user-facing documentation. The research behind the source is
 `doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
@@ -42,6 +42,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#141), `v1.5.1` tagged on `ec80983`, `release.yml` run 52931947896 published the images, the chart and the GitHub release (gap §123) |
 | [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Merged 2026-12-31 (#143); spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
 | [`v1.5.2-release.md`](v1.5.2-release.md) | 1.5.2's release: the refresh (`deltalake` 2.0.0 held), the Dependabot triage, the verification (an upgrade from 1.5.1 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#144), `v1.5.2` tagged on `b81b5cc`, `release.yml` run 53026180800 published the images, the chart and the GitHub release (gap §125) |
+| [`M21n-wrong-data.md`](M21n-wrong-data.md) | 1.5.3: what the code review of 1.5.2 found that puts a wrong value, key or order in the lake (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9) | Planned 2027-01-01, for approval with spec patches S-M21n.1–4. Gap v1 §126 |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -189,6 +190,21 @@ Carried, not planned:
   job still runs goes on from its cursor, and misses rows changed behind it) needs a fact not stored
   today: whether the copy was read outside the config. The snapshot-jobs runbook warns of it.
 - **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds.
+
+## For 1.5.3
+
+A patch release from `main` (Oleksii, 2027-01-01): what the
+[full code review of 1.5.2](../reviews/code-review-full-20261231.md) found wrong or unsafe, as its
+[triage](../reviews/code-review-full-20261231-triage.md) splits it. Each milestone has its own branch and PR:
+
+1. **M21n, wrong data** (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9).
+2. **M21o, ownership and liveness**: a former owner's writes, a node whose cluster task died, a pipeline no node
+   owns, timers set to zero.
+3. **M21p, the console, the API, the chart, CI and the docs.**
+4. **The release** (`v1.5.3-release.md`), by the checklist.
+
+1.6.0 takes the rest: `deltalake` 2.0.0 first, then memory, throughput, the hot path, operations, and structure
+and tests (M22a–M22f in the triage).
 
 ## For the 1.5.2 release notes
 
