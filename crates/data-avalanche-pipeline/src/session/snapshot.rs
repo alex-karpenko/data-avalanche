@@ -2859,6 +2859,60 @@ mod tests {
         );
     }
 
+    /// A job's copy of a table outside the config, halted mid-replay: the halt is recorded as a
+    /// copy's, and the copy isn't complete, though its replay's last chunk still comes.
+    #[tokio::test]
+    async fn a_copy_halted_mid_replay_isn_t_complete() {
+        let w = World::new(&["a", "x"]);
+        w.source.replaying();
+        w.source.outside_config(&t("x"));
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("x"), row(1, "x"))
+                .insert(&t("x"), row(2, "x"))
+                .insert(&t("x"), row(3, "x")),
+        );
+        w.started(&["a", "x"]).await;
+        w.request(&["x"]).await;
+        // After the first chunk (inserts 1 and 2).
+        w.source.inject_item(
+            1,
+            StreamItem::TableHalt {
+                table: t("x"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                reason: HaltReason::TableDropped,
+            },
+        );
+        let (mut core, control, status) = w.core(&chunks_of(2), &["a"]);
+        core.copies.insert(t("x"), w.source.schema(&t("x")));
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the copy is over", || {
+                !status.borrow().snapshots.contains_key(&t("x"))
+            })
+            .await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "x")));
+            let end = w.source.wal_end();
+            wait_until("the stream goes on", || {
+                status.borrow().checkpoint.as_ref() == Some(&end)
+            })
+            .await;
+        })
+        .await;
+        let halts = w.docs.halts().await.unwrap().tables;
+        assert!(
+            matches!(&halts[..], [h] if h.table == t("x") && h.copy),
+            "a copy's halt: {halts:?}"
+        );
+        assert!(st.halted.is_empty(), "a copy's halt isn't shown: {st:?}");
+        assert_eq!(doc(&w, "x").await.status, SnapshotStatus::InProgress);
+        let ids = w.ids("x");
+        assert!(
+            ids.iter().all(|id| *id <= 2),
+            "no row from after the halt: {ids:?}"
+        );
+        assert_eq!(w.ids("a"), [9]);
+    }
+
     /// A keyset cursor under a replay source starts the snapshot over, with a warning, a new
     /// run in changelog mode, and a replay from the log's start.
     #[tokio::test]

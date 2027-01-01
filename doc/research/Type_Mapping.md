@@ -771,7 +771,8 @@ type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or
 - a one-element list of its bytes in `bytea[]`;
 - a one-element list of `b68a35a7-17ad-35b3-af2a-ae46edb4545a` in `uuid[]` (Java's
   `UUID.nameUUIDFromBytes` of its bytes);
-- the 28 bytes as numbers in `int[]` and `bigint[]`.
+- the 28 bytes as numbers in `int[]` and `bigint[]`, and as day numbers in `date[]` (measured
+  against a real connector at M21n).
 
 Any other type is null, as Debezium writes it. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
 A key column that was unchanged TOAST takes the before-image's value, since the placeholder isn't

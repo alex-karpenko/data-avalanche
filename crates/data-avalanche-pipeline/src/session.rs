@@ -819,9 +819,10 @@ impl<'c> Session<'c> {
             }
             // A table already halted (by the session, channel D or the writer) keeps its halt:
             // another would replace its reason, and its `at` with one past rows the sink
-            // doesn't hold (re-review N1).
+            // doesn't hold (re-review N1). A job's copy outside the config halts too, or its last
+            // chunk would record it complete.
             StreamItem::TableHalt { table, reason, .. } => {
-                if self.schemas.contains_key(&table) {
+                if self.read_schema(&table).is_some() {
                     self.halt(table, reason)?;
                 }
             }

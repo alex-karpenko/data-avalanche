@@ -125,6 +125,11 @@ impl Replaying {
             .join(",")
     }
 
+    /// Whether a message is past what this replay reads of its partition.
+    fn past(&self, partition: u32, offset: u64) -> bool {
+        offset >= self.ends.get(&partition).copied().unwrap_or(0) || self.done.contains(&partition)
+    }
+
     fn finished(&self) -> bool {
         self.done.len() == self.ends.len()
     }
@@ -563,7 +568,7 @@ impl KafkaStream {
     fn replayed(&mut self, topic: &str, h: Held) -> Result<(), SourceError> {
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
         let end = rep.ends.get(&h.partition).copied().unwrap_or(0);
-        if h.offset >= end || rep.done.contains(&h.partition) {
+        if rep.past(h.partition, h.offset) {
             if rep.then_stream {
                 rep.held.push(h);
             }
@@ -1243,7 +1248,15 @@ impl KafkaStream {
             None => match self.decoder.decode(schema, &raw).await {
                 Ok(r) => Ok(r),
                 Err(DecodeFailure::Halt(reason)) => {
-                    self.refused.insert(topic.clone(), reason.clone());
+                    // Past a replaying partition's end the message is the stream's, held until
+                    // the replay is over: its halt mustn't take the other partitions' rows.
+                    let held = self
+                        .replays
+                        .get(&topic)
+                        .is_some_and(|r| r.past(partition, offset));
+                    if !held {
+                        self.refused.insert(topic.clone(), reason.clone());
+                    }
                     Err(reason)
                 }
                 Err(DecodeFailure::Retry(e)) => return Err(e),

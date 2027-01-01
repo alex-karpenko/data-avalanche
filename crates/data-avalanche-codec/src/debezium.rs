@@ -618,8 +618,8 @@ pub(crate) const UNAVAILABLE_UUID: [u8; 16] =
 /// An unchanged (TOAST) column's value, as Debezium 3.8 writes its placeholder (measured, K7):
 /// the text in a string or `json` column, its UTF-8 bytes in a binary one, the list of the text
 /// in a list of strings, its bytes in a list of binaries, its UUID in a list of uuids, and the
-/// bytes as numbers in a list of 32- or 64-bit integers. Every other type is null, as Debezium
-/// writes it; the column is optional in the value's schema.
+/// bytes as numbers in a list of 32- or 64-bit integers or of dates (its day numbers). Every other
+/// type is null, as Debezium writes it; the column is optional in the value's schema.
 pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
     match field.data_type() {
         DataType::Utf8 => Cell::Text(UNAVAILABLE),
@@ -628,7 +628,7 @@ pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
             DataType::Utf8 => Cell::List(vec![Cell::Text(UNAVAILABLE)]),
             DataType::Binary => Cell::List(vec![Cell::Bytes(UNAVAILABLE.as_bytes())]),
             DataType::FixedSizeBinary(16) => Cell::List(vec![Cell::Uuid(&UNAVAILABLE_UUID)]),
-            DataType::Int32 | DataType::Int64 => Cell::List(
+            DataType::Int32 | DataType::Int64 | DataType::Date32 => Cell::List(
                 UNAVAILABLE
                     .bytes()
                     .map(|b| Cell::Int(i64::from(b)))

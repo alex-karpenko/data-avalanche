@@ -2692,6 +2692,86 @@ async fn a_message_that_doesn_t_decode_mid_replay_halts_the_table_and_the_replay
     delete(&topic).await;
 }
 
+/// A message past a replaying partition's end is the stream's, not the replay's: one that doesn't
+/// decode halts the table once the replay is over, and the other partitions' rows are replayed.
+#[tokio::test]
+async fn a_bad_message_past_a_partition_s_end_leaves_the_replay_whole() {
+    require_it!();
+    let prefix = unique("kpastend");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 2).await;
+    // A transaction's marker ends partition 0's replay, so the message after it is read before
+    // the replay's tick pauses the partition.
+    let txn = transactional_producer(&prefix);
+    txn.begin_transaction().unwrap();
+    send(&txn, &topic, 0, json!({"op": "c", "id": 0})).await;
+    txn.commit_transaction(T).unwrap();
+    let p = producer();
+    send_garbage(&p, &topic, 0).await;
+    let mut c = connector(&pipeline(&prefix, "public.*", ""));
+    c.replay_poll = Duration::from_secs(3);
+    let table = TableRef::new("public", "orders");
+    // The checkpoint is past the marker, and past partition 1's rows, which arrive below.
+    let mut from = KafkaOffsets::new();
+    from.set(&topic, 0, at(2, None));
+    from.set(&topic, 1, at(3, None));
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(from)),
+            &[schema_of(&table)],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: true,
+                limit: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut got = items(&mut s, 1).await;
+    // The bad message is read now: it is held, and gives nothing.
+    while let Ok(item) = tokio::time::timeout(Duration::from_millis(500), s.next()).await {
+        got.push(item.unwrap());
+    }
+    for i in 1..=3 {
+        send(&p, &topic, 1, json!({"op": "c", "id": i})).await;
+    }
+    while !got
+        .iter()
+        .any(|i| matches!(i, StreamItem::TableHalt { .. }))
+    {
+        got.extend(items(&mut s, 1).await);
+    }
+    let replayed: usize = got
+        .iter()
+        .map(|i| match i {
+            StreamItem::Replay(c) => c.events.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(replayed, 4, "every row of the replay: {got:#?}");
+    assert!(
+        got.iter()
+            .any(|i| matches!(i, StreamItem::Replay(c) if c.next.is_none())),
+        "the replay ended first: {got:#?}"
+    );
+    assert!(
+        matches!(
+            got.last(),
+            Some(StreamItem::TableHalt {
+                seq: SourceSeq::Kafka {
+                    partition: 0,
+                    offset: 2
+                },
+                ..
+            })
+        ),
+        "the stream's message halts: {got:#?}"
+    );
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
 /// A replay ends on its last message, not only at its position tick: with the tick an hour
 /// away, the last chunk still comes. That message is the one before the position, which takes
 /// its timestamp as the partition's fingerprint, in a `KeepAlive` after the last chunk (R12).
