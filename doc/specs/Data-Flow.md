@@ -323,12 +323,12 @@ Start with a checkpoint
      the column is written NULL, and counted by the Delta sink as in step 4.
   4. An insert whose masked column cannot be resolved (no target row, e.g. `snapshot_mode: never`)
      writes NULL; `data_avalanche_sink_rows_missing_values_total` counts such rows, at least (a
-     MERGE counts its inserts, not which rows they were), and the status warns once per table. While
-     a table is copied in chunks, nothing is counted or said for it. This
+     MERGE counts its inserts, not which rows they were), and the status warns once per table. This
      includes an UPDATE that changes the key when the old image is no longer buffered and the
      before-image doesn't carry the column (REPLICA IDENTITY DEFAULT or USING INDEX): the value is
      not copied from the old key's row. A table whose key can change and that has TOAST columns
-     needs REPLICA IDENTITY FULL or `toast_strategy: re_query`.
+     needs REPLICA IDENTITY FULL or `toast_strategy: re_query`. While a table is copied in chunks,
+     nothing is counted or said for it.
 - **`re_query`** re-fetches the row over the control connection (V-077 warns on heavy snapshots).
   A fetch that fails is tried three times in all, with backoff. If every attempt fails, the
   columns stay masked and are written as under `carry_forward` (steps 3–4: the sink keeps the

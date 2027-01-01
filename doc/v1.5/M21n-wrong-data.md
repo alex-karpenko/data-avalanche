@@ -451,7 +451,7 @@ Proposed 2027-01-01, approved by Oleksii and applied 2027-01-02, all in `doc/spe
   > The target's row must be the changed row: where the same flush deletes the key and moves another row onto
   > it, the column is written NULL, and counted by the Delta sink as in step 4.
 
-  and step 4, after "…warns once per table.":
+  and step 4, at its end (first put after "…warns once per table.", moved with Oleksii's approval):
   > While a table is copied in chunks, nothing is counted or said for it.
 - **S-M21n.6**, Phase 1 step 2c, after "the stream already has the newer change.":
   > Where the logged changes left a large value out (TOAST columns, Phase 2a) that the chunk's row holds, the
