@@ -649,6 +649,7 @@ mod tests {
             snapshot: false,
             reposition: false,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         }
     }
 

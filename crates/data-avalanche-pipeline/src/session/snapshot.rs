@@ -262,6 +262,15 @@ impl Snapshots {
         self.tables.keys()
     }
 
+    /// The tables whose copy still has chunks to come.
+    pub(super) fn copying(&self) -> BTreeSet<TableRef> {
+        self.tables
+            .iter()
+            .filter(|(_, s)| !s.done)
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
     /// Each running snapshot's progress so far.
     pub(super) fn progress(&self) -> impl Iterator<Item = (TableRef, SnapshotProgress)> + '_ {
         self.tables.iter().map(|(t, s)| {
@@ -1164,6 +1173,53 @@ mod tests {
             docs,
             [Some("x"), Some("new"), Some("x")].map(|d| d.map(String::from))
         );
+    }
+
+    /// A masked update of a row not copied yet is inserted with NULL, and a later chunk fills
+    /// it: while a table is being copied nothing is counted or warned of. After the copy the same
+    /// update is.
+    #[tokio::test]
+    async fn a_table_being_copied_neither_counts_nor_warns() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=2));
+        w.request(&["a"]).await;
+        w.source.hold_reads();
+        let (core, control, status) = w.core(&chunks_of(1), &["a"]);
+        let masked = |id| {
+            FakeTxn::new().update(
+                &t("a"),
+                Row(vec![
+                    ("id".into(), ColumnValue::Int64(id)),
+                    ("doc".into(), ColumnValue::Unchanged),
+                ]),
+            )
+        };
+        let warned = |st: &WorkerStatus| st.warnings.iter().any(|w| w.contains("rows hold NULL"));
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the first chunk is being read", || {
+                w.source.reads(&t("a")) == 1
+            })
+            .await;
+            w.source.commit(masked(2));
+            wait_until("the update is in before its row's chunk", || {
+                w.text("a", "doc") == [None]
+            })
+            .await;
+            w.source.release_reads();
+            snapshot_done(&w, &status, "a").await;
+            let x = || Some("x".to_owned());
+            assert_eq!(w.text("a", "doc"), [x(), x()]);
+            assert_eq!(w.ears.rows_missing(), 0);
+            assert!(!warned(&status.borrow()), "{:?}", status.borrow().warnings);
+            // A row the copy never saw: the lake holds nothing to keep.
+            w.source.load(&t("a"), rows(5..=5));
+            w.source.commit(masked(5));
+            wait_until("the row is in", || w.ids("a") == [1, 2, 5]).await;
+        })
+        .await;
+        assert_eq!(w.ears.rows_missing(), 1);
+        assert!(warned(&st), "{:?}", st.warnings);
     }
 
     /// DA-SNAP-9: a synchronous commit is streamed, and applied, before a chunk read issued after

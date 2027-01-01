@@ -43,6 +43,9 @@ pub(crate) struct Job {
     pub snapshots: Vec<TableSnapshotDoc>,
     /// Schemas whose change this flush's checkpoint covers.
     pub schemas: Vec<TableSchema>,
+    /// The tables being copied when the flush was handed on: a row inserted without a value is
+    /// filled by a later chunk, so their commits report none missing.
+    pub copying: BTreeSet<TableRef>,
     /// The rows this job holds of `buffer_capacity_rows`; released once it is durable.
     pub permit: Option<OwnedSemaphorePermit>,
 }
@@ -173,7 +176,8 @@ impl Writer {
             }
             let table = changes.table().clone();
             let at = changes.position().start.clone();
-            match self.commit(changes).await? {
+            let copying = job.copying.contains(&table);
+            match self.commit(changes, copying).await? {
                 Some(detail) => {
                     let halt = TableHalt {
                         copy: self.ctx.copies.contains(&table),
@@ -217,7 +221,11 @@ impl Writer {
     /// Commits one change set or appends one log, retrying a transient failure. `Some(detail)`
     /// when the sink refused it as permanent: the table halts. Its span records the attempts and
     /// how it ended.
-    async fn commit(&mut self, changes: TableChanges) -> Result<Option<String>, WorkerError> {
+    async fn commit(
+        &mut self,
+        changes: TableChanges,
+        copying: bool,
+    ) -> Result<Option<String>, WorkerError> {
         let rows = changes.rows();
         let span = tracing::info_span!(
             "sink.commit",
@@ -226,13 +234,14 @@ impl Writer {
             attempts = Empty,
             outcome = Empty,
         );
-        self.attempts(changes, rows).instrument(span).await
+        self.attempts(changes, rows, copying).instrument(span).await
     }
 
     async fn attempts(
         &mut self,
         changes: TableChanges,
         rows: u64,
+        copying: bool,
     ) -> Result<Option<String>, WorkerError> {
         let table = changes.table().clone();
         let snapshot = changes.snapshot();
@@ -267,7 +276,10 @@ impl Writer {
                 observer.commit_failed();
             }
             match outcome {
-                Ok(CommitOutcome::Committed { version, cost }) => {
+                Ok(CommitOutcome::Committed { version, mut cost }) => {
+                    if copying {
+                        cost.rows_missing = 0;
+                    }
                     let _ = self.events.send(WriterEvent::Committed(TableCommit {
                         table: table.clone(),
                         rows,
@@ -510,6 +522,7 @@ mod tests {
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
+            copying: BTreeSet::new(),
             permit: None,
         }
     }
@@ -588,6 +601,7 @@ mod tests {
             halts: vec![],
             snapshots: vec![],
             schemas: vec![],
+            copying: BTreeSet::new(),
             permit: None,
         };
         let events = r.run(vec![j], Arc::new(NoHooks)).await;

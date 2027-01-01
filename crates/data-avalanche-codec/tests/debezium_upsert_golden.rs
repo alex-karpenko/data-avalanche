@@ -201,6 +201,7 @@ fn change_sets(log: &TableChangeLog) -> Vec<TableChangeSet> {
         snapshot: false,
         reposition: false,
         moved_unchanged: 0,
+        nulled_unchanged: 0,
     };
     for b in &log.events {
         let before = b

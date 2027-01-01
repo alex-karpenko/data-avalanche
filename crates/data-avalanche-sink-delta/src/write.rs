@@ -318,14 +318,18 @@ pub async fn merge(
 }
 
 /// The rows a MERGE that inserted `inserted` rows left without a value the source didn't send
-/// ([`data_avalanche_core::CommitCost::rows_missing`]): the moved rows, or the inserts past the
-/// upserts that came whole, whichever is more. Both are bounds from below.
+/// ([`data_avalanche_core::CommitCost::rows_missing`]). The rows the buffer already wrote NULL are
+/// counted exactly. Of the masked ones it takes the larger of two counts: the moved rows, and the
+/// inserts past the upserts that came whole. Both are bounds from below, with one exception: where
+/// the table already holds a moved row (a replay under other flush bounds), the moved rows' count
+/// can take another of the MERGE's inserts for it.
 pub fn rows_missing(cs: &TableChangeSet, inserted: u64) -> u64 {
     let masked: u64 = cs.upserts.iter().map(masked_rows).sum();
     let whole = cs.upsert_rows() as u64 - masked;
-    (cs.moved_unchanged as u64)
+    let masked_missing = (cs.moved_unchanged as u64)
         .min(inserted)
-        .max(inserted.saturating_sub(whole))
+        .max(inserted.saturating_sub(whole));
+    cs.nulled_unchanged as u64 + masked_missing
 }
 
 /// The rows of an upsert batch with a value masked unchanged.

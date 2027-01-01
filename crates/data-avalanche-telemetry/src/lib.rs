@@ -3,8 +3,8 @@
 //!
 //! Every pipeline series carries `{pipeline, source_host, source_db}`; a `table` label is added
 //! only with `sink.metrics.per_table`, and only to `snapshot_rows_done`, `snapshot_state`,
-//! `rows_written` and the MERGE cost (`sink_merge_files_rewritten`, `sink_merge_rows_copied`,
-//! `sink_merge_wait_seconds`).
+//! `rows_written`, `sink_rows_missing_values` and the MERGE cost (`sink_merge_files_rewritten`,
+//! `sink_merge_rows_copied`, `sink_merge_wait_seconds`).
 //! The sink's commit series add `sink_type`. Counter families get the OpenMetrics `_total` suffix
 //! on their samples (`data_avalanche_source_reconnects_total`).
 

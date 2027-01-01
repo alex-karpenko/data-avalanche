@@ -1085,6 +1085,39 @@ mod tests {
         );
     }
 
+    /// DA-FLOW-12: a large transaction split between a delete and a move onto its key. The first
+    /// slice removes the row, so the second has nothing to keep and nothing to overwrite: the
+    /// moved row stays masked, and is inserted (and counted) as any moved row.
+    #[test]
+    fn a_split_between_a_delete_and_a_move_leaves_the_row_masked() {
+        let t0 = Instant::now();
+        let mut a = acc(only_time(60));
+        a.set_txn_limits(split_every(1));
+        a.begin(1, any_txn()).unwrap();
+        let key = |id| Row(vec![("id".into(), ColumnValue::Int64(id))]);
+        let delete = CdcEvent {
+            op: Op::Delete,
+            before: Some(key(1)),
+            after: None,
+            ..insert("a", 1, 1, 1)
+        };
+        a.apply(&delete, t0).unwrap();
+        a.split().unwrap();
+        let moved = CdcEvent {
+            op: Op::Update,
+            before: Some(key(2)),
+            after: Some(Row(vec![
+                ("id".into(), ColumnValue::Int64(1)),
+                ("doc".into(), ColumnValue::Unchanged),
+            ])),
+            ..insert("a", 1, 2, 1)
+        };
+        a.apply(&moved, t0).unwrap();
+        let second = a.split().unwrap();
+        let cs = &second.change_sets[0];
+        assert_eq!((cs.moved_unchanged, cs.nulled_unchanged), (1, 0));
+    }
+
     #[test]
     fn slices_pin_the_checkpoint_at_the_transaction_start() {
         let t0 = Instant::now();

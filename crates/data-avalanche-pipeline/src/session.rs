@@ -1439,6 +1439,7 @@ impl<'c> Session<'c> {
         }
         // A slice of a large transaction leaves the rest of it to wait.
         self.unflushed_since = self.open_since;
+        let copying = self.snaps.copying();
         let job = Job {
             pipeline: self.core.settings.lineage.pipeline.clone(),
             changes,
@@ -1452,6 +1453,7 @@ impl<'c> Session<'c> {
             halts: std::mem::take(&mut self.halts),
             snapshots: self.snaps.take_docs(self.handed),
             schemas,
+            copying,
             permit: None,
         };
         self.submitted = checkpoint;

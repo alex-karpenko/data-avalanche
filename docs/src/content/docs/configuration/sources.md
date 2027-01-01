@@ -99,9 +99,11 @@ says; the other tables stream on.
 With `carry_forward` there is sometimes no value to keep: the Delta table doesn't hold the row
 (under `snapshots.mode: never`, an update of a row that was never copied), or the update changed
 the row's key. The row then gets NULL for the large value. The pipeline's status warns, and
-`data_avalanche_sink_rows_missing_values_total` counts such rows (at least this many). To avoid
+`data_avalanche_sink_rows_missing_values_total` counts such rows (at least this many). The same
+happens when one flush deletes a key and then moves another row to it. To avoid
 it, set `REPLICA IDENTITY FULL` on the table, or use `re_query`. A
 [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) fills the rows that already hold NULL.
+Nothing is counted or warned of for a table while it is being copied.
 
 **The WAL a slot holds.** A slot keeps the server's WAL until the pipeline confirms it, so a
 stopped or failing pipeline grows the server's disk. `data_avalanche_wal_lag_bytes` measures it;

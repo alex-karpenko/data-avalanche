@@ -649,13 +649,15 @@ mod tests {
     #[test]
     fn rows_without_a_value_warn_once_a_table() {
         let mut st = WorkerStatus::default();
-        for (secs, missing) in [(1, 0), (2, 3), (3, 1)] {
+        for (table, secs, missing) in [("t", 1, 0), ("t", 2, 3), ("u", 3, 1), ("t", 4, 1)] {
             let mut c = commit(5, false, secs);
+            c.table = TableRef::new("public", table);
             c.cost.rows_missing = missing;
             st.committed(&c);
         }
-        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
-        assert!(st.warnings[0].starts_with("table public.t: rows hold NULL"));
-        assert!(st.warnings[0].contains("REPLICA IDENTITY FULL"));
+        assert_eq!(st.warnings.len(), 2, "{:?}", st.warnings);
+        assert!(st.warnings[0].starts_with("table public.u: rows hold NULL"));
+        assert!(st.warnings[1].starts_with("table public.t: rows hold NULL"));
+        assert!(st.warnings[1].contains("REPLICA IDENTITY FULL"));
     }
 }

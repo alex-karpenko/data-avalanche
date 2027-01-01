@@ -839,6 +839,7 @@ mod tests {
                 position: at.clone(),
                 seq: SourceSeq::Pg(Lsn(0)),
                 moved: false,
+                held: Default::default(),
             }],
             &Lineage {
                 source_db: "shop".into(),
@@ -863,6 +864,7 @@ mod tests {
             snapshot: false,
             reposition: false,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         };
         w.sink.commit(cs, marked.clone()).await.unwrap();
         let ids = || {

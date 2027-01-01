@@ -81,6 +81,11 @@ pub struct TableChangeSet {
     /// deleted or moved away from isn't counted, since the target may hold it. The sink reports
     /// the rows it wrote so ([`crate::CommitCost::rows_missing`]).
     pub moved_unchanged: usize,
+    /// The upserts written with NULL for an unchanged value because the row the target holds
+    /// under their key isn't the one the value belongs to: the buffer deleted that key and moved
+    /// another row onto it. Their masks are cleared. [`crate::CommitCost::rows_missing`] counts
+    /// them too.
+    pub nulled_unchanged: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -316,6 +321,7 @@ mod tests {
             snapshot: false,
             reposition: false,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         }
     }
 

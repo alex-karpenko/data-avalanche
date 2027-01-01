@@ -99,7 +99,9 @@ impl MemTable {
         Ok(())
     }
 
-    fn apply(&mut self, cs: &TableChangeSet) -> Result<(), SinkError> {
+    /// Applies `cs`; returns the rows it left without a value ([`CommitCost::rows_missing`]).
+    fn apply(&mut self, cs: &TableChangeSet) -> Result<u64, SinkError> {
+        let mut missing = cs.nulled_unchanged as u64;
         if cs.truncate {
             self.rows.clear();
         }
@@ -122,6 +124,9 @@ impl MemTable {
                 .collect();
             for (i, key) in keys.into_iter().enumerate() {
                 let old = self.rows.get(&key);
+                if old.is_none() && masks.iter().flatten().any(|m| m.value(i)) {
+                    missing += 1;
+                }
                 let row = self
                     .schema
                     .fields()
@@ -138,7 +143,7 @@ impl MemTable {
                 self.rows.insert(key, row);
             }
         }
-        Ok(())
+        Ok(missing)
     }
 
     fn add_column(&mut self, field: Field) {
@@ -565,7 +570,7 @@ impl Sink for MemorySink {
             }
         }
         t.check_columns(&cs.identifier, &cs.schema)?;
-        t.apply(&cs)?;
+        let rows_missing = t.apply(&cs)?;
         t.version += 1;
         // The stored position is the union of the prior one and this commit's (Data-Flow Phase 4),
         // or a reposition's own.
@@ -579,10 +584,14 @@ impl Sink for MemorySink {
             committed_position,
             ..marker
         });
-        // The reference sink keeps no files: it doesn't measure a commit's cost.
+        // The reference sink keeps no files: of a commit's cost it knows the rows left without a
+        // value, exactly.
         Ok(CommitOutcome::Committed {
             version: t.version,
-            cost: CommitCost::default(),
+            cost: CommitCost {
+                rows_missing,
+                ..CommitCost::default()
+            },
         })
     }
 
@@ -742,6 +751,7 @@ mod tests {
             snapshot: false,
             reposition: false,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         }
     }
 

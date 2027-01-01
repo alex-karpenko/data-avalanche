@@ -851,9 +851,10 @@ mod tests {
     use data_avalanche_core::position::Lsn;
 
     use super::*;
-    use crate::test_support::{change_set, local, marker, orders, spec, upserts};
+    use crate::test_support::{change_set, deletes, local, marker, orders, spec, upserts};
     use crate::{NtzAs, TableDefaults};
-    use data_avalanche_core::upsert_schema;
+    use arrow_array::Array;
+    use data_avalanche_core::{TableSchema, upsert_schema};
 
     fn sink(dir: &tempfile::TempDir) -> DeltaSink {
         DeltaSink::new(DeltaSinkConfig {
@@ -1706,6 +1707,48 @@ mod tests {
         assert_eq!(
             commit(50, &[(6, None), (1, Some("d"))], &[true, false], 1).await,
             0
+        );
+    }
+
+    /// DA-FLOW-12: a row moved onto a key the same change set's buffer deleted arrives with
+    /// NULL, unmasked: the table holds NULL, not the deleted row's value, and the commit counts
+    /// it. The column is NOT NULL at the source and nullable in the table, as every column
+    /// outside the identifier is.
+    #[tokio::test]
+    async fn a_row_moved_onto_a_deleted_key_is_null_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sink(&dir);
+        let mut columns = orders().columns().to_vec();
+        columns[1] = columns[1].clone().not_null();
+        let schema =
+            TableSchema::new(orders().table().clone(), columns, vec!["id".into()]).unwrap();
+        s.ensure_table(&spec(&schema)).await.unwrap();
+        let full = upsert_schema(&schema);
+        let first = change_set(
+            10,
+            vec![upserts(
+                &full,
+                &[(1, Some("a")), (2, Some("b"))],
+                Some(&[false, false]),
+            )],
+            vec![],
+        );
+        s.commit(first.clone(), marker(1, &first)).await.unwrap();
+        let mut moved = change_set(
+            20,
+            vec![upserts(&full, &[(1, None)], Some(&[false]))],
+            vec![deletes(&[2])],
+        );
+        moved.nulled_unchanged = 1;
+        match s.commit(moved.clone(), marker(1, &moved)).await.unwrap() {
+            CommitOutcome::Committed { cost, .. } => assert_eq!(cost.rows_missing, 1),
+            other => panic!("{other:?}"),
+        }
+        let content = s.content(orders().table()).await.unwrap().unwrap();
+        assert_eq!(content.num_rows(), 1);
+        assert!(
+            content.column_by_name("doc").unwrap().is_null(0),
+            "{content:?}"
         );
     }
 }

@@ -163,7 +163,12 @@ pub(crate) type Evolved = (String, Vec<String>, Option<String>);
 
 /// An observer that keeps what it hears, in order.
 #[derive(Debug, Default)]
-pub(crate) struct Ears(Mutex<Vec<Heard>>, Mutex<Vec<Duration>>, Mutex<Vec<Evolved>>);
+pub(crate) struct Ears(
+    Mutex<Vec<Heard>>,
+    Mutex<Vec<Duration>>,
+    Mutex<Vec<Evolved>>,
+    Mutex<u64>,
+);
 
 impl Ears {
     /// Each evolve heard.
@@ -173,6 +178,11 @@ impl Ears {
 
     pub fn heard(&self) -> Vec<Heard> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// The rows every `committed` reported as left without a value.
+    pub fn rows_missing(&self) -> u64 {
+        *self.3.lock().unwrap()
     }
 
     /// The time each `committed` reported, in order.
@@ -186,7 +196,8 @@ impl Observer for Ears {
         self.0.lock().unwrap().push(Heard::Flushed { rows });
     }
 
-    fn committed(&self, table: &TableRef, rows: u64, _: CommitCost, took: Duration) {
+    fn committed(&self, table: &TableRef, rows: u64, cost: CommitCost, took: Duration) {
+        *self.3.lock().unwrap() += cost.rows_missing;
         self.1.lock().unwrap().push(took);
         self.0.lock().unwrap().push(Heard::Committed {
             table: table.to_string(),

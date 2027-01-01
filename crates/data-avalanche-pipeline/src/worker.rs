@@ -530,6 +530,7 @@ async fn commit_empty(
             snapshot: matches!(kind, Empty::Truncate { .. }),
             reposition: kind == Empty::Reposition,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         }),
         // A changelog records a truncate as one event (D-M19a.6), a reposition as a bare marker.
         // The log's upsert schema is the sink table's without the before-image and the masks,
@@ -6104,6 +6105,7 @@ mod tests {
             snapshot: false,
             reposition: true,
             moved_unchanged: 0,
+            nulled_unchanged: 0,
         };
         w.sink.commit(cs, marked.clone()).await.unwrap();
         marked
