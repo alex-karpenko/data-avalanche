@@ -856,43 +856,46 @@ async fn a_fetch_that_waited_for_a_rewrite_reads_the_rows() {
     });
     let c = std::sync::Arc::new(connector(&p));
     let key = |id: i32| Row(vec![("id".into(), V::Int32(id))]);
-    let locker = admin().await;
-    locker
-        .batch_execute(&format!(
-            "BEGIN; SET LOCAL search_path = {}; {REWRITE}",
-            n.schema
-        ))
-        .await
-        .unwrap();
-    let read = tokio::spawn({
-        let (c, t) = (c.clone(), t.clone());
-        async move { c.fetch_rows(&t, &[key(1), key(2)], None).await }
-    });
-    // The fetch is waiting for the table the ALTER holds.
-    let mut waiting = false;
-    for _ in 0..100 {
-        let blocked: i64 = a
-            .query_one(
-                "SELECT count(*) FROM pg_catalog.pg_locks
-                  WHERE NOT granted AND relation = to_regclass($1)::oid",
-                &[&format!("{}.t", n.schema)],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        waiting = blocked > 0;
-        if waiting {
-            break;
+    // Fallible, not panicking, so the role is dropped whatever happens.
+    let run: Result<(bool, usize), Box<dyn std::error::Error + Send + Sync>> = async {
+        let locker = admin().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL search_path = {}; {REWRITE}",
+                n.schema
+            ))
+            .await?;
+        let read = tokio::spawn({
+            let (c, t) = (c.clone(), t.clone());
+            async move { c.fetch_rows(&t, &[key(1), key(2)], None).await }
+        });
+        // The fetch is waiting for the table the ALTER holds.
+        let mut waiting = false;
+        for _ in 0..100 {
+            let blocked: i64 = a
+                .query_one(
+                    "SELECT count(*) FROM pg_catalog.pg_locks
+                      WHERE NOT granted AND relation = to_regclass($1)::oid",
+                    &[&format!("{}.t", n.schema)],
+                )
+                .await?
+                .get(0);
+            waiting = blocked > 0;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        locker.batch_execute("COMMIT").await?;
+        Ok((waiting, read.await??.len()))
     }
-    locker.batch_execute("COMMIT").await.unwrap();
-    let rows = read.await.unwrap();
+    .await;
     drop(c);
     cleanup(&a, &n).await;
     a.batch_execute("DROP ROLE it_fetch_reader").await.unwrap();
+    let (waiting, rows) = run.unwrap();
     assert!(waiting, "the fetch never waited for the rewrite");
-    assert_eq!(rows.map(|r| r.len()), Ok(2));
+    assert_eq!(rows, 2);
 }
 
 /// A role needs no `SELECT` on a whole table to copy it: grants on its columns are enough. A chunk
@@ -931,13 +934,22 @@ async fn a_role_with_column_grants_only_reads_a_chunk() {
         ),
     });
     let c = connector(&p);
-    assert_eq!(tables.len(), 2);
+    // The role is dropped before anything is asserted, so a failure leaves none behind.
+    let mut read = vec![];
     for t in &tables {
         let chunk = c.read_chunk(t, None, 10).await;
-        assert_eq!(chunk.map(|c| c.rows.len()), Ok(2), "{}", t.table());
+        read.push((t.table().name.clone(), chunk.map(|c| c.rows.len())));
     }
     cleanup(&a, &n).await;
     a.batch_execute("DROP ROLE it_chunk_reader").await.unwrap();
+    read.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        read,
+        [
+            ("by_column".to_owned(), Ok(2)),
+            ("by_table".to_owned(), Ok(2))
+        ]
+    );
 }
 
 /// DA-SNAP-12: chunk reads run on connections of their own, so a read that waits (here on a

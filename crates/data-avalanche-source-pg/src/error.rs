@@ -91,9 +91,10 @@ fn chain(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-/// A query's failure: its class, and the server's SQLSTATE, `None` for the client's own failures.
-/// A caller that narrows the class reads the code here, never out of the text (A-4); any other
-/// takes the class (`?`).
+/// A query's failure: its class, and the server's SQLSTATE. `None` for the client's own failures,
+/// and for a connection that can't be made, also when the server refuses it: that is the source's
+/// failure, not the query's. A caller that narrows the class reads the code here, never out of the
+/// text; any other takes the class (`?`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SqlFailure {
     pub code: Option<Box<str>>,

@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -67,6 +68,9 @@ pub struct PgConnector {
     /// `pg_type` rows fetched so far.
     pub(crate) types: Mutex<TypeCatalog>,
     live: std::sync::Mutex<Live>,
+    /// The last `re_query` fetch gave up waiting to see its transaction: the next ones wait a
+    /// short time only, until one sees its own.
+    pub(crate) unseen: AtomicBool,
 }
 
 impl PgConnector {
@@ -85,6 +89,7 @@ impl PgConnector {
         Ok(Self {
             pipeline: pipeline.clone(),
             live: std::sync::Mutex::new(Live::of(&pg, &pipeline.tables)),
+            unseen: AtomicBool::new(false),
             pg,
             conn: Connector::new(source)?,
             types: Mutex::new(TypeCatalog::new()),

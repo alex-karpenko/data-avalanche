@@ -398,8 +398,9 @@ async fn a_changelog_pipeline_tracks_a_keyless_table_with_an_index_identity() {
     cleanup(&a, &n).await;
 }
 
-/// An index's `INCLUDE` columns aren't its key (C-12): the identifier is the primary key's own
-/// columns, a nullable included column halts nothing, and the identity index reads the same way.
+/// An index's `INCLUDE` columns aren't its key (DA-SRC-52): the identifier is the primary key's own
+/// columns, a nullable included column halts nothing, and the identity index reads the same way. A
+/// `tables.primary_key` that names an included column isn't inside the replica identity.
 #[tokio::test]
 async fn an_index_s_included_columns_arent_its_key() {
     require_it!();
@@ -410,17 +411,30 @@ async fn an_index_s_included_columns_arent_its_key() {
         "CREATE TABLE t (id int, name text COLLATE \"C\", PRIMARY KEY (id) INCLUDE (name));
          CREATE TABLE k (code text COLLATE \"C\" NOT NULL, region int NOT NULL, note text);
          CREATE UNIQUE INDEX k_code ON k (region, code COLLATE \"POSIX\") INCLUDE (note);
-         ALTER TABLE k REPLICA IDENTITY USING INDEX k_code;",
+         ALTER TABLE k REPLICA IDENTITY USING INDEX k_code;
+         CREATE TABLE named (id int, name text COLLATE \"C\" NOT NULL,
+                             PRIMARY KEY (id) INCLUDE (name));",
     )
     .await;
     let p = pipeline(
         &n,
-        &["t", "k"],
-        &format!("      primary_key: {{ {}.k: [region, code] }}", n.schema),
+        &["t", "k", "named"],
+        &format!(
+            "      primary_key: {{ {s}.k: [region, code], {s}.named: [id, name] }}",
+            s = n.schema
+        ),
         "",
     );
     let r = connector(&p).resolve_tables().await.expect("resolve");
-    assert!(r.halted.is_empty(), "{:?}", r.halted);
+    assert_eq!(
+        r.halted,
+        [(
+            n.table("named"),
+            HaltReason::IdentifierNotInReplicaIdentity {
+                missing: vec!["name".into()]
+            }
+        )]
+    );
     let identifier = |name: &str| {
         let t = r.tables.iter().find(|s| s.table() == &n.table(name));
         t.expect("tracked").identifier().to_vec()
@@ -430,7 +444,7 @@ async fn an_index_s_included_columns_arent_its_key() {
     cleanup(&a, &n).await;
 }
 
-/// A table's columns and its key are read in one statement (C-19): while its key column is renamed
+/// A table's columns and its key are read in one statement (DA-SRC-57): while its key column is renamed
 /// back and forth, no read pairs the columns of one moment with the key of another.
 #[tokio::test]
 async fn a_rename_never_splits_a_table_s_description() {

@@ -379,9 +379,9 @@ pub(crate) const NOT_NULL: &str = "(a.attnotnull AND NOT EXISTS (
 
 /// Describes the tables with these OIDs in one statement, so each table's columns and keys are of
 /// one snapshot of the catalog: a column renamed between two would leave a key naming a column the
-/// table doesn't have (C-19). An OID with no table is left out (the table was dropped).
+/// table doesn't have (DA-SRC-57). An OID with no table is left out (the table was dropped).
 ///
-/// An index's key columns are its first `indnkeyatts`: `INCLUDE` columns follow them (C-12).
+/// An index's key columns are its first `indnkeyatts`: `INCLUDE` columns follow them (DA-SRC-52).
 pub async fn describe(
     client: &Client,
     oids: &[u32],

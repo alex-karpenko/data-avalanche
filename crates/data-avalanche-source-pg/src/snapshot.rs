@@ -10,10 +10,14 @@
 //! they write: the pipeline orders a chunk against the stream by transaction visibility, not by
 //! WAL position (DA-SNAP-9).
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use data_avalanche_core::{
     Chunk, ChunkVisibility, ColumnValue, HaltReason, InFlightTxn, KeysetCursor, Row, SourceError,
     TableSchema, XidSnapshot, identifier_values,
 };
+use tokio::time::Instant;
 use tokio_postgres::SimpleQueryMessage;
 
 use crate::catalog::{NOT_NULL, load_types, table_key};
@@ -26,6 +30,12 @@ use crate::value::{self, Decode, ValueError, text_of};
 
 /// Keys per `fetch_rows` statement, which bounds its size.
 pub const FETCH_BATCH: usize = 1000;
+
+/// How long a `re_query` fetch waits to see its transaction, and how often it looks.
+const SEEN_WAIT: Duration = Duration::from_secs(1);
+const SEEN_POLL: Duration = Duration::from_millis(20);
+/// The same wait after one in vain.
+const SEEN_WAIT_AGAIN: Duration = Duration::from_millis(100);
 
 /// How to read one column of a table.
 #[derive(Debug, Clone, PartialEq)]
@@ -562,7 +572,8 @@ impl PgConnector {
     ///
     /// The rows are decoded with a plan read from the catalog before the transaction. A column
     /// altered in between makes the read transient, whether the old plan fails on the new values
-    /// or reads them as other ones.
+    /// or reads them as other ones. Without the lock that is sure only for an `ALTER TABLE` committed
+    /// before the snapshot: the values of one the `SELECT` waits for can be read as other ones.
     pub async fn read_chunk(
         &self,
         table: &TableSchema,
@@ -718,10 +729,11 @@ impl PgConnector {
     /// The current rows of these keys (`toast_strategy: re_query`, Q-M5-6), [`FETCH_BATCH`] keys
     /// per statement. A key with no row is left out; rows come in no particular order.
     ///
-    /// With `xid`, fails transiently while the reads don't see that transaction (DA-SRC-59): the
-    /// stream can deliver a commit before other sessions see it, as with a synchronous standby
-    /// that hasn't confirmed, and the rows would be the ones from before it. A transaction seen
-    /// once stays seen, so one check before the reads covers them all.
+    /// With `xid`, the reads wait until they see that transaction, and fail transiently when they
+    /// still don't (DA-SRC-59, [`Self::wait_seen`]): the stream can deliver a commit before other
+    /// sessions see it, as with a synchronous standby that hasn't confirmed, and the rows would be
+    /// the ones from before it. A transaction seen once stays seen, so one wait before the reads
+    /// covers them all.
     pub async fn fetch_rows(
         &self,
         table: &TableSchema,
@@ -731,23 +743,15 @@ impl PgConnector {
         if keys.is_empty() {
             return Ok(vec![]);
         }
+        if let Some(xid) = xid {
+            self.wait_seen(table, xid).await?;
+        }
         let columns = read_plan(self, table).await?.columns;
         let key_cols = key_columns(table, &columns);
         let left: Vec<String> = key_cols
             .iter()
             .map(|c| format!("{ALIAS}.{}", ident(&c.name)))
             .collect();
-        if let Some(xid) = xid {
-            let sql = "SELECT pg_catalog.pg_current_snapshot()::text";
-            let seen = simple_query(self, "check what a re-read sees", table, sql).await?;
-            if !snapshot_row(&seen)?.sees(xid) {
-                // No transaction id in the text: a repeated warning shows once only if it is
-                // the same.
-                return Err(SourceError::Transient(
-                    "a read doesn't see the transaction's commit yet".into(),
-                ));
-            }
-        }
         let mut out = vec![];
         for batch in keys.chunks(FETCH_BATCH) {
             let tuples = batch
@@ -772,6 +776,36 @@ impl PgConnector {
             out.extend(rows(self, "re-read rows", table, &columns, &sql).await?);
         }
         Ok(out)
+    }
+
+    /// Waits until a read sees `xid` committed, [`SEEN_WAIT`] at most: a commit that waits for no
+    /// standby is visible within milliseconds of its record in the WAL. The stream waits with it, so
+    /// after a wait in vain the next ones last [`SEEN_WAIT_AGAIN`], until one sees its transaction: a
+    /// standby that stays away costs each commit little, and the first commit after it is back is
+    /// still waited for.
+    async fn wait_seen(&self, table: &TableSchema, xid: u64) -> Result<(), SourceError> {
+        let wait = match self.unseen.load(Ordering::Relaxed) {
+            true => SEEN_WAIT_AGAIN,
+            false => SEEN_WAIT,
+        };
+        let started = Instant::now();
+        loop {
+            let sql = "SELECT pg_catalog.pg_current_snapshot()::text";
+            let seen = simple_query(self, "check what a re-read sees", table, sql).await?;
+            if snapshot_row(&seen)?.sees(xid) {
+                self.unseen.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
+            if started.elapsed() >= wait {
+                self.unseen.store(true, Ordering::Relaxed);
+                // No transaction id in the text: a repeated warning shows once only if it is
+                // the same.
+                return Err(SourceError::Transient(
+                    "a read doesn't see the transaction's commit yet".into(),
+                ));
+            }
+            tokio::time::sleep(SEEN_POLL).await;
+        }
     }
 }
 
@@ -800,7 +834,7 @@ mod tests {
     }
 
     /// The code decides, not the text: a failure of the client's own that quotes one isn't the
-    /// server's, and a server's that quotes another keeps its own (A-4).
+    /// server's, and a server's that quotes another keeps its own.
     #[test]
     fn a_quoted_sqlstate_isnt_the_errors_own() {
         let quoted = || SourceError::Permanent("TLS: a proxy said (SQLSTATE 42501)".into());
