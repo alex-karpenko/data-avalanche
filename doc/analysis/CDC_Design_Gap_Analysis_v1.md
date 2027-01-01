@@ -2893,6 +2893,26 @@ M21m (`doc/v1.5/M21m-cancelled-copies.md`), built 2026-12-31 (`383d375`, `34ae87
 Open (v1): 0, unchanged. DA-SNAP-28 and DA-SNAP-29 (✅), DA-SNAP-31 and DA-SNAP-32 (🆕 ✅) and DA-SNAP-33
 (🆕 🟥) are 1.5.2 rows, not counted.
 
+## 125. 1.5.2 released (2026-12-31)
+
+`v1.5.2` is tagged on `b81b5cc` (#144's merge commit); `release.yml` run 53026180800 published the images
+(`1.5.2`, `1.5` and `latest`, amd64 and arm64), the chart and the GitHub release on 2026-12-31
+(`doc/v1.5/v1.5.2-release.md`). The release found no gap in the product. The upgrade from 1.5.1 and the
+rollback ran on Kubernetes under writes, with snapshot jobs running through both and two cancelled in
+between: no row missing or doubled, no pipeline in `error`. A first copy that a cancelled job had taken
+over was copied to its end (DA-SNAP-28), a Kafka mirror halted `COPY_CANCELLED` and was whole after the
+retry (DA-SNAP-29), and 1.5.1 skipped the job it couldn't read. One fault of a test was fixed: the Kafka
+source's detail was read before the client's statistics had seen the test's messages.
+
+**`deltalake` 2.0.0** (2026-12-31) is held and moves next, in a milestone of its own (Q-1.5.2-1). Probe P12
+runs again with it, for DA-SINK-22. `astro` 7.5.7 waits for the next refresh. The 7 open Dependabot alerts
+are the prototypes'.
+
+Carried past 1.5.2: DA-SNAP-33 (a `dump_*` table taken back while a job copies it), DA-SINK-22, and what
+`doc/v1.5/README.md` lists under "Carried, not planned".
+
+Open (v1): 0, unchanged.
+
 ---
 
 ### Counts (by status)
