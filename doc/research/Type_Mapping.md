@@ -774,7 +774,9 @@ type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or
 - the 28 bytes as numbers in `int[]` and `bigint[]`, and as day numbers in `date[]` (measured
   against a real connector at M21n).
 
-Any other type is null, as Debezium writes it. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
+Any other type is null. Debezium writes null too for each one measured (at M21n, and by the code review
+before it: arrays of `smallint`, `numeric`, `real`, `double precision`, `boolean`, `time` and timestamps); an `interval[]` column isn't in its
+messages at all. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
 A key column that was unchanged TOAST takes the before-image's value, since the placeholder isn't
 the key.
 
@@ -957,8 +959,13 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
   - the bytes as numbers.
 
   Under `binary.handling.mode` there is no encoded form to recognise (measured 2027-01-01, Debezium
-  3.8, PostgreSQL 19, JSON converter): `base64` sends NULL for an unchanged `bytea` and `bytea[]`;
-  `hex` sends the plain placeholder for `bytea` and NULL for `bytea[]`.
+  3.8, PostgreSQL 19, JSON converter): `base64` and `base64-url-safe` send NULL for an unchanged
+  `bytea` and `bytea[]`; `hex` sends the plain placeholder for `bytea` and NULL for `bytea[]`.
+
+  Debezium sends NULL for other large (TOAST) values that an update didn't change (measured there and
+  by the code review before it): arrays of `smallint`, `numeric`, `real`, `double precision`,
+  `boolean`, `time` and timestamps, and a `varbit`. Nothing tells it from a real NULL. Under `REPLICA IDENTITY FULL`
+  every such value comes whole, in all four modes.
 
   A text form counts in any text column, as Protobuf has no semantic types (D-M21n.4). A value that
   only names the placeholder is data.

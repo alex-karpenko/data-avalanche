@@ -94,18 +94,24 @@ says; the other tables stream on.
 
 **Large values.** PostgreSQL leaves an unchanged TOASTed value out of an update. With
 `toast_strategy: carry_forward` (the default) the pipeline keeps the value it wrote last;
-`re_query` reads the row again from the database.
+`re_query` reads the row again from the database. A read that doesn't yet see the transaction (a
+synchronous standby can hold its commit back) is tried again. If it still doesn't, the pipeline goes
+on as with `carry_forward` for those values, and its status warns.
 
-With `carry_forward` there is sometimes no value to keep: the Delta table doesn't hold the row
-(under `snapshots.mode: never`, an update of a row that was never copied), or the update changed
-the row's key. The row then gets NULL for the large value. The pipeline's status warns, and
-`data_avalanche_sink_rows_missing_values_total` counts such rows (at least this many). The same
-happens when one flush deletes a key and then moves another row to it. To avoid
+In mirror mode with a Delta sink and `carry_forward`, there is sometimes no value to keep: the Delta
+table doesn't hold the row (under `snapshots.mode: never`, an update of a row that was never
+copied), or the update changed the row's key. The row then gets NULL for the large value. The same
+happens when one flush deletes a key and then moves another row to it. The pipeline's status warns,
+and `data_avalanche_sink_rows_missing_values_total` counts such rows (at least this many). To avoid
 it, set `REPLICA IDENTITY FULL` on the table, or use `re_query`. A
-[snapshot job](/data-avalanche/runbooks/snapshot-jobs/) fills the rows that already hold NULL.
-Nothing is counted or warned of for a table while it is being copied. An update that changes a row's
-key during the copy can leave NULL for a large value it left out, and nothing counts it;
-`REPLICA IDENTITY FULL`, or `toast_strategy: re_query` when its read succeeds, avoids it.
+[snapshot job](/data-avalanche/runbooks/snapshot-jobs/) fills the rows that already hold NULL. (In
+changelog mode the value is NULL too, and `__data_avalanche_unchanged` names its column:
+[changelog mode](/data-avalanche/configuration/sink/#changelog-mode).)
+
+While a table is being copied, nothing is counted or warned of for it. An update that changes a row's
+key during the copy, and leaves a large value out, can leave NULL in the row, or, rarely, another
+row's value. `REPLICA IDENTITY FULL` avoids both; `re_query` does when its read succeeds. A snapshot
+job cancelled in the middle of its copy leaves such rows as they are: copy the table again.
 
 **The WAL a slot holds.** A slot keeps the server's WAL until the pipeline confirms it, so a
 stopped or failing pipeline grows the server's disk. `data_avalanche_wal_lag_bytes` measures it;
@@ -195,7 +201,10 @@ job for the tables.
 **A binlog file past 4 GiB.** Only a transaction that large makes one.
 
 - With `binlog`, a position past 4 GiB in a file can't be resumed from: the server takes a file
-  position in 32 bits. `binlog_purge_action` decides.
+  position in 32 bits. `binlog_purge_action` decides. A new position (the first start's, or the one
+  `re_snapshot` takes) can't be past 4 GiB either: the pipeline waits, and its status says so, until
+  the server starts its next binlog file. The server does that by itself once the large transaction
+  is written; `FLUSH BINARY LOGS` does it at once.
 - With `gtid`, the position is unaffected. But a stream that reconnects past 4 GiB in such a file,
   between transactions committed together with the large one, numbers the `_seq` offsets of the
   changes there short by 4 GiB or more: lower than those it read before.

@@ -171,13 +171,14 @@ offset and GTID; `ts_ms` the commit time; for a Kafka source, a block of
 - A table without a primary key has null keys, spread over the partitions; on a compacted topic
   such a table halts. A truncate's message is left out of a compacted topic, with a warning.
   Debezium skips truncates by default; the sink keeps them, as the changelog keeps every change.
-- PostgreSQL leaves an unchanged TOAST value out of an update. Its column then holds Debezium's
-  placeholder `__debezium_unavailable_value`, in the column type's form (a `date[]` holds its
-  bytes as day numbers). An array of `smallint`,
-  `numeric(p,s)`, `real`, `double precision`, `boolean` or a timestamp has none: the sink writes
-  NULL, as Debezium does. `REPLICA IDENTITY FULL`, or `source.toast_strategy: re_query`, avoids
-  both. In mirror mode, when one flush deletes a key and then moves another row to it with such a
-  value left out, the column is NULL: the placeholder would keep the deleted row's value.
+- PostgreSQL leaves a large (TOAST) value out of an update that didn't change it. Its column then
+  holds Debezium's placeholder `__debezium_unavailable_value`, in the column type's form (a `date[]`
+  holds its bytes as day numbers). An array of `smallint`, `numeric(p,s)`, `real`,
+  `double precision`, `boolean`, `time` or a timestamp has none: the sink writes NULL, as Debezium
+  does. `REPLICA IDENTITY FULL`, or `source.toast_strategy: re_query`, avoids both. In mirror mode,
+  when one flush deletes a key and then moves another row to it with such a value left out, the
+  column is NULL: the placeholder would keep the deleted row's value. Nothing counts such a row: the
+  metric for it is the Delta sink's.
 
 ### From a Kafka source
 

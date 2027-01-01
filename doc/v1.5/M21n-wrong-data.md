@@ -43,7 +43,9 @@ key or a wrong order in the lake, and the inputs that stop a pipeline where they
 
 - **No new config key, V-rule, halt code, event kind or persisted field.** One new metric,
   `data_avalanche_sink_rows_missing_values_total`.
-- Nothing that 1.5.2 recorded changes its form: a rollback needs no step.
+- Nothing that 1.5.2 recorded changes its form: a rollback needs no step, with one exception. A table with
+  `INCLUDE` columns that was copied again on 1.5.3 is cached with its right key, which 1.5.2 takes for a key
+  change: its next rescan halts the table.
 - A table halts alone. Only what the source can't serve at all ends the pipeline.
 - A `COLUMN_TYPE`, a topic's name and a message's fields are input: no `unwrap`, index or unchecked
   arithmetic on them.
@@ -368,7 +370,8 @@ Task 3 (`c84a2a4`, `9223437`, `725a4ac`):
 - **DA-SRC-58:** a job's copy outside the config ignored its halt (`session.rs`, outside the task's files).
 
 Task 4 (`4b858a6`, `50dbe30`, `7bb5d5c`):
-- The reference counted a healthy row (a key moved away and back); the buffer's own image answers first.
+- The plan's reference code counted a healthy row (a key moved away and back); the buffer's own image answers
+  first.
 - **DA-FLOW-12:** a value that would come from a deleted row is written NULL and counted.
 - Nothing is counted or warned of while a table is copied in chunks. A Kafka replay's rows are counted, so
   D-M21n.2's "never" isn't strictly true.
@@ -404,21 +407,43 @@ Task 5 (`341894b`, `7347bad`, `5c4aafc`):
   left-out events in a row.
 - After a GTID reconnect inside a file past 4 GiB, `_seq` offsets can be 4 GiB or more short (documented).
 - On MariaDB a position past 4 GiB isn't asked of `BINLOG_GTID_POS`, so D-M21n.8's refusal is reached.
-- Ruled for the fix wave, not done yet: a new position past 4 GiB (`reset_position`, a first start) is
-  refused with an error that says what to do. Today `re_snapshot` loops there without a delay.
 
-**Tests run** (the task reports). The last workspace run: 2,676 passed, and
+The whole-branch review's fix wave:
+- **A new position past 4 GiB waits** (without GTIDs). `re_snapshot` ran in a loop without a delay: the new
+  position was in the same file, and refused again. It is now a transient failure at the four places that take
+  a new position (`reset_position`, a first start, a lost position, a changed server), all through one function
+  (`a_new_position_past_4_gib_waits`), since the server starts its next file by itself once the large
+  transaction is written. This corrects an earlier ruling, an error
+  that stops the pipeline.
+- **The upgrade page:** upgrade first, let the table halt, then move the sink table aside (1.5.2 would make it
+  again under the wrong key). It also names the other tables that halt at the first start. For a Kafka topic
+  whose writers use different key schemas, the way out is the old key in `tables.primary_key`, and the
+  halt says so (`a_halted_key_named_in_the_config_is_copied_again`,
+  `a_configured_key_wins_over_the_newest_message_s`).
+- **`re_query` waits for the commit it reads**, up to a second, before the read counts as failed: a commit is
+  usually visible within milliseconds, and the retry's backoff held the stream for half a second or more.
+  The stream waits meanwhile, so after a wait in vain the next ones last 100 ms, until one sees its commit:
+  a standby that stays away costs each commit little.
+- **A narrow step back from 1.5.2, left** (DA-FLOW-12): after a crash between the sink's commit and the
+  checkpoint, a replay flushed at other bounds can write NULL over a right value: insert row 2 whole, delete
+  key 1, move row 2 to key 1 with its value left out. 1.5.2 kept the value there. It is counted and warned of.
+- Only the Delta sink counts rows without a value. A Kafka mirror also writes NULL for a row moved onto a
+  deleted key, and nothing counts it: the pages say so.
+- Debezium's NULLs, measured: arrays of `time` too, and `base64-url-safe` behaves as `base64`. An `interval[]`
+  column isn't in Debezium's messages.
+
+**Tests run** (the task reports). The last workspace run, after the fix wave: 2,681 passed, and
 `cargo test -p data-avalanche --features e2e-hooks --lib` 43, which the gates now count beside it. Not run
 locally: PostgreSQL 16 and 17, and 15 and 18 after Task 1 (`weekly.yml` runs 15–18, not the pull request);
-the TLS and Azurite tests (`ci.yml`'s `integration` job runs them); the E2E suite whole, and from MySQL or
-MariaDB (`ci.yml` runs both); a real binlog file past 4 GiB.
+`promtool` (`ci.yml` runs it); the TLS and Azurite tests (`ci.yml`'s `integration` job runs them); the
+E2E suite whole, and from MySQL or MariaDB (`ci.yml` runs both); a real binlog file past 4 GiB.
 
 ## Spec patches proposed, not applied
 
 Proposed to Oleksii 2027-01-01, all in `doc/specs/Data-Flow.md`. Waiting for an answer.
 - **S-M21n.5**, TOAST columns, step 3, appended:
   > The target's row must be the changed row: where the same flush deletes the key and moves another row onto
-  > it, the column is written NULL and counted as in step 4.
+  > it, the column is written NULL, and counted by the Delta sink as in step 4.
 
   and step 4, after "…warns once per table.":
   > While a table is copied in chunks, nothing is counted or said for it.

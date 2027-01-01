@@ -80,7 +80,8 @@ a stored generated column.
 
 Grant `SELECT` on each replicated table as a whole: with grants on its columns only, a table that
 is rewritten during its copy (by an `ALTER TABLE` that adds a column with a volatile default, or
-changes a column's type) can lose rows in the lake.
+changes a column's type) can lose rows in the lake, and a change of a column's type can leave wrong
+values there.
 
 A privilege lost later halts the table it was lost on (MySQL: see its tab), when a snapshot chunk reads it; the other
 tables run on. `SELECT` revoked on one table is the case (PostgreSQL error 42501; MySQL and

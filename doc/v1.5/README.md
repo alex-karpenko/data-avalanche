@@ -220,23 +220,43 @@ Collected at the release:
 
 - **PostgreSQL keys with `INCLUDE` columns** (M21n): an included column was taken for a key column, so an
   update of it added a second row. The first start on 1.5.3 halts such a table (`UNSAFE_DDL`);
-  `runbooks/upgrade.md`, "From 1.5.2 to 1.5.3", says how to find them before the upgrade and what to do. A
-  table whose key changed while the pipeline was down halts at the start too.
+  `runbooks/upgrade.md`, "From 1.5.2 to 1.5.3", says how to find them before the upgrade and what to do.
+- **A changed table key halts at the start** (any source): if a table's primary key, or its
+  `tables.primary_key` entry, no longer matches the key its rows were written under, the first start halts
+  the table (`UNSAFE_DDL`) instead of writing on under the old key. Start the table afresh, or name the old
+  key in `tables.primary_key` and copy the table again. A Kafka topic whose writers use different key schemas
+  halts so too, and there the second way is the right one.
+- **Going back to 1.5.2:** a table with `INCLUDE` columns that was copied again on 1.5.3 halts there
+  (`UNSAFE_DDL`) at the next rescan.
 - **Values lost during a copy** (PostgreSQL): an update that left a large value out while its row was being
-  copied could leave NULL for good. A snapshot job fills such rows.
+  copied could leave NULL for good. A snapshot job fills such rows. One rare case remains: a row whose key
+  changes while its table is being copied can still end with NULL, or with another row's value.
+  `REPLICA IDENTITY FULL` on the table avoids it.
 - **Rows lost when a table is rewritten during its copy** (PostgreSQL): the copy could end early and be
   marked complete, and a column's type changed during a chunk could decode a wrong value. A role with
   grants on the columns alone can still meet both: grant `SELECT` on the table.
-- **A deleted row's value** on a row moved to its key in the same flush: now NULL, counted.
-- **A snapshot job's copy** of a table outside the config could be cut short by a halt and marked complete.
-- **`re_query`** could write the row as it was before an update over the update (a synchronous standby, or a
-  short race without one).
+- **A row moved to a deleted row's key** (PostgreSQL), with a large value left out, kept the deleted row's
+  value. It now gets NULL and is counted by the new metric.
+- **A snapshot job** copying a table that isn't in the config could stop early after an error and still
+  report it complete.
+- **`toast_strategy: re_query`** could write the row as it was before an update over the update (a
+  synchronous standby, or a short race without one).
 - **Debezium's placeholder** keeps the lake's value in every form Debezium gives it, and our Kafka sink
   writes it for `uuid[]`, `bytea[]` and `date[]`, where it wrote NULL.
+- **A 32-bit float inside a JSON value** from a Kafka source now reads `1.1`, not `1.100000023841858`.
+- **A schema registry's refusal** (unknown schema, not authorised) is no longer kept until a restart:
+  repair the registry and copy the table again.
+- **Unusual input** (an odd message timestamp or decimal scale, a malformed MySQL column type) no longer
+  crashes the pipeline or takes large amounts of memory.
 - **MySQL and MariaDB past 4 GiB** in one binlog file: offsets go on instead of wrapping; a file position
-  there can't be resumed from.
+  there can't be resumed from. Without GTIDs, a pipeline that needs a new position there waits until the
+  server starts its next binlog file, and says so.
 - **A new metric**, `data_avalanche_sink_rows_missing_values_total`, and a status warning: rows that got
-  NULL for a large value the source left out and the Delta table didn't hold (at least).
+  NULL for a large value the source left out, where the Delta table had no value of that row's to keep (at
+  least).
+
+Tables already affected stay so: run a snapshot job for a table that was copied or rewritten under 1.5.2 or
+earlier and may be short.
 
 ## For the 1.5.2 release notes
 

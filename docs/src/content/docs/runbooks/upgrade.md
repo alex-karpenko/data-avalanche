@@ -180,22 +180,45 @@ its id answers 503. A copy it had begun goes on as the table's `snapshots.mode` 
 Under `never` the copy doesn't go on: the start warns and records a `table.gap` event, so copy the table
 again. A table the config leaves out isn't copied further.
 
-## From 1.5.2 to 1.5.3: PostgreSQL keys with `INCLUDE` columns
+## From 1.5.2 to 1.5.3: tables whose key changed
 
-Until 1.5.3 an index's included columns were taken for key columns, so an update of one added a row
-beside the old one. The first start on 1.5.3 halts such a table (`UNSAFE_DDL`). Find them before the
-upgrade:
+From 1.5.3 a start compares each table's key with the key its rows were written under, and halts the
+table (`UNSAFE_DDL`) when they differ. Three kinds of table can halt at the first start.
+
+**A PostgreSQL primary key with `INCLUDE` columns.** Until 1.5.3 an index's included columns were
+taken for key columns, so an update of one added a row beside the old one. (Under `REPLICA IDENTITY
+FULL` it added none, but the table halts all the same.) Find such tables before the upgrade, and look
+at each:
 
 ```sql
-SELECT i.indrelid::regclass FROM pg_index i WHERE i.indisprimary AND i.indnatts > i.indnkeyatts;
+SELECT i.indrelid::regclass FROM pg_index i
+WHERE (i.indisprimary OR i.indisreplident) AND i.indnatts > i.indnkeyatts;
 ```
 
-Then move the sink table aside and copy it
-([Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)). A table with
-`tables.primary_key` isn't affected, unless the entry names an included column: such a column isn't
-part of the replica identity, so the table halts (`IDENTIFIER_NOT_IN_REPLICA_IDENTITY`). A table
-that halted `IDENTIFIER_NOT_USABLE` for a nullable included column only needs a
-[snapshot job](/data-avalanche/runbooks/snapshot-jobs/).
+- A table whose primary key has included columns, and that has no `tables.primary_key` entry, halts
+  (`UNSAFE_DDL`). Upgrade first and let it halt. Then move its sink table aside and copy it
+  ([Start a table afresh](/data-avalanche/runbooks/halted-table/#start-a-table-afresh)). Don't move it
+  before: 1.5.2 would make it again under the wrong key.
+- A table whose `tables.primary_key` entry names an included column halts
+  `IDENTIFIER_NOT_IN_REPLICA_IDENTITY`, unless it has `REPLICA IDENTITY FULL`: an included column isn't
+  part of the replica identity. Any other entry isn't affected.
+- A table that halted `IDENTIFIER_NOT_USABLE` on 1.5.2 for a nullable included column only needs a
+  [snapshot job](/data-avalanche/runbooks/snapshot-jobs/) after the upgrade.
+
+**A key that changed while the pipeline kept the old one**, from any source: the table's primary key
+was changed, or its `tables.primary_key` entry was edited or its columns reordered, and 1.5.2 hadn't
+found the change yet. Start the table afresh once it has halted, or name the old key in
+`tables.primary_key` as below, if its columns still identify each row.
+
+**A Kafka topic whose writers use different key schemas**, without a `tables.primary_key` entry. The
+table's key comes from the topic's newest message, so the table halts at a start that finds the other
+writer's message newest. Don't start it afresh: the halt's detail names the key its rows are written
+under. Name that key in `tables.primary_key`, reload the config, and run a snapshot job for the table.
+Nothing is moved aside, and the table doesn't halt so again. To avoid the halt, add the entry before the
+upgrade.
+
+**Going back to 1.5.2:** a table with `INCLUDE` columns that was copied again on 1.5.3 is keyed
+rightly, which 1.5.2 takes for a key change: its next rescan halts the table (`UNSAFE_DDL`).
 
 ## A new config with the upgrade
 

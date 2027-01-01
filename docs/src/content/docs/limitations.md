@@ -54,11 +54,12 @@ under a `dump_*` snapshot mode, which streams nothing after the copy. The Kafka 
   ([V-168](/data-avalanche/reference/validation-rules/#v-168)). A value Debezium left out
   (`__debezium_unavailable_value`) keeps the table's earlier value, in every form Debezium gives
   it ([what the topics hold](/data-avalanche/configuration/kafka-source/#what-the-topics-hold)).
-- **Debezium itself sends NULL** for an unchanged array of `smallint`, `numeric`, `real`,
-  `double precision`, `boolean` or a timestamp, and for an unchanged `varbit`. Nothing tells it
+- **Debezium itself sends NULL** for some large (TOAST) values that a PostgreSQL update didn't
+  change: an array of `smallint`, `numeric`, `real`, `double precision`, `boolean`, `time` or a
+  timestamp, and a `varbit`. Nothing tells it
   from a real NULL, so the table's value becomes NULL (from Protobuf, which can't say a list is
-  null, an array becomes an empty one). The same goes for an unchanged `bytea` under the
-  connector's `binary.handling.mode: base64`, and a `bytea[]` under `base64` or `hex`.
+  null, an array becomes an empty one). The same goes for a `bytea` under the connector's
+  `binary.handling.mode: base64` or `base64-url-safe`, and for a `bytea[]` under those or `hex`.
   `REPLICA IDENTITY FULL` on the upstream table avoids it.
 
 PostgreSQL, MySQL and MariaDB resolve their tables when the pipeline starts:
@@ -85,9 +86,21 @@ They also refuse what they can't read whole:
 - **MySQL and MariaDB read the UTF-8 family, `latin1` and `binary`.** A character column in any
   other character set halts its table `SCHEMA_MISMATCH`
   ([type mapping](/data-avalanche/reference/type-mapping/#mysql-and-mariadb)).
+- **A MySQL or MariaDB position past 4 GiB in one binlog file can't be resumed from without
+  GTIDs** (`replication_type: binlog`). Only a transaction that large makes one
+  ([MySQL](/data-avalanche/configuration/sources/#mysql)).
 - **No two-phase XA.** An `XA PREPARE` that holds rows of tracked tables stops the pipeline: the
   rows can still roll back after they are logged
   ([the binlog stops that carry no code](/data-avalanche/runbooks/halted-table/#the-binlog-stops-that-carry-no-code)).
+
+A copy of a PostgreSQL table that is changed meanwhile has two rare gaps:
+
+- **With grants on a table's columns only**, a table altered during its copy can lose rows, or get a
+  wrong value. Grant `SELECT` on the table
+  ([source privileges](/data-avalanche/runbooks/source-privileges/)).
+- **A row whose key changes during the copy**, by an update that leaves a large value out, can be left
+  with NULL for that value or, rarely, with another row's. `REPLICA IDENTITY FULL` on the table avoids it
+  ([large values](/data-avalanche/configuration/sources/#postgresql)).
 
 ## Tables without a key
 
