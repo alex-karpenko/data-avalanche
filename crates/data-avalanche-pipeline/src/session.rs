@@ -944,6 +944,8 @@ impl<'c> Session<'c> {
                             xid: b.xid,
                             commit_ts_micros: b.commit_ts_micros,
                         };
+                        // The row is whole: an older value from a chunk mustn't replace it.
+                        self.snaps.touch(&schema, &e);
                         self.apply(&e, Instant::now())?;
                     }
                 }
@@ -1554,6 +1556,7 @@ impl<'c> Session<'c> {
                 r => break r?,
             }
         }
+        self.snaps.columns_changed(&table);
         self.schemas.insert(table, now.clone());
         if self.acc.in_transaction() {
             self.txn_schemas.push(now);

@@ -124,3 +124,51 @@ async fn a_value_the_lake_never_held_is_null_and_said() {
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
+
+/// DA-SNAP-34: a chunk's transaction has its snapshot and waits for the table's lock, whose holder
+/// updates every row's small column and commits. The stream brings the updates, without the large
+/// values, while the chunk is still on its way: no value is missing after the copy.
+#[tokio::test]
+async fn an_update_during_a_chunk_s_read_keeps_the_value_it_leaves_out() {
+    require_it!();
+    crate::postgres_only!();
+    let e = E2e::new(
+        "toast_copy",
+        "CREATE TABLE blobs (id bigint PRIMARY KEY, n int, big text);
+         ALTER TABLE blobs ALTER COLUMN big SET STORAGE EXTERNAL;
+         INSERT INTO blobs SELECT i, 0, repeat(md5(i::text), 1600) FROM generate_series(1, 500) i;",
+        // The buffer holds one chunk: each read waits for the commit of the chunk before.
+        Options {
+            tables: ", snapshots: { mode: initial, chunk_size: 50 }",
+            sink: ", buffer_capacity_rows: 50",
+            ..Options::default()
+        },
+    )
+    .await;
+    let mut p = e.start(&[]);
+    p.ready().await;
+    eventually("the copy runs", Duration::from_secs(60), async || {
+        !e.ids("blobs").await.is_empty()
+    })
+    .await;
+    e.exec(
+        "DO $$
+         DECLARE waits boolean := false;
+         BEGIN
+             LOCK TABLE blobs IN ACCESS EXCLUSIVE MODE;
+             FOR i IN 1..400 LOOP
+                 waits := EXISTS (SELECT FROM pg_locks
+                                  WHERE relation = 'blobs'::regclass AND NOT granted);
+                 EXIT WHEN waits;
+                 PERFORM pg_sleep(0.05);
+             END LOOP;
+             IF NOT waits THEN RAISE 'no chunk read waits for the lock'; END IF;
+             UPDATE blobs SET n = 1;
+         END $$",
+    )
+    .await;
+    e.completed("blobs", None).await;
+    e.mirrored("blobs", &["id", "n", "big"]).await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}

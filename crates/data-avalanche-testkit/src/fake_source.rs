@@ -113,7 +113,8 @@ impl FakeTxn {
     }
 
     /// Moves the row with key `old` to `row`'s key (a PK-changing UPDATE), streamed with `old` as
-    /// its before-image.
+    /// its before-image. A [`ColumnValue::Unchanged`] in `row` keeps the stored value, as in
+    /// [`Self::update`].
     pub fn update_key(mut self, table: &TableRef, old: Row, row: Row) -> Self {
         self.ops.push(FakeOp::Move(table.clone(), old, row));
         self
@@ -136,6 +137,21 @@ impl FakeTxn {
         self.commit_seq = Some(seq);
         self
     }
+}
+
+/// What an UPDATE stores: `row`, a value it leaves unchanged taken from the `stored` row.
+fn merged(row: &Row, stored: Option<&Row>) -> Row {
+    let value = |name: &str, v: &ColumnValue| match v {
+        ColumnValue::Unchanged => stored
+            .and_then(|s| s.get(name).cloned())
+            .unwrap_or(ColumnValue::Null),
+        v => v.clone(),
+    };
+    Row(row
+        .0
+        .iter()
+        .map(|(name, v)| (name.clone(), value(name, v)))
+        .collect())
 }
 
 /// A key in identifier order, for sorting chunks.
@@ -1114,27 +1130,15 @@ impl Db {
                     let schema = self.schema(&t);
                     let key = key_of(&schema, &row);
                     let stored = self.rows[&t].get(&key).cloned();
-                    let merged = Row(row
-                        .0
-                        .iter()
-                        .map(|(n, v)| match v {
-                            ColumnValue::Unchanged => (
-                                n.clone(),
-                                stored
-                                    .as_ref()
-                                    .and_then(|s| s.get(n).cloned())
-                                    .unwrap_or(ColumnValue::Null),
-                            ),
-                            v => (n.clone(), v.clone()),
-                        })
-                        .collect());
+                    let merged = merged(&row, stored.as_ref());
                     write(self, &t, key, Some(merged));
                     changes.push(self.change(&t, Op::Update, None, Some(row), seq()));
                 }
                 FakeOp::Move(t, old, row) => {
                     let schema = self.schema(&t);
-                    write(self, &t, key_of(&schema, &old), None);
-                    write(self, &t, key_of(&schema, &row), Some(row.clone()));
+                    let stored = write(self, &t, key_of(&schema, &old), None);
+                    let merged = merged(&row, stored.as_ref());
+                    write(self, &t, key_of(&schema, &row), Some(merged));
                     changes.push(self.change(&t, Op::Update, Some(old), Some(row), seq()));
                 }
                 FakeOp::Delete(t, key) => {
