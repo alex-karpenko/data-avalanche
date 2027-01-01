@@ -2,7 +2,7 @@
 updated: 2027-01-01
 domain: Data Flow
 tags: [v1.5, implementation-plan, m21n, code-review, postgresql, mysql, kafka-source, toast]
-resolves: [DA-SRC-52, DA-SRC-53, DA-SRC-54, DA-SRC-55, DA-SRC-56, DA-SRC-57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9]
+resolves: [DA-SRC-52, DA-SRC-53, DA-SRC-54, DA-SRC-55, DA-SRC-56, DA-SRC-57, DA-SRC-58, DA-SRC-59, DA-FLOW-11, DA-FLOW-12, DA-SINK-27, DA-TYPE-9, DA-SNAP-34, DA-SNAP-36]
 ---
 
 # M21n — Wrong Data — Implementation Plan
@@ -345,4 +345,87 @@ UNAVAILABLE_UUID: [u8; 16]`, `b68a35a7-17ad-35b3-af2a-ae46edb4545a`.
 
 ## Deviations
 
-None yet.
+What execution, the reviews and the rulings changed, by task. Rulings are Claude's unless said otherwise.
+
+**The run.** Oleksii, during Task 1: all tasks without pauses, then the branch review and the PR. Tasks 4b,
+4c and 4d were added for bugs found on the way, each older than this milestone; DA-SRC-58 and DA-FLOW-12
+were fixed inside Tasks 3 and 4. The task reviews left minors for the whole-branch review's fix wave.
+
+Task 1 (`3269df2`):
+- `runbooks/upgrade.md` says a `tables.primary_key` entry that names an included column halts
+  `IDENTIFIER_NOT_IN_REPLICA_IDENTITY`. Step 6 said such a table "isn't affected" (measured).
+
+Task 2 (`4e1a2c2`):
+- A read connection the server refuses with a table-scoped code (`CONNECT` revoked) ends the pipeline, not
+  one table: a refused connection is the source's.
+
+Task 3 (`c84a2a4`, `9223437`, `725a4ac`):
+- The stream, not the decoder, remembers a table's refusal, until it reopens or a replay of the table
+  starts (D-M21n.6's place). A refusal past a replay's end isn't kept.
+- Our Kafka sink writes `date[]`'s placeholder too, as day numbers, as Debezium does (D-M21n.5).
+- The review's minors and the `binary.handling.mode` question were taken in the first fix round. Measured:
+  `hex` and `base64` send NULL for an unchanged `bytea[]`, and `base64` for `bytea` too.
+- **DA-SRC-58:** a job's copy outside the config ignored its halt (`session.rs`, outside the task's files).
+
+Task 4 (`4b858a6`, `50dbe30`, `7bb5d5c`):
+- The reference counted a healthy row (a key moved away and back); the buffer's own image answers first.
+- **DA-FLOW-12:** a value that would come from a deleted row is written NULL and counted.
+- Nothing is counted or warned of while a table is copied in chunks. A Kafka replay's rows are counted, so
+  D-M21n.2's "never" isn't strictly true.
+- A Debezium key changed and changed back within one flush becomes NULL, counted: a `d` and a `c` can't be
+  told from a new row.
+
+Task 4b, added (`1e6a400`, `3416d5c`): **DA-SNAP-34**, a masked update inside a chunk's window.
+- The emitted image is always whole: a value an earlier logged writer sent is filled from the image before.
+- A move onto a key bars filling only for a read that missed the move.
+- A fix in the testkit: `FakeTxn::update_key` keeps the moved row's value.
+- A masked move during a copy can leave a NULL that nothing counts: a sentence in `configuration/sources.md`,
+  not a count (a later chunk may fill the row, so counting would raise false alarms).
+- A chunk read again twice in a row adds a status warning.
+- **DA-SNAP-35** stays open: the narrow fix trades 2 wrong values for 46 silent NULLs in 40,000 histories
+  and is incomplete at the last chunk. **DA-SNAP-37** (the log's memory) goes to 1.6.0's M22b.
+
+Task 4c, added (`52fde1f`, `bfd26a7`): **DA-SNAP-36**, a chunk that waited for a table rewrite.
+- The chunk takes `ACCESS SHARE` before its snapshot. A role with grants on the columns alone takes no lock,
+  as today, and `source-privileges.mdx` says what it can lose.
+- The chunk also reads its columns' types, one catalog statement in the same round trip: some type changes
+  decoded silently wrong.
+- A toast E2E's window is now a hook point (`HookPoint::ChunkRead`, `DATA_AVALANCHE_E2E_HOLD`), since the
+  lock closed the old one.
+
+Task 4d, added (`1576943`): **DA-SRC-59**, `re_query` over an older row.
+- `default_transaction_isolation` isn't a session option (a pooler may refuse it). The re-read sets READ
+  COMMITTED in its own transaction; other catalog reads follow the role's default, as before.
+
+Task 5 (`341894b`, `7347bad`, `5c4aafc`):
+- MariaDB leaves `ANNOTATE_ROWS` out of a dump, so the count falls short there. The end offset is the value
+  nearest to the count with the header's low 32 bits. This replaces Review Focus 4 ("a header the count
+  disagrees with is still believed") and Step 1's "a `log_pos` of 5000 … is taken". Its limit: 2 GiB of
+  left-out events in a row.
+- After a GTID reconnect inside a file past 4 GiB, `_seq` offsets can be 4 GiB or more short (documented).
+- On MariaDB a position past 4 GiB isn't asked of `BINLOG_GTID_POS`, so D-M21n.8's refusal is reached.
+- Ruled for the fix wave, not done yet: a new position past 4 GiB (`reset_position`, a first start) is
+  refused with an error that says what to do. Today `re_snapshot` loops there without a delay.
+
+**Tests run** (the task reports). The last workspace run: 2,676 passed, and
+`cargo test -p data-avalanche --features e2e-hooks --lib` 43, which the gates now count beside it. Not run
+locally: PostgreSQL 16 and 17, and 15 and 18 after Task 1 (`weekly.yml` runs 15–18, not the pull request);
+the TLS and Azurite tests (`ci.yml`'s `integration` job runs them); the E2E suite whole, and from MySQL or
+MariaDB (`ci.yml` runs both); a real binlog file past 4 GiB.
+
+## Spec patches proposed, not applied
+
+Proposed to Oleksii 2027-01-01, all in `doc/specs/Data-Flow.md`. Waiting for an answer.
+- **S-M21n.5**, TOAST columns, step 3, appended:
+  > The target's row must be the changed row: where the same flush deletes the key and moves another row onto
+  > it, the column is written NULL and counted as in step 4.
+
+  and step 4, after "…warns once per table.":
+  > While a table is copied in chunks, nothing is counted or said for it.
+- **S-M21n.6**, Phase 1 step 2c, after "the stream already has the newer change.":
+  > Where the logged changes left a large value out (TOAST columns, Phase 2a) that the chunk's row holds, the
+  > row as those changes made it is emitted in its place, with that value filled in, unless the value was
+  > another row's.
+- **S-M21n.7**, Phase 1 step 2b: "(PG: `pg_current_snapshot()`)" becomes
+  > (PG: the table's ACCESS SHARE lock, then `pg_current_snapshot()`: a snapshot older than a table rewrite
+  > would read the table as empty)

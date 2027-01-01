@@ -2,7 +2,7 @@
 updated: 2027-01-01
 domain: Data Flow
 tags: [snapshot, resumability, incremental-snapshot, watermark, keyset, consistency, on-demand, cdc]
-resolves: [G-6, G-7, G-20, DA-SNAP-9, DA-SNAP-10, DA-SNAP-34]
+resolves: [G-6, G-7, G-20, DA-SNAP-9, DA-SNAP-10, DA-SNAP-34, DA-SNAP-36]
 ---
 
 # Snapshot Resumability and Consistency (Incremental Chunked Model)
@@ -103,6 +103,15 @@ The chunk loop the pipeline runs instead (Data-Flow Phase 1 step 2, spec edit S-
 Evidence (`crates/data-avalanche-pipeline`, M6a): the reconciler's unit tests; the busy-snapshot
 test (40,000 rows, four concurrent writers) fails without the reconciler's filtering; the
 stalled-synchronous-commit test fails without it and under the window rule.
+
+**The lock comes before the snapshot (DA-SNAP-36; M21n, 2027-01-01).** A table-rewriting `ALTER TABLE` isn't
+MVCC-safe: a snapshot older than the rewrite sees the table empty. A chunk that took its snapshot and then
+waited for the ALTER read no rows, and an empty chunk ends the copy. Measured on PostgreSQL 19 (a cursor at
+500 of 1,000 rows, a chunk of 100): 0 rows behind a volatile default or a type change, 100 behind an
+`ADD COLUMN` that rewrites nothing, and 100 behind a rewrite with `LOCK TABLE … IN ACCESS SHARE MODE` before
+`pg_current_snapshot()`. The lock needs `SELECT` on the table, so a role with grants on the columns alone
+reads without it, as before. The chunk also reads its columns' types after the snapshot and is read again
+where they differ from its plan: a type changed in between could decode wrong without an error.
 
 **A dropped row can hold the only copy of a value (DA-SNAP-34; M21n, 2027-01-01).** On PostgreSQL
 an update that leaves a large (TOAST) value unchanged doesn't send it. Of a row not copied yet the
