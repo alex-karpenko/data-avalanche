@@ -227,6 +227,19 @@ mod tests {
             .expect("it ended");
     }
 
+    /// A gossip whose reader ended hears nothing any more: it stops, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_gossip_whose_inbox_closed_stops() {
+        let hub = Hub::new();
+        let a = joining(&hub, "a", 1);
+        let ended = a.ended();
+        // The port's sender goes, as with the reader's task.
+        drop(hub.port(at(1)));
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("it ended");
+    }
+
     /// A leave whose hand-offs can't finish (no hand-off permit frees) gives up on them at its
     /// bound: what is held drains at once and is released.
     #[tokio::test(start_paused = true)]

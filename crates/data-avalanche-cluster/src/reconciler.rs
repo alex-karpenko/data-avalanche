@@ -9,11 +9,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use data_avalanche_config::{Attention, Cluster, Pipeline, StateLocation};
 use data_avalanche_state::{Holder, PipelineDocs, RemovalDoc, StateError};
 use data_avalanche_storage::{Location, colocated_state, explicit_state, join};
-use data_avalanche_telemetry::Metrics;
+use data_avalanche_telemetry::{Metrics, PipelineMetrics};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::controller::labels;
 use crate::{
     Actual, ClusterError, ControllerDeps, ControllerStatus, Members, PipelineController, Placement,
     Target, Update,
@@ -118,6 +119,8 @@ struct Controlled {
     task: JoinHandle<()>,
     /// The running controller's updates.
     updates: mpsc::UnboundedSender<Update>,
+    /// The running controller's series: one that ended on its own can't drop them.
+    metrics: Option<Arc<PipelineMetrics>>,
     started: Instant,
     /// The starts after a controller that ended on its own, none of which ran for
     /// [`STEADY_CONTROLLER`].
@@ -142,6 +145,7 @@ impl Controlled {
             status: watch::channel(ControllerStatus::default()).0,
             task: tokio::spawn(async {}),
             updates: mpsc::unbounded_channel().0,
+            metrics: None,
             started: Instant::now(),
             restarts: 0,
             again: None,
@@ -158,6 +162,7 @@ impl Controlled {
             self.status.clone(),
         );
         self.updates = controller.updater();
+        self.metrics = Some(controller.metrics());
         self.task = tokio::spawn(controller.run(self.target.subscribe()));
         self.started = Instant::now();
         self.again = None;
@@ -181,7 +186,11 @@ impl Controlled {
                 n => deps.settings.restart.delay(n - 1),
             };
             self.restarts = self.restarts.saturating_add(1);
-            // Nothing runs until then, and a leave's hand-off mustn't wait for it.
+            // Nothing runs until then: it is a standby, in its series too, and a leave's
+            // hand-off mustn't wait for it.
+            if let Some(m) = &self.metrics {
+                m.remove();
+            }
             self.status.send_replace(ControllerStatus {
                 actual: Some(Actual::Standby { holder: None }),
                 ..ControllerStatus::default()
@@ -206,6 +215,19 @@ impl Controlled {
         let _ = self.updates.send(Update::Remove);
         if let Err(e) = (&mut self.task).await {
             tracing::error!("a removed pipeline's controller ended abnormally: {e}");
+            if let Some(m) = &self.metrics {
+                m.forget();
+            }
+        }
+    }
+
+    /// A reload changed [`Self::pipeline`]. A running controller moves its series to the new
+    /// labels itself; for one that ended, the old ones are dropped here.
+    fn relabel(&self) {
+        if self.task.is_finished()
+            && let Some(m) = &self.metrics
+        {
+            m.relabel(labels(&self.pipeline), self.pipeline.sink.metrics.per_table);
         }
     }
 }
@@ -467,6 +489,7 @@ impl Loop {
                         );
                         c.pipeline = pipeline.clone();
                         c.docs = docs.clone();
+                        c.relabel();
                         let _ = c.updates.send(Update::Restart(Box::new(pipeline), docs));
                     } else if let Some(back) = self.returning.get_mut(&id) {
                         tracing::info!(
@@ -490,6 +513,7 @@ impl Loop {
                 PipelineReload::Reconfigure(pipeline) => {
                     if let Some(c) = self.controllers.get_mut(&pipeline.id) {
                         c.pipeline = pipeline.clone();
+                        c.relabel();
                         let _ = c.updates.send(Update::Reconfigure(Box::new(pipeline)));
                     } else if let Some(Some(back)) = self.returning.get_mut(&pipeline.id) {
                         back.0 = pipeline;
@@ -499,6 +523,7 @@ impl Loop {
                     if let Some(c) = self.controllers.get_mut(&pipeline.id) {
                         c.pipeline = pipeline.clone();
                         c.docs = docs.clone();
+                        c.relabel();
                         let _ = c.updates.send(Update::Restart(Box::new(pipeline), docs));
                     } else if let Some(Some(back)) = self.returning.get_mut(&pipeline.id) {
                         *back = (pipeline, docs);
@@ -676,7 +701,7 @@ async fn reconcile(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use data_avalanche_core::{SourceError, TableRef};
@@ -1157,6 +1182,152 @@ mod tests {
         r.shutdown().await;
     }
 
+    /// A factory that panics while `left` says so, else builds `inner`'s parts.
+    #[derive(Debug)]
+    struct Flaky {
+        inner: TestFactory,
+        left: AtomicUsize,
+    }
+
+    impl WorkerFactory for Flaky {
+        fn build(&self, p: &Pipeline) -> Result<Parts, String> {
+            let took = self
+                .left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            assert!(took.is_err(), "a bug");
+            self.inner.build(p)
+        }
+    }
+
+    /// A reconciler that runs `p` from a [`Flaky`] factory, the delay between restarts `delay`.
+    fn flaky(
+        store: &Arc<ScriptedStore>,
+        delay: data_avalanche_pipeline::Backoff,
+    ) -> (ClusterReconciler, Arc<Flaky>, ControllerDeps) {
+        let (fs, mut d) = factories(store, &["p"]);
+        let factory = Arc::new(Flaky {
+            inner: fs["p"].clone(),
+            left: AtomicUsize::new(0),
+        });
+        d.factory = Arc::clone(&factory) as _;
+        d.settings.restart = delay;
+        let (_, view) = watch::channel(alone("n1"));
+        let r = ClusterReconciler::start(pipelines(&["p"]), &d, view, reconciler_settings());
+        (r, factory, d)
+    }
+
+    fn reload(r: &ClusterReconciler, change: PipelineReload) {
+        let cfg = config(&["p"]);
+        assert!(r.reloader().apply(Reload {
+            pipelines: vec![change],
+            cluster: cfg.globals.cluster,
+            attention: cfg.globals.console.attention,
+        }));
+    }
+
+    fn restart() -> PipelineReload {
+        let (p, docs) = pipelines(&["p"]).remove(0);
+        PipelineReload::Restart(p, docs)
+    }
+
+    /// The series whose `pipeline` label is `name`.
+    fn series(metrics: &Metrics, name: &str) -> Vec<String> {
+        let label = format!("pipeline=\"{name}\"");
+        metrics
+            .encode()
+            .lines()
+            .filter(|l| l.contains(&label))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `p` runs, then its controller panics twice: it waits for the next start, ten minutes away.
+    async fn waiting(store: &Arc<ScriptedStore>) -> (ClusterReconciler, ControllerDeps) {
+        let ten = Duration::from_secs(600);
+        let (r, factory, d) = flaky(
+            store,
+            data_avalanche_pipeline::Backoff {
+                first: ten,
+                max: ten,
+            },
+        );
+        until(&mut r.statuses()["p"].clone(), "running", running).await;
+        assert!(!series(&d.metrics, "p").is_empty());
+        factory.left.store(2, Ordering::SeqCst);
+        reload(&r, restart());
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(factory.left.load(Ordering::SeqCst), 0, "panicked twice");
+        (r, d)
+    }
+
+    /// A controller that waits to be started again exports no state of the pipeline, as a standby
+    /// does not; the renew failures stay. Removed meanwhile, every series of it goes.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_controller_s_series_are_a_standby_s_and_go_with_its_pipeline() {
+        let store = ScriptedStore::new();
+        let (r, d) = waiting(&store).await;
+        let left = series(&d.metrics, "p");
+        assert!(
+            !left.iter().any(|l| {
+                l.starts_with("data_avalanche_pipeline_status")
+                    || l.starts_with("data_avalanche_lease_state")
+            }),
+            "{left:#?}"
+        );
+        assert!(
+            left.iter()
+                .any(|l| l.starts_with("data_avalanche_lease_renew_failures_total")),
+            "{left:#?}"
+        );
+        reload(&r, PipelineReload::Remove("p".into()));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(series(&d.metrics, "p"), Vec::<String>::new());
+        r.shutdown().await;
+    }
+
+    /// Renamed while its controller waits, a pipeline leaves no series under the old name.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipeline_renamed_while_its_controller_waits_leaves_no_series_behind() {
+        let store = ScriptedStore::new();
+        let (r, d) = waiting(&store).await;
+        let (mut p, _) = pipelines(&["p"]).remove(0);
+        p.name = "q".into();
+        reload(&r, PipelineReload::Reconfigure(p));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(series(&d.metrics, "p"), Vec::<String>::new());
+        r.shutdown().await;
+    }
+
+    /// A controller that ran long enough before it panicked is started again at once, whatever
+    /// panicked before.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_ran_steadily_is_started_again_at_once() {
+        let store = ScriptedStore::new();
+        let (r, factory, d) = flaky(
+            &store,
+            data_avalanche_pipeline::Backoff {
+                first: Duration::from_secs(20),
+                max: Duration::from_secs(80),
+            },
+        );
+        factory.left.store(4, Ordering::SeqCst);
+        // Before its first build: the four starts panic in a row.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        until(&mut r.statuses()["p"].clone(), "running", running).await;
+        assert_eq!(factory.left.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(STEADY_CONTROLLER).await;
+        let restarts = |n: u32| {
+            let line = format!("data_avalanche_controller_restarts_total {n}");
+            d.metrics.encode().lines().any(|l| l == line)
+        };
+        assert!(restarts(4));
+        factory.left.store(1, Ordering::SeqCst);
+        reload(&r, restart());
+        tokio::time::sleep(reconciler_settings().resync + Duration::from_secs(1)).await;
+        assert!(restarts(5), "{}", d.metrics.encode());
+        r.shutdown().await;
+    }
+
     /// A reconciler whose task ended says so, and every pipeline's status ends with it.
     #[tokio::test(start_paused = true)]
     async fn a_reconciler_that_ended_says_so() {
@@ -1274,6 +1445,7 @@ mod tests {
                     status: watch::channel(ControllerStatus::default()).0,
                     task: tokio::spawn(async {}),
                     updates,
+                    metrics: None,
                     started: Instant::now(),
                     restarts: 0,
                     again: None,

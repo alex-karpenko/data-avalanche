@@ -76,6 +76,8 @@ async fn a_node_whose_vital_task_ended_stops() {
     assert_eq!(status.code(), Some(1), "{status}");
     let log = p.log();
     assert!(log.contains("the API server ended on its own"), "{log}");
+    // And how it ended: the abort, here.
+    assert!(log.contains("was cancelled"), "{log}");
     assert!(e.lease().await.unwrap().doc.released, "{log}");
 
     let mut p = e.start(&[]);

@@ -39,8 +39,9 @@ A node whose own gossip, reconciler, config watch or API server ends, which only
 `… ended on its own`, hands its pipelines off and exits with `1`, so that its supervisor starts it
 again. A node whose reconciler ended can't hand off: its pipelines move once their leases expire.
 One pipeline's controller that ends so is started again on its node, at once and then after up to
-a minute, and `data_avalanche_controller_restarts_total` counts it; until then the node shows the
-pipeline on standby. Report either with the log.
+a minute, and `data_avalanche_controller_restarts_total` counts it. Until then the node has no status or
+lag series for the pipeline and answers `/live` for it with `503`; `/v1/pipelines` shows the last
+recorded status, which may still say running. Report either with the log.
 
 ## A lease isn't renewed
 

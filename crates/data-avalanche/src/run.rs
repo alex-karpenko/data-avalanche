@@ -372,8 +372,10 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
             }
             served_to = &mut server => {
                 served = true;
-                if let Ok(Err(e)) = served_to {
-                    tracing::error!("the API server: {e}");
+                match served_to {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::error!("the API server: {e}"),
+                    Err(e) => tracing::error!("the API server's task: {e}"),
                 }
                 ended = Some("the API server");
                 Stop::Shutdown

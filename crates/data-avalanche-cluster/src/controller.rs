@@ -447,7 +447,7 @@ fn undoes(removed: &Pipeline, current: &Pipeline) -> bool {
 }
 
 /// A pipeline's series labels.
-fn labels(p: &Pipeline) -> PipelineLabels {
+pub(crate) fn labels(p: &Pipeline) -> PipelineLabels {
     // A Kafka source's first broker and its topic prefix, as its `_source_db` names them.
     let (source_host, source_db) = p.source.location_parts();
     PipelineLabels {
@@ -707,6 +707,11 @@ impl PipelineController {
             recorder: deps.recorder.clone(),
             halts: std::sync::Mutex::default(),
         }
+    }
+
+    /// This controller's series, for its reconciler to drop should it end on its own.
+    pub(crate) fn metrics(&self) -> Arc<PipelineMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Where a reload's updates for this controller go.
