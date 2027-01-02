@@ -443,3 +443,75 @@ stops, to be started again". In the testkit: `FakeSource::panic_in(Method)`. Und
   worker) and §19.5; `Pipeline_Lifecycle_State_Machine.md` §5 (what the owner asks is a state; panics).
 - [ ] **Step 4: The index**, `doc/v1.5/README.md`. Commit.
   `gap: v1 §127 — M21o, ownership and liveness`
+
+## Deviations
+
+Found while executing (2027-01-02), each fixed in the task's own fix round unless it says otherwise.
+
+- **Task 1.** The finished jobs a poll prunes are deleted through the fence too (`DocStore::delete`). 18 checks went,
+  not 17.
+- **Task 2.** A drain the session had already read was forgotten when that session then ended with a source error, and
+  the next one streamed on. A standing drain now ends the wait between sessions, and is asked before a session opens.
+  `re_query`'s pause hears a drain as well. `Exit::Drained` no longer claims that everything read is durable.
+- **Task 3.** `augment`'s transient answers rest on each source's classes. MySQL's errors 1203 and 1226 (connection and
+  resource limits) and 3032 (offline mode) were permanent, and are transient now. The rescan's catch-up flushes
+  before it ends the session, so that round's halts aren't lost. While the catalog is away, the rows buffered before
+  the change are read again in each session: a delay, no loss.
+- **Task 4.** A panic in any task of the worker ends it as one: the heartbeat's reads and a chunk read nobody had
+  joined yet, besides the writer. **A panic after a run that saved a position doesn't count at all**, as the spec says;
+  the plan counted it as the first. A restart, a reload's restart and any changed desired state start the count again:
+  without that, an operator's restart after `ERROR` would have ended at the next single panic.
+- **Task 5.** The write that raises the epoch is bounded by the new lease's deadline: while it hangs, the controller
+  hears nothing. A raise that finds another holder records the loss, as a renewal does.
+- **Task 6.** A controller that waits for its restart shows as on standby and exports no series of its own; without
+  that, its last figures would have stood there as running, and for good if its pipeline was removed meanwhile. A
+  gossip whose UDP reader ended stops, and so does an API server whose TLS listener ended. With several
+  `bind_addr`s, one dead reader alone isn't seen.
+- **Tasks 7 and 8** went to one implementer, in two commits. The upgrade page says that `lease_renewal_interval` needs a
+  reload with `restart=accept` and a restart of the nodes.
+- **The whole-branch review** found nothing critical and one important point: a panic inside a client library's own
+  thread or task (Kafka's blocking calls, PostgreSQL's replication worker, delta-rs's write tasks) came back as an
+  error worth another try, and was retried for ever. It is a panic now. The config watch asks a source for its tables
+  in a task of its own, so that such a panic can't end the watch, and the node with it. The re-review found two more
+  paths in delta-rs, and a second wave closed them. The review's other points were wording.
+- **Not fixed, each older than this milestone and a row in the tracker:**
+  - **DA-SRC-60** 🟢: in MySQL a catalog read the server refuses inside the stream ends the pipeline, where §3 C halts
+    the table. What can still be refused there is about the whole server.
+  - **DA-SRC-61** 🟢: a catalog *connection* the source refuses (a rotated password) while the stream still runs halts
+    the table whose schema changed.
+  - **DA-SRC-62** 🟢: a panic in `tokio-postgres`'s connection driver reads as a closed connection.
+  - **DA-SINK-29** 🟢: should `rdkafka`'s polling thread die, a commit to Kafka waits for ever.
+
+## Tests run
+
+All on 2027-01-02, on macOS with `test-infra`'s servers. The last code commit is `0987523`.
+
+- **The workspace**, hermetic, on `0987523`: 81 test binaries, 2,732 tests, no failure. `cargo fmt --check`, clippy (the
+  workspace, `e2e-hooks`, without default features), `cargo xtask docs --check`, the docs build and
+  `promtool test rules` pass.
+- **The whole E2E suite**, with Kafka, its registry, Connect and Jaeger running:
+
+| Source | Code | Result |
+|---|---|---|
+| MySQL 9.7 | `0987523` | 108 of 108 |
+| MariaDB 12.3 | `0987523` | 108 of 108 |
+| PostgreSQL 19 | `17fb53f`, before the review's fixes | 108 of 108 |
+| PostgreSQL 19, the scenarios those fixes touch | `0987523` | 47 of 47 |
+
+- **Not run:** k3s (left to the pull request's CI), the TLS and Azurite tests (CI), PostgreSQL 15 to 18, a real upgrade
+  from 1.5.2, the process under a real supervisor, the two new panels in Grafana, and `cargo xtask bench`: a session
+  now also listens for commands at every stream item, and what that costs isn't measured. The release's
+  verification covers the upgrade, the older servers and the bench.
+
+## Spec patches found in execution (for approval; nothing is applied)
+
+- **S-M21o.8 — `Data-Flow.md`, Error Paths & Recovery, the first paragraph's last sentence.** It says that every pause
+  between two tries ends at a drain. A flush in hand goes on trying, up to the drain timeout, as this plan accepts.
+  After "with what it saved.":
+  > A flush already handed to the sink is the exception: it goes on trying until the owner's drain timeout.
+- **S-M21o.9 — `Data-Flow.md`, Worker Failure, "A panic".** "A node whose gossip, reconciler, config watch or API server
+  ends on its own hands off its pipelines as on a shutdown and exits with `1`, for its supervisor to start it again
+  (DA-OPS-20)." becomes:
+  > A node whose gossip, reconciler, config watch or API server ends on its own stops, as on a shutdown, and exits with
+  > `1`, for its supervisor to start it again (DA-OPS-20). It hands off its pipelines where it still can: without its
+  > gossip it drains and releases them at once, and without its reconciler their leases expire.
