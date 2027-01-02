@@ -31,11 +31,12 @@ If a pipeline stays without a holder:
 
 - check that the surviving nodes see each other (`members` on each);
 - compare the sum of `data_avalanche_owned_pipelines` over the nodes with
-  `data_avalanche_configured_pipelines` (the `DataAvalanchePipelineUnowned` alert does). A node
-  that owns it but can't start it logs
-  why (its source unreachable, its storage refusing);
+  `data_avalanche_configured_pipelines` (the `DataAvalanchePipelineUnowned` alert does);
 - check that every node can write `globals.state`: a node that can't take leases can't own
   anything.
+
+A pipeline that has a holder and still doesn't run is another case: a node that holds a pipeline's
+lease but can't start it logs why (its source unreachable, its storage refusing).
 
 A node whose own gossip, reconciler, config watch or API server ends, which only a bug does, logs
 `… ended on its own`, hands its pipelines off and exits with `1`, so that its supervisor starts it

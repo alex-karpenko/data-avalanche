@@ -100,6 +100,13 @@ runs nowhere, and its own series are gone with its owner. A paused, stopped, fai
 lease holder: look for a pipeline with none, or with a stale one.
 [Nodes, leases and failover](/data-avalanche/runbooks/failover/#a-node-died) says what to check.
 
+A node that runs but whose scrapes fail drops out of the sum, so the alert can also mean that the
+node holding those pipelines isn't scraped
+([DataAvalancheNodeDown](#dataavalanchenodedown) fires too). The rule tells releases apart by the
+`namespace` and `service` labels. Without them (no Prometheus Operator), two releases under one job
+merge into one group and can hide each other's unowned pipelines: give each release labels of its
+own.
+
 ## Pipelines
 
 ### DataAvalancheReplicationLag
