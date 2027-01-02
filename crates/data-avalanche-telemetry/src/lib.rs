@@ -270,6 +270,7 @@ struct Families {
     lease_renew_latency: HistogramFamily,
     /// The node's slowest renewal since the history last took it (D-M13e.2).
     slowest_renewal: Mutex<Option<Duration>>,
+    configured_pipelines: Gauge,
     owned_pipelines: Gauge,
     controller_restarts: Counter,
     cluster_members: Gauge,
@@ -370,6 +371,7 @@ impl Metrics {
             lease_renew_failures: Family::default(),
             lease_renew_latency: Family::new_with_constructor(renew_latency),
             slowest_renewal: Mutex::new(None),
+            configured_pipelines: Gauge::default(),
             owned_pipelines: Gauge::default(),
             controller_restarts: Counter::default(),
             cluster_members: Gauge::default(),
@@ -480,6 +482,14 @@ impl Metrics {
             "lease_renew_latency_seconds",
             "How long a lease renewal took",
             f.lease_renew_latency.clone(),
+        );
+        add(
+            &mut names,
+            r,
+            "data_avalanche_",
+            "configured_pipelines",
+            "Pipelines of the config this node runs with",
+            f.configured_pipelines.clone(),
         );
         add(
             &mut names,
@@ -788,6 +798,12 @@ impl Metrics {
         let mut out = String::new();
         encode(&mut out, &self.registry).expect("writing to a String doesn't fail");
         out
+    }
+
+    /// The pipelines the cluster's config has, whoever owns them: with [`Self::owned_by`]'s, summed
+    /// over the nodes, it tells a pipeline nobody runs.
+    pub fn set_configured_pipelines(&self, n: usize) {
+        self.families.configured_pipelines.set(gauge(n as u64));
     }
 
     /// A pipeline's controller ended on its own and was started again.

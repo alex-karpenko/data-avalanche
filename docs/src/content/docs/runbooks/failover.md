@@ -30,7 +30,9 @@ back under the same `node_name` it rejoins and gets its pipelines back after
 If a pipeline stays without a holder:
 
 - check that the surviving nodes see each other (`members` on each);
-- check `data_avalanche_owned_pipelines` on each node: a node that owns it but can't start it logs
+- compare the sum of `data_avalanche_owned_pipelines` over the nodes with
+  `data_avalanche_configured_pipelines` (the `DataAvalanchePipelineUnowned` alert does). A node
+  that owns it but can't start it logs
   why (its source unreachable, its storage refusing);
 - check that every node can write `globals.state`: a node that can't take leases can't own
   anything.

@@ -289,7 +289,7 @@
       "gridPos": {"h": 8, "w": 6, "x": 0, "y": 5},
       "type": "timeseries",
       "title": "Pipelines owned by node",
-      "description": "The pipelines each node holds the lease of.",
+      "description": "The pipelines each node holds the lease of, stacked, and the pipelines the config has: below that line, some run on no node.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
         "defaults": {
@@ -304,7 +304,15 @@
           },
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "configured"},
+            "properties": [
+              {"id": "custom.stacking", "value": {"mode": "none", "group": "A"}},
+              {"id": "custom.fillOpacity", "value": 0}
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -320,6 +328,12 @@
           "expr": "data_avalanche_owned_pipelines{job=\"$job\"}",
           "legendFormat": "{{instance}}",
           "refId": "A"
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "max(data_avalanche_configured_pipelines{job=\"$job\"})",
+          "legendFormat": "configured",
+          "refId": "B"
         }
       ]
     },

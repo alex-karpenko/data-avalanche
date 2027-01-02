@@ -27,6 +27,15 @@ leases expire, the other nodes take them over ([A node died](/data-avalanche/run
 Look at the pod first (its status, its last log lines, an OOM kill). If the node runs and only the
 scrape fails, the scrape's address, port or TLS is wrong.
 
+### DataAvalancheAbsent
+
+Prometheus has had no data-avalanche node to scrape for 5 minutes, so nothing is replicated, or
+nothing tells. [DataAvalancheNodeDown](#dataavalanchenodedown) can't fire then: with the pod gone,
+its target is gone too. Look whether the pods run (a StatefulSet scaled to zero, an image that
+can't be pulled, no room on the nodes), then whether Prometheus finds them (the ServiceMonitor, its
+labels). The rule looks for any node of the job: with two releases under one Prometheus it fires
+once both are gone.
+
 ### DataAvalancheMembersMissing
 
 A node has seen fewer members than the nodes Prometheus scrapes, for 5 minutes: its gossip doesn't
@@ -82,6 +91,14 @@ A node that runs lost a pipeline's lease in the last 15 minutes: another node to
 its renewals failed, or the store refused it for good. The pipeline stopped on this node and runs
 on the node that took the lease. Once is a failover; again and again, look at the store's latency
 and at the node's pauses ([Nodes, leases and failover](/data-avalanche/runbooks/failover/)).
+
+### DataAvalanchePipelineUnowned
+
+For 5 minutes, the nodes of a release have owned fewer pipelines than its config has: some pipeline
+runs nowhere, and its own series are gone with its owner. A paused, stopped, failed or completed
+(dumped) pipeline keeps its lease and doesn't count. `GET /v1/cluster/status` lists each pipeline's
+lease holder: look for a pipeline with none, or with a stale one.
+[Nodes, leases and failover](/data-avalanche/runbooks/failover/#a-node-died) says what to check.
 
 ## Pipelines
 

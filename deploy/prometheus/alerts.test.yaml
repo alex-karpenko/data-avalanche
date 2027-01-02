@@ -553,3 +553,57 @@ tests:
         summary: ledger's snapshots copied nothing for 30 minutes
         description: Its running table snapshots read no rows; the source may hold them, or a chunk keeps failing.
         runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchesnapshotstalled'
+# No target at all: the pods are gone. One scraped again ends it.
+- interval: 1m
+  input_series:
+  - series: 'up{instance="node-a:8080",job="data-avalanche"}'
+    values: 1 _x10 1x5
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: DataAvalancheAbsent
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: DataAvalancheAbsent
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: data-avalanche
+      exp_annotations:
+        summary: No data-avalanche node is scraped
+        description: "Prometheus has had no data-avalanche target for 5 minutes: no pod runs, or its service discovery doesn't find them. Nothing is replicated meanwhile."
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheabsent'
+  - eval_time: 12m
+    alertname: DataAvalancheAbsent
+    exp_alerts: []
+# Three pipelines over two nodes: one of them is let go at 2 m and nobody takes it; the other
+# release's are all owned.
+- interval: 1m
+  input_series:
+  - series: 'data_avalanche_configured_pipelines{instance="node-a:8080",job="data-avalanche",namespace="cdc",service="da"}'
+    values: 3x20
+  - series: 'data_avalanche_configured_pipelines{instance="node-b:8080",job="data-avalanche",namespace="cdc",service="da"}'
+    values: 3x20
+  - series: 'data_avalanche_owned_pipelines{instance="node-a:8080",job="data-avalanche",namespace="cdc",service="da"}'
+    values: 2x1 1x18
+  - series: 'data_avalanche_owned_pipelines{instance="node-b:8080",job="data-avalanche",namespace="cdc",service="da"}'
+    values: 1x20
+  - series: 'data_avalanche_configured_pipelines{instance="node-c:8080",job="data-avalanche",namespace="other",service="da"}'
+    values: 5x20
+  - series: 'data_avalanche_owned_pipelines{instance="node-c:8080",job="data-avalanche",namespace="other",service="da"}'
+    values: 5x20
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: DataAvalanchePipelineUnowned
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: DataAvalanchePipelineUnowned
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: data-avalanche
+        namespace: cdc
+        service: da
+      exp_annotations:
+        summary: 1 pipelines run on no node
+        description: 'For 5 minutes, fewer pipelines have an owner than the config has: no node gets their lease, or keeps it.'
+        runbook_url: 'https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelineunowned'

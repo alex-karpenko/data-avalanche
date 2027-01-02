@@ -623,6 +623,8 @@ async fn reconcile(
             );
         }
         let deps = &state.deps;
+        deps.metrics
+            .set_configured_pipelines(state.controllers.len());
         deps.metrics.set_cluster_members(view.nodes.len());
         deps.metrics.set_ring_generation(placement.generation());
         state.takeovers.settle();
@@ -912,6 +914,7 @@ mod tests {
         eventually("both land", || fp.ids("a") == [1] && fq.ids("a") == [2]).await;
         let text = d.metrics.encode();
         for line in [
+            "data_avalanche_configured_pipelines 2",
             "data_avalanche_owned_pipelines 2",
             "data_avalanche_cluster_members 1",
             "data_avalanche_ring_generation 1",

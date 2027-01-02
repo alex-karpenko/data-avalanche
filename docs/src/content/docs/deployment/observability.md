@@ -10,8 +10,8 @@ sidebar:
 `GET /metrics` on every node, with no credentials, in the Prometheus text format. Each node
 exposes the pipelines it owns. Every pipeline series has the labels `pipeline`, `source_host` and
 `source_db`; the node's own gauges (`data_avalanche_cluster_members`,
-`data_avalanche_owned_pipelines`, `data_avalanche_ring_generation`,
-`data_avalanche_config_generation`) and its event and controller
+`data_avalanche_configured_pipelines`, `data_avalanche_owned_pipelines`,
+`data_avalanche_ring_generation`, `data_avalanche_config_generation`) and its event and controller
 restart counters have none. `sink.metrics.per_table: true` adds a `table` label
 to the snapshot gauges, the rows written and the MERGE cost
 (`data_avalanche_rows_written_total`, `data_avalanche_sink_merge_files_rewritten_total`,
@@ -26,7 +26,7 @@ Every family, with its type, labels and meaning, is in the [metrics reference](/
 | Source | `data_avalanche_wal_lag_bytes` (PostgreSQL), `data_avalanche_binlog_lag_seconds` and `data_avalanche_binlog_expire_seconds` (MySQL, MariaDB: the server's `binlog_expire_logs_seconds`, absent when it never expires its binlogs), `data_avalanche_source_reconnects_total`. A Kafka source exports no lag series of its own; its `data_avalanche_replication_lag_seconds` is the age of the oldest change read and not yet in the sink, as for any source. Its per-partition lag is in `/live`'s `source.detail` and the console, and in its consumer group's committed offsets when `commit_offsets` is on. While a table that isn't streamed after its copy is being copied (a `dump_*` table, or a snapshot job's table outside the config), `/live` and the console show its topic where its last copy ended (offset 0 before the first), with a lag that doesn't fall until this copy ends |
 | Snapshots | `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`, `data_avalanche_snapshot_chunk_duration_seconds`, `data_avalanche_snapshot_jobs_total{outcome}` (the jobs that ended: `completed`, `failed`, `cancelled`; counted by the node that runs the pipeline, from zero on a new owner), `data_avalanche_reconcile_log_entries`, `data_avalanche_reconcile_log_keys` |
 | Sink | `data_avalanche_sink_commit_duration_seconds{sink_type}`, `data_avalanche_sink_commit_failures_total`, `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total` (the time MERGEs waited for the node's [`merge_concurrency`](/data-avalanche/configuration/sink/#a-nodes-merges)), `data_avalanche_sink_rows_missing_values_total` (rows written with NULL for a large value an update didn't change, where the Delta table had no value of that row's to keep; at least), `data_avalanche_sink_soft_dropped_columns` |
-| Cluster | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_owned_pipelines`, `data_avalanche_controller_restarts_total` (a pipeline's controller that ended on its own and was started again), `data_avalanche_config_generation`, `data_avalanche_ring_generation` |
+| Cluster | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_configured_pipelines` (the config's, whoever owns them), `data_avalanche_owned_pipelines`, `data_avalanche_controller_restarts_total` (a pipeline's controller that ended on its own and was started again), `data_avalanche_config_generation`, `data_avalanche_ring_generation` |
 | Status | `data_avalanche_pipeline_status` (running, paused, stopped, error), `data_avalanche_halted_tables` |
 | Events | `data_avalanche_events_written_total`, `data_avalanche_events_dropped_total`: the node's writes to the cluster's [timeline](/data-avalanche/deployment/events/) |
 | Process | `process_resident_memory_bytes`, `process_cpu_seconds_total` (Linux, the usual names), `data_avalanche_process_memory_limit_bytes`, `data_avalanche_process_cpu_limit_cores`: the container's limits, absent when there is none (a limit set on the pod alone, above its containers', isn't read: set it on the container) |
@@ -65,6 +65,7 @@ section of the [Alerts runbook](/data-avalanche/runbooks/alerts/).
 | Alert | Severity | When |
 |---|---|---|
 | `DataAvalancheNodeDown` | critical | a node unscraped for 2 minutes |
+| `DataAvalancheAbsent` | critical | no node scraped at all for 5 minutes |
 | `DataAvalancheMembersMissing` | warning | a node sees fewer members than the nodes up, for 5 minutes |
 | `DataAvalancheConfigGenerationsDiffer` | warning | the nodes run different config generations for 10 minutes |
 | `DataAvalancheEventsDropped` | warning | a node dropped events from the cluster's timeline in the last 15 minutes |
@@ -72,6 +73,7 @@ section of the [Alerts runbook](/data-avalanche/runbooks/alerts/).
 | `DataAvalancheGossipSuspicions` | warning | a node suspected more than 3 times in 15 minutes |
 | `DataAvalancheLeaseDegraded` | warning | a lease `degraded` (a renewal failed, it runs on its safety deadline) for 2 minutes |
 | `DataAvalancheLeaseLost` | warning | a node lost a lease in the last 15 minutes |
+| `DataAvalanchePipelineUnowned` | critical | fewer pipelines owned than configured for 5 minutes |
 | `DataAvalancheReplicationLag` | warning, critical | lag above `lag_target` for 5 minutes; above ten times it for 15 |
 | `DataAvalanchePipelineError` | critical | a pipeline in `error` |
 | `DataAvalanchePipelineNotRunning` | info | a pipeline paused or stopped for an hour |
