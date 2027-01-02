@@ -69,7 +69,7 @@ async fn a_pause_keeps_the_connection_past_wal_sender_timeout() {
         .unwrap();
     converge(&a, &lake, &t).await;
     let before = walsender(&a, &n.slot).await.expect("a walsender");
-    run.handle.control.send(Command::Pause).await.unwrap();
+    run.handle.control.send(Command::Pause);
     run.wait("paused", |st| st.phase == Phase::Paused).await;
     // Four times the role's wal_sender_timeout.
     tokio::time::sleep(Duration::from_secs(8)).await;
@@ -83,7 +83,7 @@ async fn a_pause_keeps_the_connection_past_wal_sender_timeout() {
         Some(before),
         "the same walsender: the connection outlived wal_sender_timeout"
     );
-    run.handle.control.send(Command::Resume).await.unwrap();
+    run.handle.control.send(Command::Resume);
     converge(&a, &lake, &t).await;
     assert_eq!(walsender(&a, &n.slot).await, Some(before));
     assert_eq!(run.drain().await.unwrap(), Exit::Drained);

@@ -71,6 +71,9 @@ pub enum WorkerError {
     /// The commit guard refused a commit or a write: the lease is no longer held.
     #[error("the lease is no longer held: this worker stops before its next commit")]
     LeaseLost,
+    /// A drain was asked while a call was being retried: the run ends as drained.
+    #[error("the worker was asked to stop while it retried")]
+    Stopped,
     /// One transaction outgrew `max_transaction_buffer_bytes` with splitting off
     /// (Large_Transaction §2).
     #[error(
@@ -116,7 +119,8 @@ impl WorkerError {
             Self::State(StateError::Store(
                 StoreError::Transient { .. } | StoreError::Contention { .. },
             ))
-            | Self::Contended { .. } => Recovery::Retry,
+            | Self::Contended { .. }
+            | Self::Stopped => Recovery::Retry,
             Self::Source(e)
                 if e.is_transient()
                     || matches!(e, SourceError::Contended(_) | SourceError::SourceChanged(_)) =>

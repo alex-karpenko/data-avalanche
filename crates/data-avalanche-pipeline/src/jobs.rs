@@ -488,7 +488,7 @@ mod tests {
         let status = handle.status.clone();
         let driver = async move {
             drive(handle.status.clone()).await;
-            let _ = handle.control.send(Command::Drain).await;
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         let last = status.borrow().clone();

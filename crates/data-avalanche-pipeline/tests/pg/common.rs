@@ -296,7 +296,7 @@ impl Running {
 
     /// Drains the worker and returns how it ended.
     pub async fn drain(self) -> Result<Exit, WorkerError> {
-        let _ = self.handle.control.send(Command::Drain).await;
+        self.handle.control.send(Command::Drain);
         self.end().await
     }
 

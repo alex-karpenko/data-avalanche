@@ -12,7 +12,8 @@ use data_avalanche_core::{
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
-use crate::Backoff;
+use crate::control::Stopping;
+use crate::{Backoff, WorkerError};
 
 /// A command to a running worker.
 #[derive(Debug, Clone, PartialEq)]
@@ -426,6 +427,30 @@ impl<S: Borrow<watch::Sender<WorkerStatus>>> Retrying<S> {
 impl<S: Borrow<watch::Sender<WorkerStatus>>> Drop for Retrying<S> {
     fn drop(&mut self) {
         self.recovered();
+    }
+}
+
+/// What a retry loop waits with: its delays, the status that shows its error, and the drain that
+/// ends it. Everything owned, so a loop holds nothing of the core.
+#[derive(Debug, Clone)]
+pub(crate) struct Retries {
+    pub tuning: Tuning,
+    pub status: watch::Sender<WorkerStatus>,
+    pub stop: Stopping,
+}
+
+impl Retries {
+    /// Waits `delay` before the next try.
+    ///
+    /// # Errors
+    /// [`WorkerError::Stopped`] once a drain is asked: the source or the sink may not answer for
+    /// as long as its outage lasts, and the owner waits for the worker only `drain_timeout`.
+    pub async fn wait(&self, delay: Duration) -> Result<(), WorkerError> {
+        tokio::select! {
+            biased;
+            () = self.stop.asked() => Err(WorkerError::Stopped),
+            () = tokio::time::sleep(delay) => Ok(()),
+        }
     }
 }
 

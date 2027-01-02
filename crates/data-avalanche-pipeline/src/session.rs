@@ -26,9 +26,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use self::snapshot::Snapshots;
+use crate::control::Commands;
 use crate::schema_change::{Evolver, Planned, soft_dropped};
 use crate::settings::Settings;
-use crate::status::{Retrying, Streak};
+use crate::status::{Retries, Retrying, Streak};
 use crate::watchdog::Watchdog;
 use crate::writer::{self, Job, WriterCtx, WriterEvent};
 use crate::{
@@ -49,7 +50,7 @@ pub(crate) struct Core {
     /// [`crate::WorkerDeps::timeline`].
     pub timeline: Arc<dyn Timeline>,
     pub tuning: Tuning,
-    pub control: mpsc::Receiver<Command>,
+    pub control: Commands,
     pub status: watch::Sender<WorkerStatus>,
     /// The tables Phase 0 tracks. A session streams each one unless it is halted or a done dump.
     pub tracked: BTreeSet<TableRef>,
@@ -144,10 +145,18 @@ impl Core {
             sink: &*self.sink,
             guard: &*self.guard,
             owner_epoch: self.owner_epoch,
-            tuning: &self.tuning,
+            tries: self.retries(),
             evolution: self.settings.evolution,
-            status: &self.status,
             observer: &*self.observer,
+        }
+    }
+
+    /// What the calls of a start, or of a session, are retried with.
+    pub fn retries(&self) -> Retries {
+        Retries {
+            tuning: self.tuning.clone(),
+            status: self.status.clone(),
+            stop: self.control.stopping(),
         }
     }
 }
@@ -1516,7 +1525,9 @@ impl<'c> Session<'c> {
         let Some(cached) = self.schemas.get(&table).cloned() else {
             return Ok(None);
         };
-        let planned = self.core.evolver().plan(&cached, &hint).await;
+        // An `Err` is a drain asked while the catalog was retried: nothing halts.
+        let planned =
+            (self.core.evolver().plan(&cached, &hint).await).map_err(|_| WorkerError::Stopped)?;
         if planned.as_ref().is_ok_and(|p| p.now == cached) {
             // A signal with nothing behind it (REPLICA IDENTITY FULL signals at every Relation
             // message): no flush, no evolve, no cache write.
@@ -1600,7 +1611,7 @@ mod tests {
         let watching = status.clone();
         let driver = async move {
             drive(watching).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         let last = status.borrow().clone();
@@ -1877,7 +1888,7 @@ mod tests {
                 w.sink.waiting_commits() == 1
             })
             .await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
             drop(control);
             w.sink.release_commits();
         };
@@ -1916,7 +1927,7 @@ mod tests {
                 w.sink.waiting_commits() == 1
             })
             .await;
-            control.send(Command::Pause).await.unwrap();
+            control.send(Command::Pause);
             w.sink.release_commits();
             wait_until("paused", || status.borrow().phase == Phase::Paused).await;
             assert_eq!(w.ids("a"), [1, 2, 3, 4, 5, 6], "the transaction is in");
@@ -1929,10 +1940,10 @@ mod tests {
                 Some(&first),
                 "nothing is read while paused"
             );
-            control.send(Command::Resume).await.unwrap();
+            control.send(Command::Resume);
             durable(&status, second).await;
             assert_eq!(status.borrow().phase, Phase::Streaming);
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -1993,7 +2004,7 @@ mod tests {
         let resumed = AtomicBool::new(false);
         let driver = async {
             wait_until("a look is out", || w.source.looks() == 1).await;
-            control.send(Command::Pause).await.unwrap();
+            control.send(Command::Pause);
             wait_until("paused", || status.borrow().phase == Phase::Paused).await;
             w.source.release_looks();
             // Two more heartbeats' reads taken: the loop has gone on past the answer.
@@ -2005,7 +2016,7 @@ mod tests {
                 .await;
             }
             resumed.store(true, Ordering::SeqCst);
-            control.send(Command::Resume).await.unwrap();
+            control.send(Command::Resume);
         };
         let run = async {
             let end = s.run().await;
@@ -2037,7 +2048,7 @@ mod tests {
                 () = tokio::time::sleep(Duration::from_secs(10)) => {}
                 _ = spinning => panic!("the paused session spins: the paused clock stood still"),
             }
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2064,7 +2075,7 @@ mod tests {
             })
             .await;
             w.source.commit(FakeTxn::new().insert(&t("a"), row(2, "x")));
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2578,7 +2589,7 @@ mod tests {
         let watching = status.clone();
         let driver = async move {
             drive(watching).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         end.unwrap();
@@ -2743,7 +2754,7 @@ mod tests {
             assert!(blind()[1].contains("permission denied again"));
             w.source.commit(FakeTxn::new().insert(&t("a"), row(2, "x")));
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2808,7 +2819,7 @@ mod tests {
         let driver = async {
             wait_until("parked", || status.borrow().phase == Phase::Paused).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         let end = end.unwrap();
@@ -2830,7 +2841,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2905,7 +2916,7 @@ mod tests {
         assert!(s.rescan.is_some(), "the finding waits for the stream");
         let driver = async {
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));

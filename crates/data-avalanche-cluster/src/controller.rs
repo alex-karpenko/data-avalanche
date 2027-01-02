@@ -983,11 +983,11 @@ impl PipelineController {
             if let Some(w) = worker.as_mut() {
                 match desired {
                     Some(DesiredState::Paused) if !w.paused => {
-                        let _ = w.handle.control.send(Command::Pause).await;
+                        w.handle.control.send(Command::Pause);
                         w.paused = true;
                     }
                     Some(DesiredState::Running) if w.paused => {
-                        let _ = w.handle.control.send(Command::Resume).await;
+                        w.handle.control.send(Command::Resume);
                         w.paused = false;
                     }
                     _ => {}
@@ -1242,7 +1242,7 @@ impl PipelineController {
                     if asked.flush {
                         match worker.as_ref() {
                             Some(w) => {
-                                let _ = w.handle.control.send(Command::Flush).await;
+                                w.handle.control.send(Command::Flush);
                                 tracing::info!(pipeline = %self.pipeline.name, "flushed on request");
                             }
                             None => {
@@ -1260,7 +1260,7 @@ impl PipelineController {
                     self.reconfigure(*p);
                     if let Some(w) = worker.as_ref() {
                         let p = Box::new(self.pipeline.clone());
-                        let _ = w.handle.control.send(Command::Reconfigure(p)).await;
+                        w.handle.control.send(Command::Reconfigure(p));
                     }
                 }
                 Event::Update(Update::Restart(p, docs)) => {
@@ -1411,7 +1411,7 @@ impl PipelineController {
     /// worker's writer is aborted with it, not waited for.
     async fn drain(&self, mut w: Running, pending: &mut Lag) -> bool {
         let ended = tokio::time::timeout(self.settings.drain_timeout, async {
-            let _ = w.handle.control.send(Command::Drain).await;
+            w.handle.control.send(Command::Drain);
             (&mut w.task).await
         })
         .await;
@@ -3691,6 +3691,43 @@ mod tests {
         assert_eq!(n.status.borrow().owner_epoch, Some(1), "the same lease");
         f.source.commit(FakeTxn::new().insert(&t("a"), row(1)));
         eventually("the row lands", || f.ids("a") == [1]).await;
+    }
+
+    /// A worker that retries through an outage reads no command: the controller sends its
+    /// reloads and its stop all the same, and the worker stops at once (DA-CLUS-17).
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_in_an_outage_holds_up_neither_reloads_nor_a_stop() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        f.source
+            .fail(Method::Preflight, SourceError::Transient("down".into()));
+        let mut d = deps("n1", &store, &f);
+        d.settings.tuning.source_backoff = Backoff {
+            first: Duration::from_secs(36_000),
+            max: Duration::from_secs(36_000),
+        };
+        let (c, mut status) = PipelineController::new(pipeline(), docs.clone(), &d);
+        let updates = c.updater();
+        let (_target, rx) = watch::channel(Target::Own);
+        let _task = tokio::spawn(c.run(rx));
+        until(&mut status, "degraded", |s| {
+            s.worker.as_ref().is_some_and(|w| w.degraded.is_some())
+        })
+        .await;
+        for _ in 0..40 {
+            updates
+                .send(Update::Reconfigure(Box::new(pipeline())))
+                .unwrap();
+        }
+        docs.set_desired_state(DesiredState::Stopped).await.unwrap();
+        let asked = Instant::now();
+        until(&mut status, "stopped", is(Actual::Stopped)).await;
+        let took = asked.elapsed();
+        assert!(
+            took <= timing().renewal_interval + Duration::from_secs(1),
+            "{took:?}: a poll, not the drain timeout"
+        );
     }
 
     /// A reload that moves the state documents: the restart writes its status at the new

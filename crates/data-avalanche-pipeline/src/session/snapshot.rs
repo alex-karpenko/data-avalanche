@@ -434,8 +434,7 @@ async fn roll_forward(core: &super::Core, doc: &mut TableSnapshotDoc) -> Result<
         return Ok(false);
     };
     let state = crate::worker::sink_retry(
-        &core.tuning,
-        &core.status,
+        &core.retries(),
         || Ok(()),
         || core.sink.table_state(&doc.table),
     )
@@ -1034,7 +1033,7 @@ mod tests {
     /// Runs a session over `core` until `drive` returns, then drains it.
     async fn run<F: Future<Output = ()>>(
         mut core: Core,
-        control: tokio::sync::mpsc::Sender<Command>,
+        control: crate::Control,
         status: watch::Receiver<WorkerStatus>,
         drive: impl FnOnce(watch::Receiver<WorkerStatus>) -> F,
     ) -> (End, WorkerStatus) {
@@ -1042,7 +1041,7 @@ mod tests {
         let watching = status.clone();
         let driver = async move {
             drive(watching).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         let last = status.borrow().clone();
@@ -1058,6 +1057,8 @@ mod tests {
         w.source.load(&t("a"), rows(1..=5));
         w.request(&["a"]).await;
         let (mut core, control, status) = w.core(&chunks_of(2), &["a"]);
+        control.send(Command::Pause);
+        assert_eq!(core.control.recv().await, Some(Command::Pause));
         core.pause = true;
         let opened = Instant::now();
         let s = Session::open(&mut core).await.unwrap().unwrap();
@@ -1065,9 +1066,9 @@ mod tests {
             wait_until("parked", || status.borrow().phase == Phase::Paused).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(w.source.reads(&t("a")), 0, "no chunk is read while paused");
-            control.send(Command::Resume).await.unwrap();
+            control.send(Command::Resume);
             snapshot_done(&w, &status, "a").await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2362,7 +2363,7 @@ mod tests {
         assert!(s.snaps.held().is_empty(), "the third round released `a`");
         let driver = async {
             snapshot_done(&w, &status, "a").await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2401,7 +2402,7 @@ mod tests {
                 !status.borrow().halted.is_empty()
             })
             .await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2576,8 +2577,10 @@ mod tests {
         let w = World::new(&["a", "b"]);
         w.started(&["a", "b"]).await;
         w.source.load(&t("a"), rows(1..=2));
-        let (mut core, control, status) = w.core(&chunks_of(10), &["a", "b"]);
+        let (mut core, _, status) = w.core(&chunks_of(10), &["a", "b"]);
         for wait in 1..=2 {
+            let (control, commands) = crate::control::control();
+            core.control = commands;
             w.request(&["a"]).await;
             let xid = w.source.open_writer(&[t("a")]);
             let reads = w.source.reads(&t("a"));
@@ -2610,7 +2613,7 @@ mod tests {
                 assert_eq!(w.source.reads(&t("a")), reads, "wait {wait}: not read");
                 w.source.abort_writer(xid);
                 snapshot_done(&w, &status, "a").await;
-                control.send(Command::Drain).await.unwrap();
+                control.send(Command::Drain);
             };
             let (end, ()) = tokio::join!(s.run(), driver);
             assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
