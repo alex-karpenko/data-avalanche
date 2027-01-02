@@ -10,12 +10,11 @@ use data_avalanche_core::{
     SchemaChange, SchemaDelta, SchemaHint, Sink, SinkError, SourceConnector, SourceError, TableRef,
     TableSchema, classify, differ_by_case_alone,
 };
-use tokio::sync::watch;
 use tracing::Instrument;
 use tracing::field::Empty;
 
-use crate::status::Retrying;
-use crate::{CommitGuard, Observer, Tuning, WorkerError, WorkerStatus};
+use crate::status::{Retries, Retrying};
+use crate::{CommitGuard, Observer, WorkerError};
 
 /// The sink table's columns `source` doesn't have, the lineage and internal columns aside:
 /// soft-dropped, kept and written NULL (`data_avalanche_sink_soft_dropped_columns`).
@@ -154,54 +153,62 @@ pub(crate) struct Evolver<'a> {
     pub guard: &'a dyn CommitGuard,
     /// The lease epoch the sink's evolve is fenced with.
     pub owner_epoch: u64,
-    pub tuning: &'a Tuning,
+    pub tries: Retries,
     pub evolution: bool,
-    pub status: &'a watch::Sender<WorkerStatus>,
     /// Hears each evolve the sink applied, fully or degraded.
     pub observer: &'a dyn Observer,
 }
 
 impl Evolver<'_> {
-    /// Channel C against the `cached` schema, retried while it fails transiently, then the
-    /// classification. `Err` halts the table: an unsafe change, a Safe one with evolution off, a
-    /// dropped table, or a failed catalog read (fail-safe, §3 C).
+    /// Channel C against the `cached` schema, then the classification. The inner `Err` halts the
+    /// table: an unsafe change, a Safe one with evolution off, a dropped table, or a catalog read
+    /// the source refuses for good (fail-safe, §3 C).
+    ///
+    /// # Errors
+    /// The source's failure that says nothing of the table, a transient one after
+    /// `augment_attempts` tries (or at a drain): the caller reads the signal again once the
+    /// source answers.
     pub async fn plan(
         &self,
         cached: &TableSchema,
         hint: &SchemaHint,
-    ) -> Result<Planned, HaltReason> {
-        let attempts = self.tuning.augment_attempts.max(1);
+    ) -> Result<Result<Planned, HaltReason>, SourceError> {
+        let attempts = self.tries.tuning.augment_attempts.max(1);
         let mut attempt = 0;
         let (delta, now) = loop {
             match self.source.augment(cached, hint).await {
                 Ok(found) => break found,
-                Err(SourceError::TableHalt { reason, .. }) => return Err(reason),
+                Err(SourceError::TableHalt { reason, .. }) => return Ok(Err(reason)),
                 Err(e) if e.is_transient() && attempt + 1 < attempts => {
-                    tokio::time::sleep(self.tuning.source_backoff.delay(attempt)).await;
+                    let delay = self.tries.tuning.source_backoff.delay(attempt);
+                    if self.tries.wait(delay).await.is_err() {
+                        return Err(e);
+                    }
                     attempt += 1;
                 }
-                Err(e) => {
-                    return Err(HaltReason::UnsafeDdl {
+                Err(SourceError::Permanent(e)) => {
+                    return Ok(Err(HaltReason::UnsafeDdl {
                         detail: format!("the catalog read for a schema change failed: {e}"),
-                    });
+                    }));
                 }
+                Err(e) => return Err(e),
             }
         };
         let Some(now) = now else {
-            return Err(HaltReason::TableDropped);
+            return Ok(Err(HaltReason::TableDropped));
         };
         let mut safe = vec![];
         for (change, class) in classify(cached, &delta) {
             match class {
-                DeltaClass::Unsafe(reason) => return Err(reason),
+                DeltaClass::Unsafe(reason) => return Ok(Err(reason)),
                 DeltaClass::Safe => safe.push(change),
                 DeltaClass::Ignorable => {}
             }
         }
         if !safe.is_empty() && !self.evolution {
-            return Err(HaltReason::EvolutionDisabled);
+            return Ok(Err(HaltReason::EvolutionDisabled));
         }
-        Ok(Planned { now, safe })
+        Ok(Ok(Planned { now, safe }))
     }
 
     /// The sink's evolve of the Safe changes, retried while it fails transiently. `Ok(Some)` is a
@@ -250,7 +257,7 @@ impl Evolver<'_> {
         };
         // Shown while it is retried, cleared however it ends: applied, halted, fenced, a lost
         // lease (DA-OPS-17).
-        let mut shown = Retrying::new(self.status);
+        let mut shown = Retrying::new(&self.tries.status);
         let mut attempt = 0;
         loop {
             if !self.guard.may_commit() {
@@ -272,7 +279,8 @@ impl Evolver<'_> {
                 }
                 Err(SinkError::Transient { reason }) => {
                     shown.failed(&format!("table {table}: {reason}"));
-                    tokio::time::sleep(self.tuning.sink_backoff.delay(attempt)).await;
+                    let delay = self.tries.tuning.sink_backoff.delay(attempt);
+                    self.tries.wait(delay).await?;
                     attempt += 1;
                 }
                 Err(SinkError::Permanent { reason }) => {

@@ -349,8 +349,9 @@ impl Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.done.recv().await {
             Some(conn) => conn,
-            // The accept loop ended: nothing more comes.
-            None => std::future::pending().await,
+            // The loop ends on its own only once this listener is dropped, so it panicked.
+            // Nothing would be accepted again: end the server's task, and with it the node.
+            None => panic!("the TLS accept loop ended"),
         }
     }
 
@@ -448,6 +449,18 @@ mod tests {
 
         let answer = plain(addr).await;
         assert!(!answer.contains("HTTP/1.1 200"), "{answer}");
+    }
+
+    /// An accept loop that ended takes the server down with it: nothing would be accepted again.
+    #[tokio::test]
+    #[should_panic(expected = "the TLS accept loop ended")]
+    async fn a_tls_accept_loop_that_ended_ends_the_server() {
+        let (_, done) = mpsc::channel(1);
+        let mut listener = TlsListener {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            done,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
     }
 
     /// Once the server stops, the accept loop ends with it: the port is free without another

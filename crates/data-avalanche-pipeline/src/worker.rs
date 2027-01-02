@@ -22,7 +22,7 @@ use data_avalanche_state::{
 };
 use data_avalanche_storage::StoreError;
 use jiff::Timestamp;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::batch;
 use crate::decide::{
@@ -32,10 +32,10 @@ use crate::jobs::{Jobs, Taken};
 use crate::schema_change::{Planned, missing_columns, soft_dropped};
 use crate::session::{Core, End, Session};
 use crate::settings::Settings;
-use crate::status::{Retrying, Streak};
+use crate::status::{Retries, Retrying, Streak};
 use crate::{
-    Command, CommitGuard, Exit, HookAction, HookPoint, Hooks, NoHooks, NoObserver, NoTimeline,
-    Observer, Phase, RowsRead, Timeline, Tuning, Unguarded, WorkerError, WorkerStatus,
+    Command, CommitGuard, Control, Exit, HookAction, HookPoint, Hooks, NoHooks, NoObserver,
+    NoTimeline, Observer, Phase, RowsRead, Timeline, Tuning, Unguarded, WorkerError, WorkerStatus,
 };
 
 /// What a worker runs against.
@@ -86,7 +86,7 @@ impl WorkerDeps {
 /// The owner's side of a running worker.
 #[derive(Debug, Clone)]
 pub struct WorkerHandle {
-    pub control: mpsc::Sender<Command>,
+    pub control: Control,
     pub status: watch::Receiver<WorkerStatus>,
 }
 
@@ -107,20 +107,23 @@ impl std::fmt::Debug for PipelineWorker {
 
 impl PipelineWorker {
     pub fn new(pipeline: &Pipeline, deps: WorkerDeps, tuning: Tuning) -> (Self, WorkerHandle) {
-        let (control, control_rx) = mpsc::channel(16);
+        let (control, commands) = crate::control::control();
         let (status_tx, status) = watch::channel(WorkerStatus::default());
+        // Every state write of this run ends with the lease, as its commits do (DA-CLUS-16).
+        let guard = Arc::clone(&deps.guard);
+        let docs = deps.docs.fenced(move || guard.may_commit());
         let core = Core {
             settings: Settings::new(pipeline),
             source: deps.source,
             sink: deps.sink,
-            docs: deps.docs,
+            docs,
             owner_epoch: deps.owner_epoch,
             guard: deps.guard,
             hooks: deps.hooks,
             observer: deps.observer,
             timeline: deps.timeline,
             tuning,
-            control: control_rx,
+            control: commands,
             status: status_tx,
             tracked: BTreeSet::new(),
             known: BTreeSet::new(),
@@ -152,12 +155,24 @@ impl PipelineWorker {
     /// # Errors
     /// [`WorkerError`]: the pipeline is refused, a permanent source or sink failure, a newer owner,
     /// a lost lease.
-    pub async fn run(mut self) -> Result<Exit, WorkerError> {
+    pub async fn run(self) -> Result<Exit, WorkerError> {
+        match self.stream().await {
+            // Asked to drain while a call was being retried: nothing of it is in the state.
+            Err(WorkerError::Stopped) => Ok(Exit::Drained),
+            r => r,
+        }
+    }
+
+    async fn stream(mut self) -> Result<Exit, WorkerError> {
         let core = &mut self.core;
         start(core, None).await?;
         let mut attempt = 0;
         let mut contended_since: Option<Instant> = None;
         loop {
+            // A drain an earlier session read still stands: a new one would never hear it.
+            if core.control.draining() {
+                return Ok(Exit::Drained);
+            }
             let opened = Instant::now();
             let failed = match Session::open(core).await {
                 Ok(Ok(session)) => match session.run().await {
@@ -259,8 +274,7 @@ impl PipelineWorker {
                         ..stored.checkpoint
                     };
                     let from = write_retry(
-                        &core.tuning,
-                        &core.status,
+                        &core.retries(),
                         || core.may_write(),
                         || core.source.reset_position(&lost),
                     )
@@ -293,12 +307,15 @@ fn transient_state(e: &WorkerError) -> bool {
     )
 }
 
-/// Waits `delay` between sessions; true when a drain arrives meanwhile (nothing is buffered).
+/// Waits `delay` between sessions; true when a drain arrives or stands meanwhile (nothing is
+/// buffered). The session that ended may have read the drain, which `recv` gives only once.
 async fn drained_while(core: &mut Core, delay: std::time::Duration) -> bool {
     let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
+    let stop = core.control.stopping().asked();
+    tokio::pin!(sleep, stop);
     loop {
         tokio::select! {
+            () = &mut stop => return true,
             () = &mut sleep => return false,
             cmd = core.control.recv() => match cmd {
                 Some(Command::Flush) => {}
@@ -312,25 +329,21 @@ async fn drained_while(core: &mut Core, delay: std::time::Duration) -> bool {
     }
 }
 
-/// A source call, retried while it fails transiently.
-async fn retry<T, F, Fut>(
-    tuning: &Tuning,
-    status: &watch::Sender<WorkerStatus>,
-    call: F,
-) -> Result<T, WorkerError>
+/// A source call, retried while it fails transiently, until a drain is asked
+/// ([`WorkerError::Stopped`]).
+async fn retry<T, F, Fut>(tries: &Retries, call: F) -> Result<T, WorkerError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SourceError>>,
 {
-    write_retry(tuning, status, || Ok(()), call).await
+    write_retry(tries, || Ok(()), call).await
 }
 
 /// A source write, retried while it fails transiently: `may_write` (`Core::may_write`) is asked
 /// before every try, as the writer asks before each commit, so a lease that lapses during the
 /// retries stops the write.
 async fn write_retry<T, G, F, Fut>(
-    tuning: &Tuning,
-    status: &watch::Sender<WorkerStatus>,
+    tries: &Retries,
     may_write: G,
     mut call: F,
 ) -> Result<T, WorkerError>
@@ -339,7 +352,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SourceError>>,
 {
-    let mut shown = Retrying::new(status);
+    let mut shown = Retrying::new(&tries.status);
     let mut attempt = 0;
     loop {
         may_write()?;
@@ -347,7 +360,9 @@ where
             Ok(v) => return Ok(v),
             Err(e) if e.is_transient() => {
                 shown.failed(&e);
-                tokio::time::sleep(tuning.source_backoff.delay(attempt)).await;
+                tries
+                    .wait(tries.tuning.source_backoff.delay(attempt))
+                    .await?;
                 attempt += 1;
             }
             Err(e) => return Err(WorkerError::Source(e)),
@@ -358,8 +373,7 @@ where
 /// A sink call, retried while it fails transiently. A write passes `Core::may_write` as
 /// `may_write`, asked before every try (as in [`write_retry`]); a read passes `|| Ok(())`.
 pub(crate) async fn sink_retry<T, G, F, Fut>(
-    tuning: &Tuning,
-    status: &watch::Sender<WorkerStatus>,
+    tries: &Retries,
     may_write: G,
     mut call: F,
 ) -> Result<T, WorkerError>
@@ -368,14 +382,14 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SinkError>>,
 {
-    let mut shown = Retrying::new(status);
+    let mut shown = Retrying::new(&tries.status);
     let mut attempt = 0;
     loop {
         may_write()?;
         match call().await {
             Err(e) if e.is_transient() => {
                 shown.failed(&e);
-                tokio::time::sleep(tuning.sink_backoff.delay(attempt)).await;
+                tries.wait(tries.tuning.sink_backoff.delay(attempt)).await?;
                 attempt += 1;
             }
             r => return r.map_err(WorkerError::Sink),
@@ -472,16 +486,15 @@ fn key_changed(cached: &[String], now: &[String]) -> String {
 /// `WAL_SOURCE_CHANGED` halt.
 async fn highest_marker<'a>(
     sink: &dyn Sink,
-    tuning: &Tuning,
-    status: &watch::Sender<WorkerStatus>,
+    tries: &Retries,
     tracked: impl Iterator<Item = &'a TableRef>,
     checkpoint: &SourcePosition,
 ) -> Result<SourcePosition, WorkerError> {
-    let held = sink_retry(tuning, status, || Ok(()), || sink.held_tables()).await?;
+    let held = sink_retry(tries, || Ok(()), || sink.held_tables()).await?;
     let tables: BTreeSet<TableRef> = tracked.cloned().chain(held).collect();
     let mut highest = checkpoint.clone();
     for table in tables {
-        let state = sink_retry(tuning, status, || Ok(()), || sink.table_state(&table)).await?;
+        let state = sink_retry(tries, || Ok(()), || sink.table_state(&table)).await?;
         if let Some(m) = state.marker
             && !highest.covers(&m.committed_position).unwrap_or(true)
         {
@@ -504,7 +517,6 @@ async fn highest_marker<'a>(
 /// records none, which the pipeline neither resolves nor caches.
 async fn commit_empty(
     core: &Core,
-    tuning: &Tuning,
     table: &TableRef,
     identifier: &[String],
     at: &SourcePosition,
@@ -512,8 +524,7 @@ async fn commit_empty(
     kind: Empty,
 ) -> Result<bool, WorkerError> {
     let state = sink_retry(
-        tuning,
-        &core.status,
+        &core.retries(),
         || core.may_write(),
         || core.sink.table_state(table),
     )
@@ -600,8 +611,7 @@ async fn commit_empty(
         },
     };
     let committed = sink_retry(
-        tuning,
-        &core.status,
+        &core.retries(),
         || core.may_write(),
         || async {
             match changes.clone() {
@@ -631,7 +641,6 @@ async fn halt_now(
     at: &SourcePosition,
     copy: bool,
 ) -> Result<String, WorkerError> {
-    core.may_write()?;
     core.docs
         .record_halt(&TableHalt {
             table: table.clone(),
@@ -670,7 +679,7 @@ async fn take_added(core: &mut Core) -> Result<(), WorkerError> {
 /// arrives meanwhile.
 async fn take_added_retried(core: &mut Core) -> Result<bool, WorkerError> {
     let status = core.status.clone();
-    let mut shown = Retrying::new(status);
+    let mut shown = Retrying::new(&status);
     let mut attempt = 0;
     loop {
         match take_added(core).await {
@@ -713,7 +722,6 @@ async fn phase_0(
         return Err(WorkerError::Refused(why));
     }
     let sink_type = s.sink_kind.as_str();
-    core.may_write()?;
     match core.docs.open(&s.pipeline_id, sink_type).await {
         Ok(_) => {}
         Err(e @ (StateError::SinkTypeMismatch { .. } | StateError::PipelineIdMismatch { .. })) => {
@@ -723,13 +731,13 @@ async fn phase_0(
     }
     let source = Arc::clone(&core.source);
     let sink = Arc::clone(&core.sink);
-    let tuning = core.tuning.clone();
-    let preflight = retry(&tuning, &core.status, || source.preflight()).await?;
+    let tries = core.retries();
+    let preflight = retry(&tries, || source.preflight()).await?;
     // Before any write: a sink whose output names the source (Kafka's Debezium envelope).
     if let Some(origin) = &preflight.origin {
         sink.bind_source(origin);
     }
-    let resolved = retry(&tuning, &core.status, || source.resolve_tables()).await?;
+    let resolved = retry(&tries, || source.resolve_tables()).await?;
     let mut warnings = preflight.warnings;
     warnings.extend(resolved.warnings);
     warnings.extend(
@@ -888,7 +896,6 @@ async fn phase_0(
             if checkpoint.is_none()
                 && let Some(doc) = core.settings.checkpoint.intent()
             {
-                core.may_write()?;
                 core.docs.save_slot(&doc).await?;
             }
             let refs: Vec<TableRef> = resolved_tables.keys().cloned().collect();
@@ -898,8 +905,7 @@ async fn phase_0(
                 (Some(c), Some(now)) if c.server.as_ref().is_some_and(|was| was != now) => Some(
                     highest_marker(
                         sink.as_ref(),
-                        &tuning,
-                        &core.status,
+                        &tries,
                         resolved_tables.keys().chain(cached.keys()),
                         &c.position,
                     )
@@ -929,8 +935,7 @@ async fn phase_0(
             };
             // `prepare` may create, recreate or advance the slot.
             let prepared = write_retry(
-                &tuning,
-                &core.status,
+                &tries,
                 || core.may_write(),
                 || {
                     source.prepare_marked(
@@ -1029,8 +1034,7 @@ async fn phase_0(
             tracked.insert(table.clone());
             continue;
         }
-        let state =
-            sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
+        let state = sink_retry(&tries, || Ok(()), || sink.table_state(table)).await?;
         let doc = core.docs.table_snapshot(table).await?.map(|v| v.doc);
         let in_progress = doc
             .as_ref()
@@ -1162,7 +1166,7 @@ async fn phase_0(
             Some(c) if state.exists && baseline && !same_columns(c, now, fold) => {
                 let evolver = core.evolver();
                 let hint = SchemaHint::Columns(now.columns().to_vec());
-                match evolver.plan(c, &hint).await {
+                match retry(&tries, || evolver.plan(c, &hint)).await? {
                     Err(reason) => {
                         halts.push((table.clone(), reason));
                         tracked.insert(table.clone());
@@ -1280,14 +1284,7 @@ async fn phase_0(
                     continue;
                 }
             };
-            match sink_retry(
-                &tuning,
-                &core.status,
-                || core.may_write(),
-                || sink.ensure_table(&spec),
-            )
-            .await
-            {
+            match sink_retry(&tries, || core.may_write(), || sink.ensure_table(&spec)).await {
                 Ok(()) => {}
                 Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                     halts.push((table.clone(), HaltReason::SinkRejected { detail: reason }));
@@ -1365,7 +1362,7 @@ async fn phase_0(
     let mut copies = BTreeMap::new();
     let mut cleared = cleared;
     if !outside.is_empty() {
-        let described = retry(&tuning, &core.status, || source.describe_tables(&outside)).await?;
+        let described = retry(&tries, || source.describe_tables(&outside)).await?;
         warnings.extend(described.warnings);
         for (table, reason) in described.halted {
             failed.insert(table, format!("{}: {reason}", reason.code()));
@@ -1408,22 +1405,9 @@ async fn phase_0(
                     continue;
                 }
             };
-            let state = sink_retry(
-                &tuning,
-                &core.status,
-                || Ok(()),
-                || sink.table_state(&table),
-            )
-            .await?;
+            let state = sink_retry(&tries, || Ok(()), || sink.table_state(&table)).await?;
             if !state.exists {
-                match sink_retry(
-                    &tuning,
-                    &core.status,
-                    || core.may_write(),
-                    || sink.ensure_table(&spec),
-                )
-                .await
-                {
+                match sink_retry(&tries, || core.may_write(), || sink.ensure_table(&spec)).await {
                     Ok(()) => {}
                     Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                         let reason = HaltReason::SinkRejected { detail: reason };
@@ -1486,7 +1470,6 @@ async fn phase_0(
         core.timeline.gap(table, warning).await?;
     }
     for (table, reason) in &halts {
-        core.may_write()?;
         core.docs
             .record_halt(&TableHalt {
                 table: table.clone(),
@@ -1513,11 +1496,9 @@ async fn phase_0(
     }
     // Before the copies' documents: a restart in between finds what each copy took the place of.
     if !if_cancelled.is_empty() {
-        core.may_write()?;
         jobs.note_if_cancelled(&core.docs, &if_cancelled).await?;
     }
     for table in requests.iter().chain(restarted).chain(unfinished) {
-        core.may_write()?;
         core.docs
             .save_table_snapshot(&TableSnapshotDoc {
                 table: table.clone(),
@@ -1535,7 +1516,6 @@ async fn phase_0(
         core.snapshot_started.remove(table);
     }
     for table in &abandoned {
-        core.may_write()?;
         core.docs
             .save_table_snapshot(&TableSnapshotDoc {
                 table: table.clone(),
@@ -1556,7 +1536,6 @@ async fn phase_0(
     next.extend(left_out.into_iter().cloned());
     next.retain(|t| !streamed_now.contains(t));
     if next != dumps {
-        core.may_write()?;
         core.docs.save_dumps(&next).await?;
     }
     // A resume on another server than the checkpoint's: the source continued its stream there
@@ -1579,7 +1558,6 @@ async fn phase_0(
     // new checkpoint under the cache of before the baseline, as if the stream still held the
     // change.
     for schema in &schemas {
-        core.may_write()?;
         core.docs.save_table_schema(schema).await?;
     }
     // The cleared halts are noted on their jobs before the clear (D-M13c.2): a restart after a
@@ -1589,19 +1567,16 @@ async fn phase_0(
         .filter(|t| !halts.iter().any(|(h, _)| h == *t))
         .filter_map(|t| Some((t.clone(), recorded_halts.get(t)?.code().to_owned())))
         .collect();
-    core.may_write()?;
     jobs.note_cleared(&core.docs, &noted).await?;
     // The resume's own position before the halts are cleared: a table halted no more is checked at
     // its checkpoint, where its log has lost messages, and would stop the pipeline.
     if raised {
-        core.may_write()?;
         doc.save(&core.docs).await?;
     }
     // The cleared halts after the baselined schemas: a restart in between finds the table halted
     // and asked for still, and baselines it again.
     for table in &cleared {
         if !halts.iter().any(|(t, _)| t == table) {
-            core.may_write()?;
             core.docs.clear_halt(table).await?;
         }
     }
@@ -1649,8 +1624,7 @@ async fn phase_0(
             // sink's spelling. The table halts now, its rows kept, rather than emptied and then
             // halted at its first chunk (final review M-A, m-1). A sink table that records no
             // key is checked at the commit.
-            let state =
-                sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
+            let state = sink_retry(&tries, || Ok(()), || sink.table_state(table)).await?;
             if state.exists
                 && !state.identifier.is_empty()
                 && state.identifier.as_slice() != schema.identifier()
@@ -1675,7 +1649,6 @@ async fn phase_0(
             to_empty.push(schema);
         }
     }
-    core.may_write()?;
     let noting: BTreeSet<TableRef> = to_empty.iter().map(|s| s.table().clone()).collect();
     jobs.note_truncating(&core.docs, &noting, Timestamp::now())
         .await?;
@@ -1691,14 +1664,14 @@ async fn phase_0(
         let table = schema.table();
         let key = schema.identifier();
         let truncate = Empty::Truncate { job };
-        let mut emptied = commit_empty(core, &tuning, table, key, &at, at_seq, truncate).await;
+        let mut emptied = commit_empty(core, table, key, &at, at_seq, truncate).await;
         let mut refused = "the truncate";
         // The emptied table holds nothing its marker names. A replay ends at the checkpoint, and
         // the changes from there to the marker come live: the marker goes back, or the guard
         // would skip them (DA-SRC-48). Rows read by keyset are the source's now: they need none.
         if emptied.is_ok() && !one_position {
             refused = "the reposition after the truncate";
-            emptied = commit_empty(core, &tuning, table, key, &at, None, Empty::Reposition).await;
+            emptied = commit_empty(core, table, key, &at, None, Empty::Reposition).await;
         }
         match emptied {
             Ok(_) => {}
@@ -1738,8 +1711,7 @@ async fn phase_0(
         if truncated.contains(table) || plan == Plan::Fresh(SnapshotReason::SourceChanged) {
             continue;
         }
-        let state =
-            sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table)).await?;
+        let state = sink_retry(&tries, || Ok(()), || sink.table_state(table)).await?;
         // A marker of another kind of source is the sink's to refuse, at the first commit.
         let covered = state.marker.is_none_or(|m| {
             let own = source.own_part(table, &m.committed_position);
@@ -1749,7 +1721,7 @@ async fn phase_0(
             continue;
         }
         let key = schema.identifier();
-        match commit_empty(core, &tuning, table, key, &at, None, Empty::Reposition).await {
+        match commit_empty(core, table, key, &at, None, Empty::Reposition).await {
             Ok(_) => {}
             Err(WorkerError::Sink(SinkError::Permanent { reason })) => {
                 let reason = HaltReason::SinkRejected {
@@ -1786,7 +1758,6 @@ async fn phase_0(
         .collect();
     taken.started = started;
     taken.failed = failed;
-    core.may_write()?;
     jobs.record(&core.docs, &taken, Timestamp::now()).await?;
     // A copy's halt goes once its job carries it: the pipeline doesn't replicate the table, and
     // no job can clear the halt of a table gone. It is the halt of a table neither configured
@@ -1805,7 +1776,7 @@ async fn phase_0(
             && !cleared.contains(table)
         {
             if refused_reposition(reason)
-                && sink_retry(&tuning, &core.status, || Ok(()), || sink.table_state(table))
+                && sink_retry(&tries, || Ok(()), || sink.table_state(table))
                     .await?
                     .exists
             {
@@ -1814,7 +1785,6 @@ async fn phase_0(
                 });
                 continue;
             }
-            core.may_write()?;
             core.docs.clear_halt(table).await?;
         }
     }
@@ -1825,7 +1795,7 @@ async fn phase_0(
     // server's marker and skip the new one's changes when tracked later (DA-SRC-32). A table the
     // sink refuses the reposition of halts (`SINK_REJECTED`) instead of ending every start.
     if matches!(plan, Plan::Fresh(SnapshotReason::SourceChanged)) {
-        let in_lake = sink_retry(&tuning, &core.status, || Ok(()), || sink.held_tables()).await?;
+        let in_lake = sink_retry(&tries, || Ok(()), || sink.held_tables()).await?;
         let tables: BTreeSet<&TableRef> = resolved_tables
             .keys()
             .chain(cached.keys())
@@ -1836,17 +1806,7 @@ async fn phase_0(
                 .get(table)
                 .or_else(|| resolved_tables.get(table))
                 .map_or(&[][..], |s| s.identifier());
-            match commit_empty(
-                core,
-                &tuning,
-                table,
-                identifier,
-                &at,
-                None,
-                Empty::Reposition,
-            )
-            .await
-            {
+            match commit_empty(core, table, identifier, &at, None, Empty::Reposition).await {
                 Ok(true) => {}
                 Ok(false) => warnings.push(format!(
                     "table {table}: the lake holds it, but its mirror table records no key and \
@@ -1857,7 +1817,6 @@ async fn phase_0(
                     let reason = HaltReason::SinkRejected {
                         detail: format!("{REPOSITION_REFUSED}: {reason}"),
                     };
-                    core.may_write()?;
                     core.docs
                         .record_halt(&TableHalt {
                             table: table.clone(),
@@ -1878,7 +1837,6 @@ async fn phase_0(
         if core.hooks.at(&HookPoint::SchemasCached) == HookAction::Crash {
             return Err(WorkerError::Crashed(HookPoint::SchemasCached));
         }
-        core.may_write()?;
         doc.save(&core.docs).await?;
     }
     core.server = server;
@@ -1942,7 +1900,7 @@ mod tests {
         let status = handle.status.clone();
         let driver = async move {
             drive(handle.status.clone()).await;
-            let _ = handle.control.send(Command::Drain).await;
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         let last = status.borrow().clone();
@@ -2740,7 +2698,6 @@ mod tests {
         for job in ["j1", "j1", "j2"] {
             let empty = commit_empty(
                 &core,
-                &core.tuning,
                 &a,
                 &key,
                 &at,
@@ -2801,15 +2758,7 @@ mod tests {
         assert_eq!((m.committed_position, m.pin, m.snapshot), (at, None, j2));
 
         let back = SourcePosition::Pg(Lsn(0x100));
-        let empty = commit_empty(
-            &core,
-            &core.tuning,
-            &a,
-            &key,
-            &back,
-            None,
-            Empty::Reposition,
-        );
+        let empty = commit_empty(&core, &a, &key, &back, None, Empty::Reposition);
         assert!(empty.await.unwrap());
         assert_eq!(
             w.sink.log(&t("a")).len(),
@@ -3741,7 +3690,7 @@ mod tests {
                 matches!(handle.status.borrow().phase, Phase::Reconnecting { .. })
             })
             .await;
-            handle.control.send(Command::Pause).await.unwrap();
+            handle.control.send(Command::Pause);
             wait_until("the next session parks", || {
                 handle.status.borrow().phase == Phase::Paused
             })
@@ -3750,9 +3699,9 @@ mod tests {
             w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(w.ids("a").is_empty(), "nothing is read while paused");
-            handle.control.send(Command::Resume).await.unwrap();
+            handle.control.send(Command::Resume);
             wait_until("the row lands", || w.ids("a") == [1]).await;
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -4022,7 +3971,7 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -4070,7 +4019,7 @@ mod tests {
         let status = handle.status.clone();
         let driver = async move {
             drive(handle.clone()).await;
-            let _ = handle.control.send(Command::Drain).await;
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         let last = status.borrow().clone();
@@ -4135,7 +4084,7 @@ mod tests {
         let w = World::new(&["a"]);
         let (end, st) = run_looking(&w, &mode("mode: initial"), async |h| {
             streamed(&h.status, &w).await;
-            h.control.send(Command::Pause).await.unwrap();
+            h.control.send(Command::Pause);
             wait_until("paused", || h.status.borrow().phase == Phase::Paused).await;
             w.source.create_table(schema("b"));
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4144,7 +4093,7 @@ mod tests {
                 Method::AddedTables,
                 SourceError::Transient("no answer".into()),
             );
-            h.control.send(Command::Resume).await.unwrap();
+            h.control.send(Command::Resume);
             wait_until("b is tracked", || {
                 h.status.borrow().tracked.contains(&t("b"))
             })
@@ -4770,7 +4719,7 @@ mod tests {
             w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "s")));
             streamed(&handle.status, &w).await;
             let reconnects = handle.status.borrow().reconnects;
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
             reconnects
         };
         let (end, reconnects) = tokio::join!(worker.run(), driver);
@@ -5993,7 +5942,7 @@ mod tests {
         let control = handle.control.clone();
         let driver = async move {
             drive(handle).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         end
@@ -6521,7 +6470,7 @@ mod tests {
             })
             .await;
             assert!(w.ids("a").is_empty());
-            h.control.send(Command::Flush).await.unwrap();
+            h.control.send(Command::Flush);
             streamed(&h.status, &w).await;
             assert_eq!(w.ids("a"), [1], "flushed before the drain");
         })
@@ -6685,6 +6634,12 @@ mod tests {
     #[tokio::test]
     async fn a_retry_that_ends_without_success_leaves_nothing_degraded() {
         let (status, rx) = watch::channel(WorkerStatus::default());
+        let (_control, commands) = crate::control::control();
+        let tries = Retries {
+            tuning: fast(),
+            status,
+            stop: commands.stopping(),
+        };
         let throttled = || SinkError::Transient {
             reason: "throttled".into(),
         };
@@ -6694,8 +6649,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let seen = std::sync::Mutex::new(None);
         let r: Result<(), _> = sink_retry(
-            &fast(),
-            &status,
+            &tries,
             || Ok(()),
             || {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6726,8 +6680,7 @@ mod tests {
         // Transient, then the lease lapses: `may_write` refuses the next try.
         let lapsed = AtomicBool::new(false);
         let r: Result<(), _> = sink_retry(
-            &fast(),
-            &status,
+            &tries,
             || {
                 if lapsed.load(std::sync::atomic::Ordering::SeqCst) {
                     *seen.lock().unwrap() = shown();
@@ -6754,8 +6707,7 @@ mod tests {
         let r = tokio::time::timeout(
             Duration::from_millis(50),
             write_retry(
-                &fast(),
-                &status,
+                &tries,
                 || Ok(()),
                 || {
                     if let Some(text) = shown() {
@@ -6772,6 +6724,274 @@ mod tests {
             Some("transient source error: connection refused")
         );
         assert_eq!(shown(), None, "a dropped retry clears it");
+    }
+
+    /// A world whose pipeline ran once, its slot and checkpoint at the log's end.
+    async fn streaming() -> World {
+        let w = World::new(&["a"]);
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        assert_eq!(end.unwrap(), Exit::Drained);
+        w
+    }
+
+    /// Runs a worker whose calls fail from the start, asks it to drain once it shows why, and
+    /// returns how it ended, within a second.
+    async fn drained_in_an_outage(w: &World, p: &Pipeline) -> Result<Exit, WorkerError> {
+        let (worker, handle) = PipelineWorker::new(p, deps(w), slow());
+        let mut st = handle.status.clone();
+        let driver = async {
+            st.wait_for(|s| s.degraded.is_some()).await.unwrap();
+            handle.control.send(Command::Drain);
+        };
+        let run = async { tokio::join!(worker.run(), driver).0 };
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("the drain ends the retries")
+    }
+
+    /// Retries far longer apart than a test waits.
+    fn slow() -> Tuning {
+        let hour = Backoff {
+            first: Duration::from_secs(3600),
+            max: Duration::from_secs(3600),
+        };
+        Tuning {
+            source_backoff: hour,
+            sink_backoff: hour,
+            ..fast()
+        }
+    }
+
+    /// A worker whose start waits for the source or the sink to answer ends at once when it is
+    /// asked to, as drained (DA-CLUS-17): a stop, a hand-off or a shutdown doesn't wait
+    /// `drain_timeout` for an outage.
+    #[tokio::test]
+    async fn a_drain_ends_a_start_that_retries() {
+        let p = mode("mode: initial");
+        for method in [Method::Preflight, Method::ResolveTables, Method::Prepare] {
+            let w = World::new(&["a"]);
+            w.source
+                .fail(method, SourceError::Transient("connection refused".into()));
+            let end = drained_in_an_outage(&w, &p).await;
+            assert!(matches!(end, Ok(Exit::Drained)), "{method:?}: {end:?}");
+        }
+        for op in [SinkOp::TableState, SinkOp::EnsureTable] {
+            let w = World::new(&["a"]);
+            w.sink.fail(op, None, 1, || SinkError::Transient {
+                reason: "503".into(),
+            });
+            let end = drained_in_an_outage(&w, &p).await;
+            assert!(matches!(end, Ok(Exit::Drained)), "{op:?}: {end:?}");
+        }
+    }
+
+    /// The same for a schema change the sink can't take for now: the session's evolve is retried
+    /// outside the event loop, which alone reads the commands.
+    #[tokio::test]
+    async fn a_drain_ends_an_evolve_that_retries() {
+        let w = streaming().await;
+        w.sink
+            .fail(SinkOp::Evolve, None, 1, || SinkError::Transient {
+                reason: "503".into(),
+            });
+        w.source.alter(&t("a"), noted());
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), noted_row(1)));
+        let end = drained_in_an_outage(&w, &mode("mode: never")).await;
+        assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await
+        })
+        .await;
+        assert_eq!(end.unwrap(), Exit::Drained);
+        assert_eq!(w.ids("a"), [1], "read again from the checkpoint");
+    }
+
+    /// A drain the session read with a transaction open outlives it: the stream then fails, and
+    /// the run ends as drained, with no wait for the backoff and no next session, whether the
+    /// source stays away, is back at once, or lost the position (DA-CLUS-17).
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_outlives_the_session_that_read_it() {
+        let transient = || SourceError::Transient("connection reset".into());
+        let lost = SourceError::PositionUnreachable {
+            position: "0/100".into(),
+            detail: "removed".into(),
+        };
+        for (case, error, away, tuning) in [
+            ("away", transient(), true, slow()),
+            ("back at once", transient(), false, fast()),
+            ("position lost", lost, false, fast()),
+        ] {
+            let w = streaming().await;
+            // Every stream starts a transaction that never commits.
+            w.source.inject_item(
+                usize::MAX,
+                data_avalanche_core::StreamItem::Begin {
+                    xid: 900,
+                    commit_ts_micros: 1,
+                    txn: w.source.wal_end(),
+                },
+            );
+            let (worker, handle) = PipelineWorker::new(&mode("mode: never"), deps(&w), tuning);
+            let mut st = handle.status.clone();
+            let driver = async {
+                st.wait_for(|s| s.phase == Phase::Streaming).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                handle.control.send(Command::Drain);
+                st.wait_for(|s| s.phase == Phase::Draining).await.unwrap();
+                if away {
+                    w.source.fail(Method::OpenStream, transient());
+                }
+                w.source.fail(Method::Next, error);
+            };
+            let run = async { tokio::join!(worker.run(), driver).0 };
+            let end = tokio::time::timeout(Duration::from_secs(1), run)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the drain was lost"));
+            assert!(matches!(end, Ok(Exit::Drained)), "{case}: {end:?}");
+        }
+    }
+
+    /// A panic in the writer, while the stream runs or after the drain's last flush, and one in a
+    /// chunk read, ends the worker with its message: it isn't a drain that lost a flush
+    /// (DA-CLUS-18), nor a protocol error, and the worker may run again.
+    #[tokio::test]
+    async fn a_panicked_task_ends_the_worker_as_a_panic() {
+        let panicked = |end: Result<Exit, WorkerError>, task: &str, message: &str| match end {
+            Err(e @ WorkerError::Panicked { .. }) => {
+                assert_eq!(e.recovery(), crate::Recovery::Retry);
+                assert_eq!(e.to_string(), format!("{task} panicked: {message}"));
+            }
+            other => panic!("{other:?}"),
+        };
+        for flush in ["flush: { seconds: 0 }", "flush: { seconds: 3600 }"] {
+            let w = streaming().await;
+            w.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            let end = run_with(
+                &crate::test_support::pipeline("", flush, ""),
+                deps(&w),
+                async |h| {
+                    let mut st = h.status.clone();
+                    let read = Some(w.source.wal_end());
+                    let _ = st.wait_for(|s| s.read == read).await;
+                },
+            )
+            .await;
+            panicked(end, "the sink writer", "boom");
+            assert_eq!(w.ids("a"), Vec::<i64>::new());
+            let (end, _) = run(&w, &mode("mode: never"), async |status| {
+                streamed(&status, &w).await
+            })
+            .await;
+            assert_eq!(end.unwrap(), Exit::Drained);
+            assert_eq!(w.ids("a"), [1], "the next run reads it again");
+        }
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=3));
+        w.source.panic_in(Method::ReadChunk);
+        let end = run_with(&mode("mode: initial"), deps(&w), async |h| {
+            h.control.closed().await;
+        })
+        .await;
+        panicked(end, "a chunk read", "ReadChunk panicked");
+    }
+
+    /// The catalog down for longer than `augment_attempts` as a schema change arrives halts
+    /// nothing (DA-SCHEMA-11): the stream is read again from the checkpoint until the catalog
+    /// answers, and the change is applied then. The same at a fresh start's baseline.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_outage_at_a_schema_change_halts_nothing() {
+        let down = |w: &World| {
+            for _ in 0..8 {
+                w.source.fail(
+                    Method::Augment,
+                    SourceError::Transient("starting up".into()),
+                );
+            }
+        };
+        let evolved = |w: &World, st: &WorkerStatus| {
+            assert!(st.halted.is_empty(), "{:?}", st.halted);
+            assert_eq!(w.ids("a"), [1, 2]);
+            let content = w.sink.content(&t("a")).unwrap();
+            assert!(content.column_by_name("note").is_some());
+        };
+        let w = streaming().await;
+        let p = mode("mode: never");
+        let running = run(&w, &p, async |status| {
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            streamed(&status, &w).await;
+            down(&w);
+            w.source.alter(&t("a"), noted());
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), noted_row(2)));
+            streamed(&status, &w).await;
+        });
+        let (end, st) = tokio::time::timeout(Duration::from_secs(60), running)
+            .await
+            .expect("the change is applied once the catalog answers");
+        assert_eq!(end.unwrap(), Exit::Drained);
+        evolved(&w, &st);
+        assert!(st.reconnects >= 2, "{}", st.reconnects);
+
+        // The slot lost and the table altered meanwhile: the start baselines the sink's table.
+        w.source.lose_slot();
+        w.source.alter(&t("a"), schema("a"));
+        down(&w);
+        let running = run(&w, &p, async |status| streamed(&status, &w).await);
+        let (end, st) = tokio::time::timeout(Duration::from_secs(60), running)
+            .await
+            .expect("the start goes on once the catalog answers");
+        assert_eq!(end.unwrap(), Exit::Drained);
+        evolved(&w, &st);
+    }
+
+    /// A drain while the catalog of a schema change is retried ends the run as drained, at once,
+    /// with no halt, and the flush the writer has in hand is made durable (DA-CLUS-17).
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_a_catalog_retry_with_the_flush_durable() {
+        let w = streaming().await;
+        let (worker, handle) = PipelineWorker::new(&mode("mode: never"), deps(&w), slow());
+        let status = handle.status.clone();
+        w.sink.hold_commits();
+        w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            for _ in 0..8 {
+                w.source.fail(
+                    Method::Augment,
+                    SourceError::Transient("starting up".into()),
+                );
+            }
+            w.source.alter(&t("a"), noted());
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), noted_row(2)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let running = async { tokio::join!(worker.run(), driver).0 };
+        let end = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
+        assert_eq!(w.ids("a"), [1], "the flush in hand is durable");
+        let st = status.borrow();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        assert!(w.docs.halts().await.unwrap().tables.is_empty());
+    }
+
+    fn noted_row(id: i64) -> Row {
+        let mut r = row(id, "x");
+        r.0.push(("note".into(), ColumnValue::Text("n".into())));
+        r
     }
 
     fn noted() -> TableSchema {
@@ -7097,7 +7317,7 @@ mod tests {
             w.source.release_reads();
             w.source.abort_writer(xid);
             streamed(&status, &w).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(session.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -7160,16 +7380,12 @@ mod tests {
             assert!(w.ids("a").is_empty(), "held by the flush policy");
             let mut next = reloadable("flush: { seconds: 0 }", "");
             next.name = "renamed".into();
-            handle
-                .control
-                .send(Command::Reconfigure(Box::new(next)))
-                .await
-                .unwrap();
+            handle.control.send(Command::Reconfigure(Box::new(next)));
             wait_until("the held row lands", || w.ids("a") == [1]).await;
             assert_eq!(w.text("a", "_pipeline"), [Some("renamed".to_owned())]);
             assert_eq!(w.source.reconfigures(), 1);
             assert_eq!(w.source.opened().len(), 1, "the same session");
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -7191,13 +7407,9 @@ mod tests {
             assert_eq!(w.source.rescans(), 0, "rescans are off");
             let every = "\n    schema_evolution: { rescan_interval: 1s }";
             let next = reloadable("flush: { seconds: 0 }", every);
-            handle
-                .control
-                .send(Command::Reconfigure(Box::new(next)))
-                .await
-                .unwrap();
+            handle.control.send(Command::Reconfigure(Box::new(next)));
             wait_until("a rescan runs", || w.source.rescans() > 0).await;
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -7226,14 +7438,10 @@ mod tests {
             w.source.commit(three);
             tokio::time::sleep(Duration::from_millis(100)).await;
             let next = reloadable("flush: { seconds: 0 }, buffer_capacity_rows: 2", "");
-            handle
-                .control
-                .send(Command::Reconfigure(Box::new(next)))
-                .await
-                .unwrap();
+            handle.control.send(Command::Reconfigure(Box::new(next)));
             w.sink.release_commits();
             wait_until("every row lands", || w.ids("a") == [1, 2, 3, 4, 5, 6, 7]).await;
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -7262,16 +7470,12 @@ mod tests {
             .await;
             let mut next = reloadable("flush: { seconds: 0 }", "");
             next.name = "renamed".into();
-            handle
-                .control
-                .send(Command::Reconfigure(Box::new(next)))
-                .await
-                .unwrap();
+            handle.control.send(Command::Reconfigure(Box::new(next)));
             w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
             wait_until("the row lands", || w.ids("a") == [1]).await;
             assert_eq!(w.text("a", "_pipeline"), [Some("renamed".to_owned())]);
             assert_eq!(w.source.reconfigures(), 1);
-            handle.control.send(Command::Drain).await.unwrap();
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
@@ -7304,7 +7508,7 @@ mod tests {
         let status = handle.status.clone();
         let driver = async move {
             let _ = tokio::time::timeout(Duration::from_millis(700), handle.control.closed()).await;
-            let _ = handle.control.send(Command::Drain).await;
+            handle.control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(worker.run(), driver);
         end.unwrap();

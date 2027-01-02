@@ -62,6 +62,8 @@ const CATALOGUE: &[(&str, Option<&[&str]>)] = &[
     ),
     ("data_avalanche_cluster_members", None),
     ("data_avalanche_owned_pipelines", None),
+    ("data_avalanche_configured_pipelines", None),
+    ("data_avalanche_controller_restarts_total", None),
     ("data_avalanche_config_generation", None),
     ("data_avalanche_ring_generation", None),
     // Status
@@ -163,6 +165,8 @@ fn everything(per_table: bool) -> Metrics {
     });
     m.owned_by(1);
     m.set_cluster_members(1);
+    m.set_configured_pipelines(1);
+    m.controller_restarted();
     m.set_config_generation(1);
     m.set_ring_generation(1);
     m.gossip_probe_rtt(Duration::from_millis(1));
@@ -398,7 +402,7 @@ fn the_alert_rules_name_only_catalogued_series_and_have_a_runbook() {
             check_grouped(alert, expr);
         }
     }
-    assert_eq!(count, 24, "the rules alerts.test.yaml tests");
+    assert_eq!(count, 26, "the rules alerts.test.yaml tests");
 }
 
 /// The site's Alerts runbook has a section for each alert, the one its `runbook_url` names, and
@@ -596,7 +600,7 @@ fn the_dashboards_have_unique_panel_ids_and_their_links_open_the_pipeline_dashbo
 #[test]
 fn the_catalogue_has_every_family_with_its_labels() {
     let families = data_avalanche_telemetry::catalogue();
-    assert_eq!(families.len(), 42);
+    assert_eq!(families.len(), 44);
     for f in &families {
         assert!(
             matches!(f.kind.as_str(), "counter" | "gauge" | "histogram"),

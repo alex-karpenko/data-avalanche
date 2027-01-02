@@ -1,6 +1,7 @@
 //! JSON documents with a schema `version`, read and written with compare-and-swap.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use data_avalanche_storage::{ObjectVersion, StoreError, VersionedStore};
@@ -55,6 +56,9 @@ pub enum StateError {
         recorded: String,
         configured: String,
     },
+    /// This store's holder may write no more ([`DocStore::fenced`]): nothing was written.
+    #[error("{key}: not written: the lease is no longer held")]
+    Fenced { key: String },
 }
 
 impl StateError {
@@ -116,14 +120,42 @@ pub(crate) fn decode<T: Document>(key: &str, body: &[u8]) -> Result<T, StateErro
     serde_json::from_value(value).map_err(|e| corrupt(e.to_string()))
 }
 
+/// Whether the holder of a [`DocStore`] may still write.
+#[derive(Clone)]
+struct Fence(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Fence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Fence")
+    }
+}
+
 /// Typed documents over a [`VersionedStore`].
 #[derive(Debug, Clone)]
 pub struct DocStore {
     store: Arc<dyn VersionedStore>,
+    fence: Option<Fence>,
 }
 
 /// How many times [`DocStore::modify`] re-reads after losing a race before it gives up.
 pub const MODIFY_ATTEMPTS: usize = 16;
+
+/// The wait after a lost race: random, below a bound that doubles from the first to the last of
+/// these. Google Cloud Storage takes about one write a second to one object, so writers that
+/// compete for a document without a pause spend their attempts on refusals.
+const RACE_WAIT: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
+pub(crate) fn race_wait(attempt: usize) -> Duration {
+    let (first, last) = RACE_WAIT;
+    let doublings = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+    let bound = first
+        .saturating_mul(2u32.saturating_pow(doublings))
+        .min(last);
+    let nanos = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX).max(1);
+    Duration::from_nanos(
+        getrandom::u64().expect("the OS random number generator is unavailable") % nanos,
+    )
+}
 
 /// How many times a plain create (anchor, lease acquire, config generation bootstrap or
 /// snapshot, pipeline open) retries after losing a race before it gives up: small, because a
@@ -132,11 +164,30 @@ pub(crate) const CREATE_ATTEMPTS: u32 = 3;
 
 impl DocStore {
     pub fn new(store: Arc<dyn VersionedStore>) -> Self {
-        Self { store }
+        Self { store, fence: None }
     }
 
-    /// Bypasses the `Document` envelope — for raw objects such as config snapshots and listings
-    /// only.
+    /// The same documents for a holder that may lose the right to write them: `may_write` is
+    /// asked right before every write, so after the read it rests on. [`Self::modify`] reads
+    /// again after a lost race, and a former owner's retry would otherwise replace its
+    /// successor's document (DA-CLUS-16). A refused write is [`StateError::Fenced`].
+    pub fn fenced(mut self, may_write: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.fence = Some(Fence(Arc::new(may_write)));
+        self
+    }
+
+    fn may_write(&self, key: &str) -> Result<(), StateError> {
+        match &self.fence {
+            Some(Fence(may)) if !may() => Err(StateError::Fenced {
+                key: key.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Bypasses the `Document` envelope and the fence — only for raw objects such as config
+    /// snapshots, listings, and the retention deletes of the events and the chart history: every
+    /// node expires those, whoever wrote them.
     pub fn store(&self) -> &Arc<dyn VersionedStore> {
         &self.store
     }
@@ -163,12 +214,14 @@ impl DocStore {
         key: &str,
         doc: &T,
     ) -> Result<ObjectVersion, StateError> {
+        self.may_write(key)?;
         Ok(self.store.create(key, encode(doc)).await?)
     }
 
     /// Writes `doc` at `key` unconditionally: for a document only one writer ever writes (a
     /// chart history chunk, its own term's or process's).
     pub async fn put<T: Document>(&self, key: &str, doc: &T) -> Result<ObjectVersion, StateError> {
+        self.may_write(key)?;
         Ok(self.store.put(key, encode(doc)).await?)
     }
 
@@ -182,12 +235,22 @@ impl DocStore {
         expected: &ObjectVersion,
         doc: &T,
     ) -> Result<ObjectVersion, StateError> {
+        self.may_write(key)?;
         Ok(self.store.update(key, expected, encode(doc)).await?)
     }
 
+    /// Deletes the document at `key`, if there is one.
+    ///
+    /// # Errors
+    /// A storage failure, or [`StateError::Fenced`].
+    pub async fn delete(&self, key: &str) -> Result<(), StateError> {
+        self.may_write(key)?;
+        Ok(self.store.delete(key).await?)
+    }
+
     /// Read-modify-write: `f` gets the current document (`None` if absent) and returns the one to
-    /// write, which is created or CAS-updated. On a lost race it reads again and calls `f` again,
-    /// up to [`MODIFY_ATTEMPTS`] times. After `Contention` the earlier write may have landed, so
+    /// write, which is created or CAS-updated. On a lost race it waits a little, reads again and
+    /// calls `f` again, up to [`MODIFY_ATTEMPTS`] times. After `Contention` the earlier write may have landed, so
     /// `f` must compute the target state from what it reads (set, don't increment blindly).
     ///
     /// # Errors
@@ -216,7 +279,9 @@ impl DocStore {
             };
             match written {
                 Ok(version) => return Ok(Versioned { doc, version }),
-                Err(e) if e.is_race() && attempt < MODIFY_ATTEMPTS => continue,
+                Err(e) if e.is_race() && attempt < MODIFY_ATTEMPTS => {
+                    tokio::time::sleep(race_wait(attempt)).await;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -226,6 +291,7 @@ impl DocStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Losing;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
     use serde::Deserialize;
@@ -386,6 +452,50 @@ mod tests {
             d.load::<Counter>("c.json").await.unwrap().unwrap().doc,
             counter(8)
         );
+    }
+
+    /// A lost race is tried again [`MODIFY_ATTEMPTS`] times in all, each after a wait below its
+    /// bound; any other failure isn't.
+    #[tokio::test(start_paused = true)]
+    async fn modify_waits_between_lost_races_and_gives_up() {
+        type Loss = fn(String) -> StoreError;
+        let cases: [(Loss, usize); 3] = [
+            (|key| StoreError::Conflict { key }, MODIFY_ATTEMPTS),
+            (|key| StoreError::Contention { key }, MODIFY_ATTEMPTS),
+            (
+                |key| StoreError::Transient {
+                    key,
+                    reason: "503".into(),
+                },
+                1,
+            ),
+        ];
+        for (error, attempts) in cases {
+            let store = Arc::new(Losing::new(error));
+            let started = tokio::time::Instant::now();
+            let docs = DocStore::new(store.clone());
+            let modify = docs.modify("c.json", |_: Option<Counter>| Ok(counter(1)));
+            tokio::time::timeout(Duration::from_secs(60), modify)
+                .await
+                .expect("it gives up")
+                .unwrap_err();
+            assert_eq!(
+                store.writes.load(std::sync::atomic::Ordering::SeqCst),
+                attempts
+            );
+            // 15 waits; all of them under a millisecond has no real chance.
+            assert_eq!(
+                started.elapsed() > Duration::from_millis(1),
+                attempts > 1,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+        for (attempt, bound) in [(1, 50), (2, 100), (5, 800), (6, 1000), (usize::MAX, 1000)] {
+            for _ in 0..50 {
+                assert!(race_wait(attempt) < Duration::from_millis(bound));
+            }
+        }
     }
 
     #[tokio::test]

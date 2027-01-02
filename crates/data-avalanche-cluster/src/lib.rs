@@ -59,3 +59,8 @@ pub use reconciler::{
 };
 pub use ring::Ring;
 pub use wire::{GossipKey, Udp, Wire};
+
+/// Ends once the sender of `rx` is gone: the task that owned it has ended.
+pub(crate) async fn closed<T>(mut rx: tokio::sync::watch::Receiver<T>) {
+    while rx.changed().await.is_ok() {}
+}

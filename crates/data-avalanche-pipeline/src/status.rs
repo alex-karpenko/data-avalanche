@@ -12,7 +12,8 @@ use data_avalanche_core::{
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
-use crate::Backoff;
+use crate::control::Stopping;
+use crate::{Backoff, WorkerError};
 
 /// A command to a running worker.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +41,9 @@ pub enum Command {
 /// How a worker ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// A [`Command::Drain`] (or the handle dropped): everything read is durable.
+    /// A [`Command::Drain`] (or the handle dropped): what was flushed is durable. A drain that
+    /// came while a call was being retried, or with the stream failed, saves nothing more: what
+    /// wasn't saved is read again.
     Drained,
     /// Every table is a `dump_*` table whose snapshot is done.
     Dumped,
@@ -429,6 +432,30 @@ impl<S: Borrow<watch::Sender<WorkerStatus>>> Drop for Retrying<S> {
     }
 }
 
+/// What a retry loop waits with: its delays, the status that shows its error, and the drain that
+/// ends it. Everything owned, so a loop holds nothing of the core.
+#[derive(Debug, Clone)]
+pub(crate) struct Retries {
+    pub tuning: Tuning,
+    pub status: watch::Sender<WorkerStatus>,
+    pub stop: Stopping,
+}
+
+impl Retries {
+    /// Waits `delay` before the next try.
+    ///
+    /// # Errors
+    /// [`WorkerError::Stopped`] once a drain is asked: the source or the sink may not answer for
+    /// as long as its outage lasts, and the owner waits for the worker only `drain_timeout`.
+    pub async fn wait(&self, delay: Duration) -> Result<(), WorkerError> {
+        tokio::select! {
+            biased;
+            () = self.stop.asked() => Err(WorkerError::Stopped),
+            () = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+}
+
 /// A check that keeps failing warns once: the first failure of a streak adds a status warning,
 /// and nothing more is added until a success ends the streak.
 #[derive(Debug, Default)]
@@ -472,7 +499,7 @@ pub struct Tuning {
     pub contended_window: Duration,
     /// How often the age flush policy and the snapshot timeout are checked.
     pub tick: Duration,
-    /// Attempts of a schema signal's catalog read before the table halts (`Schema_Change…` §3 C).
+    /// Attempts of a schema signal's catalog read before the session ends (`Schema_Change…` §3 C).
     pub augment_attempts: u32,
 }
 

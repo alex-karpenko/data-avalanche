@@ -1,5 +1,5 @@
 ---
-updated: 2026-10-27
+updated: 2027-01-02
 domain: Data Flow
 tags: [lifecycle, state-machine, pause, stop, resume, restart, flush, failover, management-api, cdc]
 resolves: [G-NEW-15]
@@ -140,6 +140,16 @@ The `PipelineController` (clustering §20) gains `Paused` and `Stopped` actual-s
   restart is: unless the desired state is `RUNNING` and a node holds the lease. A pipeline in
   `ERROR` takes one, and the job's restart runs it again. The owner also lists the jobs when its
   term starts, so a job survives the loss of its restart request to a takeover.
+- **As built in 1.5.3** (M21o, 2027-01-02): what the controller asks its worker is a state, not a
+  queue: the last settings, pause or run, a flush, a drain, which stands once asked. So asking
+  never waits, and a drain ends the pause between two tries of a source or a sink call
+  (DA-CLUS-17). A commit in hand goes on up to the drain timeout.
+- **A panic** (M21o): a worker whose task panicked, or a task of it, is run again from the
+  checkpoint after the restart backoff; the third in a row without a durable checkpoint past its
+  start puts the pipeline in `ERROR` (DA-CLUS-18). A restart, a reload's restart and a changed
+  desired state start the count again. A controller that ended on its own is started again at
+  the next resync, then ever later, 60 s at most (DA-OPS-18); while it waits, the pipeline shows
+  as on standby there.
 
 ---
 

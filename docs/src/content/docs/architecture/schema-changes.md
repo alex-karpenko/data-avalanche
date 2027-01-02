@@ -22,6 +22,9 @@ can't follow halts that table, with its reason; the other tables go on.
 The pipeline then reads the table's catalog entry to tell a rename from a drop and an add, and to
 get each column's exact type.
 
+While the source doesn't answer that read, nothing halts: the pipeline reconnects and reads the
+change again once it does. A catalog read the source refuses halts the table (`UNSAFE_DDL`).
+
 ## What the Delta table does
 
 | Source change | The Delta table |

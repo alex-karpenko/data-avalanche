@@ -19,7 +19,9 @@ pub struct LeaseDoc {
     pub pipeline_id: String,
     pub holder_node_id: String,
     pub holder_incarnation: u64,
-    /// +1 on every acquisition, including over a released tombstone (the app-layer fence, §5.5).
+    /// The app-layer fence (§5.5): +1 on every acquisition, including over a released tombstone.
+    /// A holder also raises it under the same lease: before each new worker of a pipeline that
+    /// writes change files (DA-SINK-28), and past a table's higher epoch (DA-CLUS-14).
     pub owner_epoch: u64,
     pub acquired_at: Timestamp,
     pub renewed_at: Timestamp,

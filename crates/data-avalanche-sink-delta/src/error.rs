@@ -3,9 +3,13 @@
 //! storage and network errors included, is `Transient` and the pipeline retries with backoff
 //! (Data-Flow §Sink Commit Failure).
 
-use data_avalanche_core::SinkError;
+use std::error::Error;
+use std::io;
+
+use data_avalanche_core::{SinkError, tells_a_panic};
 use deltalake::DeltaTableError;
 use deltalake::kernel::transaction::{CommitConflictError, TransactionError};
+use tokio::task::JoinError;
 
 pub(crate) fn permanent(reason: impl Into<String>) -> SinkError {
     SinkError::Permanent {
@@ -27,9 +31,33 @@ fn out_of_memory(text: &str) -> bool {
     text.contains("Resources exhausted")
 }
 
+/// What a panicked task's `JoinError`, in `e` or behind it, says. `None` for a cancelled one.
+fn panicked_task(e: &(dyn Error + 'static)) -> Option<String> {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if let Some(join) = err.downcast_ref::<JoinError>() {
+            return join.is_panic().then(|| join.to_string());
+        }
+        // `source` of an `io::Error` skips the error it wraps.
+        cur = match err.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
+            Some(wrapped) => Some(wrapped),
+            None => err.source(),
+        };
+    }
+    None
+}
+
+/// # Panics
+/// On a panic in one of delta-rs's own tasks. It goes on here, where every delta-rs error passes,
+/// for as an error it would pass for an outage, retried for ever (DA-CLUS-18). delta-rs gives the
+/// task's `JoinError` in a `GenericError`, or only its text in a `Generic`.
 pub(crate) fn sink_error(e: DeltaTableError) -> SinkError {
     use CommitConflictError as C;
     use DeltaTableError as E;
+    if let Some(panic) = panicked_task(&e) {
+        // Reported already, where it happened.
+        std::panic::resume_unwind(Box::new(panic));
+    }
     let reason = e.to_string();
     match e {
         E::Generic(text) if failed_validation(&text) => SinkError::Permanent { reason },
@@ -39,6 +67,7 @@ pub(crate) fn sink_error(e: DeltaTableError) -> SinkError {
                  flush fewer rows per commit): {text}"
             ),
         },
+        E::Generic(text) if tells_a_panic(&text) => std::panic::resume_unwind(Box::new(text)),
         // The conflicts that aren't a lost race: retrying reads the same table and fails again.
         E::Transaction {
             source:
@@ -73,6 +102,79 @@ mod tests {
     use deltalake::logstore::object_store::Error as ObjectStoreError;
 
     use super::*;
+
+    /// A `JoinError` in each place delta-rs, or an error inside its own, may hold one.
+    fn holders(join: impl Fn() -> tokio::task::JoinError) -> [DeltaTableError; 5] {
+        let generic = || DeltaTableError::GenericError {
+            source: Box::new(join()),
+        };
+        [
+            generic(),
+            DeltaTableError::GenericError {
+                source: Box::new(generic()),
+            },
+            DeltaTableError::ObjectStore {
+                source: ObjectStoreError::JoinError { source: join() },
+            },
+            DeltaTableError::Parquet {
+                source: deltalake::parquet::errors::ParquetError::External(Box::new(join())),
+            },
+            DeltaTableError::Io {
+                source: std::io::Error::other(join()),
+            },
+        ]
+    }
+
+    /// A panic in one of delta-rs's own tasks that it hands on as the error of the task, not as
+    /// text, goes on as a panic too (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_panicked_task_s_error_goes_on_as_a_panic() {
+        let mut joins = Vec::new();
+        for _ in 0..5 {
+            let task = tokio::spawn(async { panic!("boom") });
+            joins.push(task.await.expect_err("it panicked"));
+        }
+        let joins = std::cell::RefCell::new(joins);
+        for e in holders(|| joins.borrow_mut().pop().expect("one for each")) {
+            let shown = format!("{e:?}");
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink_error(e)))
+                .expect_err(&shown);
+            let message = panic.downcast_ref::<String>().expect("the task's text");
+            assert!(
+                message.ends_with("panicked with message \"boom\""),
+                "{message}"
+            );
+        }
+    }
+
+    /// A cancelled task is no panic: what it did is worth another try.
+    #[tokio::test]
+    async fn a_cancelled_task_s_error_is_transient() {
+        let mut joins = Vec::new();
+        for _ in 0..5 {
+            let task = tokio::spawn(std::future::pending::<()>());
+            task.abort();
+            joins.push(task.await.expect_err("it was cancelled"));
+        }
+        let joins = std::cell::RefCell::new(joins);
+        for e in holders(|| joins.borrow_mut().pop().expect("one for each")) {
+            let e = sink_error(e);
+            assert!(e.is_transient(), "{e}");
+        }
+    }
+
+    /// Only a task's own error, or delta-rs's text of one, is a panic of ours: a store's answer
+    /// may speak of a panic in the store.
+    #[test]
+    fn a_store_that_speaks_of_its_own_panic_is_an_outage() {
+        let e = sink_error(DeltaTableError::ObjectStore {
+            source: ObjectStoreError::Generic {
+                store: "S3",
+                source: "500: task 7 panicked".into(),
+            },
+        });
+        assert!(e.is_transient(), "{e}");
+    }
 
     #[test]
     fn data_errors_are_permanent_and_storage_errors_transient() {

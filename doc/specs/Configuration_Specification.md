@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-30
+updated: 2027-01-02
 domain: Architecture
 status: Specification (supersedes the Configuration_file_model.md draft)
 tags: [architecture, configuration, spec, validation, multi-sink, iceberg, delta-lake]
@@ -443,7 +443,7 @@ cluster:
 | `tokens` | integer | no | `128` | PROC | Virtual nodes per physical node on the consistent-hash ring. **Must be identical cluster-wide** (V-026, V-062): the first node writes the established value to `globals.state`; a node whose `tokens` differs refuses to start. Recommended band 64–256; out-of-band values warn; <1 or >4096 error. |
 | `lock_backend` | enum | no | `storage` | PROC | Mutual-exclusion lease backend (D-2, `Clustering_Architecture_Research.md` §5.6). `storage` = object-storage CAS lease (default, portable). `kubernetes` = K8s Lease API — **reserved, not yet implemented**; only `storage` is valid in v1. **Must be identical cluster-wide** (V-075, V-076): pinned in the `globals.state` cluster anchor; a node whose `lock_backend` differs refuses to start, because a mixed-backend cluster has two independent arbiters and is split-brain by construction. |
 | `lease_duration` | Duration | no | `15s` | PROC | Per-pipeline lease TTL — the safety boundary and the worst-case unowned window after an unplanned death. **Cluster-wide consistent**: anchored in `globals.state` with `tokens`; a node whose value differs refuses to start (V-094). Balanced profile ratified (D-6, `Clustering_Architecture_Research.md` §18). |
-| `lease_renewal_interval` | Duration | no | `5s` | PROC | Must be ≤ `lease_duration / 3` (V-073, hard error). Recommended equal cluster-wide. |
+| `lease_renewal_interval` | Duration | no | `5s` | PROC | Must be above zero and ≤ `lease_duration / 3` (V-073, hard error). Recommended equal cluster-wide. |
 | `lease_safety_margin` | float (0–0.5) | no | `0.15` | PROC | Fraction of `lease_duration` held back as the renewal safety-deadline guard (§19.3 of the clustering doc; V-072). |
 | `rebalance_stabilization` | Duration | no | `15s` | R | Membership must be stable this long before proactive rebalancing; applies symmetrically to additions incl. rejoins (flap immunity, D-11). Does **not** delay dead-node failover. |
 | `max_concurrent_handoffs` | integer | no | `2` | R | Per-node cap on simultaneous graceful drains (V-074). Local knob, not cluster-wide. |
@@ -782,7 +782,7 @@ source:
 | `publication` | string | yes | — | PR | PG publication name. Must be a valid identifier; unique per source DB across pipelines (V-059). Auto-created/maintained by the app. Case-sensitive: the app always quotes it (`MyPub` is the publication `"MyPub"`). |
 | `slot` | string | yes | — | PR | Logical replication slot name. Charset `^[a-z_][a-z0-9_]{0,62}$` (PG constraint); **unique** per source host+db across pipelines (V-058). |
 | `auto_cleanup` | bool | no | `true` | R | Drop the slot & publication when the pipeline is deleted. Teardown-time policy flag only — consulted at deletion/`id`-change, not on the live path, so a change applies in place with no restart. |
-| `heartbeat` | Duration | no | `60s` | R | StandbyStatusUpdate interval; keeps the connection alive and prevents WAL-lag-as-inactivity. Also paces the stream watchdog: a stream silent for 3 heartbeats while the heartbeat's reads of the slot fail or find no reader is reconnected (DA-SRC-16). |
+| `heartbeat` | Duration | no | `60s` | R | StandbyStatusUpdate interval, above zero (V-170); keeps the connection alive and prevents WAL-lag-as-inactivity. Also paces the stream watchdog: a stream silent for 3 heartbeats while the heartbeat's reads of the slot fail or find no reader is reconnected (DA-SRC-16). |
 | `slot_management` | enum `managed`\|`require_existing` | no | `managed` | PR | `managed`: create the slot if absent, reuse if present, drop on delete per `auto_cleanup`. On PostgreSQL 17+ the slot is created as a failover slot (`failover = true`), which a standby with `sync_replication_slots` synchronizes, so a promotion can continue the stream (DA-SRC-33). `require_existing`: never create (DBA-owned slot; error if absent) and **requires `auto_cleanup: false`** (V-103). A slot the DBA creates again after the pipeline's was lost starts past the checkpoint: it is an orphan, adopted or refused as `slot_on_orphan` says. `research/Postgres_Slot_and_Publication_Lifecycle.md` §2. |
 | `slot_on_orphan` | enum `halt`\|`adopt_resnapshot` | no | `halt` | R | Slot exists but the pipeline has no state for it, or (under `require_existing`) a slot made again starts past the pipeline's checkpoint. `halt`: refuse to start, naming the slot and the recovery. `adopt_resnapshot`: take ownership and restart from a fresh consistent point, a recovery: the tables are snapshotted as `snapshots.mode` says for one (Data-Flow Phase 0; `initial`/`always` incrementally re-snapshot all tables), and under `never` none is, a warning naming the gap (Q-M6a-1). Resuming from the orphan as if continuous is never offered. (Slot-lifecycle doc §1.1; named `slot_on_orphan` because `slot` is the slot-name string.) |
 | `source_change_action` | enum `error`\|`re_snapshot` | no | `error` | R | The checkpoint was read on another server than the one the pipeline now reads: another system identifier (another cluster, a restore) or another timeline (a promoted standby). An LSN means something only on its server and timeline (Data-Flow Phase 2a). `error`: halt with `WAL_SOURCE_CHANGED` (operator decides). `re_snapshot`: a recovery from the new server's position: the slot is made there (`managed`) or the DBA's slot there is adopted (`require_existing`), every table's position marker is reset to it, and the tables are snapshotted as `snapshots.mode` says for a recovery (under `never` none is, a warning naming the gap). Neither applies to a promotion the slot followed: the same system on a later timeline, whose slot is a failover slot synchronized from the old primary, still streaming, and confirmed exactly at the checkpoint, with no lake marker past it. The stream continues there with a warning, and the checkpoint records the new server (DA-SRC-33). A checkpoint written before the server was recorded (v0.1.0) is taken as the connected server's (V-123). |
@@ -1528,7 +1528,7 @@ errors.
 | V-124 | `source.ssl_mode = verify-ca`, when `source.type = mysql` | The host name is checked too, as with `verify-full` (DA-SRC-22). | warning | pipeline |
 | V-125 | `globals.api.jwt.jwks_url` / `globals.api.oauth2.{jwks_url,discovery_url}` / `globals.api.oauth2.issuer` when the console signs in without `discovery_url` | Not `https`: the issuer's keys could be swapped on the way, or the provider's endpoints the console signs in through (DA-API-16). | warning | config |
 | V-126 | `globals.tracing.headers` | Each name an HTTP token; each value visible ASCII, spaces and tabs (DA-OBS-7). | error | config |
-| V-073 | `globals.cluster.lease_renewal_interval` | Must be ≤ `lease_duration / 3` (the holder must get ≥2 renew attempts inside the renewal safety deadline). **Hard error** — promoted from the previously-advisory guidance (Clustering doc §18.2/§19.6, D-8). | error | config |
+| V-073 | `globals.cluster.lease_renewal_interval` | Must be above zero and ≤ `lease_duration / 3` (the holder must get ≥2 renew attempts inside the renewal safety deadline). **Hard error** — promoted from the previously-advisory guidance (Clustering doc §18.2/§19.6, D-8). | error | config |
 | V-033 | `tables.snapshots.overrides` keys | Must be full `schema.table`; globs forbidden. | error | pipeline |
 | V-034 | `tables.snapshots.overrides` keys | Key not in the resolved include/exclude set. | warning | pipeline |
 | V-035 | `sink.flush` | All of `seconds`/`rows`/`bytes` null/disabled. | error | pipeline |
@@ -1557,6 +1557,7 @@ errors.
 | V-161 | `sink.kafka.tombstones`, when `sink.write_mode` = mirror | Not false: an upsert topic's delete is a tombstone (the key, a null value), so that compaction drops the key. | error | pipeline |
 | V-168 | `source.toast_strategy = re_query`, when `source.type = kafka` | Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4). | error | pipeline |
 | V-169 | `sink.kafka.topic`, when `source.type = kafka` | A pipeline never writes the topics it reads: with a broker in both `source.kafka.brokers` and `sink.kafka.brokers` (compared as V-155 compares them), the two topic templates, each with its prefix filled (`sink.prefix` is the pipeline's id by default), differ. Lists with no broker in common may still reach one cluster, which the config can't tell: give the sink a prefix of its own there too. | error | pipeline |
+| V-170 | `source.postgres.heartbeat` | Must be above zero. | error | pipeline |
 
 ### 13.5 Catalog authentication (the 9 rules from `Catalog_Auth_Research.md`)
 
@@ -1943,6 +1944,8 @@ Every deviation, so nothing is silent:
     V-158 extended to the source.
 41. **M21h's whole-branch review (2026-12-28, S-M21h.3)** — a Kafka source into a Kafka sink on one
     cluster doesn't write the topics it reads (**V-169**).
+42. **M21o planning (2027-01-02, S-M21o.6)** — a timer of zero is refused where it would end the task
+    that waits on it: V-073 extended to zero, and the new **V-170**.
 
 None of these change the **decided** catalog-auth schema (hive Thrift `none/ldap/kerberos`;
 rest HTTP `none/bearer/oauth2/sigv4`) — those are reproduced verbatim from

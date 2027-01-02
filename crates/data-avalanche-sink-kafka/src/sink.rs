@@ -60,13 +60,16 @@ pub(crate) fn transient(reason: impl Into<String>) -> SinkError {
     }
 }
 
-/// A blocking librdkafka call on tokio's blocking pool.
+/// A blocking librdkafka call on tokio's blocking pool. Its panic goes on here: as an error it
+/// would pass for an outage, retried for ever (DA-CLUS-18).
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SinkError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| transient(format!("a Kafka call didn't finish: {e}")))
+    match tokio::task::spawn_blocking(f).await {
+        Ok(done) => Ok(done),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(transient(format!("a Kafka call didn't finish: {e}"))),
+    }
 }
 
 /// A librdkafka client dropped on tokio's blocking pool: a producer's drop purges its queue,

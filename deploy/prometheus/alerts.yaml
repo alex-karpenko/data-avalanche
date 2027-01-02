@@ -19,6 +19,18 @@ groups:
           description: "Prometheus hasn't scraped the node for 2 minutes. Its pipelines move to the other nodes once their leases expire."
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchenodedown
 
+      # No node left to scrape: with every pod gone its target goes too, so NodeDown has nothing
+      # to fire on.
+      - alert: DataAvalancheAbsent
+        expr: absent(up{job="data-avalanche"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No data-avalanche node is scraped"
+          description: "Prometheus has had no data-avalanche target for 5 minutes: no pod runs, or its service discovery doesn't find them. Nothing is replicated meanwhile."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheabsent
+
       # A node that sees fewer members than the nodes up: the cluster split, or gossip can't
       # reach it.
       - alert: DataAvalancheMembersMissing
@@ -98,6 +110,18 @@ groups:
           summary: "{{ $labels.instance }} lost {{ $labels.pipeline }}'s lease"
           description: "The pipeline stopped on this node and runs again on whichever node takes its lease."
           runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalancheleaselost
+
+      # Pipelines no node holds the lease of: a paused, stopped, failed or dumped one keeps its
+      # lease, so each configured pipeline counts once. Its own series are gone with its owner.
+      - alert: DataAvalanchePipelineUnowned
+        expr: max by (job, namespace, service) (data_avalanche_configured_pipelines) - sum by (job, namespace, service) (data_avalanche_owned_pipelines) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} pipelines run on no node"
+          description: "For 5 minutes, fewer pipelines have an owner than the config has: no node gets their lease, or keeps it."
+          runbook_url: https://alex-karpenko.github.io/data-avalanche/runbooks/alerts/#dataavalanchepipelineunowned
 
   - name: data-avalanche-pipelines
     rules:

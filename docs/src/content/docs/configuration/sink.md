@@ -163,11 +163,13 @@ Each append writes one file per UTC day of its changes' commit time (`_ts`):
 ```
 
 The sequence (20 digits) counts the table's appends that wrote files, so the names sort in append
-order; the epoch (10 digits) is the lease term that wrote the file. All the files of one append
-share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
-JSON document that records the pipeline that writes the table and the table's last append: its
-sequence, the source position it covers, and the table's columns, plus a claim count that every
-cleanup of a failed append and every reposition raises. It isn't data: read `dt=*/` only.
+order; the epoch (10 digits) is the owner epoch the file was written under. It rises with every
+new owner of the pipeline, and also every time the same node starts the pipeline's worker again.
+All the files of one append share its sequence and epoch. Names are escaped as Delta table paths
+are (`~XX`). The marker is a JSON document that records the pipeline that writes the table and the
+table's last append: its sequence, the source position it covers, and the table's columns, plus a
+claim count that every cleanup of a failed append and every reposition raises. It isn't data: read
+`dt=*/` only.
 
 Parquet files are zstd-compressed inside. Avro files are written uncompressed. `uuid` is written
 as its text in Parquet (Spark refuses a file with Parquet's `UUID` type) and kept as Avro's `uuid`,
@@ -207,11 +209,12 @@ Avro file with a `timestamp without time zone` column (`local-timestamp-micros`)
 
 **What a lister sees.** A file is visible once written, but the append commits only when the
 marker is updated after it. A crash in between leaves files the marker doesn't count; the table's
-next append deletes them and writes their events again. A stale node (one that lost its lease) can
-also write a file late, after the new owner cleaned up; that file stays. A reader that lists the
-files may see such files, and their events twice. To read only what committed, keep the files whose
-sequence is at most the marker's `sequence` and, of the files that share a sequence (across every
-day), the ones with the highest epoch.
+next append deletes them and writes their events again. A worker that was cut off can also write a
+file late, after those were cleaned up: on a stale node (one that lost its lease), or on a node
+that has since started the worker again. That file stays, under a lower epoch than the current one.
+A reader that lists the files may see such files, and their events twice. To read only what
+committed, keep the files whose sequence is at most the marker's `sequence` and, of the files that
+share a sequence (across every day), the ones with the highest epoch.
 
 **Schema changes.** An added column is in the files written after it; earlier files lack it, and
 readers that union by name read it as NULL there. A dropped column is missing from later files,

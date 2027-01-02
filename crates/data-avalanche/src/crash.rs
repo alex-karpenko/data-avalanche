@@ -7,6 +7,9 @@
 //! A held chunk: with `DATA_AVALANCHE_E2E_HOLD=<file>`, a snapshot chunk that was read waits for
 //! as long as the file exists, five minutes at most, before it goes to the worker. Not together
 //! with a crash point.
+//!
+//! An ended task: with `DATA_AVALANCHE_E2E_END=<file>`, the API server's task is aborted once the
+//! file exists, as a panic would end it.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -19,6 +22,20 @@ use data_avalanche_pipeline::{HookAction, HookPoint, Hooks, NoHooks};
 pub const CRASH_VAR: &str = "DATA_AVALANCHE_E2E_CRASH";
 
 pub const HOLD_VAR: &str = "DATA_AVALANCHE_E2E_HOLD";
+
+pub const END_VAR: &str = "DATA_AVALANCHE_E2E_END";
+
+/// Aborts `task` once the file [`END_VAR`] names exists.
+pub fn end_on_cue(task: tokio::task::AbortHandle) -> Option<tokio::task::JoinHandle<()>> {
+    let file = PathBuf::from(std::env::var_os(END_VAR).filter(|v| !v.is_empty())?);
+    Some(tokio::spawn(async move {
+        while !file.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!("data-avalanche: {END_VAR}: ending the API server");
+        task.abort();
+    }))
+}
 
 /// How long a chunk is held at most, so that a process its test left behind doesn't poll for ever.
 const HOLD_LIMIT: Duration = Duration::from_secs(300);

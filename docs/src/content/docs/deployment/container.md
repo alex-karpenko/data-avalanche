@@ -61,5 +61,5 @@ off its pipelines (flush, commit, checkpoint, release each lease), then exits. G
 | Exit code | |
 |---|---|
 | `0` | stopped by a signal or the API |
-| `1` | couldn't start: the state storage is unreachable, the cluster's anchor disagrees, … |
+| `1` | couldn't start: the state storage is unreachable, the cluster's anchor disagrees, …; or a part of the node that it can't do without ended while it ran (the log names it): it handed its pipelines off first, as far as that part allowed |
 | `2` | the config is invalid (each error is printed with its rule and key), or the command line is |

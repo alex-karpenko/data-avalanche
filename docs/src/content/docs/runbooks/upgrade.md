@@ -225,6 +225,18 @@ the same, take the order from the halt's detail.
 **Going back to 1.5.2:** a table with `INCLUDE` columns that was copied again on 1.5.3 is keyed
 rightly, which 1.5.2 takes for a key change: its next rescan halts the table (`UNSAFE_DDL`).
 
+## From 1.5.2 to 1.5.3: a timer of zero
+
+1.5.3 refuses a config whose `source.postgres.heartbeat` (V-170) or
+`globals.cluster.lease_renewal_interval` (V-073) is zero, and a node that finds one in the cluster's
+config doesn't start. On 1.5.2 the first ended its pipeline, and the second left a node that ran
+nothing. Set a real value (the defaults are `60s` and `5s`) before the upgrade:
+
+- `heartbeat`: reload the config.
+- `lease_renewal_interval`: a plain reload refuses the change (V-061), since the key is applied at a
+  node's start. Reload with `restart=accept`, then restart the nodes, or let the upgrade's restart do
+  it ([Keys applied at the next start](/data-avalanche/runbooks/config-changes/#keys-applied-at-the-next-start)).
+
 ## A new config with the upgrade
 
 `helm upgrade` doesn't apply a changed config (see

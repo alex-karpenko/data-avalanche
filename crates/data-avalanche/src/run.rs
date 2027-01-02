@@ -29,7 +29,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use crate::startup::{Buckets, join};
 use crate::{Factory, RunArgs, logging};
 
-/// Why the process stops before running its pipelines.
+/// Why the process can't start, or stops on its own.
 #[derive(Debug, Error)]
 pub enum Fatal {
     /// The config, or the command line, is refused: exit 2.
@@ -38,13 +38,17 @@ pub enum Fatal {
     /// Storage, the anchor or the generation couldn't be reached or read: exit 1.
     #[error("{0}")]
     Startup(String),
+    /// A task the node can't do without ended on its own, a bug: exit 1, for the supervisor to
+    /// start the process again.
+    #[error("{0} ended on its own: the process stops, to be started again")]
+    Ended(&'static str),
 }
 
 impl Fatal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(_) => 2,
-            Self::Startup(_) => 1,
+            Self::Startup(_) | Self::Ended(_) => 1,
         }
     }
 }
@@ -120,7 +124,8 @@ const HISTORY_FLUSH: Duration = Duration::from_secs(5);
 /// API leaves the cluster first and keeps the process up (D-M9a.8).
 ///
 /// # Errors
-/// [`Fatal`]: the config is refused, or `globals.state` can't be joined.
+/// [`Fatal`]: the config is refused, `globals.state` can't be joined, or a task the node can't do
+/// without ended on its own ([`Fatal::Ended`], after the hand-off).
 pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     let started = SystemTime::now();
     let text = std::fs::read_to_string(&args.config).map_err(|e| {
@@ -156,7 +161,7 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
             ServeError::Bind { .. } => Fatal::Startup(e.to_string()),
         })?;
     let (stop_http, http_stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn(bound.serve(
+    let mut server = tokio::spawn(bound.serve(
         router(Api {
             metrics: metrics.clone(),
             ready: Arc::clone(&ready),
@@ -349,10 +354,37 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     // What the node sends its live streams of its own accord: its pipelines' states and figures.
     let publisher = node.get().cloned().map(|n| tokio::spawn(publish(n)));
     ready.store(true, Ordering::SeqCst);
+    // What the node can't do without. One of these gone, the process would look alive and run
+    // nothing, or run its pipelines blind: it stops instead (DA-OPS-20).
+    let mut vital = first_ended(gossip.ended(), reconciler.ended(), coordinator.ended());
     let mut cluster = Some((gossip, reconciler, discovery));
     let mut stops = Stops::new(Box::pin(shutdown_signal()), asked);
+    #[cfg(feature = "e2e-hooks")]
+    let _ending = crate::crash::end_on_cue(server.abort_handle());
+    let mut ended = None;
+    let mut served = false;
     loop {
-        let stop = stops.next().await;
+        let stop = tokio::select! {
+            biased;
+            stop = stops.next() => stop,
+            what = &mut vital => {
+                ended = Some(what);
+                Stop::Shutdown
+            }
+            served_to = &mut server => {
+                served = true;
+                match served_to {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::error!("the API server: {e}"),
+                    Err(e) => tracing::error!("the API server's task: {e}"),
+                }
+                ended = Some("the API server");
+                Stop::Shutdown
+            }
+        };
+        if let Some(what) = ended {
+            tracing::error!("{}", Fatal::Ended(what));
+        }
         if stop == Stop::Run {
             continue;
         }
@@ -361,6 +393,7 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
                 "leaving the cluster: handing off every pipeline and releasing its lease"
             );
             ready.store(false, Ordering::SeqCst);
+            vital = Box::pin(std::future::pending());
             discovery.abort();
             // No generation is adopted during the leave; it hands off what the last one
             // configures.
@@ -380,7 +413,9 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     // An open stream would hold the server's stop, which waits for the open requests.
     feed.close();
     let _ = stop_http.send(());
-    let _ = server.await;
+    if !served {
+        let _ = server.await;
+    }
     // The leave's last events (each lease released) are still queued, and the history's last
     // samples held (each pipeline's chunk ended by the handoff): both written, within a bound.
     let _ = stop_history.send(());
@@ -400,7 +435,25 @@ pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     }
     tracing::info!("stopped");
     logger.finish().await;
-    Ok(())
+    match ended {
+        Some(what) => Err(Fatal::Ended(what)),
+        None => Ok(()),
+    }
+}
+
+/// The first of the node's cluster tasks to end, by name.
+fn first_ended(
+    gossip: impl Future<Output = ()> + Send + 'static,
+    reconciler: impl Future<Output = ()> + Send + 'static,
+    coordinator: impl Future<Output = ()> + Send + 'static,
+) -> Pin<Box<dyn Future<Output = &'static str> + Send>> {
+    Box::pin(async {
+        tokio::select! {
+            () = gossip => "the gossip",
+            () = reconciler => "the cluster reconciler",
+            () = coordinator => "the config watch",
+        }
+    })
 }
 
 /// What stops the process: a signal, or what the API asked. The signal future is built once and

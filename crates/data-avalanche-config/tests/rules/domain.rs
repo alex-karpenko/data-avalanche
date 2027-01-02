@@ -298,6 +298,12 @@ pub fn cases() -> Vec<Case> {
         case("V-148", Error, "a kafka source's protocol tls", || {
             source_kafka("security_protocol", json!("tls"))
         }),
+        case("V-170", Error, "a postgres heartbeat of zero", || {
+            pg_delta().set("/pipelines/p/source/postgres/heartbeat", json!("0s"))
+        }),
+        case("V-170", Silent, "a postgres heartbeat of a second", || {
+            pg_delta().set("/pipelines/p/source/postgres/heartbeat", json!("1s"))
+        }),
         case("V-163", Error, "offset_reset_action latest", || {
             source_kafka("offset_reset_action", json!("latest"))
         }),

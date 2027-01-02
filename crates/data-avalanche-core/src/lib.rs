@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod event;
 pub mod halts;
 pub mod logical;
+pub mod panics;
 pub mod position;
 pub mod schema;
 pub mod sink;
@@ -42,6 +43,7 @@ pub use halts::{
     KAFKA_OFFSET_OUT_OF_RANGE, KAFKA_SOURCE_CHANGED, WAL_SOURCE_CHANGED,
 };
 pub use logical::{LogicalType, LogicalTypeError, MAX_LIST_DEPTH};
+pub use panics::tells_a_panic;
 pub use position::{PositionError, SourcePosition};
 pub use schema::{ColumnSchema, HaltReason, TableSchema, canonical_logical, hop2_compatible};
 pub use sink::{

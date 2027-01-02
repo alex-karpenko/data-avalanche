@@ -21,13 +21,13 @@ use data_avalanche_state::{
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
 use data_avalanche_testkit::{FakeSource, MemorySink};
 use object_store::memory::InMemory;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::session::Core;
 use crate::settings::Settings;
 use crate::status::Streak;
 use crate::{
-    Accumulator, Backoff, Command, CommitGuard, FlushPolicy, HookAction, HookPoint, Hooks, Lineage,
+    Accumulator, Backoff, CommitGuard, Control, FlushPolicy, HookAction, HookPoint, Hooks, Lineage,
     NoHooks, Observer, RowsRead, Timeline, Tuning, Unguarded, WorkerStatus,
 };
 
@@ -705,8 +705,8 @@ impl World {
         &self,
         p: &Pipeline,
         tables: &[&str],
-    ) -> (Core, mpsc::Sender<Command>, watch::Receiver<WorkerStatus>) {
-        let (control, control_rx) = mpsc::channel(8);
+    ) -> (Core, Control, watch::Receiver<WorkerStatus>) {
+        let (control, commands) = crate::control::control();
         let (status, status_rx) = watch::channel(WorkerStatus::default());
         let core = Core {
             settings: Settings::new(p),
@@ -719,7 +719,7 @@ impl World {
             observer: self.ears.clone(),
             timeline: self.gaps.clone(),
             tuning: fast(),
-            control: control_rx,
+            control: commands,
             status,
             tracked: tables.iter().map(|t| TableRef::new("public", *t)).collect(),
             known: tables.iter().map(|t| TableRef::new("public", *t)).collect(),

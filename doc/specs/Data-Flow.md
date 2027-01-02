@@ -990,9 +990,11 @@ For each TableChangeLog (after the fence, the pending cleanup and the changelog 
    deletes them, so no writer of an older epoch can still commit them. A commit CAS whose outcome
    is unknown deletes its files only when the marker's sequence is below its own: they may be
    committed. A file's name carries the writer's epoch, so a fenced writer's file never replaces
-   the owner's. A lister's committed files: those whose sequence is at most the marker's and, of
-   those sharing a sequence, the highest epoch's. Atomic visibility is given to readers of the
-   marker, not to readers that only list.
+   the owner's. Each worker of a lease term has an epoch of its own: the controller raises the
+   lease's before it starts another, so what a worker that was cut off still uploads never
+   replaces a later one's file either (DA-SINK-28). A lister's committed files: those whose
+   sequence is at most the marker's and, of those sharing a sequence, the highest epoch's. Atomic
+   visibility is given to readers of the marker, not to readers that only list.
 3. **Files:** the row envelope (Hop 3c) in `sink.object_store.encoding`. `time` is text in
    Parquet and Avro, and `uuid` is text in Parquet.
 4. **Schema evolution:** an added column is in later files; drop and rename are `Degraded` (later
@@ -1133,6 +1135,11 @@ only the positions of transactions that touched a table would let an idle table 
 point forever and block PG WAL release.)
 
 The state storage write (step 2 for every source) is the crash-safe checkpoint. On restart, the pipeline resumes streaming from the last persisted position, replaying any events not yet flushed. Idempotent sink commits (and the Phase 4 position guard) absorb the resulting duplicates.
+
+**Only the owner writes the state.** Right before every state write, and after the read a conditional write
+rests on, the worker asks whether it still holds the lease; once it doesn't, it writes nothing and stops. So a
+former owner never replaces what its successor wrote, neither directly nor by trying a lost race again
+(DA-CLUS-16).
 
 ---
 
@@ -1299,7 +1306,9 @@ A failure worth another try is retried, and the pipeline's status says so while 
 Phase 0 source or sink call, a commit or a state write that fails transiently carries its last
 error as the status's `degraded` (`status.json`, the API, the `pipeline.degraded` event) until
 the call goes through, which clears it. A retry clears only the error it showed. A stream that
-reconnects (below) shows its error in the worker's phase instead.
+reconnects (below) shows its error in the worker's phase instead. A pause between two tries
+ends once the worker is asked to drain: the worker then stops as drained, with what it saved.
+A flush already handed to the sink is the exception: it goes on trying until the owner's drain timeout.
 
 ### Source Disconnect
 
@@ -1362,6 +1371,14 @@ Node dies (SWIM detects via failed probes → marks dead)
         (a changed source server: source_change_action / binlog_purge_action, Phase 2a/2b)
         (worst-case replay = time since last checkpoint write)
 ```
+
+**A panic** in a worker, or in a task of it, ends the worker. Its controller starts it again from the
+checkpoint, after the restart backoff; the third such end in a row, none with a durable checkpoint past its
+start, puts the pipeline in `ERROR` with the panic's message. A controller that ends on its own is started
+again on its node: at once, then after a delay that grows to 60 s. A node whose gossip, reconciler, config
+watch or API server ends on its own stops, as on a shutdown, and exits with `1`, for its supervisor to
+start it again (DA-OPS-20). It hands off its pipelines where it still can: without its gossip it drains
+and releases them at once, and without its reconciler their leases expire.
 
 **Desired-state survives failover.** Each pipeline's `desired_state` (`RUNNING`/`PAUSED`/`STOPPED`) is
 persisted in per-pipeline state. The new owner reads it and reconciles — a paused pipeline stays paused,

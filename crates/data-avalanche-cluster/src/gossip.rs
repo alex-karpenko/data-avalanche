@@ -430,6 +430,12 @@ impl Gossip {
         self.announcer().announce(seeds);
     }
 
+    /// Ends once the gossip's task has ended, on its own or through a leave: the node's view of the
+    /// members stands still, and the others take it for gone.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        crate::closed(self.members())
+    }
+
     /// A handle that announces for this gossip, for a task that outlives a borrow of it
     /// (discovery).
     pub fn announcer(&self) -> Announcer {
@@ -490,13 +496,20 @@ impl Actor {
         let (timers_tx, mut timers) = mpsc::unbounded_channel();
         loop {
             let done = tokio::select! {
-                Some(packet) = inbox.recv() => {
-                    match self.key.open(&packet) {
-                        Some(payload) => log(self.swim.handle_data(payload, &mut rt)),
-                        None => self.dropped(),
+                packet = inbox.recv() => match packet {
+                    Some(packet) => {
+                        match self.key.open(&packet) {
+                            Some(payload) => log(self.swim.handle_data(payload, &mut rt)),
+                            None => self.dropped(),
+                        }
+                        None
                     }
-                    None
-                }
+                    // Its reader's task is gone: a gossip that hears nothing must not go on.
+                    None => {
+                        tracing::error!("the gossip hears nothing more: its reader ended");
+                        Some(None)
+                    }
+                },
                 Some(timer) = timers.recv() => {
                     log(self.swim.handle_timer(timer, &mut rt));
                     None

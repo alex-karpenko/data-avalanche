@@ -202,7 +202,7 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
     f(
         "globals.cluster.lease_renewal_interval",
         Value("5s"),
-        "How often the holder renews its leases; at most a third of `lease_duration`.",
+        "How often the holder renews its leases; above zero, and at most a third of `lease_duration`.",
     ),
     f(
         "globals.cluster.lease_safety_margin",

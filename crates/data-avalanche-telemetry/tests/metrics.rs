@@ -188,6 +188,8 @@ fn a_pipeline_the_node_no_longer_owns_loses_its_series_but_its_renew_failures() 
     p.commit_failed();
     p.chunk_read(Duration::from_millis(1));
     m.owned_by(1);
+    m.set_configured_pipelines(2);
+    m.controller_restarted();
     m.set_cluster_members(1);
     m.set_ring_generation(3);
     p.remove();
@@ -210,6 +212,14 @@ fn a_pipeline_the_node_no_longer_owns_loses_its_series_but_its_renew_failures() 
         "{text}"
     );
     assert!(text.contains("data_avalanche_owned_pipelines 0"), "{text}");
+    assert!(
+        text.contains("data_avalanche_configured_pipelines 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("data_avalanche_controller_restarts_total 1"),
+        "{text}"
+    );
     assert!(text.contains("data_avalanche_cluster_members 1"), "{text}");
     assert!(text.contains("data_avalanche_ring_generation 3"), "{text}");
     // Owned again: the count goes on from where it was.

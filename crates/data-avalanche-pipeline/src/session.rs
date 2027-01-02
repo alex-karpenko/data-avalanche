@@ -26,9 +26,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use self::snapshot::Snapshots;
+use crate::control::Commands;
 use crate::schema_change::{Evolver, Planned, soft_dropped};
 use crate::settings::Settings;
-use crate::status::{Retrying, Streak};
+use crate::status::{Retries, Retrying, Streak};
 use crate::watchdog::Watchdog;
 use crate::writer::{self, Job, WriterCtx, WriterEvent};
 use crate::{
@@ -49,7 +50,7 @@ pub(crate) struct Core {
     /// [`crate::WorkerDeps::timeline`].
     pub timeline: Arc<dyn Timeline>,
     pub tuning: Tuning,
-    pub control: mpsc::Receiver<Command>,
+    pub control: Commands,
     pub status: watch::Sender<WorkerStatus>,
     /// The tables Phase 0 tracks. A session streams each one unless it is halted or a done dump.
     pub tracked: BTreeSet<TableRef>,
@@ -106,8 +107,9 @@ impl Core {
         self.status.send_modify(f);
     }
 
-    /// Asked before each write Phase 0 makes (state documents, the slot, a sink table), as the
-    /// writer asks before each commit: a worker whose lease lapsed writes nothing more.
+    /// Asked before each write Phase 0 makes outside the state documents (the slot, a sink table),
+    /// as the writer asks before each commit: a worker whose lease lapsed writes nothing more.
+    /// [`Self::docs`] asks by itself, right before each of its writes (DA-CLUS-16).
     pub fn may_write(&self) -> Result<(), WorkerError> {
         if self.guard.may_commit() {
             Ok(())
@@ -143,10 +145,18 @@ impl Core {
             sink: &*self.sink,
             guard: &*self.guard,
             owner_epoch: self.owner_epoch,
-            tuning: &self.tuning,
+            tries: self.retries(),
             evolution: self.settings.evolution,
-            status: &self.status,
             observer: &*self.observer,
+        }
+    }
+
+    /// What the calls of a start, or of a session, are retried with.
+    pub fn retries(&self) -> Retries {
+        Retries {
+            tuning: self.tuning.clone(),
+            status: self.status.clone(),
+            stop: self.control.stopping(),
         }
     }
 }
@@ -186,11 +196,32 @@ fn protocol(detail: String) -> WorkerError {
 
 /// The session's writer task, aborted when the session is dropped: a worker cut off mid-flush
 /// (its task aborted, say past `drain_timeout`) leaves no writer committing on its own.
-struct WriterTask(JoinHandle<()>);
+/// `None` once its end was waited for.
+struct WriterTask(Option<JoinHandle<()>>);
+
+impl WriterTask {
+    fn abort(&self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+
+    /// Waits for the writer to end: its panic, if that is how it ended. A panicked writer reports
+    /// nothing, its events just end, so every end of a session asks here (DA-CLUS-18).
+    async fn panicked(&mut self) -> Option<WorkerError> {
+        // Waited for in place: a session dropped meanwhile still aborts it.
+        let ended = self.0.as_mut()?.await;
+        self.0 = None;
+        match ended {
+            Err(e) if e.is_panic() => Some(WorkerError::panicked("the sink writer", e)),
+            _ => None,
+        }
+    }
+}
 
 impl Drop for WriterTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort();
     }
 }
 
@@ -433,7 +464,7 @@ impl<'c> Session<'c> {
             stream,
             jobs,
             events,
-            writer: WriterTask(writer),
+            writer: WriterTask(Some(writer)),
             writer_degraded,
             permits: Arc::new(Semaphore::new(rows)),
             queued: VecDeque::new(),
@@ -469,13 +500,25 @@ impl<'c> Session<'c> {
         let ended = self.event_loop().await;
         // The chunk reads still out are aborted: the next session reads again from the cursors.
         self.snaps.reads.abort_all();
+        // One that panicked before the loop took it is still to be told (DA-CLUS-18). The
+        // session's own error, and its writer's, come first.
+        let mut read_panicked = None;
+        while let Some(read) = self.snaps.reads.join_next().await {
+            if let Err(e) = read
+                && e.is_panic()
+            {
+                read_panicked = Some(WorkerError::panicked("a chunk read", e));
+            }
+        }
         match ended {
             Ok(end) => {
                 let end = self.finish(end).await?;
-                Ok(end)
+                read_panicked.map_or(Ok(end), Err)
             }
             Err(e) => {
-                self.writer.0.abort();
+                self.writer.abort();
+                // The writer may have panicked before the failure that ends the session here.
+                let e = self.writer.panicked().await.unwrap_or(e);
                 close_stream(self.stream).await;
                 Err(e)
             }
@@ -520,8 +563,13 @@ impl<'c> Session<'c> {
                 }
             }
         }
+        // A writer that panicked left its jobs not durable: the drain didn't happen.
+        let panic = self.writer.panicked().await;
         close_stream(self.stream).await;
-        Ok(end)
+        match panic {
+            Some(e) => Err(e),
+            None => Ok(end),
+        }
     }
 
     async fn event_loop(&mut self) -> Result<End, WorkerError> {
@@ -590,10 +638,10 @@ impl<'c> Session<'c> {
                 }
                 read = self.snaps.reads.join_next(), if !self.snaps.reads.is_empty() && !parked => {
                     // Nothing aborts a read while the loop runs: one that ended without its
-                    // chunk panicked, a bug, which ends the worker like the writer's.
-                    let read = read.expect("not empty").map_err(|e| {
-                        protocol(format!("a chunk read ended without its chunk: {e}"))
-                    })?;
+                    // chunk panicked, which ends the worker like the writer's.
+                    let read = read
+                        .expect("not empty")
+                        .map_err(|e| WorkerError::panicked("a chunk read", e))?;
                     if let Some(end) = self.chunk_read(read).await? {
                         return Ok(end);
                     }
@@ -613,10 +661,10 @@ impl<'c> Session<'c> {
                     self.wal_lag(read.expect("not empty"))?;
                 }
                 read = self.detail_read.join_next(), if !self.detail_read.is_empty() => {
-                    self.source_detail(read.expect("not empty"));
+                    self.source_detail(read.expect("not empty"))?;
                 }
                 read = self.added_read.join_next(), if !self.added_read.is_empty() => {
-                    self.added_tables(read.expect("not empty"));
+                    self.added_tables(read.expect("not empty"))?;
                 }
                 _ = async { rescan.as_mut().expect("guarded").tick().await },
                     if rescan.is_some() && self.rescan.is_none() && !parked =>
@@ -700,7 +748,11 @@ impl<'c> Session<'c> {
 
     async fn writer_event(&mut self, ev: Option<WriterEvent>) -> Result<Option<End>, WorkerError> {
         match ev {
-            None => Err(protocol("the sink writer ended".into())),
+            None => Err(self
+                .writer
+                .panicked()
+                .await
+                .unwrap_or_else(|| protocol("the sink writer ended".into()))),
             Some(WriterEvent::Failed(e)) => Err(e),
             Some(WriterEvent::Halted(h)) => {
                 self.acc.halt_table(&h.table);
@@ -928,7 +980,12 @@ impl<'c> Session<'c> {
                 match &r {
                     Err(SourceError::TableHalt { .. } | SourceError::Permanent(_)) => break r,
                     Err(_) if attempt + 1 < attempts => {
-                        tokio::time::sleep(self.core.tuning.source_backoff.delay(attempt)).await;
+                        let delay = self.core.tuning.source_backoff.delay(attempt);
+                        // A drain ends the tries: the writer's flushes are made durable, and the
+                        // open transaction is read again.
+                        if self.core.retries().wait(delay).await.is_err() {
+                            return Ok(Some(End::Exit(Exit::Drained)));
+                        }
                         attempt += 1;
                     }
                     _ => break r,
@@ -1155,6 +1212,9 @@ impl<'c> Session<'c> {
             }
             let hint = SchemaHint::Columns(now.columns().to_vec());
             if let Some(end) = self.schema_signal(table, hint).await? {
+                // The stream doesn't bring this round's halts again: they are recorded before
+                // the session ends.
+                self.flush()?;
                 return Ok(Some(end));
             }
         }
@@ -1220,11 +1280,7 @@ impl<'c> Session<'c> {
         &mut self,
         read: Result<Result<Option<RetainedLog>, SourceError>, JoinError>,
     ) -> Result<(), WorkerError> {
-        let read = read.map_err(|e| {
-            protocol(format!(
-                "the heartbeat's read ended without its answer: {e}"
-            ))
-        })?;
+        let read = read.map_err(|e| WorkerError::panicked("the heartbeat's read", e))?;
         let retained = match read {
             Ok(retained) => retained,
             Err(e) if e.is_transient() => {
@@ -1268,25 +1324,39 @@ impl<'c> Session<'c> {
 
     /// A heartbeat's read of the source's detail came back: the status takes it, with when. A
     /// failed read keeps the last one, whose time then says how old it is.
-    fn source_detail(&self, read: Result<Result<Option<SourceDetail>, SourceError>, JoinError>) {
+    fn source_detail(
+        &self,
+        read: Result<Result<Option<SourceDetail>, SourceError>, JoinError>,
+    ) -> Result<(), WorkerError> {
         match read {
             Ok(Ok(detail)) => self.core.update(|st| {
                 st.source = detail;
                 st.source_read_at = Some(jiff::Timestamp::now());
             }),
             Ok(Err(e)) => tracing::debug!(error = %e, "the source's detail can't be read"),
+            Err(e) if e.is_panic() => {
+                return Err(WorkerError::panicked("the source's detail read", e));
+            }
             Err(e) => tracing::debug!(error = %e, "the source's detail read ended"),
         }
+        Ok(())
     }
 
     /// A heartbeat's look for new tables came back. A failed one is the next heartbeat's to try
     /// again: whether the source answers is the watchdog's (`retained`).
-    fn added_tables(&mut self, read: Result<Result<Vec<TableRef>, SourceError>, JoinError>) {
+    fn added_tables(
+        &mut self,
+        read: Result<Result<Vec<TableRef>, SourceError>, JoinError>,
+    ) -> Result<(), WorkerError> {
         match read {
             Ok(Ok(tables)) => self.added = tables,
             Ok(Err(e)) => tracing::warn!("looking for tables added to the source: {e}"),
+            Err(e) if e.is_panic() => {
+                return Err(WorkerError::panicked("the look for new tables", e));
+            }
             Err(e) => tracing::warn!("the look for tables added to the source ended: {e}"),
         }
+        Ok(())
     }
 
     /// The schema a snapshot reads `table` under: a streamed table's, or a copy's.
@@ -1503,10 +1573,11 @@ impl<'c> Session<'c> {
     /// classification come first. An Ignorable change only rebuilds: no flush, no evolve. A Safe
     /// change flushes what is buffered and waits until it is durable, then evolves the sink and
     /// rebuilds. A change that halts the table (Unsafe, any with evolution off, a dropped table, a
-    /// failed catalog read) flushes and waits the same way, so the table's committed rows reach
+    /// refused catalog read) flushes and waits the same way, so the table's committed rows reach
     /// the sink, then halts it at that flush's checkpoint. In an open transaction the change
     /// applies where the stream met it: the committed rows flush, and the transaction goes on
-    /// under the new schema.
+    /// under the new schema. A catalog that doesn't answer halts nothing: the session ends, and
+    /// the stream is read again from the checkpoint.
     async fn schema_signal(
         &mut self,
         table: TableRef,
@@ -1515,7 +1586,12 @@ impl<'c> Session<'c> {
         let Some(cached) = self.schemas.get(&table).cloned() else {
             return Ok(None);
         };
-        let planned = self.core.evolver().plan(&cached, &hint).await;
+        let planned = match self.core.evolver().plan(&cached, &hint).await {
+            Ok(planned) => planned,
+            // The catalog doesn't answer: the session ends as the stream's own failure does, and
+            // the next one meets the signal again from the checkpoint (DA-SCHEMA-11).
+            Err(e) => return Ok(Some(End::Source(e))),
+        };
         if planned.as_ref().is_ok_and(|p| p.now == cached) {
             // A signal with nothing behind it (REPLICA IDENTITY FULL signals at every Relation
             // message): no flush, no evolve, no cache write.
@@ -1539,13 +1615,17 @@ impl<'c> Session<'c> {
             }
         };
         if !safe.is_empty() {
-            match self.core.evolver().evolve(&table, safe).await? {
-                Ok(None) => {}
-                Ok(Some(warning)) => self.core.update(|st| st.warn(warning)),
-                Err(reason) => {
-                    self.halt(table, reason)?;
-                    return Ok(None);
-                }
+            match self.core.evolver().evolve(&table, safe).await {
+                // A drain ended the tries: the session ends as it does for any other.
+                Err(WorkerError::Stopped) => return Ok(Some(End::Exit(Exit::Drained))),
+                applied => match applied? {
+                    Ok(None) => {}
+                    Ok(Some(warning)) => self.core.update(|st| st.warn(warning)),
+                    Err(reason) => {
+                        self.halt(table, reason)?;
+                        return Ok(None);
+                    }
+                },
             }
             self.core.count_soft_dropped(&now).await;
         }
@@ -1599,7 +1679,7 @@ mod tests {
         let watching = status.clone();
         let driver = async move {
             drive(watching).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         let last = status.borrow().clone();
@@ -1876,7 +1956,7 @@ mod tests {
                 w.sink.waiting_commits() == 1
             })
             .await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
             drop(control);
             w.sink.release_commits();
         };
@@ -1915,7 +1995,7 @@ mod tests {
                 w.sink.waiting_commits() == 1
             })
             .await;
-            control.send(Command::Pause).await.unwrap();
+            control.send(Command::Pause);
             w.sink.release_commits();
             wait_until("paused", || status.borrow().phase == Phase::Paused).await;
             assert_eq!(w.ids("a"), [1, 2, 3, 4, 5, 6], "the transaction is in");
@@ -1928,10 +2008,10 @@ mod tests {
                 Some(&first),
                 "nothing is read while paused"
             );
-            control.send(Command::Resume).await.unwrap();
+            control.send(Command::Resume);
             durable(&status, second).await;
             assert_eq!(status.borrow().phase, Phase::Streaming);
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -1992,7 +2072,7 @@ mod tests {
         let resumed = AtomicBool::new(false);
         let driver = async {
             wait_until("a look is out", || w.source.looks() == 1).await;
-            control.send(Command::Pause).await.unwrap();
+            control.send(Command::Pause);
             wait_until("paused", || status.borrow().phase == Phase::Paused).await;
             w.source.release_looks();
             // Two more heartbeats' reads taken: the loop has gone on past the answer.
@@ -2004,7 +2084,7 @@ mod tests {
                 .await;
             }
             resumed.store(true, Ordering::SeqCst);
-            control.send(Command::Resume).await.unwrap();
+            control.send(Command::Resume);
         };
         let run = async {
             let end = s.run().await;
@@ -2036,7 +2116,7 @@ mod tests {
                 () = tokio::time::sleep(Duration::from_secs(10)) => {}
                 _ = spinning => panic!("the paused session spins: the paused clock stood still"),
             }
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2063,7 +2143,7 @@ mod tests {
             })
             .await;
             w.source.commit(FakeTxn::new().insert(&t("a"), row(2, "x")));
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2463,6 +2543,89 @@ mod tests {
         }
     }
 
+    /// A drain ends the wait between re_query's tries (DA-CLUS-17): the flush the writer has in
+    /// hand is made durable, and the open transaction is left to be read again.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_a_re_query_that_retries() {
+        let w = World::with(vec![with_v("a")]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&re_querying(), &["a"]);
+        core.tuning.source_backoff.first = Duration::from_secs(3600);
+        core.tuning.source_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink.hold_commits();
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), v_row(1, "old", "0")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            w.source.fail(
+                Method::FetchRows,
+                SourceError::Transient("connection reset".into()),
+            );
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), toasted(1, "1")));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(End::Exit(Exit::Drained))), "{end:?}");
+        assert_eq!(
+            (w.text("a", "doc"), w.text("a", "v")),
+            (vec![Some("old".to_owned())], vec![Some("0".to_owned())]),
+        );
+    }
+
+    /// A drain that ends the session without waiting for the flush in the writer's hand doesn't
+    /// read as drained when that flush panics (DA-CLUS-18).
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_panics_as_the_session_ends_is_no_drain() {
+        let w = World::with(vec![with_v("a")]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&re_querying(), &["a"]);
+        core.tuning.source_backoff.first = Duration::from_secs(3600);
+        core.tuning.source_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink.hold_commits();
+        w.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), v_row(1, "old", "0")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            w.source.fail(
+                Method::FetchRows,
+                SourceError::Transient("connection reset".into()),
+            );
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), toasted(1, "1")));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(
+            matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                if e.to_string() == "the sink writer panicked: boom"),
+            "{end:?}"
+        );
+    }
+
     /// A table whose re_query fetch keeps failing: the streak's first commit tries three times
     /// and warns; the next tries once, with no backoff, and warns nothing more. A fetch that
     /// succeeds ends the streak: the next failure tries three times and warns again, a warning
@@ -2577,7 +2740,7 @@ mod tests {
         let watching = status.clone();
         let driver = async move {
             drive(watching).await;
-            let _ = control.send(Command::Drain).await;
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         end.unwrap();
@@ -2742,11 +2905,72 @@ mod tests {
             assert!(blind()[1].contains("permission denied again"));
             w.source.commit(FakeTxn::new().insert(&t("a"), row(2, "x")));
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
         assert_eq!(w.ids("a"), [1, 2]);
+    }
+
+    /// A panic in one of the heartbeat's reads ends the session like any task of the worker's
+    /// (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_panicked_heartbeat_read_ends_the_session() {
+        let mut ends = vec![];
+        for method in [Method::Retained, Method::Detail, Method::AddedTables] {
+            let w = World::new(&["a"]);
+            w.started(&["a"]).await;
+            let p = pipeline("", "flush: { seconds: 0 }", "");
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            core.settings.heartbeat = Duration::from_millis(5);
+            w.source.panic_in(method);
+            let s = Session::open(&mut core).await.unwrap().unwrap();
+            ends.push(
+                match tokio::time::timeout(Duration::from_secs(1), s.run()).await {
+                    Ok(Err(e @ WorkerError::Panicked { .. })) => e.to_string(),
+                    other => format!("{method:?}: {other:?}"),
+                },
+            );
+        }
+        assert_eq!(
+            ends,
+            [
+                "the heartbeat's read panicked: Retained panicked",
+                "the source's detail read panicked: Detail panicked",
+                "the look for new tables panicked: AddedTables panicked",
+            ]
+        );
+    }
+
+    /// A chunk read that panicked and wasn't taken before the session ended is told all the same,
+    /// unless the session has an error of its own (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_chunk_read_that_panicked_unread_is_told_as_the_session_ends() {
+        for fails in [false, true] {
+            let w = World::new(&["a"]);
+            w.started(&["a"]).await;
+            let p = pipeline("", "flush: { seconds: 3600 }", "");
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            let mut s = Session::open(&mut core).await.unwrap().unwrap();
+            let read = s.snaps.reads.spawn(async { panic!("boom") });
+            wait_until("the read is gone", || read.is_finished()).await;
+            if fails {
+                s.pending_schemas
+                    .push((SourcePosition::MySqlGtid(Default::default()), schema("a")));
+            }
+            // The drain ends the session before the loop takes any read.
+            s.draining = true;
+            let end = s.run().await;
+            if fails {
+                assert!(matches!(end, Err(WorkerError::Accumulator(_))), "{end:?}");
+            } else {
+                assert!(
+                    matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                        if e.to_string() == "a chunk read panicked: boom"),
+                    "{end:?}"
+                );
+            }
+        }
     }
 
     /// A source that stops answering (a frozen server, DA-SRC-16): the stream is silent and the
@@ -2807,7 +3031,7 @@ mod tests {
         let driver = async {
             wait_until("parked", || status.borrow().phase == Phase::Paused).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         let end = end.unwrap();
@@ -2829,7 +3053,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -2904,7 +3128,7 @@ mod tests {
         assert!(s.rescan.is_some(), "the finding waits for the stream");
         let driver = async {
             durable(&status, w.source.wal_end()).await;
-            control.send(Command::Drain).await.unwrap();
+            control.send(Command::Drain);
         };
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
@@ -3166,6 +3390,30 @@ mod tests {
             .fail(SinkOp::Evolve, Some(&t("a")), 1, || SinkError::Permanent {
                 reason: "evolved".into(),
             });
+    }
+
+    /// A session that fails for a reason of its own after its writer panicked, before it read
+    /// that the writer is gone, ends with the panic (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_failing_session_still_tells_its_writers_panic() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let p = pipeline("", "flush: { seconds: 3600 }", "");
+        let (mut core, _control, _status) = w.core(&p, &["a"]);
+        let mut s = Session::open(&mut core).await.unwrap().unwrap();
+        let gone = tokio::spawn(async { panic!("boom") });
+        wait_until("the writer is gone", || gone.is_finished()).await;
+        s.writer.0 = Some(gone);
+        // The drain's flush meets a position it can't compare, before any event is read.
+        s.pending_schemas
+            .push((SourcePosition::MySqlGtid(Default::default()), schema("a")));
+        s.draining = true;
+        let end = s.run().await;
+        assert!(
+            matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                if e.to_string() == "the sink writer panicked: boom"),
+            "{end:?}"
+        );
     }
 
     /// DA-OPS-17: the writer's recovery clears only its own `degraded` (a retry's shown since
@@ -3811,6 +4059,65 @@ mod tests {
         assert!(s.snaps.held().is_empty(), "released");
         current(&mut s, &w).await;
         assert_eq!(held(&s), warned, "one warning for the hold");
+    }
+
+    /// A drain while the sink's evolve is retried ends the session as drained, as every other
+    /// drain does: through the writer, not with an error.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_an_evolve_that_retries_as_drained() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&flush_each(), &["a"]);
+        core.tuning.sink_backoff.first = Duration::from_secs(3600);
+        core.tuning.sink_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink
+            .fail(SinkOp::Evolve, None, 1, || SinkError::Transient {
+                reason: "503".into(),
+            });
+        w.source.alter(&t("a"), with_note("a"));
+        w.source.commit(FakeTxn::new().insert(&t("a"), noted(1)));
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(End::Exit(Exit::Drained))), "{end:?}");
+        assert!(w.sink.content(&t("a")).unwrap().num_rows() == 0);
+    }
+
+    /// A catalog that stops answering during a rescan's catch-up ends the session, and what the
+    /// round had halted by then is recorded first: the next session must not read it again.
+    #[tokio::test]
+    async fn a_catalog_outage_in_a_catch_up_keeps_the_rounds_halts() {
+        let w = World::new(&["a", "b"]);
+        w.started(&["a", "b"]).await;
+        let (mut core, _control, _status) = w.core(&flush_each(), &["a", "b"]);
+        let mut s = Session::open(&mut core).await.unwrap().unwrap();
+        w.source.alter(&t("a"), with_note("a"));
+        w.source.drop_table(&t("b"));
+        for _ in 0..3 {
+            w.source.fail(
+                Method::Augment,
+                SourceError::Transient("catalog down".into()),
+            );
+        }
+        let end = s.rescan().await.unwrap().expect("the session ends");
+        assert!(
+            matches!(end, End::Source(SourceError::Transient(_))),
+            "{end:?}"
+        );
+        s.finish(end).await.unwrap();
+        let recorded = w.docs.halts().await.unwrap().tables;
+        assert_eq!(
+            recorded.iter().map(|h| &h.table).collect::<Vec<_>>(),
+            [&t("b")],
+            "`b`'s drop is recorded, `a` isn't halted"
+        );
     }
 
     #[tokio::test]

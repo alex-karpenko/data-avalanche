@@ -63,8 +63,9 @@ marker covers, as for a changelog table. A newer lease term's append refuses an 
 marker records the term, and a node whose conditional write finds a newer one stops.
 
 The files of an append that didn't commit (a crash) are deleted by the table's next append. A
-stale node that lost its lease can write a file late, after the new owner cleaned up; that file
-stays, and the reader's rule excludes it: of the files that share a sequence, only the highest
+worker that was cut off can write a file late, after that cleanup: on a stale node that lost its
+lease, or on a node that has since started the worker again. That file stays, under a lower epoch,
+and the reader's rule excludes it: of the files that share a sequence, only the highest
 epoch's count. Until the cleanup a reader that lists the files may see such files; the marker says
 which sequence committed. A reposition writes no file and keeps the sequence.
 

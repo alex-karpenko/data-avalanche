@@ -466,7 +466,7 @@ impl PipelineDocs {
         ended.sort_by(|a, b| (b.finished_at, &b.job_id).cmp(&(a.finished_at, &a.job_id)));
         let mut deleted = 0;
         for job in ended.iter().skip(keep) {
-            self.docs.store().delete(&job_key(&job.job_id)).await?;
+            self.docs.delete(&job_key(&job.job_id)).await?;
             deleted += 1;
         }
         Ok(deleted)

@@ -121,6 +121,14 @@ impl PipelineDocs {
         Self { docs }
     }
 
+    /// These documents for the pipeline's owner, whose writes stop with its lease
+    /// ([`DocStore::fenced`]).
+    pub fn fenced(self, may_write: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            docs: self.docs.fenced(may_write),
+        }
+    }
+
     /// Pipeline start: creates `pipeline-state.json` (desired state `running`) on first start;
     /// afterwards checks it belongs to `pipeline_id` and records `sink_type`.
     ///
@@ -238,12 +246,19 @@ impl PipelineDocs {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use bytes::Bytes;
-    use data_avalanche_storage::ObjectStoreVersioned;
+    use data_avalanche_core::{ColumnSchema, ColumnValueType, HaltReason, TableRef, TableSchema};
+    use data_avalanche_storage::{ObjectStoreVersioned, VersionedStore};
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::test_support::Overtaken;
+    use crate::{
+        DUMPS_KEY, HALTS_KEY, JobStatus, SnapshotJobDoc, SnapshotStatus, TableHalt,
+        TableSnapshotDoc, job_key, table_schema_key, table_snapshot_key,
+    };
 
     fn pipeline() -> PipelineDocs {
         let store =
@@ -258,6 +273,156 @@ mod tests {
 
     fn json<T: Document>(doc: &T) -> String {
         String::from_utf8(crate::doc::encode(doc).to_vec()).unwrap()
+    }
+
+    /// Every document a worker writes, as a former owner writes it: `docs` is fenced by a lease
+    /// that lapses inside the write.
+    async fn write(docs: &PipelineDocs, which: &str) -> Result<(), StateError> {
+        let table = TableRef::new("public", "a");
+        let schema = TableSchema::new(
+            table.clone(),
+            vec![ColumnSchema::new("id", ColumnValueType::Int64, "bigint").not_null()],
+            vec!["id".into()],
+        )
+        .unwrap();
+        match which {
+            "slot" => docs.save_slot(&SlotDoc::intent("old")).await.map(drop),
+            "position" => docs
+                .save_position(&PositionDoc {
+                    position: pos("binlog:binlog.000002:200"),
+                    server: ServerIdentity::Mysql {
+                        server_uuid: "u".into(),
+                    },
+                    seq: None,
+                })
+                .await
+                .map(drop),
+            "snapshot" => docs
+                .save_table_snapshot(&TableSnapshotDoc {
+                    table,
+                    status: SnapshotStatus::InProgress,
+                    start_position: None,
+                    cursor: None,
+                    row_count: None,
+                    completed_at: None,
+                    run: None,
+                })
+                .await
+                .map(drop),
+            "schema" => docs.save_table_schema(&schema).await.map(drop),
+            "dumps" => docs
+                .save_dumps(&std::collections::BTreeSet::from([table]))
+                .await
+                .map(drop),
+            "halt" => docs
+                .record_halt(&TableHalt {
+                    table,
+                    reason: HaltReason::TableDropped,
+                    at: pos("pg:0/10"),
+                    copy: false,
+                })
+                .await
+                .map(drop),
+            "cleared" => docs.clear_halt(&table).await.map(drop),
+            "job" => docs
+                .update_snapshot_job("j", |j| j.truncate = true)
+                .await
+                .map(drop),
+            other => unreachable!("{other}"),
+        }
+    }
+
+    /// DA-CLUS-16: a former owner's write never replaces its successor's document. Neither when
+    /// the successor wrote first and the former owner's retry would read and replace it, nor when
+    /// the lease lapses between the read and the write.
+    #[tokio::test(start_paused = true)]
+    async fn a_former_owner_s_write_ends_with_its_lease() {
+        let table = TableRef::new("public", "a");
+        for (which, key) in [
+            ("slot", SLOT_KEY.to_owned()),
+            ("position", POSITION_KEY.to_owned()),
+            ("snapshot", table_snapshot_key(&table)),
+            ("schema", table_schema_key(&table)),
+            ("dumps", DUMPS_KEY.to_owned()),
+            ("halt", HALTS_KEY.to_owned()),
+            ("cleared", HALTS_KEY.to_owned()),
+            ("job", job_key("j")),
+        ] {
+            // The stored document, and the new owner's: this write's own, its text marked.
+            let inner =
+                Arc::new(ObjectStoreVersioned::new(Arc::new(InMemory::new()), "s").unwrap());
+            let plain = PipelineDocs::new(DocStore::new(inner.clone()));
+            plain
+                .create_snapshot_job(&SnapshotJobDoc::new(
+                    "j".into(),
+                    vec![table.clone()],
+                    "test".into(),
+                    jiff::Timestamp::UNIX_EPOCH,
+                ))
+                .await
+                .unwrap();
+            write(&plain, which).await.unwrap();
+            let (stored, _) = inner.get(&key).await.unwrap().unwrap();
+            let rival = Bytes::from([&stored[..], b"\n"].concat());
+            for at_load in [false, true] {
+                inner.put(&key, stored.clone()).await.unwrap();
+                let held = Arc::new(AtomicBool::new(true));
+                let asked = Arc::clone(&held);
+                let old = PipelineDocs::new(DocStore::new(Arc::new(Overtaken {
+                    inner: inner.clone(),
+                    held,
+                    at_load,
+                    rival: rival.clone(),
+                })))
+                .fenced(move || asked.load(Ordering::SeqCst));
+                let e = match which {
+                    // Nothing is written when the set is the stored one.
+                    "dumps" => old
+                        .save_dumps(&std::collections::BTreeSet::new())
+                        .await
+                        .map(drop),
+                    _ => write(&old, which).await,
+                }
+                .unwrap_err();
+                assert!(
+                    matches!(&e, StateError::Fenced { key: k } if *k == key),
+                    "{which}: {e:?}"
+                );
+                let (now, _) = inner.get(&key).await.unwrap().unwrap();
+                let want = if at_load { &stored } else { &rival };
+                assert_eq!(now, *want, "{which}, lapsed at the load: {at_load}");
+            }
+        }
+    }
+
+    /// DA-CLUS-16: nor does a former owner delete an ended job.
+    #[tokio::test]
+    async fn a_former_owner_prunes_no_job() {
+        let inner = Arc::new(ObjectStoreVersioned::new(Arc::new(InMemory::new()), "s").unwrap());
+        let plain = PipelineDocs::new(DocStore::new(inner.clone()));
+        let mut job = SnapshotJobDoc::new(
+            "j".into(),
+            vec![TableRef::new("public", "a")],
+            "test".into(),
+            jiff::Timestamp::UNIX_EPOCH,
+        );
+        job.status = JobStatus::Completed;
+        plain.create_snapshot_job(&job).await.unwrap();
+        let held = Arc::new(AtomicBool::new(true));
+        let asked = Arc::clone(&held);
+        let old = PipelineDocs::new(DocStore::new(Arc::new(Overtaken {
+            inner,
+            held,
+            at_load: true,
+            rival: Bytes::new(),
+        })))
+        .fenced(move || asked.load(Ordering::SeqCst));
+        let e = old.prune_snapshot_jobs(0).await.unwrap_err();
+        assert!(
+            matches!(&e, StateError::Fenced { key } if *key == job_key("j")),
+            "{e:?}"
+        );
+        assert!(plain.snapshot_job("j").await.unwrap().is_some());
     }
 
     #[tokio::test]
