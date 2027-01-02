@@ -1,5 +1,5 @@
 ---
-updated: 2027-01-01
+updated: 2027-01-02
 domain: Architecture
 tags: [architecture, schema-evolution, ddl, cdc, postgresql, mysql, iceberg, delta-lake, multi-sink, arrow]
 status: design reviewed & approved — unified trigger→augment→diff model
@@ -175,7 +175,9 @@ as-of-position schema** — supplying full attributes (types, nullability, defau
 `attnum`; MySQL rename intent from the channel-B keyword). Scoped and ordered per §0.
 
 - Runs on a regular (non-replication) connection; briefly stalls the evolve step (§8) — fine,
-  DDL is rare. **Query failure → halt the implicated table (fail-safe)**, never guess.
+  DDL is rare. **Never guess.** A query the source refuses halts the implicated table (fail-safe).
+  While the source doesn't answer, nothing halts: after a few tries the session ends, and the next
+  one reads the trigger again (DA-SCHEMA-11).
 
 ### Channel D — Idle rescan (periodic, low frequency)
 
@@ -466,7 +468,7 @@ recommended-only ones), per `Configuration_Specification.md` §13.
 The `catalog.schema_evolution.method` field is **removed** — detection is the fixed
 four-channel model (§3), not an operator choice. The hybrid is strictly better than either
 former mode, and `method` leaked engine internals (operators should not need to know pgoutput
-carries no DDL). The escape hatch stays **internal** (query failure → halt table fail-safe),
+carries no DDL). The escape hatch stays **internal** (a refused query → halt table fail-safe),
 not an operator toggle.
 
 ```yaml

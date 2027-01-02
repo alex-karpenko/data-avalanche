@@ -1,5 +1,5 @@
 ---
-updated: 2027-01-01
+updated: 2027-01-02
 domain: Architecture
 tags: [architecture, design, system, multi-sink, iceberg, delta-lake, v1-scope]
 sources: []
@@ -177,7 +177,7 @@ Names are the exposed sample names (OpenMetrics): a counter's name ends in `_tot
 | Source health | `data_avalanche_wal_lag_bytes` (PG) / `data_avalanche_binlog_lag_seconds` (MySQL/MariaDB), `data_avalanche_binlog_expire_seconds` (MySQL/MariaDB: the server's `binlog_expire_logs_seconds`, read every heartbeat; absent when the server never expires its binlogs, and until first read), `data_avalanche_source_reconnects_total` |
 | Snapshot | `data_avalanche_snapshot_rows_done`, `data_avalanche_snapshot_state`, `data_avalanche_snapshot_chunk_duration_seconds`, `data_avalanche_snapshot_jobs_total{outcome}` (the pipeline's snapshot jobs that ended: `completed`, `failed`, `cancelled`), `data_avalanche_reconcile_log_entries`, `data_avalanche_reconcile_log_keys` (the snapshot reconciler's log, DA-SNAP-11) |
 | Sink | `data_avalanche_sink_commit_duration_seconds{sink_type}`, `data_avalanche_sink_commit_failures_total`; Delta MERGE cost and maintenance signals: `data_avalanche_sink_merge_files_rewritten_total`, `data_avalanche_sink_merge_rows_copied_total`, `data_avalanche_sink_merge_wait_seconds_total` (the time MERGEs waited for the node's `globals.sink.delta.merge_concurrency`), `data_avalanche_sink_rows_missing_values_total` (rows inserted with NULL for a large value the source left out and the table doesn't hold; at least), `data_avalanche_sink_soft_dropped_columns` |
-| Clustering | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_owned_pipelines`, `data_avalanche_config_generation` (the config generation the node runs; no labels), `data_avalanche_ring_generation` |
+| Clustering | `data_avalanche_lease_state`, `data_avalanche_lease_renew_failures_total`, `data_avalanche_lease_renew_latency_seconds`, `data_avalanche_cluster_members`, `data_avalanche_configured_pipelines` (the pipelines of the config the node runs, whoever owns them: minus the sum of `data_avalanche_owned_pipelines`, the pipelines no node runs; no labels), `data_avalanche_owned_pipelines`, `data_avalanche_controller_restarts_total` (pipeline controllers started again after they ended on their own; no labels), `data_avalanche_config_generation` (the config generation the node runs; no labels), `data_avalanche_ring_generation` |
 | Status | `data_avalanche_pipeline_status` (running / paused / stopped / error), `data_avalanche_halted_tables` |
 | Events | `data_avalanche_events_written_total`, `data_avalanche_events_dropped_total` (the node's writes to the cluster's timeline; no labels) |
 | Process | `process_resident_memory_bytes`, `process_cpu_seconds_total` (Linux), `data_avalanche_process_memory_limit_bytes`, `data_avalanche_process_cpu_limit_cores` (the cgroup's limits, absent without one; no labels) |
