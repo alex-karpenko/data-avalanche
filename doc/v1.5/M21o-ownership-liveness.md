@@ -43,7 +43,7 @@ running is started again, or somebody hears of it. It fixes these findings of th
 **Spec:**
 - `doc/specs/Data-Flow.md` (Phase 5; Object-store realization; Error Paths), `Schema_Change_Detection_and_Evolution.md`
   (§3 C), `Configuration_Specification.md` (§6, §9.2, §13), `System-Overview.md` (metrics). **Patches
-  S-M21o.1–7 below need approval.**
+  S-M21o.1–7 below are approved and applied.**
 - `doc/research/Clustering_Architecture_Research.md` (§5.5, §19), `Pipeline_Lifecycle_State_Machine.md` (§5).
 - `doc/reviews/code-review-full-20261231.md` and its triage: the findings. Evidence: V1–V9 below.
 
@@ -73,7 +73,7 @@ running is started again, or somebody hears of it. It fixes these findings of th
 
 ## Decisions and rulings
 
-Marked **(approve)**: a rule an operator sees, for Oleksii to agree with this plan.
+Marked **(approved)**: a rule an operator sees, which Oleksii approved with this plan, 2027-01-02.
 
 - **D-M21o.1 — The fence is in the document store (Claude).** The worker asked before each write already, but
   `modify` reads again after a lost race, and so replaced the new owner's document with the old one's. Asked
@@ -90,24 +90,24 @@ Marked **(approve)**: a rule an operator sees, for Oleksii to agree with this pl
   Only an answer halts the table: the source refuses the read, or the change is unsafe. The cost: a catalog that
   never answers, while the stream does, keeps the whole pipeline reconnecting, and visible as such, where one
   table would have halted.
-- **D-M21o.4 — A panic is run again, and three in a row end in `ERROR` (approve).** 1.5.2 stops the pipeline at
+- **D-M21o.4 — A panic is run again, and three in a row end in `ERROR` (approved).** 1.5.2 stops the pipeline at
   the worker's first panic, and takes a panic in the sink's writer for a clean end or a protocol error. A panic
   may be a passing one, so the worker starts again from the saved position, after the restart backoff. After
   three in a row, none with a position saved since its start, the pipeline is in `ERROR` with the panic's message.
-- **D-M21o.5 — A node that lost a part it can't do without stops itself (approve).** Those parts are the gossip, the
+- **D-M21o.5 — A node that lost a part it can't do without stops itself (approved).** Those parts are the gossip, the
   reconciler, the config watch and the API server. The process hands its pipelines off as on a shutdown and exits
   with `1`; Kubernetes, systemd or Docker's restart policy starts it again. The alternative, a failing liveness
   probe, helps only under Kubernetes, and only where the API server still runs.
 - **D-M21o.6 — A controller that ends on its own starts at once, then ever later (Claude)**: after the restart
   backoff, 60 s at most. Ten minutes of running start the count again. It never gives up, and
   `data_avalanche_controller_restarts_total` counts it.
-- **D-M21o.7 — Only zero is refused (approve).** V-073 refuses a zero `lease_renewal_interval`, and the new V-170
+- **D-M21o.7 — Only zero is refused (approved).** V-073 refuses a zero `lease_renewal_interval`, and the new V-170
   a zero `source.postgres.heartbeat`. The review asked for a second at least; but a config with `500ms` runs
   today, and an upgrade shouldn't refuse it. A zero one runs nothing today: the heartbeat's ends its pipeline, the
   renewal's the whole node. `lease_duration: 0s` is refused through V-073's upper limit. The cost: a 1.5.3 node
   doesn't start on a cluster config with such a zero, where 1.5.2 lost only the one pipeline to a heartbeat's. The
   upgrade page says to change it first.
-- **D-M21o.8 — Two new critical alerts (approve).** `DataAvalancheAbsent`: no node scraped for 5 minutes.
+- **D-M21o.8 — Two new critical alerts (approved).** `DataAvalancheAbsent`: no node scraped for 5 minutes.
   `DataAvalanchePipelineUnowned`: fewer pipelines owned than configured for 5 minutes, per release.
   `DataAvalancheNodeDown` stays as it is.
 - **D-M21o.9 — A lock survives a panic (Claude).** The locks in `data-avalanche-kafka`'s registry client, the
@@ -124,7 +124,7 @@ Marked **(approve)**: a rule an operator sees, for Oleksii to agree with this pl
 **Not included:** a limit on a controller's restarts; a liveness probe that looks into the tasks; an epoch in the
 state documents; an alert on `data_avalanche_controller_restarts_total` (its log line is an error already).
 
-## Spec patches (for approval; nothing is applied)
+## Spec patches (approved 2027-01-02, applied)
 
 - **S-M21o.1 — `Data-Flow.md`, Phase 5, after "Idempotent sink commits (and the Phase 4 position guard) absorb
   the resulting duplicates."** A new paragraph:
@@ -436,7 +436,7 @@ stops, to be started again". In the testkit: `FakeSource::panic_in(Method)`. Und
 
 ### Task 9: The tracker, the research and the index
 
-- [ ] **Step 1: The full E2E** on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3, and the cluster scenarios on k3s;
+- [ ] **Step 1: The full E2E** on PostgreSQL 19, MySQL 9.7 and MariaDB 12.3, Kafka's scenarios included, and k3s;
   the results go in this plan ("Tests run").
 - [ ] **Step 2: The tracker.** §127's rows ✅ with a line each; the counts.
 - [ ] **Step 3: The research docs**, in place: `Clustering_Architecture_Research.md` §5.5 (the state's fence, the epoch per

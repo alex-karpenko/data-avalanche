@@ -2977,7 +2977,7 @@ the domain tables):
   **DA-OPS-20** 🟡, a dead cluster task in a live node; **DA-OBS-12** and **DA-OBS-13** 🟡, the two missing alerts.
 - **DA-CLUS-18**, **DA-CLUS-19**, **DA-CFG-13**, **DA-OPS-18**, **DA-OPS-19**, **DA-OPS-21** and **DA-API-27** 🟢.
 
-Spec patches S-M21o.1–7 wait for approval.
+Spec patches S-M21o.1–7 are approved and applied (2027-01-02).
 
 Open (v1): 0, unchanged. These are 1.5.3 rows, not counted.
 
