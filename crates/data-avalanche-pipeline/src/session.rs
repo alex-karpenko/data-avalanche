@@ -1521,7 +1521,7 @@ impl<'c> Session<'c> {
     /// classification come first. An Ignorable change only rebuilds: no flush, no evolve. A Safe
     /// change flushes what is buffered and waits until it is durable, then evolves the sink and
     /// rebuilds. A change that halts the table (Unsafe, any with evolution off, a dropped table, a
-    /// failed catalog read) flushes and waits the same way, so the table's committed rows reach
+    /// refused catalog read) flushes and waits the same way, so the table's committed rows reach
     /// the sink, then halts it at that flush's checkpoint. In an open transaction the change
     /// applies where the stream met it: the committed rows flush, and the transaction goes on
     /// under the new schema. A catalog that doesn't answer halts nothing: the session ends, and

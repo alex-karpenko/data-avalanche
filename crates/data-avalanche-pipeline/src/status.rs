@@ -499,7 +499,7 @@ pub struct Tuning {
     pub contended_window: Duration,
     /// How often the age flush policy and the snapshot timeout are checked.
     pub tick: Duration,
-    /// Attempts of a schema signal's catalog read before the table halts (`Schema_Change…` §3 C).
+    /// Attempts of a schema signal's catalog read before the session ends (`Schema_Change…` §3 C).
     pub augment_attempts: u32,
 }
 

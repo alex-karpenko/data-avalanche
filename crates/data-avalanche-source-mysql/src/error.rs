@@ -4,10 +4,14 @@ use data_avalanche_core::SourceError;
 use mysql_async::{DriverError, Error, IoError};
 
 /// Server error codes a reconnect or a retry can outlive: a lock wait timeout (1205) or deadlock
-/// (1213), too many connections (1040), a shutdown in progress (1053), a killed query or
-/// connection (1317, 1927 MariaDB, 3169 MySQL), and the server's own inactivity disconnect (4031).
+/// (1213), too many connections (1040) or the user's own limit of them (1203, 1226), a shutdown
+/// in progress (1053), a server in offline mode (3032), a killed query or connection (1317, 1927
+/// MariaDB, 3169 MySQL), and the server's own inactivity disconnect (4031).
 fn transient_code(code: u16) -> bool {
-    matches!(code, 1040 | 1053 | 1205 | 1213 | 1317 | 1927 | 3169 | 4031)
+    matches!(
+        code,
+        1040 | 1053 | 1203 | 1205 | 1213 | 1226 | 1317 | 1927 | 3032 | 3169 | 4031
+    )
 }
 
 /// A server error. Error 1236 carries several meanings, told apart by the message: another binlog
@@ -95,7 +99,9 @@ mod tests {
 
     #[test]
     fn lock_waits_deadlocks_and_shutdowns_are_transient() {
-        for code in [1040, 1053, 1205, 1213, 1317, 1927, 3169, 4031] {
+        for code in [
+            1040, 1053, 1203, 1205, 1213, 1226, 1317, 1927, 3032, 3169, 4031,
+        ] {
             assert!(
                 mysql(server_error(code, "x"), None).is_transient(),
                 "{code}"
