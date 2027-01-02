@@ -1166,8 +1166,7 @@ async fn phase_0(
             Some(c) if state.exists && baseline && !same_columns(c, now, fold) => {
                 let evolver = core.evolver();
                 let hint = SchemaHint::Columns(now.columns().to_vec());
-                let planned = evolver.plan(c, &hint).await;
-                match planned.map_err(|_| WorkerError::Stopped)? {
+                match retry(&tries, || evolver.plan(c, &hint)).await? {
                     Err(reason) => {
                         halts.push((table.clone(), reason));
                         tracked.insert(table.clone());
@@ -6854,6 +6853,94 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{case}: the drain was lost"));
             assert!(matches!(end, Ok(Exit::Drained)), "{case}: {end:?}");
         }
+    }
+
+    /// The catalog down for longer than `augment_attempts` as a schema change arrives halts
+    /// nothing (DA-SCHEMA-11): the stream is read again from the checkpoint until the catalog
+    /// answers, and the change is applied then. The same at a fresh start's baseline.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_outage_at_a_schema_change_halts_nothing() {
+        let down = |w: &World| {
+            for _ in 0..8 {
+                w.source.fail(
+                    Method::Augment,
+                    SourceError::Transient("starting up".into()),
+                );
+            }
+        };
+        let evolved = |w: &World, st: &WorkerStatus| {
+            assert!(st.halted.is_empty(), "{:?}", st.halted);
+            assert_eq!(w.ids("a"), [1, 2]);
+            let content = w.sink.content(&t("a")).unwrap();
+            assert!(content.column_by_name("note").is_some());
+        };
+        let w = streaming().await;
+        let p = mode("mode: never");
+        let running = run(&w, &p, async |status| {
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            streamed(&status, &w).await;
+            down(&w);
+            w.source.alter(&t("a"), noted());
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), noted_row(2)));
+            streamed(&status, &w).await;
+        });
+        let (end, st) = tokio::time::timeout(Duration::from_secs(60), running)
+            .await
+            .expect("the change is applied once the catalog answers");
+        assert_eq!(end.unwrap(), Exit::Drained);
+        evolved(&w, &st);
+        assert!(st.reconnects >= 2, "{}", st.reconnects);
+
+        // The slot lost and the table altered meanwhile: the start baselines the sink's table.
+        w.source.lose_slot();
+        w.source.alter(&t("a"), schema("a"));
+        down(&w);
+        let running = run(&w, &p, async |status| streamed(&status, &w).await);
+        let (end, st) = tokio::time::timeout(Duration::from_secs(60), running)
+            .await
+            .expect("the start goes on once the catalog answers");
+        assert_eq!(end.unwrap(), Exit::Drained);
+        evolved(&w, &st);
+    }
+
+    /// A drain while the catalog of a schema change is retried ends the run as drained, at once,
+    /// with no halt, and the flush the writer has in hand is made durable (DA-CLUS-17).
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_a_catalog_retry_with_the_flush_durable() {
+        let w = streaming().await;
+        let (worker, handle) = PipelineWorker::new(&mode("mode: never"), deps(&w), slow());
+        let status = handle.status.clone();
+        w.sink.hold_commits();
+        w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            for _ in 0..8 {
+                w.source.fail(
+                    Method::Augment,
+                    SourceError::Transient("starting up".into()),
+                );
+            }
+            w.source.alter(&t("a"), noted());
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), noted_row(2)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let running = async { tokio::join!(worker.run(), driver).0 };
+        let end = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(Exit::Drained)), "{end:?}");
+        assert_eq!(w.ids("a"), [1], "the flush in hand is durable");
+        let st = status.borrow();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        assert!(w.docs.halts().await.unwrap().tables.is_empty());
     }
 
     fn noted_row(id: i64) -> Row {

@@ -1170,6 +1170,9 @@ impl<'c> Session<'c> {
             }
             let hint = SchemaHint::Columns(now.columns().to_vec());
             if let Some(end) = self.schema_signal(table, hint).await? {
+                // The stream doesn't bring this round's halts again: they are recorded before
+                // the session ends.
+                self.flush()?;
                 return Ok(Some(end));
             }
         }
@@ -1521,7 +1524,8 @@ impl<'c> Session<'c> {
     /// failed catalog read) flushes and waits the same way, so the table's committed rows reach
     /// the sink, then halts it at that flush's checkpoint. In an open transaction the change
     /// applies where the stream met it: the committed rows flush, and the transaction goes on
-    /// under the new schema.
+    /// under the new schema. A catalog that doesn't answer halts nothing: the session ends, and
+    /// the stream is read again from the checkpoint.
     async fn schema_signal(
         &mut self,
         table: TableRef,
@@ -1530,9 +1534,12 @@ impl<'c> Session<'c> {
         let Some(cached) = self.schemas.get(&table).cloned() else {
             return Ok(None);
         };
-        // An `Err` is a drain asked while the catalog was retried: nothing halts.
-        let planned =
-            (self.core.evolver().plan(&cached, &hint).await).map_err(|_| WorkerError::Stopped)?;
+        let planned = match self.core.evolver().plan(&cached, &hint).await {
+            Ok(planned) => planned,
+            // The catalog doesn't answer: the session ends as the stream's own failure does, and
+            // the next one meets the signal again from the checkpoint (DA-SCHEMA-11).
+            Err(e) => return Ok(Some(End::Source(e))),
+        };
         if planned.as_ref().is_ok_and(|p| p.now == cached) {
             // A signal with nothing behind it (REPLICA IDENTITY FULL signals at every Relation
             // message): no flush, no evolve, no cache write.
@@ -1556,13 +1563,17 @@ impl<'c> Session<'c> {
             }
         };
         if !safe.is_empty() {
-            match self.core.evolver().evolve(&table, safe).await? {
-                Ok(None) => {}
-                Ok(Some(warning)) => self.core.update(|st| st.warn(warning)),
-                Err(reason) => {
-                    self.halt(table, reason)?;
-                    return Ok(None);
-                }
+            match self.core.evolver().evolve(&table, safe).await {
+                // A drain ended the tries: the session ends as it does for any other.
+                Err(WorkerError::Stopped) => return Ok(Some(End::Exit(Exit::Drained))),
+                applied => match applied? {
+                    Ok(None) => {}
+                    Ok(Some(warning)) => self.core.update(|st| st.warn(warning)),
+                    Err(reason) => {
+                        self.halt(table, reason)?;
+                        return Ok(None);
+                    }
+                },
             }
             self.core.count_soft_dropped(&now).await;
         }
@@ -3869,6 +3880,65 @@ mod tests {
         assert!(s.snaps.held().is_empty(), "released");
         current(&mut s, &w).await;
         assert_eq!(held(&s), warned, "one warning for the hold");
+    }
+
+    /// A drain while the sink's evolve is retried ends the session as drained, as every other
+    /// drain does: through the writer, not with an error.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_an_evolve_that_retries_as_drained() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&flush_each(), &["a"]);
+        core.tuning.sink_backoff.first = Duration::from_secs(3600);
+        core.tuning.sink_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink
+            .fail(SinkOp::Evolve, None, 1, || SinkError::Transient {
+                reason: "503".into(),
+            });
+        w.source.alter(&t("a"), with_note("a"));
+        w.source.commit(FakeTxn::new().insert(&t("a"), noted(1)));
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(End::Exit(Exit::Drained))), "{end:?}");
+        assert!(w.sink.content(&t("a")).unwrap().num_rows() == 0);
+    }
+
+    /// A catalog that stops answering during a rescan's catch-up ends the session, and what the
+    /// round had halted by then is recorded first: the next session must not read it again.
+    #[tokio::test]
+    async fn a_catalog_outage_in_a_catch_up_keeps_the_rounds_halts() {
+        let w = World::new(&["a", "b"]);
+        w.started(&["a", "b"]).await;
+        let (mut core, _control, _status) = w.core(&flush_each(), &["a", "b"]);
+        let mut s = Session::open(&mut core).await.unwrap().unwrap();
+        w.source.alter(&t("a"), with_note("a"));
+        w.source.drop_table(&t("b"));
+        for _ in 0..3 {
+            w.source.fail(
+                Method::Augment,
+                SourceError::Transient("catalog down".into()),
+            );
+        }
+        let end = s.rescan().await.unwrap().expect("the session ends");
+        assert!(
+            matches!(end, End::Source(SourceError::Transient(_))),
+            "{end:?}"
+        );
+        s.finish(end).await.unwrap();
+        let recorded = w.docs.halts().await.unwrap().tables;
+        assert_eq!(
+            recorded.iter().map(|h| &h.table).collect::<Vec<_>>(),
+            [&t("b")],
+            "`b`'s drop is recorded, `a` isn't halted"
+        );
     }
 
     #[tokio::test]

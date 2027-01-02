@@ -160,13 +160,14 @@ pub(crate) struct Evolver<'a> {
 }
 
 impl Evolver<'_> {
-    /// Channel C against the `cached` schema, retried while it fails transiently, then the
-    /// classification. The inner `Err` halts the table: an unsafe change, a Safe one with
-    /// evolution off, a dropped table, or a failed catalog read (fail-safe, §3 C).
+    /// Channel C against the `cached` schema, then the classification. The inner `Err` halts the
+    /// table: an unsafe change, a Safe one with evolution off, a dropped table, or a catalog read
+    /// the source refuses for good (fail-safe, §3 C).
     ///
     /// # Errors
-    /// The source's transient failure, when a drain is asked before the next try: it says nothing
-    /// of the table.
+    /// The source's failure that says nothing of the table, a transient one after
+    /// `augment_attempts` tries (or at a drain): the caller reads the signal again once the
+    /// source answers.
     pub async fn plan(
         &self,
         cached: &TableSchema,
@@ -185,11 +186,12 @@ impl Evolver<'_> {
                     }
                     attempt += 1;
                 }
-                Err(e) => {
+                Err(SourceError::Permanent(e)) => {
                     return Ok(Err(HaltReason::UnsafeDdl {
                         detail: format!("the catalog read for a schema change failed: {e}"),
                     }));
                 }
+                Err(e) => return Err(e),
             }
         };
         let Some(now) = now else {
