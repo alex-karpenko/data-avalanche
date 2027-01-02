@@ -1308,6 +1308,7 @@ error as the status's `degraded` (`status.json`, the API, the `pipeline.degraded
 the call goes through, which clears it. A retry clears only the error it showed. A stream that
 reconnects (below) shows its error in the worker's phase instead. A pause between two tries
 ends once the worker is asked to drain: the worker then stops as drained, with what it saved.
+A flush already handed to the sink is the exception: it goes on trying until the owner's drain timeout.
 
 ### Source Disconnect
 
@@ -1375,8 +1376,9 @@ Node dies (SWIM detects via failed probes → marks dead)
 checkpoint, after the restart backoff; the third such end in a row, none with a durable checkpoint past its
 start, puts the pipeline in `ERROR` with the panic's message. A controller that ends on its own is started
 again on its node: at once, then after a delay that grows to 60 s. A node whose gossip, reconciler, config
-watch or API server ends on its own hands off its pipelines as on a shutdown and exits with `1`, for its
-supervisor to start it again (DA-OPS-20).
+watch or API server ends on its own stops, as on a shutdown, and exits with `1`, for its supervisor to
+start it again (DA-OPS-20). It hands off its pipelines where it still can: without its gossip it drains
+and releases them at once, and without its reconciler their leases expire.
 
 **Desired-state survives failover.** Each pipeline's `desired_state` (`RUNNING`/`PAUSED`/`STOPPED`) is
 persisted in per-pipeline state. The new owner reads it and reconciles — a paused pipeline stays paused,

@@ -2989,8 +2989,8 @@ Open (v1): 0, unchanged. These are 1.5.3 rows, not counted.
 ### 127.1 Execution (2027-01-02)
 
 M21o was built 2027-01-02 (`26dc6a8` to `0987523`, the review's fixes included). Each task was reviewed, and every finding
-fixed, minors included. The spec patches S-M21o.1–7 are applied (`ff87767`); S-M21o.8 and S-M21o.9, two
-sentences wider than the code, wait for approval.
+fixed, minors included. The spec patches S-M21o.1–7 are applied (`ff87767`), and so are S-M21o.8 and
+S-M21o.9, which correct two sentences wider than the code.
 - **Fixed:** the fourteen rows above.
 - **What the reviews found and changed:** the plan's Deviations. The main ones: a stop already read was
   forgotten when its session failed; a waiting controller's last figures stood there as running.

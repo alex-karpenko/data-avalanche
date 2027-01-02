@@ -503,7 +503,7 @@ All on 2027-01-02, on macOS with `test-infra`'s servers. The last code commit is
   now also listens for commands at every stream item, and what that costs isn't measured. The release's
   verification covers the upgrade, the older servers and the bench.
 
-## Spec patches found in execution (for approval; nothing is applied)
+## Spec patches found in execution (approved 2027-01-02, applied)
 
 - **S-M21o.8 — `Data-Flow.md`, Error Paths & Recovery, the first paragraph's last sentence.** It says that every pause
   between two tries ends at a drain. A flush in hand goes on trying, up to the drain timeout, as this plan accepts.
