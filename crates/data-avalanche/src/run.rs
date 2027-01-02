@@ -29,7 +29,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use crate::startup::{Buckets, join};
 use crate::{Factory, RunArgs, logging};
 
-/// Why the process stops before running its pipelines.
+/// Why the process can't start, or stops on its own.
 #[derive(Debug, Error)]
 pub enum Fatal {
     /// The config, or the command line, is refused: exit 2.
@@ -124,7 +124,8 @@ const HISTORY_FLUSH: Duration = Duration::from_secs(5);
 /// API leaves the cluster first and keeps the process up (D-M9a.8).
 ///
 /// # Errors
-/// [`Fatal`]: the config is refused, or `globals.state` can't be joined.
+/// [`Fatal`]: the config is refused, `globals.state` can't be joined, or a task the node can't do
+/// without ended on its own ([`Fatal::Ended`], after the hand-off).
 pub async fn run(args: RunArgs) -> Result<(), Fatal> {
     let started = SystemTime::now();
     let text = std::fs::read_to_string(&args.config).map_err(|e| {

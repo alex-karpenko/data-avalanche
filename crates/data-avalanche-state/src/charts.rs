@@ -1,9 +1,11 @@
 //! The chart history (Admin_Console §7): what each node samples of the series it owns, kept in
 //! `globals.state` as `history/<YYYY-MM-DD>/<scope>/<HH>-<writer>.json`. One object holds one
-//! scope's hour as one writer saw it: a pipeline's holder over one lease term (`e<epoch>`), or a
-//! node's process (`i<incarnation>`). Its writer rewrites it while the hour lasts, so no two
-//! writers share an object and a failover's two terms are both kept. A day lists its scope's hours
-//! in one listing, and a whole day expires by deleting its folder.
+//! scope's hour as one writer saw it: a pipeline's holder under one owner epoch (`e<epoch>`: a
+//! lease term, or a part of one when the holder raises its epoch, as a pipeline that writes change
+//! files does for each new worker), or a node's process (`i<incarnation>`). Its writer rewrites it
+//! while the hour lasts, so no two writers share an object and a failover's two terms are both
+//! kept. A day lists its scope's hours in one listing, and a whole day expires by deleting its
+//! folder.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};

@@ -102,10 +102,16 @@ lease holder: look for a pipeline with none, or with a stale one.
 
 A node that runs but whose scrapes fail drops out of the sum, so the alert can also mean that the
 node holding those pipelines isn't scraped
-([DataAvalancheNodeDown](#dataavalanchenodedown) fires too). The rule tells releases apart by the
-`namespace` and `service` labels. Without them (no Prometheus Operator), two releases under one job
-merge into one group and can hide each other's unowned pipelines: give each release labels of its
-own.
+([DataAvalancheNodeDown](#dataavalanchenodedown) fires too).
+
+Two kinds of node keep an old count in `data_avalanche_configured_pipelines`, so a pipeline removed
+since then seems unowned. One is a node that left the cluster through the API and still runs: stop
+it. The other is a node that can't apply a newer config generation (its log says why): fix that, and
+the count follows.
+
+The rule tells releases apart by the `namespace` and `service` labels. Without them (no Prometheus
+Operator), two releases under one job merge into one group and can hide each other's unowned
+pipelines: give each release labels of its own.
 
 ## Pipelines
 

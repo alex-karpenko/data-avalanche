@@ -33,10 +33,11 @@ believing it owns the pipeline. Two more rules close that:
   worker again: the lease stays with the node.
 
 In the pipeline's own state, the position, the snapshots, the table schemas, the halts and the
-snapshot jobs have no epoch. A node asks whether it still holds the lease right before each write of
-these, after it has read what it is about to change, and a write conditional on what was read fails
-once the new owner has written. The pipeline's status does carry the epoch: a status of an earlier
-term never replaces a later one.
+snapshot jobs have no epoch. The node that runs the pipeline asks whether it still holds the lease
+right before each write of these, after it has read what it is about to change, and a write
+conditional on what was read fails once the new owner has written. Any node may create or cancel a
+snapshot job, as the API asks: those writes need no lease, and are conditional too. The pipeline's
+status does carry the epoch: a status of an earlier term never replaces a later one.
 
 ## A node leaves
 

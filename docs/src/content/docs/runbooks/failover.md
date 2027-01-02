@@ -41,9 +41,12 @@ lease but can't start it logs why (its source unreachable, its storage refusing)
 A node whose own gossip, reconciler, config watch or API server ends, which only a bug does, logs
 `… ended on its own`, hands its pipelines off and exits with `1`, so that its supervisor starts it
 again. A node whose reconciler ended can't hand off: its pipelines move once their leases expire.
-One pipeline's controller that ends so is started again on its node, at once and then after up to
-a minute, and `data_avalanche_controller_restarts_total` counts it. Until then the node has no status or
-lag series for the pipeline and answers `/live` for it with `503`; `/v1/pipelines` shows the last
+One whose gossip ended can't tell the others that it leaves, so it doesn't hand its pipelines off a
+few at a time: it drains them all at once and releases their leases.
+
+One pipeline's controller that ends so is started again on its node, at once and then after up to a
+minute, and `data_avalanche_controller_restarts_total` counts it. Until then the node has no status
+or lag series for the pipeline and answers `/live` for it with `503`; `/v1/pipelines` shows the last
 recorded status, which may still say running. Report either with the log.
 
 ## A lease isn't renewed

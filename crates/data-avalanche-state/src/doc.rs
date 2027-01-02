@@ -185,8 +185,9 @@ impl DocStore {
         }
     }
 
-    /// Bypasses the `Document` envelope and the fence — for raw objects such as config snapshots
-    /// and listings only.
+    /// Bypasses the `Document` envelope and the fence — only for raw objects such as config
+    /// snapshots, listings, and the retention deletes of the events and the chart history: every
+    /// node expires those, whoever wrote them.
     pub fn store(&self) -> &Arc<dyn VersionedStore> {
         &self.store
     }
