@@ -1,11 +1,12 @@
 //! Test-only fakes shared across `data-avalanche-state`'s unit tests.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use data_avalanche_storage::{ObjectStoreVersioned, ObjectVersion, StoreError, VersionedStore};
+use object_store::memory::InMemory;
 
 /// A `VersionedStore` whose first `create`/`update` (optionally restricted to one `key`) reports
 /// `Contention` — the unknown-outcome case this fake injects (an S3 409 after object_store's own
@@ -106,6 +107,58 @@ impl VersionedStore for WriteThenLoseResponse {
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
         self.inner.list(prefix).await
     }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Every conditional write loses, as `error` says.
+#[derive(Debug)]
+pub(crate) struct Losing {
+    pub inner: ObjectStoreVersioned,
+    error: fn(String) -> StoreError,
+    pub writes: AtomicUsize,
+}
+
+impl Losing {
+    pub fn new(error: fn(String) -> StoreError) -> Self {
+        Self {
+            inner: ObjectStoreVersioned::new(Arc::new(InMemory::new()), "s").unwrap(),
+            error,
+            writes: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl VersionedStore for Losing {
+    async fn get(&self, key: &str) -> Result<Option<(Bytes, ObjectVersion)>, StoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn create(&self, key: &str, _: Bytes) -> Result<ObjectVersion, StoreError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err((self.error)(key.to_owned()))
+    }
+
+    async fn update(
+        &self,
+        key: &str,
+        _: &ObjectVersion,
+        _: Bytes,
+    ) -> Result<ObjectVersion, StoreError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err((self.error)(key.to_owned()))
+    }
+
+    async fn put(&self, key: &str, body: Bytes) -> Result<ObjectVersion, StoreError> {
+        self.inner.put(key, body).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.inner.list(prefix).await
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         self.inner.delete(key).await
     }

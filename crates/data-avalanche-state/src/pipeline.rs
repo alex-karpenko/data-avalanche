@@ -256,8 +256,8 @@ mod tests {
     use super::*;
     use crate::test_support::Overtaken;
     use crate::{
-        DUMPS_KEY, HALTS_KEY, SnapshotJobDoc, SnapshotStatus, TableHalt, TableSnapshotDoc, job_key,
-        table_schema_key, table_snapshot_key,
+        DUMPS_KEY, HALTS_KEY, JobStatus, SnapshotJobDoc, SnapshotStatus, TableHalt,
+        TableSnapshotDoc, job_key, table_schema_key, table_snapshot_key,
     };
 
     fn pipeline() -> PipelineDocs {
@@ -393,6 +393,36 @@ mod tests {
                 assert_eq!(now, *want, "{which}, lapsed at the load: {at_load}");
             }
         }
+    }
+
+    /// DA-CLUS-16: nor does a former owner delete an ended job.
+    #[tokio::test]
+    async fn a_former_owner_prunes_no_job() {
+        let inner = Arc::new(ObjectStoreVersioned::new(Arc::new(InMemory::new()), "s").unwrap());
+        let plain = PipelineDocs::new(DocStore::new(inner.clone()));
+        let mut job = SnapshotJobDoc::new(
+            "j".into(),
+            vec![TableRef::new("public", "a")],
+            "test".into(),
+            jiff::Timestamp::UNIX_EPOCH,
+        );
+        job.status = JobStatus::Completed;
+        plain.create_snapshot_job(&job).await.unwrap();
+        let held = Arc::new(AtomicBool::new(true));
+        let asked = Arc::clone(&held);
+        let old = PipelineDocs::new(DocStore::new(Arc::new(Overtaken {
+            inner,
+            held,
+            at_load: true,
+            rival: Bytes::new(),
+        })))
+        .fenced(move || asked.load(Ordering::SeqCst));
+        let e = old.prune_snapshot_jobs(0).await.unwrap_err();
+        assert!(
+            matches!(&e, StateError::Fenced { key } if *key == job_key("j")),
+            "{e:?}"
+        );
+        assert!(plain.snapshot_job("j").await.unwrap().is_some());
     }
 
     #[tokio::test]

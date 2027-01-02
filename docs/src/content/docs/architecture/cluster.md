@@ -30,9 +30,11 @@ believing it owns the pipeline. Two more rules close that:
   the term that wrote it. A commit from an older term than the table's last one is refused, and the
   node that tried stops the pipeline at once.
 
-The pipeline's own state (its position, its snapshots) has no epoch. A node asks whether it still
-holds the lease right before each write there, after it has read what it is about to change, and a
-write conditional on what was read fails once the new owner has written.
+In the pipeline's own state, the position, the snapshots, the table schemas, the halts and the
+snapshot jobs have no epoch. A node asks whether it still holds the lease right before each write of
+these, after it has read what it is about to change, and a write conditional on what was read fails
+once the new owner has written. The pipeline's status does carry the epoch: a status of an earlier
+term never replaces a later one.
 
 ## A node leaves
 

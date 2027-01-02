@@ -238,6 +238,15 @@ impl DocStore {
         Ok(self.store.update(key, expected, encode(doc)).await?)
     }
 
+    /// Deletes the document at `key`, if there is one.
+    ///
+    /// # Errors
+    /// A storage failure, or [`StateError::Fenced`].
+    pub async fn delete(&self, key: &str) -> Result<(), StateError> {
+        self.may_write(key)?;
+        Ok(self.store.delete(key).await?)
+    }
+
     /// Read-modify-write: `f` gets the current document (`None` if absent) and returns the one to
     /// write, which is created or CAS-updated. On a lost race it waits a little, reads again and
     /// calls `f` again, up to [`MODIFY_ATTEMPTS`] times. After `Contention` the earlier write may have landed, so
@@ -281,6 +290,7 @@ impl DocStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Losing;
     use data_avalanche_storage::ObjectStoreVersioned;
     use object_store::memory::InMemory;
     use serde::Deserialize;
@@ -443,42 +453,6 @@ mod tests {
         );
     }
 
-    /// Every conditional write loses, as `error` says.
-    #[derive(Debug)]
-    struct Losing {
-        error: fn(String) -> StoreError,
-        writes: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl VersionedStore for Losing {
-        async fn get(&self, _: &str) -> Result<Option<(Bytes, ObjectVersion)>, StoreError> {
-            Ok(None)
-        }
-        async fn create(&self, key: &str, _: Bytes) -> Result<ObjectVersion, StoreError> {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err((self.error)(key.to_owned()))
-        }
-        async fn update(
-            &self,
-            _: &str,
-            _: &ObjectVersion,
-            _: Bytes,
-        ) -> Result<ObjectVersion, StoreError> {
-            unreachable!("nothing is stored")
-        }
-        async fn put(&self, _: &str, _: Bytes) -> Result<ObjectVersion, StoreError> {
-            unreachable!("modify never puts")
-        }
-        async fn list(&self, _: &str) -> Result<Vec<String>, StoreError> {
-            unreachable!("modify never lists")
-        }
-        async fn delete(&self, _: &str) -> Result<(), StoreError> {
-            unreachable!("modify never deletes")
-        }
-    }
-
     /// A lost race is tried again [`MODIFY_ATTEMPTS`] times in all, each after a wait below its
     /// bound; any other failure isn't.
     #[tokio::test(start_paused = true)]
@@ -496,14 +470,13 @@ mod tests {
             ),
         ];
         for (error, attempts) in cases {
-            let store = Arc::new(Losing {
-                error,
-                writes: std::sync::atomic::AtomicUsize::new(0),
-            });
+            let store = Arc::new(Losing::new(error));
             let started = tokio::time::Instant::now();
-            DocStore::new(store.clone())
-                .modify("c.json", |_: Option<Counter>| Ok(counter(1)))
+            let docs = DocStore::new(store.clone());
+            let modify = docs.modify("c.json", |_: Option<Counter>| Ok(counter(1)));
+            tokio::time::timeout(Duration::from_secs(60), modify)
                 .await
+                .expect("it gives up")
                 .unwrap_err();
             assert_eq!(
                 store.writes.load(std::sync::atomic::Ordering::SeqCst),

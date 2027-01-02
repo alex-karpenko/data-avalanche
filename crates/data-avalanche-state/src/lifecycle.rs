@@ -211,13 +211,15 @@ impl PipelineDocs {
 
 #[cfg(test)]
 mod tests {
-    use data_avalanche_storage::ObjectStoreVersioned;
+    use data_avalanche_storage::{ObjectStoreVersioned, StoreError};
     use object_store::memory::InMemory;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use super::*;
     use crate::doc::DocStore;
-    use crate::test_support::WriteThenLoseResponse;
+    use crate::test_support::{Losing, WriteThenLoseResponse};
 
     fn pipeline() -> PipelineDocs {
         let store = ObjectStoreVersioned::new(Arc::new(InMemory::new()), "state/orders").unwrap();
@@ -235,6 +237,32 @@ mod tests {
             id: id.into(),
             at: t(0),
         }
+    }
+
+    /// A transition that keeps losing its write waits before each new try, then gives up.
+    #[tokio::test(start_paused = true)]
+    async fn transition_waits_between_lost_races() {
+        let store = Arc::new(Losing::new(|key| StoreError::Conflict { key }));
+        let seed = DocStore::new(Arc::new(store.inner.clone()));
+        PipelineDocs::new(seed)
+            .open("orders", "delta")
+            .await
+            .unwrap();
+        let docs = PipelineDocs::new(DocStore::new(store.clone()));
+        let started = tokio::time::Instant::now();
+        let transition = docs.transition(DesiredState::Paused);
+        let e = tokio::time::timeout(Duration::from_secs(60), transition)
+            .await
+            .expect("it gives up")
+            .unwrap_err();
+        assert!(e.is_conflict(), "{e}");
+        assert_eq!(store.writes.load(Ordering::SeqCst), MODIFY_ATTEMPTS);
+        // 15 waits; all of them under a millisecond has no real chance.
+        assert!(
+            started.elapsed() > Duration::from_millis(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -1971,7 +1971,14 @@ mod tests {
     use data_avalanche_state::Action;
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
 
-    use data_avalanche_state::{JobCancel, JobStatus, JobTableStatus, SnapshotJobDoc};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use data_avalanche_state::{
+        DocStore, JobCancel, JobStatus, JobTableStatus, SnapshotJobDoc, SnapshotStatus,
+        TableSnapshotDoc, job_key,
+    };
+    use data_avalanche_storage::{ObjectVersion, StoreError, VersionedStore};
 
     use super::*;
     use crate::test_support::{
@@ -2813,6 +2820,106 @@ mod tests {
             "timed out waiting until {what}: {:?}",
             docs.snapshot_job(id).await
         );
+    }
+
+    /// The pipeline's documents; the second read of the job, the first poll's (the term's
+    /// listing reads it first), ends the lease before it answers: renewals fail from then on,
+    /// and the read lasts past the safety deadline.
+    #[derive(Debug)]
+    struct LapsingAtJob {
+        inner: Arc<ScriptedStore>,
+        leases: Arc<ScriptedStore>,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl VersionedStore for LapsingAtJob {
+        async fn get(&self, key: &str) -> Result<Option<(Bytes, ObjectVersion)>, StoreError> {
+            let read = self.inner.get(key).await;
+            if key == job_key("j1") && self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.leases.fail_always(Some(Fault {
+                    kind: Kind::Transient,
+                    lands: false,
+                }));
+                tokio::time::sleep(timing().duration).await;
+            }
+            read
+        }
+        async fn create(&self, key: &str, body: Bytes) -> Result<ObjectVersion, StoreError> {
+            self.inner.create(key, body).await
+        }
+        async fn update(
+            &self,
+            key: &str,
+            expected: &ObjectVersion,
+            body: Bytes,
+        ) -> Result<ObjectVersion, StoreError> {
+            self.inner.update(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: Bytes) -> Result<ObjectVersion, StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DA-CLUS-16: the poll of a node whose lease lapses between its read of a job and its write
+    /// leaves the job as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_poll_writes_nothing_once_the_lease_lapsed() {
+        let store = ScriptedStore::new();
+        let state = ScriptedStore::new();
+        let plain = pipeline_docs_on(&state);
+        // Stopped: no worker runs, so only the controller reads the job.
+        plain.open("p", "delta").await.unwrap();
+        plain
+            .set_desired_state(DesiredState::Stopped)
+            .await
+            .unwrap();
+        // A job the poll would end: its table is copied.
+        let mut job = SnapshotJobDoc::new(
+            "j1".into(),
+            vec![t("a")],
+            "ops".into(),
+            jiff::Timestamp::now(),
+        );
+        job.status = JobStatus::Running;
+        job.tables[0].status = JobTableStatus::Running;
+        plain.create_snapshot_job(&job).await.unwrap();
+        plain
+            .save_table_snapshot(&TableSnapshotDoc {
+                table: t("a"),
+                status: SnapshotStatus::Completed,
+                start_position: None,
+                cursor: None,
+                row_count: Some(3),
+                completed_at: None,
+                run: None,
+            })
+            .await
+            .unwrap();
+        let lapsing = Arc::new(LapsingAtJob {
+            inner: Arc::clone(&state),
+            leases: Arc::clone(&store),
+            reads: AtomicUsize::new(0),
+        });
+        let docs = PipelineDocs::new(DocStore::new(
+            Arc::clone(&lapsing) as Arc<dyn VersionedStore>
+        ));
+        let f = TestFactory::new(&["a"]);
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "the lease lost", |s| {
+            matches!(&s.actual, Some(Actual::Standby { .. }))
+        })
+        .await;
+        assert!(lapsing.reads.load(Ordering::SeqCst) > 1, "the poll read it");
+        assert_eq!(f.builds(), 0);
+        let now = plain.snapshot_job("j1").await.unwrap().unwrap().doc;
+        assert_eq!(now, job);
     }
 
     #[test]
