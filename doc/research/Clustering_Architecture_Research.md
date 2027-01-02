@@ -1,7 +1,7 @@
 ---
 title: Clustering Architecture Research
 status: Research / Design proposal (input for further elaboration)
-updated: 2026-12-13
+updated: 2027-01-02
 domain: Clustering
 tags: [clustering, gossip, swim, memberlist, consistent-hashing, lease, split-brain, rebalancing, config-propagation]
 closes_or_advances: [G-8, G-9, G-2, G-17, G-23, G-36, "OQ-CL1", "OQ-CL3", "OQ-CL4", "OQ-API3", "OQ-P3", "5.1", "5.2"]
@@ -501,6 +501,18 @@ attempt one stale Iceberg commit before noticing. We close this with **defense i
 > it *correct in the overwhelming common case and cheap*; **Iceberg's atomic commit is what makes it
 > *safe in the worst case*.** This is precisely the "lease is primary, Iceberg commit is last line of
 > defense" stance the gap analysis already recommended (4.1).
+
+**As built in 1.5.3 (M21o, 2027-01-02).** Two places had no fence of their own:
+- **The state documents** (position, snapshots, schemas, halts, jobs). They carry no epoch. A lost
+  race made `modify` read again and write a former owner's value over its successor's
+  (DA-CLUS-16). The document store now asks the guard of §19.5 right before each write and
+  delete, so after the read it rests on. A write that left before the lease lapsed is
+  conditional on what was read, and fails once the new owner has written.
+- **The change files of the object-store sink.** A file's name holds the append's sequence and the
+  epoch, so two workers of one lease term could use one name (DA-SINK-28). The controller raises
+  the lease's epoch (a takeover of its own lease) before each worker after a term's first, for
+  this sink only: Delta's `txn` and Kafka's `init_transactions` fence an earlier worker
+  themselves. A raise that fails gives the lease up.
 
 ### 5.6 Alternatives considered
 
@@ -1368,7 +1380,7 @@ conflicts and fails. Gate at start, let the fence backstop the slip. This keeps 
 comparison on the hot path and avoids a fragile duration model. The pre-commit lease re-check of §5.5
 remains, but it is now understood as *"is the renewer still within its deadline?"* — answerable from
 local state without a synchronous `GET` on every commit (the renewer's background cadence already
-maintains the proof).
+maintains the proof). Since 1.5.3 the same question gates every state write of the owner (§5.5).
 
 ### 19.6 Config and validation additions
 
