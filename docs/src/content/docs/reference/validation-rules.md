@@ -79,7 +79,7 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-070"></span>V-070 | error | `sink.iceberg.catalog.rest` | token_file is mutually exclusive with token — providing both is an error. |
 | <span id="v-071"></span>V-071 | error | `sink.iceberg.catalog.rest.token_file` | Resolved path exists and is readable; content (the raw token, trailing whitespace trimmed) is non-empty. |
 | <span id="v-072"></span>V-072 | error and warning | `globals.cluster.lease_safety_margin` | 0 ≤ margin ≤ 0.5. Outside 0.05–0.30 → also warning. Fraction of lease_duration held back as the renewal safety-deadline guard … |
-| <span id="v-073"></span>V-073 | error | `globals.cluster.lease_renewal_interval` | Must be ≤ lease_duration / 3 (the holder must get ≥2 renew attempts inside the renewal safety deadline). Hard error — promoted from the … |
+| <span id="v-073"></span>V-073 | error | `globals.cluster.lease_renewal_interval` | Must be above zero and ≤ lease_duration / 3 (the holder must get ≥2 renew attempts inside the renewal safety deadline). Hard error — promoted from the … |
 | <span id="v-074"></span>V-074 | error | `globals.cluster.max_concurrent_handoffs / globals.cluster.max_concurrent_takeovers` | ≥ 1 (per-node concurrency caps; local resource knobs, not cluster-wide-consistent). Clustering doc §8.5/§20.2 (G-9, D-10). |
 | <span id="v-075"></span>V-075 | error | `globals.cluster.lock_backend` | ∈ {storage, kubernetes}. kubernetes is reserved / not yet implemented → error in v1. Clustering doc §5.6 (D-2). |
 | <span id="v-076"></span>V-076 | error | `globals.cluster.lock_backend` | Differs from the cluster-established value in the globals.state anchor. |
@@ -175,3 +175,4 @@ A config with any **error** is rejected whole: at startup the node refuses to st
 | <span id="v-167"></span>V-167 | error | `source.kafka.heartbeat` | 1s – 10m. |
 | <span id="v-168"></span>V-168 | error | `source.toast_strategy = re_query, when source.type = kafka` | Not allowed: a Kafka source can't read rows back by key (its capabilities, Data-Flow Phase 0 step 4). |
 | <span id="v-169"></span>V-169 | error | `sink.kafka.topic, when source.type = kafka` | A pipeline never writes the topics it reads: with a broker in both source.kafka.brokers and sink.kafka.brokers (compared as V-155 compares them), the two topic templates, each with its prefix filled (sink.prefix is the pipeline's id by default), differ. Lists with no broker in common may still reach one cluster, which the config can't tell: give the sink a prefix of its own there too. |
+| <span id="v-170"></span>V-170 | error | `source.postgres.heartbeat` | Must be above zero. |

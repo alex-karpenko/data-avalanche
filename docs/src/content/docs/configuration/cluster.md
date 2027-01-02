@@ -81,7 +81,7 @@ data or secrets.
 | Key | Default | |
 |---|---|---|
 | `lease_duration` | `15s` | how long a dead node's pipelines wait before another node takes them |
-| `lease_renewal_interval` | `5s` | at most a third of `lease_duration` |
+| `lease_renewal_interval` | `5s` | above zero, and at most a third of `lease_duration` |
 | `drain_timeout` | `60s` | how long a node leaving gracefully spends flushing a pipeline before it lets it go |
 | `rebalance_stabilization` | `15s` | how long membership must be stable before pipelines move to a node that joined |
 | `max_concurrent_handoffs` | `2` | pipelines a leaving node drains at once |

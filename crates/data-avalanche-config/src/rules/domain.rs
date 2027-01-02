@@ -345,6 +345,13 @@ fn pipeline_fields(at: &At, p: &RawPipeline, ctx: &mut Ctx, cross_field: bool) {
         source_kafka(src, &at.key("source"), ctx);
     }
     if let Some(pg) = p.source.as_ref().and_then(|s| s.postgres.as_ref()) {
+        // V-170
+        let hb_at = at.key("source").key("postgres").key("heartbeat");
+        if let Some((v, loc)) = val(ctx, &pg.heartbeat, &hb_at)
+            && v.is_zero()
+        {
+            ctx.error("V-170", &hb_at, loc, "heartbeat must be above zero");
+        }
         // V-104
         let lag_at = at.key("source").key("postgres").key("max_wal_lag_bytes");
         if let Some(Some(l)) = &pg.max_wal_lag_bytes

@@ -64,6 +64,9 @@ pub fn cases() -> Vec<Case> {
         case("V-073", Error, "renewal 6s of 15s", || {
             pg_delta().set("/globals/cluster/lease_renewal_interval", json!("6s"))
         }),
+        case("V-073", Error, "renewal zero", || {
+            pg_delta().set("/globals/cluster/lease_renewal_interval", json!("0s"))
+        }),
         case(
             "V-073",
             Error,

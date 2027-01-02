@@ -267,6 +267,14 @@ fn globals(g: &RawGlobals, ctx: &mut Ctx) {
             .map_or(Some(DEFAULT_LEASE_RENEWAL_INTERVAL), |l| {
                 ctx.value(l, &at.key("lease_renewal_interval"))
             });
+        if renewal.is_some_and(|r| r.is_zero()) {
+            ctx.error(
+                "V-073",
+                &at.key("lease_renewal_interval"),
+                c.lease_renewal_interval.as_ref().and_then(|l| l.loc()),
+                "lease_renewal_interval must be above zero",
+            );
+        }
         if let (Some(d), Some(r)) = (duration, renewal)
             && r > d / 3
         {

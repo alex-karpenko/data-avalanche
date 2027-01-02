@@ -642,7 +642,7 @@ pub const RULES: &[RuleMeta] = &[
         L::Config,
         Config,
         r#"globals.cluster.lease_renewal_interval"#,
-        r#"Must be ≤ lease_duration / 3 (the holder must get ≥2 renew attempts inside the renewal safety deadline). Hard error — promoted from the …"#,
+        r#"Must be above zero and ≤ lease_duration / 3 (the holder must get ≥2 renew attempts inside the renewal safety deadline). Hard error — promoted from the …"#,
     ),
     rule(
         "V-074",
@@ -1404,6 +1404,14 @@ pub const RULES: &[RuleMeta] = &[
         r#"sink.kafka.topic, when source.type = kafka"#,
         r#"A pipeline never writes the topics it reads: with a broker in both source.kafka.brokers and sink.kafka.brokers (compared as V-155 compares them), the two topic templates, each with its prefix filled (sink.prefix is the pipeline's id by default), differ. Lists with no broker in common may still reach one cluster, which the config can't tell: give the sink a prefix of its own there too."#,
     ),
+    rule(
+        "V-170",
+        Error,
+        L::Pipeline,
+        Config,
+        r#"source.postgres.heartbeat"#,
+        r#"Must be above zero."#,
+    ),
 ];
 
 /// The registry entry for `id` (`"V-007"`).
@@ -1417,7 +1425,7 @@ mod tests {
 
     #[test]
     fn has_every_spec_rule_once_in_order() {
-        assert_eq!(RULES.len(), 163);
+        assert_eq!(RULES.len(), 164);
         assert!(
             RULES.windows(2).all(|w| w[0].id < w[1].id),
             "sorted, no duplicates"
