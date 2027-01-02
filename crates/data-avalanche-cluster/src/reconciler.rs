@@ -23,6 +23,10 @@ use crate::{
 /// it that no node removed (DA-OPS-9).
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// A controller that ran this long before it ended on its own is started again at once, as the
+/// first one is.
+const STEADY_CONTROLLER: Duration = Duration::from_secs(600);
+
 /// This node as a lease holder (Clustering §3.4, D-1): `node_id` is
 /// `globals.cluster.memberlist.node_name`, else the OS hostname; the incarnation is the process's
 /// start in unix milliseconds, so a restarted process is another holder.
@@ -114,6 +118,12 @@ struct Controlled {
     task: JoinHandle<()>,
     /// The running controller's updates.
     updates: mpsc::UnboundedSender<Update>,
+    started: Instant,
+    /// The starts after a controller that ended on its own, none of which ran for
+    /// [`STEADY_CONTROLLER`].
+    restarts: u32,
+    /// The controller ended on its own; the next one starts at this time.
+    again: Option<Instant>,
 }
 
 /// A controller dropped is aborted, its worker with it: a crash, its lease left to expire.
@@ -132,6 +142,9 @@ impl Controlled {
             status: watch::channel(ControllerStatus::default()).0,
             task: tokio::spawn(async {}),
             updates: mpsc::unbounded_channel().0,
+            started: Instant::now(),
+            restarts: 0,
+            again: None,
         };
         c.spawn(deps);
         c
@@ -146,6 +159,43 @@ impl Controlled {
         );
         self.updates = controller.updater();
         self.task = tokio::spawn(controller.run(self.target.subscribe()));
+        self.started = Instant::now();
+        self.again = None;
+    }
+
+    /// Starts the controller again once it ended on its own: a controller ends only when its
+    /// target closes, so one that ended panicked (DA-OPS-7). Its worker went with it; the next one
+    /// takes the lease over. The first start is at once, the later ones after a growing delay
+    /// (DA-OPS-18): each takes the lease over and runs Phase 0 on the source.
+    fn keep_running(&mut self, deps: &ControllerDeps) {
+        if !self.task.is_finished() {
+            return;
+        }
+        let now = Instant::now();
+        let at = *self.again.get_or_insert_with(|| {
+            if now.duration_since(self.started) >= STEADY_CONTROLLER {
+                self.restarts = 0;
+            }
+            let delay = match self.restarts {
+                0 => Duration::ZERO,
+                n => deps.settings.restart.delay(n - 1),
+            };
+            self.restarts = self.restarts.saturating_add(1);
+            // Nothing runs until then, and a leave's hand-off mustn't wait for it.
+            self.status.send_replace(ControllerStatus {
+                actual: Some(Actual::Standby { holder: None }),
+                ..ControllerStatus::default()
+            });
+            tracing::error!(
+                pipeline = %self.pipeline.name,
+                "the pipeline's controller ended unasked; it is started again in {delay:?}"
+            );
+            now + delay
+        });
+        if now >= at {
+            deps.metrics.controller_restarted();
+            self.spawn(deps);
+        }
     }
 
     /// Tells a removed pipeline's controller, and waits for it to let go of the pipeline. Its
@@ -250,7 +300,7 @@ impl ClusterReconciler {
                 returning: BTreeMap::new(),
                 sweeping: JoinSet::new(),
                 orphans: JoinSet::new(),
-                orphaned: std::collections::BTreeSet::new(),
+                orphaned: BTreeMap::new(),
             },
             members,
             settings,
@@ -276,6 +326,12 @@ impl ClusterReconciler {
         &self,
     ) -> watch::Receiver<BTreeMap<String, watch::Receiver<ControllerStatus>>> {
         self.statuses.clone()
+    }
+
+    /// Ends once the reconciler's task has ended, on its own or through a shutdown: every
+    /// controller, and every pipeline this node ran, ended with it.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        crate::closed(self.watch_statuses())
     }
 
     /// Where a config generation's changes go.
@@ -368,9 +424,10 @@ struct Loop {
     returning: BTreeMap<String, Option<(Pipeline, PipelineDocs)>>,
     /// The listing of the removal tombstones under way, one at a time.
     sweeping: JoinSet<Result<Vec<RemovalDoc>, StateError>>,
-    /// The removals no node removed that this node took up; each ends with its id.
-    orphans: JoinSet<String>,
-    orphaned: std::collections::BTreeSet<String>,
+    /// The removals no node removed that this node took up.
+    orphans: JoinSet<()>,
+    /// Their ids, each under its task: one that panicked is taken up again at the next sweep.
+    orphaned: BTreeMap<tokio::task::Id, String>,
 }
 
 impl Loop {
@@ -470,17 +527,13 @@ impl Loop {
         for doc in pending {
             let id = doc.pipeline_id.clone();
             if self.returning.contains_key(&id)
-                || self.orphaned.contains(&id)
+                || self.orphaned.values().any(|o| *o == id)
                 || placement.ring().owner(&id) != Some(me)
             {
                 continue;
             }
-            self.orphaned.insert(id.clone());
-            let deps = self.deps.clone();
-            self.orphans.spawn(async move {
-                orphan(doc, deps).await;
-                id
-            });
+            let task = self.orphans.spawn(orphan(doc, self.deps.clone()));
+            self.orphaned.insert(task.id(), id);
         }
     }
 
@@ -557,15 +610,7 @@ async fn reconcile(
             };
             c.target
                 .send_if_modified(|t| std::mem::replace(t, want) != want);
-            // A controller ends only when its target closes: one that ended panicked
-            // (DA-OPS-7). Its worker went with it; the next one takes the lease over.
-            if c.task.is_finished() {
-                tracing::error!(
-                    pipeline = %c.pipeline.name,
-                    "the pipeline's controller ended unasked; it is started again"
-                );
-                c.spawn(deps);
-            }
+            c.keep_running(deps);
         }
         let due = placement.next_due();
         tokio::select! {
@@ -602,9 +647,14 @@ async fn reconcile(
                 Ok(Err(e)) => tracing::warn!("the removal tombstones unread: {e}"),
                 Err(e) => tracing::error!("the removal tombstones' listing ended abnormally: {e}"),
             },
-            Some(ended) = state.orphans.join_next() => {
-                if let Ok(id) = ended {
-                    state.orphaned.remove(&id);
+            Some(ended) = state.orphans.join_next_with_id() => {
+                let task = ended.as_ref().map_or_else(|e| e.id(), |(task, ())| *task);
+                let id = state.orphaned.remove(&task);
+                if let Err(e) = ended {
+                    tracing::error!(
+                        pipeline_id = id,
+                        "a removal's teardown ended abnormally, the next sweep tries again: {e}"
+                    );
                 }
             }
         }
@@ -1039,6 +1089,108 @@ mod tests {
         r.shutdown().await;
     }
 
+    /// A factory whose every build panics, and when.
+    #[derive(Debug, Default)]
+    struct Panics(Mutex<Vec<Instant>>);
+
+    impl WorkerFactory for Panics {
+        fn build(&self, _: &Pipeline) -> Result<Parts, String> {
+            self.0.lock().unwrap().push(Instant::now());
+            panic!("a bug");
+        }
+    }
+
+    /// A controller that panics at every start is started again after a growing delay, and the
+    /// restarts are counted (DA-OPS-18): each takes the lease over.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_keeps_panicking_is_started_ever_later() {
+        let store = ScriptedStore::new();
+        let (_, mut d) = factories(&store, &["p"]);
+        let factory = Arc::new(Panics::default());
+        d.factory = Arc::clone(&factory) as _;
+        d.settings.restart = data_avalanche_pipeline::Backoff {
+            first: Duration::from_secs(20),
+            max: Duration::from_secs(80),
+        };
+        let (_, view) = watch::channel(alone("n1"));
+        let r = ClusterReconciler::start(pipelines(&["p"]), &d, view, reconciler_settings());
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let at = factory.0.lock().unwrap().clone();
+        assert!(at.len() >= 6, "{at:?}");
+        let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        let resync = reconciler_settings().resync.as_secs() + 1;
+        // At once, then 20, 40, 80 and 80 s, each from half of it up, at the next resync.
+        for (gap, (least, most)) in
+            gaps.iter()
+                .zip([(0, 0), (10, 20), (20, 40), (40, 80), (40, 80)])
+        {
+            assert!(
+                (least..=most + resync).contains(gap),
+                "{gap} s, {least} to {most}: {gaps:?}"
+            );
+        }
+        let text = d.metrics.encode();
+        let restarts = format!("data_avalanche_controller_restarts_total {}", at.len() - 1);
+        assert!(text.lines().any(|l| l == restarts), "{restarts}: {text}");
+        r.shutdown().await;
+    }
+
+    /// A controller that ended on its own and waits to be started again runs nothing: a leave's
+    /// hand-off doesn't wait for its next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_waiting_to_be_started_again_holds_up_no_hand_off() {
+        let store = ScriptedStore::new();
+        let (_, mut d) = factories(&store, &["p"]);
+        let factory = Arc::new(Panics::default());
+        d.factory = Arc::clone(&factory) as _;
+        d.settings.restart = data_avalanche_pipeline::Backoff {
+            first: Duration::from_secs(600),
+            max: Duration::from_secs(600),
+        };
+        let (_, view) = watch::channel(alone("n1"));
+        let r = ClusterReconciler::start(pipelines(&["p"]), &d, view, reconciler_settings());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(factory.0.lock().unwrap().len(), 2, "the next start waits");
+        tokio::time::timeout(reconciler_settings().resync * 2, r.released())
+            .await
+            .expect("nothing is held");
+        r.shutdown().await;
+    }
+
+    /// A reconciler whose task ended says so, and every pipeline's status ends with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconciler_that_ended_says_so() {
+        let store = ScriptedStore::new();
+        let (_, d) = factories(&store, &["p"]);
+        let (_, view) = watch::channel(alone("n1"));
+        let r = ClusterReconciler::start(pipelines(&["p"]), &d, view, reconciler_settings());
+        let ended = r.ended();
+        tokio::pin!(ended);
+        let waited = tokio::time::timeout(Duration::from_secs(60), &mut ended).await;
+        assert!(waited.is_err(), "it runs");
+        r.task.abort();
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("it ended");
+        r.released().await;
+    }
+
+    /// A teardown that panics isn't the removal's end: the next sweep takes it up again
+    /// (DA-OPS-19).
+    #[tokio::test(start_paused = true)]
+    async fn an_orphan_s_teardown_that_panics_is_tried_again() {
+        let store = ScriptedStore::new();
+        let (fs, d) = factories(&store, &["p"]);
+        fs["p"].source.panic_in(Method::Teardown);
+        let r = removals(&store);
+        r.record(&tombstone("p")).await.unwrap();
+        let (_, view) = watch::channel(alone("n1"));
+        let _r = ClusterReconciler::start(vec![], &d, view, reconciler_settings());
+        // The next sweep, and the lease the panic left held: taken over once it expires.
+        tokio::time::sleep(SWEEP_INTERVAL * 2 + timing().duration * 2).await;
+        assert_eq!(r.pending("p").await.unwrap(), None, "p's removal done");
+    }
+
     /// `globals.console.attention` of the test config: its defaults.
     fn attention() -> Attention {
         config(&["p"]).globals.console.attention
@@ -1122,6 +1274,9 @@ mod tests {
                     status: watch::channel(ControllerStatus::default()).0,
                     task: tokio::spawn(async {}),
                     updates,
+                    started: Instant::now(),
+                    restarts: 0,
+                    again: None,
                 },
             )]),
             deps: d.clone(),
@@ -1132,7 +1287,7 @@ mod tests {
             returning: BTreeMap::new(),
             sweeping: JoinSet::new(),
             orphans: JoinSet::new(),
-            orphaned: std::collections::BTreeSet::new(),
+            orphaned: BTreeMap::new(),
         };
         let mut placement = Placement::new(128, Duration::from_secs(1));
         let reload = |attention| Reload {

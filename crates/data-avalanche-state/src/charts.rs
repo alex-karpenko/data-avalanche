@@ -6,7 +6,7 @@
 //! in one listing, and a whole day expires by deleting its folder.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use data_avalanche_storage::escape_segment;
@@ -256,7 +256,10 @@ impl Charts {
     pub async fn write(&self, chunk: &ChartChunk) -> Result<(), StateError> {
         let key = chunk.key();
         let written = self.docs.put(&key, chunk).await.map(|_| ());
-        self.closed.lock().expect("unpoisoned").remove(&key);
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
         written
     }
 
@@ -305,14 +308,21 @@ impl Charts {
         let read: Vec<Option<Arc<ChartChunk>>> = stream::iter(keys)
             .map(|(hour, key)| async move {
                 let kept = hour + SignedDuration::from_hours(1) <= closed_before;
-                if kept && let Some(c) = self.closed.lock().expect("unpoisoned").get(&key) {
+                if kept
+                    && let Some(c) = self
+                        .closed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&key)
+                {
                     return Ok(Some(Arc::clone(c)));
                 }
                 match self.docs.load::<ChartChunk>(&key).await {
                     Ok(Some(v)) => {
                         let chunk = Arc::new(v.doc);
                         if kept {
-                            let mut closed = self.closed.lock().expect("unpoisoned");
+                            let mut closed =
+                                self.closed.lock().unwrap_or_else(PoisonError::into_inner);
                             closed.insert(key, Arc::clone(&chunk));
                             while closed.len() > CLOSED_KEPT {
                                 // Keys start with the day: the first is of the oldest day.

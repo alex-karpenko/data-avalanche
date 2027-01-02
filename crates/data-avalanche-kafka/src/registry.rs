@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use data_avalanche_core::SinkIncident;
@@ -288,12 +288,18 @@ impl SchemaRegistry {
     /// (an answer that isn't the registry's JSON among the failures). `None` before the first
     /// request: an id or a schema the client kept sends none.
     pub fn last_answer(&self) -> Option<SinkIncident> {
-        self.last_answer.lock().expect("not poisoned").clone()
+        self.last_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Records `r`'s outcome as the last answer, and returns it.
     fn noted<T>(&self, r: Result<T, RegistryError>) -> Result<T, RegistryError> {
-        *self.last_answer.lock().expect("not poisoned") =
+        *self
+            .last_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
             Some(SinkIncident::now(r.as_ref().err().map(ToString::to_string)));
         r
     }
@@ -315,7 +321,12 @@ impl SchemaRegistry {
         schema: &str,
     ) -> Result<u32, RegistryError> {
         let key = (subject.to_owned(), kind, schema.to_owned());
-        if let Some(id) = self.ids.lock().expect("not poisoned").get(&key) {
+        if let Some(id) = self
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             return Ok(*id);
         }
         let body = match kind {
@@ -345,7 +356,10 @@ impl SchemaRegistry {
                 }),
             )?
             .id;
-        self.ids.lock().expect("not poisoned").insert(key, id);
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, id);
         Ok(id)
     }
 
@@ -355,7 +369,12 @@ impl SchemaRegistry {
     /// [`RegistryError`]: unreachable or failing (transient); refused, an id it doesn't hold
     /// among them (permanent).
     pub async fn schema(&self, id: u32) -> Result<RegisteredSchema, RegistryError> {
-        if let Some(s) = self.by_id.lock().expect("not poisoned").get(&id) {
+        if let Some(s) = self
+            .by_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+        {
             return Ok(s.clone());
         }
         let label = format!("schema id {id}");
@@ -366,7 +385,7 @@ impl SchemaRegistry {
         let s = registered(id, f, &label)?;
         self.by_id
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(id, s.clone());
         Ok(s)
     }
@@ -456,7 +475,12 @@ impl SchemaRegistry {
     /// A reference's schema: a (subject, version) never changes, so it is read once.
     async fn pinned(&self, r: &SchemaReference) -> Result<RegisteredSchema, RegistryError> {
         let key = (r.subject.clone(), r.version);
-        if let Some(s) = self.by_version.lock().expect("not poisoned").get(&key) {
+        if let Some(s) = self
+            .by_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             return Ok(s.clone());
         }
         let s = self
@@ -469,7 +493,7 @@ impl SchemaRegistry {
             })?;
         self.by_version
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key, s.clone());
         Ok(s)
     }

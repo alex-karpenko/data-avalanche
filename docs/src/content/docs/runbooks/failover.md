@@ -35,6 +35,13 @@ If a pipeline stays without a holder:
 - check that every node can write `globals.state`: a node that can't take leases can't own
   anything.
 
+A node whose own gossip, reconciler, config watch or API server ends, which only a bug does, logs
+`… ended on its own`, hands its pipelines off and exits with `1`, so that its supervisor starts it
+again. A node whose reconciler ended can't hand off: its pipelines move once their leases expire.
+One pipeline's controller that ends so is started again on its node, at once and then after up to
+a minute, and `data_avalanche_controller_restarts_total` counts it; until then the node shows the
+pipeline on standby. Report either with the log.
+
 ## A lease isn't renewed
 
 **Symptom:** `DataAvalancheLeaseDegraded`, a rising `data_avalanche_lease_renew_failures_total` or

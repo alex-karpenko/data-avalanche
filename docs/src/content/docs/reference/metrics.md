@@ -22,6 +22,7 @@ With `sink.metrics.per_table` a `table` label is added to `data_avalanche_rows_w
 | `data_avalanche_lease_state` | gauge | `pipeline`, `source_host`, `source_db`, `state` | The pipeline lease's state: 1 on its current state |
 | `data_avalanche_lease_renew_failures_total` | counter | `pipeline`, `source_host`, `source_db`, `class` | Failed lease renewals, by class |
 | `data_avalanche_lease_renew_latency_seconds` | histogram | `pipeline`, `source_host`, `source_db` | How long a lease renewal took |
+| `data_avalanche_controller_restarts_total` | counter | none | Pipeline controllers started again after they ended on their own |
 | `data_avalanche_owned_pipelines` | gauge | none | Pipelines this node holds the lease of |
 | `data_avalanche_cluster_members` | gauge | none | Members of the cluster this node sees |
 | `data_avalanche_events_written_total` | counter | none | Events this node wrote to the cluster's timeline |

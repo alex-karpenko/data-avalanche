@@ -786,6 +786,38 @@
           "refId": "B"
         }
       ]
+    },
+    {
+      "id": 23,
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 39},
+      "type": "timeseries",
+      "title": "Controller restarts",
+      "description": "Pipeline controllers started again after they ended on their own. Each is a bug: the node's log has it.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {"fillOpacity": 10, "showPoints": "never"},
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (instance) (increase(data_avalanche_controller_restarts_total{job=\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

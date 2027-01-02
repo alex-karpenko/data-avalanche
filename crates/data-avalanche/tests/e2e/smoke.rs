@@ -51,3 +51,37 @@ async fn a_pipeline_runs_stops_on_sigterm_and_resumes() {
     assert!(status.success(), "{status}");
     e.cleanup().await;
 }
+
+/// A task the node can't do without ends (the API server's, aborted on cue): the process drains,
+/// releases its lease and exits with 1, for its supervisor to start it again (DA-OPS-20).
+#[tokio::test]
+async fn a_node_whose_vital_task_ended_stops() {
+    require_it!();
+    let e = E2e::new(
+        "vital",
+        "CREATE TABLE items (id bigint PRIMARY KEY, doc text);
+         INSERT INTO items VALUES (1, 'a');",
+        Options {
+            tables: ", snapshots: { mode: initial }",
+            ..Options::default()
+        },
+    )
+    .await;
+    let cue = e.config_path().with_extension("end");
+    let mut p = e.start(&[("DATA_AVALANCHE_E2E_END", cue.to_str().expect("UTF-8"))]);
+    p.ready().await;
+    e.converged("items").await;
+    std::fs::write(&cue, "").expect("the cue");
+    let status = p.exit().await;
+    assert_eq!(status.code(), Some(1), "{status}");
+    let log = p.log();
+    assert!(log.contains("the API server ended on its own"), "{log}");
+    assert!(e.lease().await.unwrap().doc.released, "{log}");
+
+    let mut p = e.start(&[]);
+    p.ready().await;
+    e.exec("INSERT INTO items VALUES (2, 'b')").await;
+    e.converged("items").await;
+    assert!(p.terminate().await.success());
+    e.cleanup().await;
+}

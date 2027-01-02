@@ -430,6 +430,12 @@ impl Gossip {
         self.announcer().announce(seeds);
     }
 
+    /// Ends once the gossip's task has ended, on its own or through a leave: the node's view of the
+    /// members stands still, and the others take it for gone.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        crate::closed(self.members())
+    }
+
     /// A handle that announces for this gossip, for a task that outlives a borrow of it
     /// (discovery).
     pub fn announcer(&self) -> Announcer {

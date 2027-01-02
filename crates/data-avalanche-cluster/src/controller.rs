@@ -974,7 +974,10 @@ impl PipelineController {
         let mut reported = Reported::default();
         // The halts recorded as the term starts: a worker's later ones are news. Unread, the
         // first streaming worker's are taken as them.
-        *self.halts.lock().expect("the halts") = match self.docs.halts().await {
+        *self
+            .halts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = match self.docs.halts().await {
             Ok(h) => HaltWatch::recorded(&h),
             Err(e) => {
                 tracing::warn!(pipeline = %self.pipeline.name, "the halts unread at the term's start: {e}");
@@ -1894,7 +1897,7 @@ impl PipelineController {
         let halts = self
             .halts
             .lock()
-            .expect("the halts")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .changes(&st.phase, &st.halted);
         for f in halts {
             self.found(f);

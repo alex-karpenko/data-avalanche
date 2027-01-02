@@ -445,6 +445,15 @@ impl Auth {
             v.keys.settled().await;
         }
     }
+
+    /// A fetch under way that never ends: its task is gone.
+    #[cfg(test)]
+    fn kill_fetch(&self) {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        if let Mode::Token(v) = &*current.mode {
+            v.keys.cache().in_flight = Some(watch::channel(()).1);
+        }
+    }
 }
 
 /// The mode of `s`; a token mode takes `keys`, the cached JWKS, when they come from the same
@@ -809,7 +818,12 @@ impl Keys {
     async fn key(self: &Arc<Self>, kid: Option<&str>) -> Result<DecodingKey, Denied> {
         let wait = {
             let mut cache = self.cache();
-            let may_fetch = cache.in_flight.is_none()
+            // A fetch whose task is gone without its outcome (a panic) left its sender dropped.
+            let fetching = cache
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| f.has_changed().is_ok());
+            let may_fetch = !fetching
                 && cache
                     .fetched
                     .is_none_or(|at| at.elapsed() >= self.timing.refetch_after);
@@ -1380,6 +1394,17 @@ mod tests {
         assert_eq!(idp.fetches.load(Ordering::SeqCst), 2, "it did try");
         auth.verify(&token).await.unwrap();
         idp.set_down(false);
+    }
+
+    /// A fetch that ended without storing its outcome (its task panicked) holds up no later one.
+    #[tokio::test]
+    async fn a_fetch_that_died_doesn_t_end_the_fetches() {
+        let idp = Issuer::start().await;
+        let auth = Auth::with_timing(&idp.api("roles"), Duration::ZERO, Duration::ZERO);
+        auth.kill_fetch();
+        let token = bearer(&idp.token(json!(["viewer"])));
+        auth.verify(&token).await.unwrap();
+        assert_eq!(idp.fetches.load(Ordering::SeqCst), 1);
     }
 
     /// A token with `claims`, signed by a key the issuer never published, under key id `k9`.

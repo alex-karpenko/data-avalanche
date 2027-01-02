@@ -172,6 +172,8 @@ pub struct ConfigCoordinator {
     inner: Arc<Inner>,
     stop: watch::Sender<bool>,
     task: StdMutex<Option<JoinHandle<()>>>,
+    /// Its sender goes with the task.
+    watching: watch::Receiver<()>,
 }
 
 impl Debug for Inner {
@@ -216,17 +218,24 @@ impl ConfigCoordinator {
             masked: StdMutex::default(),
         });
         let (stop, stopped) = watch::channel(false);
-        let task = tokio::spawn(watch_generations(
-            Arc::clone(&inner),
-            members,
-            poll,
-            stopped,
-        ));
+        let (alive, watching) = watch::channel(());
+        let watch = watch_generations(Arc::clone(&inner), members, poll, stopped);
+        let task = tokio::spawn(async move {
+            let _alive = alive;
+            watch.await;
+        });
         Self {
             inner,
             stop,
             task: StdMutex::new(Some(task)),
+            watching,
         }
+    }
+
+    /// Ends once the watch for newer generations has ended, on its own or through a stop: the
+    /// node would run its config for ever.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        crate::closed(self.watching.clone())
     }
 
     /// The generation this node runs.
@@ -1262,6 +1271,26 @@ mod tests {
                 .lines()
                 .any(|l| l == "data_avalanche_config_generation 2")
         );
+    }
+
+    /// A watch for generations that ended says so (DA-OPS-20).
+    #[tokio::test(start_paused = true)]
+    async fn a_config_watch_that_ended_says_so() {
+        let n = lone(&["p"]).await;
+        let ended = n.coordinator.ended();
+        tokio::pin!(ended);
+        let waited = tokio::time::timeout(Duration::from_secs(60), &mut ended).await;
+        assert!(waited.is_err(), "it runs");
+        n.coordinator
+            .task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the watch")
+            .abort();
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("it ended");
     }
 
     /// DA-OPS-9: a generation that removes a pipeline records its tombstone before the
