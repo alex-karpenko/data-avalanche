@@ -109,11 +109,14 @@ impl PipelineWorker {
     pub fn new(pipeline: &Pipeline, deps: WorkerDeps, tuning: Tuning) -> (Self, WorkerHandle) {
         let (control, control_rx) = mpsc::channel(16);
         let (status_tx, status) = watch::channel(WorkerStatus::default());
+        // Every state write of this run ends with the lease, as its commits do (DA-CLUS-16).
+        let guard = Arc::clone(&deps.guard);
+        let docs = deps.docs.fenced(move || guard.may_commit());
         let core = Core {
             settings: Settings::new(pipeline),
             source: deps.source,
             sink: deps.sink,
-            docs: deps.docs,
+            docs,
             owner_epoch: deps.owner_epoch,
             guard: deps.guard,
             hooks: deps.hooks,
@@ -631,7 +634,6 @@ async fn halt_now(
     at: &SourcePosition,
     copy: bool,
 ) -> Result<String, WorkerError> {
-    core.may_write()?;
     core.docs
         .record_halt(&TableHalt {
             table: table.clone(),
@@ -713,7 +715,6 @@ async fn phase_0(
         return Err(WorkerError::Refused(why));
     }
     let sink_type = s.sink_kind.as_str();
-    core.may_write()?;
     match core.docs.open(&s.pipeline_id, sink_type).await {
         Ok(_) => {}
         Err(e @ (StateError::SinkTypeMismatch { .. } | StateError::PipelineIdMismatch { .. })) => {
@@ -888,7 +889,6 @@ async fn phase_0(
             if checkpoint.is_none()
                 && let Some(doc) = core.settings.checkpoint.intent()
             {
-                core.may_write()?;
                 core.docs.save_slot(&doc).await?;
             }
             let refs: Vec<TableRef> = resolved_tables.keys().cloned().collect();
@@ -1486,7 +1486,6 @@ async fn phase_0(
         core.timeline.gap(table, warning).await?;
     }
     for (table, reason) in &halts {
-        core.may_write()?;
         core.docs
             .record_halt(&TableHalt {
                 table: table.clone(),
@@ -1513,11 +1512,9 @@ async fn phase_0(
     }
     // Before the copies' documents: a restart in between finds what each copy took the place of.
     if !if_cancelled.is_empty() {
-        core.may_write()?;
         jobs.note_if_cancelled(&core.docs, &if_cancelled).await?;
     }
     for table in requests.iter().chain(restarted).chain(unfinished) {
-        core.may_write()?;
         core.docs
             .save_table_snapshot(&TableSnapshotDoc {
                 table: table.clone(),
@@ -1535,7 +1532,6 @@ async fn phase_0(
         core.snapshot_started.remove(table);
     }
     for table in &abandoned {
-        core.may_write()?;
         core.docs
             .save_table_snapshot(&TableSnapshotDoc {
                 table: table.clone(),
@@ -1556,7 +1552,6 @@ async fn phase_0(
     next.extend(left_out.into_iter().cloned());
     next.retain(|t| !streamed_now.contains(t));
     if next != dumps {
-        core.may_write()?;
         core.docs.save_dumps(&next).await?;
     }
     // A resume on another server than the checkpoint's: the source continued its stream there
@@ -1579,7 +1574,6 @@ async fn phase_0(
     // new checkpoint under the cache of before the baseline, as if the stream still held the
     // change.
     for schema in &schemas {
-        core.may_write()?;
         core.docs.save_table_schema(schema).await?;
     }
     // The cleared halts are noted on their jobs before the clear (D-M13c.2): a restart after a
@@ -1589,19 +1583,16 @@ async fn phase_0(
         .filter(|t| !halts.iter().any(|(h, _)| h == *t))
         .filter_map(|t| Some((t.clone(), recorded_halts.get(t)?.code().to_owned())))
         .collect();
-    core.may_write()?;
     jobs.note_cleared(&core.docs, &noted).await?;
     // The resume's own position before the halts are cleared: a table halted no more is checked at
     // its checkpoint, where its log has lost messages, and would stop the pipeline.
     if raised {
-        core.may_write()?;
         doc.save(&core.docs).await?;
     }
     // The cleared halts after the baselined schemas: a restart in between finds the table halted
     // and asked for still, and baselines it again.
     for table in &cleared {
         if !halts.iter().any(|(t, _)| t == table) {
-            core.may_write()?;
             core.docs.clear_halt(table).await?;
         }
     }
@@ -1675,7 +1666,6 @@ async fn phase_0(
             to_empty.push(schema);
         }
     }
-    core.may_write()?;
     let noting: BTreeSet<TableRef> = to_empty.iter().map(|s| s.table().clone()).collect();
     jobs.note_truncating(&core.docs, &noting, Timestamp::now())
         .await?;
@@ -1786,7 +1776,6 @@ async fn phase_0(
         .collect();
     taken.started = started;
     taken.failed = failed;
-    core.may_write()?;
     jobs.record(&core.docs, &taken, Timestamp::now()).await?;
     // A copy's halt goes once its job carries it: the pipeline doesn't replicate the table, and
     // no job can clear the halt of a table gone. It is the halt of a table neither configured
@@ -1814,7 +1803,6 @@ async fn phase_0(
                 });
                 continue;
             }
-            core.may_write()?;
             core.docs.clear_halt(table).await?;
         }
     }
@@ -1857,7 +1845,6 @@ async fn phase_0(
                     let reason = HaltReason::SinkRejected {
                         detail: format!("{REPOSITION_REFUSED}: {reason}"),
                     };
-                    core.may_write()?;
                     core.docs
                         .record_halt(&TableHalt {
                             table: table.clone(),
@@ -1878,7 +1865,6 @@ async fn phase_0(
         if core.hooks.at(&HookPoint::SchemasCached) == HookAction::Crash {
             return Err(WorkerError::Crashed(HookPoint::SchemasCached));
         }
-        core.may_write()?;
         doc.save(&core.docs).await?;
     }
     core.server = server;

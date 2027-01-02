@@ -187,7 +187,6 @@ impl Snapshots {
                         doc.run = crate::worker::new_run(WriteMode::Changelog);
                     }
                     if doc != loaded {
-                        core.may_write()?;
                         core.docs.save_table_snapshot(&doc).await?;
                     }
                     snaps.tables.insert(

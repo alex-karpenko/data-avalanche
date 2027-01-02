@@ -30,6 +30,10 @@ believing it owns the pipeline. Two more rules close that:
   the term that wrote it. A commit from an older term than the table's last one is refused, and the
   node that tried stops the pipeline at once.
 
+The pipeline's own state (its position, its snapshots) has no epoch. A node asks whether it still
+holds the lease right before each write there, after it has read what it is about to change, and a
+write conditional on what was read fails once the new owner has written.
+
 ## A node leaves
 
 A node that gets `SIGTERM` or `POST /v1/cluster/leave` hands its pipelines off:

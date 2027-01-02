@@ -106,8 +106,9 @@ impl Core {
         self.status.send_modify(f);
     }
 
-    /// Asked before each write Phase 0 makes (state documents, the slot, a sink table), as the
-    /// writer asks before each commit: a worker whose lease lapsed writes nothing more.
+    /// Asked before each write Phase 0 makes outside the state documents (the slot, a sink table),
+    /// as the writer asks before each commit: a worker whose lease lapsed writes nothing more.
+    /// [`Self::docs`] asks by itself, right before each of its writes (DA-CLUS-16).
     pub fn may_write(&self) -> Result<(), WorkerError> {
         if self.guard.may_commit() {
             Ok(())

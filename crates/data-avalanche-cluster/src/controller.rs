@@ -1250,7 +1250,9 @@ impl PipelineController {
                             }
                         }
                     }
-                    for job in jobs.poll(&self.docs, &self.pipeline.name).await {
+                    let guard = Arc::clone(&run.guard);
+                    let docs = self.docs.clone().fenced(move || guard.may_commit());
+                    for job in jobs.poll(&docs, &self.pipeline.name).await {
                         self.job_ended(&job);
                     }
                 }

@@ -64,7 +64,7 @@ pub enum WorkerError {
     #[error(transparent)]
     Sink(SinkError),
     #[error(transparent)]
-    State(#[from] StateError),
+    State(StateError),
     /// A newer owner wrote the table; this worker must stop (Clustering §19).
     #[error("table {table} has a newer owner (epoch {current_epoch}): this worker stops")]
     Fenced { table: TableRef, current_epoch: u64 },
@@ -133,6 +133,15 @@ impl WorkerError {
             | Self::WalLag { .. }
             | Self::Accumulator(_)
             | Self::Crashed(_) => Recovery::Error,
+        }
+    }
+}
+
+impl From<StateError> for WorkerError {
+    fn from(e: StateError) -> Self {
+        match e {
+            StateError::Fenced { .. } => Self::LeaseLost,
+            e => Self::State(e),
         }
     }
 }

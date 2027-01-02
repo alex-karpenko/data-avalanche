@@ -7,7 +7,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Document, MODIFY_ATTEMPTS, StateError, Versioned};
+use crate::doc::{Document, MODIFY_ATTEMPTS, StateError, Versioned, race_wait};
 use crate::pipeline::{DesiredState, PIPELINE_STATE_KEY, PipelineDocs, PipelineStateDoc};
 
 pub const STATUS_KEY: &str = "status.json";
@@ -200,6 +200,7 @@ impl PipelineDocs {
                     if !e.is_conflict() {
                         landed = Some(from);
                     }
+                    tokio::time::sleep(race_wait(attempt)).await;
                 }
                 Err(e) => return Err(e),
             }
