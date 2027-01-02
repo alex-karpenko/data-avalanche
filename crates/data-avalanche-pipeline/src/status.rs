@@ -41,7 +41,9 @@ pub enum Command {
 /// How a worker ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// A [`Command::Drain`] (or the handle dropped): everything read is durable.
+    /// A [`Command::Drain`] (or the handle dropped): what was flushed is durable. A drain that
+    /// came while a call was being retried, or with the stream failed, saves nothing more: what
+    /// wasn't saved is read again.
     Drained,
     /// Every table is a `dump_*` table whose snapshot is done.
     Dumped,

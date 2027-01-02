@@ -101,6 +101,11 @@ impl Commands {
         (now.drain && !std::mem::replace(&mut taken.drain, true)).then_some(Command::Drain)
     }
 
+    /// Whether a drain stands: asked, given out already or not, or the control is gone.
+    pub fn draining(&self) -> bool {
+        self.asked.has_changed().is_err() || self.asked.borrow().drain
+    }
+
     /// What ends once the worker is asked to drain, whatever else is asked and read meanwhile.
     pub fn stopping(&self) -> Stopping {
         Stopping(self.asked.clone())

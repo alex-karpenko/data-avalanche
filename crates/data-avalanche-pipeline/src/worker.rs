@@ -169,6 +169,10 @@ impl PipelineWorker {
         let mut attempt = 0;
         let mut contended_since: Option<Instant> = None;
         loop {
+            // A drain an earlier session read still stands: a new one would never hear it.
+            if core.control.draining() {
+                return Ok(Exit::Drained);
+            }
             let opened = Instant::now();
             let failed = match Session::open(core).await {
                 Ok(Ok(session)) => match session.run().await {
@@ -303,12 +307,15 @@ fn transient_state(e: &WorkerError) -> bool {
     )
 }
 
-/// Waits `delay` between sessions; true when a drain arrives meanwhile (nothing is buffered).
+/// Waits `delay` between sessions; true when a drain arrives or stands meanwhile (nothing is
+/// buffered). The session that ended may have read the drain, which `recv` gives only once.
 async fn drained_while(core: &mut Core, delay: std::time::Duration) -> bool {
     let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
+    let stop = core.control.stopping().asked();
+    tokio::pin!(sleep, stop);
     loop {
         tokio::select! {
+            () = &mut stop => return true,
             () = &mut sleep => return false,
             cmd = core.control.recv() => match cmd {
                 Some(Command::Flush) => {}
@@ -6802,6 +6809,51 @@ mod tests {
         .await;
         assert_eq!(end.unwrap(), Exit::Drained);
         assert_eq!(w.ids("a"), [1], "read again from the checkpoint");
+    }
+
+    /// A drain the session read with a transaction open outlives it: the stream then fails, and
+    /// the run ends as drained, with no wait for the backoff and no next session, whether the
+    /// source stays away, is back at once, or lost the position (DA-CLUS-17).
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_outlives_the_session_that_read_it() {
+        let transient = || SourceError::Transient("connection reset".into());
+        let lost = SourceError::PositionUnreachable {
+            position: "0/100".into(),
+            detail: "removed".into(),
+        };
+        for (case, error, away, tuning) in [
+            ("away", transient(), true, slow()),
+            ("back at once", transient(), false, fast()),
+            ("position lost", lost, false, fast()),
+        ] {
+            let w = streaming().await;
+            // Every stream starts a transaction that never commits.
+            w.source.inject_item(
+                usize::MAX,
+                data_avalanche_core::StreamItem::Begin {
+                    xid: 900,
+                    commit_ts_micros: 1,
+                    txn: w.source.wal_end(),
+                },
+            );
+            let (worker, handle) = PipelineWorker::new(&mode("mode: never"), deps(&w), tuning);
+            let mut st = handle.status.clone();
+            let driver = async {
+                st.wait_for(|s| s.phase == Phase::Streaming).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                handle.control.send(Command::Drain);
+                st.wait_for(|s| s.phase == Phase::Draining).await.unwrap();
+                if away {
+                    w.source.fail(Method::OpenStream, transient());
+                }
+                w.source.fail(Method::Next, error);
+            };
+            let run = async { tokio::join!(worker.run(), driver).0 };
+            let end = tokio::time::timeout(Duration::from_secs(1), run)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the drain was lost"));
+            assert!(matches!(end, Ok(Exit::Drained)), "{case}: {end:?}");
+        }
     }
 
     fn noted_row(id: i64) -> Row {

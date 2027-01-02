@@ -938,7 +938,12 @@ impl<'c> Session<'c> {
                 match &r {
                     Err(SourceError::TableHalt { .. } | SourceError::Permanent(_)) => break r,
                     Err(_) if attempt + 1 < attempts => {
-                        tokio::time::sleep(self.core.tuning.source_backoff.delay(attempt)).await;
+                        let delay = self.core.tuning.source_backoff.delay(attempt);
+                        // A drain ends the tries: the writer's flushes are made durable, and the
+                        // open transaction is read again.
+                        if self.core.retries().wait(delay).await.is_err() {
+                            return Ok(Some(End::Exit(Exit::Drained)));
+                        }
                         attempt += 1;
                     }
                     _ => break r,
@@ -2473,6 +2478,47 @@ mod tests {
                 st.warnings
             );
         }
+    }
+
+    /// A drain ends the wait between re_query's tries (DA-CLUS-17): the flush the writer has in
+    /// hand is made durable, and the open transaction is left to be read again.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_ends_a_re_query_that_retries() {
+        let w = World::with(vec![with_v("a")]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&re_querying(), &["a"]);
+        core.tuning.source_backoff.first = Duration::from_secs(3600);
+        core.tuning.source_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink.hold_commits();
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), v_row(1, "old", "0")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            w.source.fail(
+                Method::FetchRows,
+                SourceError::Transient("connection reset".into()),
+            );
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), toasted(1, "1")));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(matches!(end, Ok(End::Exit(Exit::Drained))), "{end:?}");
+        assert_eq!(
+            (w.text("a", "doc"), w.text("a", "v")),
+            (vec![Some("old".to_owned())], vec![Some("0".to_owned())]),
+        );
     }
 
     /// A table whose re_query fetch keeps failing: the streak's first commit tries three times
