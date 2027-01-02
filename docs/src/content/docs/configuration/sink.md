@@ -163,8 +163,9 @@ Each append writes one file per UTC day of its changes' commit time (`_ts`):
 ```
 
 The sequence (20 digits) counts the table's appends that wrote files, so the names sort in append
-order; the epoch (10 digits) is the lease term that wrote the file. All the files of one append
-share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
+order; the epoch (10 digits) is the owner epoch the file was written under. It rises with every
+new owner of the pipeline, and also every time the same node starts the pipeline's worker again.
+All the files of one append share its sequence and epoch. Names are escaped as Delta table paths are (`~XX`). The marker is a
 JSON document that records the pipeline that writes the table and the table's last append: its
 sequence, the source position it covers, and the table's columns, plus a claim count that every
 cleanup of a failed append and every reposition raises. It isn't data: read `dt=*/` only.

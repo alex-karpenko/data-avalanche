@@ -28,9 +28,10 @@ pub fn marker_key(table: &TableRef) -> String {
 /// (probe O1).
 ///
 /// Two attempts of one epoch at one sequence get the same names: a retry overwrites the earlier
-/// attempt's file. That is harmless while a retry re-sends the identical log, as the writer's
-/// retry loop does. It would matter only if a session restarted under the same lease and
-/// accumulated a larger log for the same sequence.
+/// attempt's file. That is harmless because a retry re-sends the identical log, as the writer's
+/// retry loop does. A worker started again under the same lease may send a longer log for the
+/// same sequence, so each worker of a lease term writes under an epoch of its own: the controller
+/// raises it (DA-SINK-28).
 pub fn data_key(
     table: &TableRef,
     day: i64,

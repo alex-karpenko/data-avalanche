@@ -223,6 +223,8 @@ pub struct MemorySink {
     bound: Arc<Mutex<Option<(SourceOrigin, usize)>>>,
     /// What [`Sink::detail`] answers ([`Self::set_detail`]).
     detail: Arc<Mutex<Option<SinkDetail>>>,
+    /// What [`Sink::kind`] answers ([`Self::of_kind`]).
+    kind: SinkKind,
 }
 
 impl Default for MemorySink {
@@ -253,6 +255,7 @@ impl MemorySink {
             held: Arc::new(watch::Sender::new(false)),
             bound: Arc::new(Mutex::new(None)),
             detail: Arc::default(),
+            kind: SinkKind::Delta,
         }
     }
 
@@ -264,6 +267,12 @@ impl MemorySink {
     /// The same sink declaring the mirror write mode only (a sink without changelog support).
     pub fn mirror_only(mut self) -> Self {
         self.capabilities.write_modes = [WriteMode::Mirror].into();
+        self
+    }
+
+    /// The same sink answering `kind`, for what the core decides by it.
+    pub fn of_kind(mut self, kind: SinkKind) -> Self {
+        self.kind = kind;
         self
     }
 
@@ -406,9 +415,9 @@ impl MemorySink {
 
 #[async_trait]
 impl Sink for MemorySink {
-    /// The reference sink follows the Delta contract.
+    /// The reference sink follows the Delta contract, whatever it is told to answer.
     fn kind(&self) -> SinkKind {
-        SinkKind::Delta
+        self.kind
     }
 
     fn capabilities(&self) -> &SinkCapabilities {

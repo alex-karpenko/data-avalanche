@@ -28,7 +28,9 @@ believing it owns the pipeline. Two more rules close that:
   holder has stopped before anyone else starts.
 - **The epoch fence.** Each lease term has an epoch, and every Delta commit carries the epoch of
   the term that wrote it. A commit from an older term than the table's last one is refused, and the
-  node that tried stops the pipeline at once.
+  node that tried stops the pipeline at once. A pipeline that writes [change
+  files](/data-avalanche/configuration/sink/) also raises its epoch each time its node starts the
+  worker again: the lease stays with the node.
 
 In the pipeline's own state, the position, the snapshots, the table schemas, the halts and the
 snapshot jobs have no epoch. A node asks whether it still holds the lease right before each write of

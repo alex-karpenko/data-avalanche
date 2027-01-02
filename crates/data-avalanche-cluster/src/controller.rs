@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use data_avalanche_config::{Attention, Pipeline};
+use data_avalanche_config::{Attention, Pipeline, SinkType};
 use data_avalanche_core::{
     CommitCost, SchemaChange, Sink, SourceConnector, SourceDetail, SourceError, SourcePosition,
     TableRef,
@@ -614,6 +614,15 @@ fn now_micros() -> i64 {
     i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
 }
 
+/// Whether each worker of a lease term needs an epoch of its own (DA-SINK-28). A change file's
+/// name holds the append's sequence and the epoch, and a worker that was cut off may still have
+/// an upload in flight: under the same epoch the next one's file, a longer log for the same
+/// sequence, and the late one would have one name. Delta's transactions and Kafka's producer
+/// fence an earlier worker themselves.
+fn epoch_per_worker(sink: SinkType) -> bool {
+    sink == SinkType::ObjectStore
+}
+
 /// A running worker.
 struct Running {
     handle: WorkerHandle,
@@ -924,12 +933,14 @@ impl PipelineController {
 
     async fn reconcile(
         &mut self,
-        run: LeaseRun,
+        mut run: LeaseRun,
         jumped: bool,
         target: &mut watch::Receiver<Target>,
     ) -> Left {
         let mut jumped = jumped;
         let mut worker: Option<Running> = None;
+        // A worker has run in this term.
+        let mut ran = false;
         let mut error: Option<Failure> = None;
         let mut dumped = false;
         let mut retry: Option<(Instant, String)> = None;
@@ -1225,16 +1236,31 @@ impl PipelineController {
                         self.observe(w, &mut pending);
                     }
                 }
-                Event::Start(permit) => match self.start(&run, &reader_ended, permit) {
-                    Ok(w) => worker = Some(w),
-                    Err(e) => {
-                        tracing::error!(pipeline = %self.pipeline.name, "pipeline in ERROR: {e}");
-                        error = Some(Failure {
-                            error: e,
-                            code: None,
-                        });
+                Event::Start(permit) => {
+                    if ran && epoch_per_worker(self.pipeline.sink.kind) {
+                        run = match self.raise(run).await {
+                            Ok(run) => run,
+                            // Whose lease it is now is unknown: the next claim finds out.
+                            Err(why) => {
+                                tracing::warn!(pipeline = %self.pipeline.name, "no new epoch for the next worker: {why}");
+                                return Left::Lost;
+                            }
+                        };
                     }
-                },
+                    match self.start(&run, &reader_ended, permit) {
+                        Ok(w) => {
+                            ran = true;
+                            worker = Some(w);
+                        }
+                        Err(e) => {
+                            tracing::error!(pipeline = %self.pipeline.name, "pipeline in ERROR: {e}");
+                            error = Some(Failure {
+                                error: e,
+                                code: None,
+                            });
+                        }
+                    }
+                }
                 Event::Due => {}
                 Event::Poll => {
                     desired = self.desired().await.or(desired);
@@ -1387,6 +1413,44 @@ impl PipelineController {
                 None
             }
         }
+    }
+
+    /// The same lease under the next epoch, for the next worker ([`epoch_per_worker`]). Not a
+    /// new term: no lease event. On a failure the renewer is stopped and the lease is left to be
+    /// claimed again, by this node or another.
+    async fn raise(&self, run: LeaseRun) -> Result<LeaseRun, String> {
+        let held = match run.stop().await {
+            RenewEnd::Stopped(held) => held,
+            RenewEnd::Lost { reason } => {
+                self.lost(&reason);
+                return Err(reason);
+            }
+        };
+        // Counted from before the write is sent, as a claim's.
+        let sent = Instant::now();
+        let timing = self.settings.timing;
+        // A write unanswered at the deadline it would give proves no lease.
+        let lease = tokio::time::timeout_at(
+            timing.deadline(sent),
+            self.leases
+                .take_over(&held, &self.holder, timing.duration, Timestamp::now()),
+        )
+        .await
+        .map_err(|_| "the lease's write got no answer".to_owned())?
+        .map_err(|e| e.to_string())?;
+        tracing::info!(
+            pipeline = %self.pipeline.name,
+            owner_epoch = lease.doc.owner_epoch,
+            "a new epoch for the next worker"
+        );
+        Ok(LeaseRun::start(
+            self.leases.clone(),
+            lease,
+            self.holder.clone(),
+            timing,
+            sent,
+            Arc::clone(&self.metrics),
+        ))
     }
 
     /// `reader_ended`: the term's [`WorkerDeps::reader_ended`].
@@ -1994,7 +2058,8 @@ fn job_event(name: &str, job: &SnapshotJobDoc) -> Option<(&'static str, EventSev
 
 #[cfg(test)]
 mod tests {
-    use data_avalanche_core::{SinkError, SourceError, TableRef};
+    use data_avalanche_config::SinkType;
+    use data_avalanche_core::{SinkError, SinkKind, SourceError, TableRef};
     use data_avalanche_pipeline::{HookAction, HookPoint};
     use data_avalanche_state::Action;
     use data_avalanche_testkit::{FakeTxn, Method, SinkOp};
@@ -3833,6 +3898,123 @@ mod tests {
         f.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
         f.source.commit(FakeTxn::new().insert(&t("a"), row(1)));
         eventually("the row lands after a rerun", || f.ids("a") == [1]).await;
+    }
+
+    /// An `object_store` pipeline `p` over `f`'s sink, and `f` answering for one.
+    fn change_files() -> (TestFactory, Pipeline) {
+        let mut f = TestFactory::new(&["a"]);
+        f.sink = f.sink.of_kind(SinkKind::ObjectStore);
+        let mut p = pipeline();
+        p.sink.kind = SinkType::ObjectStore;
+        (f, p)
+    }
+
+    /// A worker of a change-file sink never shares its epoch with one that ran before it
+    /// (DA-SINK-28): each restart raises the lease's, which goes on being renewed, and no lease
+    /// event says the pipeline changed hands.
+    #[tokio::test(start_paused = true)]
+    async fn each_worker_of_a_change_file_sink_has_its_own_epoch() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let (f, p) = change_files();
+        let (mut n, events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        assert_eq!(n.status.borrow().owner_epoch, Some(1));
+        for epoch in [2_u32, 3] {
+            n.updates
+                .send(Update::Restart(Box::new(p.clone()), docs.clone()))
+                .unwrap();
+            until(&mut n.status, "running under the next epoch", |s| {
+                s.owner_epoch == Some(epoch.into()) && s.actual == Some(Actual::Running)
+            })
+            .await;
+            let id = i64::from(epoch);
+            f.source.commit(FakeTxn::new().insert(&t("a"), row(id)));
+            eventually("the row lands", || f.ids("a").contains(&id)).await;
+            assert_eq!(
+                f.sink.marker(&t("a")).unwrap().owner_epoch,
+                u64::from(epoch)
+            );
+        }
+        tokio::time::sleep(timing().duration * 2).await;
+        assert_eq!(n.status.borrow().owner_epoch, Some(3), "renewed on");
+        assert_eq!(n.status.borrow().lease, Some(RenewState::Held));
+        assert_eq!(f.builds(), 3);
+        let seen = events_until(&events, "the lease acquired", |e| {
+            e.iter().any(|(kind, _)| kind == "lease.acquired")
+        })
+        .await;
+        let lease: Vec<&str> = seen
+            .iter()
+            .filter_map(|(kind, _)| kind.starts_with("lease.").then_some(kind.as_str()))
+            .collect();
+        assert_eq!(lease, ["lease.acquired"]);
+    }
+
+    /// The lease taken by another node while a restart raises its epoch: this node lets go, and
+    /// no second worker runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_that_can_t_raise_the_epoch_gives_the_lease_up() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let (f, p) = change_files();
+        let (mut n, _events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        let ls = leases(&store);
+        let seen = ls.observe("p").await.unwrap().unwrap();
+        ls.take_over(
+            &seen,
+            &holder("n2"),
+            timing().duration,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+        n.updates
+            .send(Update::Restart(Box::new(p), docs.clone()))
+            .unwrap();
+        until(&mut n.status, "standby", |s| {
+            matches!(&s.actual, Some(Actual::Standby { .. }))
+        })
+        .await;
+        assert_eq!(f.builds(), 1);
+    }
+
+    /// A raise whose write lands and loses its answer, or never answers: the lease is claimed
+    /// again, and the one next worker runs under a later epoch still.
+    #[tokio::test(start_paused = true)]
+    async fn a_raise_with_no_answer_claims_the_lease_again() {
+        for (fault, epoch) in [
+            (
+                Fault {
+                    kind: Kind::Transient,
+                    lands: true,
+                },
+                3,
+            ),
+            (
+                Fault {
+                    kind: Kind::Hang,
+                    lands: false,
+                },
+                2,
+            ),
+        ] {
+            let store = ScriptedStore::new();
+            let docs = pipeline_docs();
+            let (f, p) = change_files();
+            let (mut n, _events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
+            until(&mut n.status, "running", is(Actual::Running)).await;
+            store.fail_next(fault);
+            n.updates
+                .send(Update::Restart(Box::new(p), docs.clone()))
+                .unwrap();
+            until(&mut n.status, "running under a later epoch", |s| {
+                s.owner_epoch == Some(epoch) && s.actual == Some(Actual::Running)
+            })
+            .await;
+            assert_eq!(f.builds(), 2, "{fault:?}");
+        }
     }
 
     /// A reload that moves the state documents: the restart writes its status at the new
