@@ -500,10 +500,20 @@ impl<'c> Session<'c> {
         let ended = self.event_loop().await;
         // The chunk reads still out are aborted: the next session reads again from the cursors.
         self.snaps.reads.abort_all();
+        // One that panicked before the loop took it is still to be told (DA-CLUS-18). The
+        // session's own error, and its writer's, come first.
+        let mut read_panicked = None;
+        while let Some(read) = self.snaps.reads.join_next().await {
+            if let Err(e) = read
+                && e.is_panic()
+            {
+                read_panicked = Some(WorkerError::panicked("a chunk read", e));
+            }
+        }
         match ended {
             Ok(end) => {
                 let end = self.finish(end).await?;
-                Ok(end)
+                read_panicked.map_or(Ok(end), Err)
             }
             Err(e) => {
                 self.writer.abort();
@@ -651,10 +661,10 @@ impl<'c> Session<'c> {
                     self.wal_lag(read.expect("not empty"))?;
                 }
                 read = self.detail_read.join_next(), if !self.detail_read.is_empty() => {
-                    self.source_detail(read.expect("not empty"));
+                    self.source_detail(read.expect("not empty"))?;
                 }
                 read = self.added_read.join_next(), if !self.added_read.is_empty() => {
-                    self.added_tables(read.expect("not empty"));
+                    self.added_tables(read.expect("not empty"))?;
                 }
                 _ = async { rescan.as_mut().expect("guarded").tick().await },
                     if rescan.is_some() && self.rescan.is_none() && !parked =>
@@ -1270,11 +1280,7 @@ impl<'c> Session<'c> {
         &mut self,
         read: Result<Result<Option<RetainedLog>, SourceError>, JoinError>,
     ) -> Result<(), WorkerError> {
-        let read = read.map_err(|e| {
-            protocol(format!(
-                "the heartbeat's read ended without its answer: {e}"
-            ))
-        })?;
+        let read = read.map_err(|e| WorkerError::panicked("the heartbeat's read", e))?;
         let retained = match read {
             Ok(retained) => retained,
             Err(e) if e.is_transient() => {
@@ -1318,25 +1324,39 @@ impl<'c> Session<'c> {
 
     /// A heartbeat's read of the source's detail came back: the status takes it, with when. A
     /// failed read keeps the last one, whose time then says how old it is.
-    fn source_detail(&self, read: Result<Result<Option<SourceDetail>, SourceError>, JoinError>) {
+    fn source_detail(
+        &self,
+        read: Result<Result<Option<SourceDetail>, SourceError>, JoinError>,
+    ) -> Result<(), WorkerError> {
         match read {
             Ok(Ok(detail)) => self.core.update(|st| {
                 st.source = detail;
                 st.source_read_at = Some(jiff::Timestamp::now());
             }),
             Ok(Err(e)) => tracing::debug!(error = %e, "the source's detail can't be read"),
+            Err(e) if e.is_panic() => {
+                return Err(WorkerError::panicked("the source's detail read", e));
+            }
             Err(e) => tracing::debug!(error = %e, "the source's detail read ended"),
         }
+        Ok(())
     }
 
     /// A heartbeat's look for new tables came back. A failed one is the next heartbeat's to try
     /// again: whether the source answers is the watchdog's (`retained`).
-    fn added_tables(&mut self, read: Result<Result<Vec<TableRef>, SourceError>, JoinError>) {
+    fn added_tables(
+        &mut self,
+        read: Result<Result<Vec<TableRef>, SourceError>, JoinError>,
+    ) -> Result<(), WorkerError> {
         match read {
             Ok(Ok(tables)) => self.added = tables,
             Ok(Err(e)) => tracing::warn!("looking for tables added to the source: {e}"),
+            Err(e) if e.is_panic() => {
+                return Err(WorkerError::panicked("the look for new tables", e));
+            }
             Err(e) => tracing::warn!("the look for tables added to the source ended: {e}"),
         }
+        Ok(())
     }
 
     /// The schema a snapshot reads `table` under: a streamed table's, or a copy's.
@@ -2890,6 +2910,67 @@ mod tests {
         let (end, ()) = tokio::join!(s.run(), driver);
         assert!(matches!(end.unwrap(), End::Exit(Exit::Drained)));
         assert_eq!(w.ids("a"), [1, 2]);
+    }
+
+    /// A panic in one of the heartbeat's reads ends the session like any task of the worker's
+    /// (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_panicked_heartbeat_read_ends_the_session() {
+        let mut ends = vec![];
+        for method in [Method::Retained, Method::Detail, Method::AddedTables] {
+            let w = World::new(&["a"]);
+            w.started(&["a"]).await;
+            let p = pipeline("", "flush: { seconds: 0 }", "");
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            core.settings.heartbeat = Duration::from_millis(5);
+            w.source.panic_in(method);
+            let s = Session::open(&mut core).await.unwrap().unwrap();
+            ends.push(
+                match tokio::time::timeout(Duration::from_secs(1), s.run()).await {
+                    Ok(Err(e @ WorkerError::Panicked { .. })) => e.to_string(),
+                    other => format!("{method:?}: {other:?}"),
+                },
+            );
+        }
+        assert_eq!(
+            ends,
+            [
+                "the heartbeat's read panicked: Retained panicked",
+                "the source's detail read panicked: Detail panicked",
+                "the look for new tables panicked: AddedTables panicked",
+            ]
+        );
+    }
+
+    /// A chunk read that panicked and wasn't taken before the session ended is told all the same,
+    /// unless the session has an error of its own (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_chunk_read_that_panicked_unread_is_told_as_the_session_ends() {
+        for fails in [false, true] {
+            let w = World::new(&["a"]);
+            w.started(&["a"]).await;
+            let p = pipeline("", "flush: { seconds: 3600 }", "");
+            let (mut core, _control, _status) = w.core(&p, &["a"]);
+            let mut s = Session::open(&mut core).await.unwrap().unwrap();
+            let read = s.snaps.reads.spawn(async { panic!("boom") });
+            wait_until("the read is gone", || read.is_finished()).await;
+            if fails {
+                s.pending_schemas
+                    .push((SourcePosition::MySqlGtid(Default::default()), schema("a")));
+            }
+            // The drain ends the session before the loop takes any read.
+            s.draining = true;
+            let end = s.run().await;
+            if fails {
+                assert!(matches!(end, Err(WorkerError::Accumulator(_))), "{end:?}");
+            } else {
+                assert!(
+                    matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                        if e.to_string() == "a chunk read panicked: boom"),
+                    "{end:?}"
+                );
+            }
+        }
     }
 
     /// A source that stops answering (a frozen server, DA-SRC-16): the stream is silent and the

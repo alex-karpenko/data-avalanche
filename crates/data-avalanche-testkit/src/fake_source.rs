@@ -58,6 +58,8 @@ pub enum Method {
     Prepare,
     ResetPosition,
     Retained,
+    /// `detail`.
+    Detail,
     CurrentPosition,
     InFlight,
     RowEstimates,
@@ -1502,6 +1504,7 @@ impl SourceConnector for FakeSource {
     }
 
     async fn detail(&self) -> Result<Option<SourceDetail>, SourceError> {
+        self.take_fault(Method::Detail)?;
         Ok(self.db().detail.clone())
     }
 

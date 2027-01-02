@@ -1108,7 +1108,7 @@ impl PipelineController {
                     let ended =
                         ended.unwrap_or_else(|e| Err(WorkerError::panicked("the worker", e)));
                     panicked = match &ended {
-                        Err(WorkerError::Panicked { .. }) if progressed => 1,
+                        Err(WorkerError::Panicked { .. }) if progressed => 0,
                         Err(WorkerError::Panicked { .. }) => panicked + 1,
                         _ => 0,
                     };
@@ -3759,8 +3759,8 @@ mod tests {
     }
 
     /// A panic reruns the worker; the third in a row without a durable checkpoint puts the
-    /// pipeline in `ERROR`, with the panic's message (DA-CLUS-18). One that streamed on counts
-    /// from the start, and so does the count after an operator's restart.
+    /// pipeline in `ERROR`, with the panic's message (DA-CLUS-18). One that streamed on doesn't
+    /// count, and a reload's restart starts the count again.
     #[tokio::test(start_paused = true)]
     async fn panics_in_a_row_end_in_an_error() {
         let store = ScriptedStore::new();
@@ -3775,7 +3775,9 @@ mod tests {
             until(&mut n.status, "running", is(Actual::Running)).await;
         }
         assert_eq!(f.builds(), 5);
-        f.sink.fail(SinkOp::Commit, None, 3, || panic!("boom"));
+        // The first of these follows a run that streamed on, so it doesn't count: the third
+        // worker after it ends the pipeline.
+        f.sink.fail(SinkOp::Commit, None, 4, || panic!("boom"));
         f.source.commit(FakeTxn::new().insert(&t("a"), row(5)));
         until(&mut n.status, "error", |s| {
             matches!(&s.actual, Some(Actual::Error { .. }))
@@ -3788,9 +3790,9 @@ mod tests {
             (error.as_str(), code),
             ("the sink writer panicked: boom, 3 runs in a row", None)
         );
-        let builds = f.builds();
+        assert_eq!(f.builds(), 8, "three runs after the one that streamed on");
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(f.builds(), builds, "no rerun in ERROR");
+        assert_eq!(f.builds(), 8, "no rerun in ERROR");
         f.sink.fail(SinkOp::Commit, None, 2, || panic!("boom"));
         n.updates
             .send(Update::Restart(Box::new(pipeline()), docs.clone()))
@@ -3801,8 +3803,8 @@ mod tests {
         .await;
     }
 
-    /// A panic of the worker's own task counts like one of the writer's, and a pause and resume
-    /// between two starts the count again.
+    /// A panic of the worker's own task counts like one of the writer's. A requested restart, and
+    /// a pause and resume, start the count again.
     #[tokio::test(start_paused = true)]
     async fn a_panicked_worker_task_counts_until_the_desired_state_changes() {
         let store = ScriptedStore::new();
@@ -3821,9 +3823,7 @@ mod tests {
         assert_eq!(f.builds(), 3);
 
         f.sink.fail(SinkOp::TableState, None, 2, || panic!("boom"));
-        n.updates
-            .send(Update::Restart(Box::new(pipeline()), docs.clone()))
-            .unwrap();
+        docs.request(Action::Restart, asked("r1")).await.unwrap();
         eventually("two panics, then a third worker", || f.builds() == 6).await;
         until(&mut n.status, "running", is(Actual::Running)).await;
         docs.set_desired_state(DesiredState::Paused).await.unwrap();
