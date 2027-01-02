@@ -6,7 +6,7 @@
 //! soft-drop and a rename adds the new column (both `Degraded`), a type change is `Unsupported`.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow_row::{OwnedRow, RowConverter, SortField};
@@ -268,7 +268,7 @@ impl MemorySink {
     }
 
     /// The next `times` calls of `op` (for `table`, or any table) fail with `error()` and change
-    /// nothing.
+    /// nothing. An `error` that panics makes the call panic.
     pub fn fail(
         &self,
         op: SinkOp,
@@ -290,7 +290,7 @@ impl MemorySink {
     ) {
         self.faults
             .lock()
-            .expect("no test panics while holding the lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .push(Fault {
                 op,
                 table: table.cloned(),
@@ -301,10 +301,8 @@ impl MemorySink {
     }
 
     fn fault(&self, op: SinkOp, table: &TableRef) -> Result<(), SinkError> {
-        let mut faults = self
-            .faults
-            .lock()
-            .expect("no test panics while holding the lock");
+        // An `error` that panics leaves the lock poisoned, the faults as they should be.
+        let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(f) = faults
             .iter_mut()
             .find(|f| f.op == op && f.remaining > 0 && f.table.as_ref().is_none_or(|t| t == table))

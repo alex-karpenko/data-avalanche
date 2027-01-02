@@ -6855,6 +6855,51 @@ mod tests {
         }
     }
 
+    /// A panic in the writer, while the stream runs or after the drain's last flush, and one in a
+    /// chunk read, ends the worker with its message: it isn't a drain that lost a flush
+    /// (DA-CLUS-18), nor a protocol error, and the worker may run again.
+    #[tokio::test]
+    async fn a_panicked_task_ends_the_worker_as_a_panic() {
+        let panicked = |end: Result<Exit, WorkerError>, task: &str, message: &str| match end {
+            Err(e @ WorkerError::Panicked { .. }) => {
+                assert_eq!(e.recovery(), crate::Recovery::Retry);
+                assert_eq!(e.to_string(), format!("{task} panicked: {message}"));
+            }
+            other => panic!("{other:?}"),
+        };
+        for flush in ["flush: { seconds: 0 }", "flush: { seconds: 3600 }"] {
+            let w = streaming().await;
+            w.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            let end = run_with(
+                &crate::test_support::pipeline("", flush, ""),
+                deps(&w),
+                async |h| {
+                    let mut st = h.status.clone();
+                    let read = Some(w.source.wal_end());
+                    let _ = st.wait_for(|s| s.read == read).await;
+                },
+            )
+            .await;
+            panicked(end, "the sink writer", "boom");
+            assert_eq!(w.ids("a"), Vec::<i64>::new());
+            let (end, _) = run(&w, &mode("mode: never"), async |status| {
+                streamed(&status, &w).await
+            })
+            .await;
+            assert_eq!(end.unwrap(), Exit::Drained);
+            assert_eq!(w.ids("a"), [1], "the next run reads it again");
+        }
+        let w = World::new(&["a"]);
+        w.source.load(&t("a"), rows(1..=3));
+        w.source.panic_in(Method::ReadChunk);
+        let end = run_with(&mode("mode: initial"), deps(&w), async |h| {
+            h.control.closed().await;
+        })
+        .await;
+        panicked(end, "a chunk read", "ReadChunk panicked");
+    }
+
     /// The catalog down for longer than `augment_attempts` as a schema change arrives halts
     /// nothing (DA-SCHEMA-11): the stream is read again from the checkpoint until the catalog
     /// answers, and the change is applied then. The same at a fresh start's baseline.

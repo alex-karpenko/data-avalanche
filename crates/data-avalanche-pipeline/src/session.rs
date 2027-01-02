@@ -196,11 +196,32 @@ fn protocol(detail: String) -> WorkerError {
 
 /// The session's writer task, aborted when the session is dropped: a worker cut off mid-flush
 /// (its task aborted, say past `drain_timeout`) leaves no writer committing on its own.
-struct WriterTask(JoinHandle<()>);
+/// `None` once its end was waited for.
+struct WriterTask(Option<JoinHandle<()>>);
+
+impl WriterTask {
+    fn abort(&self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+
+    /// Waits for the writer to end: its panic, if that is how it ended. A panicked writer reports
+    /// nothing, its events just end, so every end of a session asks here (DA-CLUS-18).
+    async fn panicked(&mut self) -> Option<WorkerError> {
+        // Waited for in place: a session dropped meanwhile still aborts it.
+        let ended = self.0.as_mut()?.await;
+        self.0 = None;
+        match ended {
+            Err(e) if e.is_panic() => Some(WorkerError::panicked("the sink writer", e)),
+            _ => None,
+        }
+    }
+}
 
 impl Drop for WriterTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort();
     }
 }
 
@@ -443,7 +464,7 @@ impl<'c> Session<'c> {
             stream,
             jobs,
             events,
-            writer: WriterTask(writer),
+            writer: WriterTask(Some(writer)),
             writer_degraded,
             permits: Arc::new(Semaphore::new(rows)),
             queued: VecDeque::new(),
@@ -485,7 +506,9 @@ impl<'c> Session<'c> {
                 Ok(end)
             }
             Err(e) => {
-                self.writer.0.abort();
+                self.writer.abort();
+                // The writer may have panicked before the failure that ends the session here.
+                let e = self.writer.panicked().await.unwrap_or(e);
                 close_stream(self.stream).await;
                 Err(e)
             }
@@ -530,8 +553,13 @@ impl<'c> Session<'c> {
                 }
             }
         }
+        // A writer that panicked left its jobs not durable: the drain didn't happen.
+        let panic = self.writer.panicked().await;
         close_stream(self.stream).await;
-        Ok(end)
+        match panic {
+            Some(e) => Err(e),
+            None => Ok(end),
+        }
     }
 
     async fn event_loop(&mut self) -> Result<End, WorkerError> {
@@ -600,10 +628,10 @@ impl<'c> Session<'c> {
                 }
                 read = self.snaps.reads.join_next(), if !self.snaps.reads.is_empty() && !parked => {
                     // Nothing aborts a read while the loop runs: one that ended without its
-                    // chunk panicked, a bug, which ends the worker like the writer's.
-                    let read = read.expect("not empty").map_err(|e| {
-                        protocol(format!("a chunk read ended without its chunk: {e}"))
-                    })?;
+                    // chunk panicked, which ends the worker like the writer's.
+                    let read = read
+                        .expect("not empty")
+                        .map_err(|e| WorkerError::panicked("a chunk read", e))?;
                     if let Some(end) = self.chunk_read(read).await? {
                         return Ok(end);
                     }
@@ -710,7 +738,11 @@ impl<'c> Session<'c> {
 
     async fn writer_event(&mut self, ev: Option<WriterEvent>) -> Result<Option<End>, WorkerError> {
         match ev {
-            None => Err(protocol("the sink writer ended".into())),
+            None => Err(self
+                .writer
+                .panicked()
+                .await
+                .unwrap_or_else(|| protocol("the sink writer ended".into()))),
             Some(WriterEvent::Failed(e)) => Err(e),
             Some(WriterEvent::Halted(h)) => {
                 self.acc.halt_table(&h.table);
@@ -2532,6 +2564,48 @@ mod tests {
         );
     }
 
+    /// A drain that ends the session without waiting for the flush in the writer's hand doesn't
+    /// read as drained when that flush panics (DA-CLUS-18).
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_panics_as_the_session_ends_is_no_drain() {
+        let w = World::with(vec![with_v("a")]);
+        w.started(&["a"]).await;
+        let (mut core, control, _status) = w.core(&re_querying(), &["a"]);
+        core.tuning.source_backoff.first = Duration::from_secs(3600);
+        core.tuning.source_backoff.max = Duration::from_secs(3600);
+        let s = Session::open(&mut core).await.unwrap().unwrap();
+        w.sink.hold_commits();
+        w.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), v_row(1, "old", "0")));
+        let driver = async {
+            wait_until("the insert waits in the sink", || {
+                w.sink.waiting_commits() == 1
+            })
+            .await;
+            w.source.fail(
+                Method::FetchRows,
+                SourceError::Transient("connection reset".into()),
+            );
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), toasted(1, "1")));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.send(Command::Drain);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            w.sink.release_commits();
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(s.run(), driver)
+        })
+        .await
+        .expect("the drain ends the wait");
+        assert!(
+            matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                if e.to_string() == "the sink writer panicked: boom"),
+            "{end:?}"
+        );
+    }
+
     /// A table whose re_query fetch keeps failing: the streak's first commit tries three times
     /// and warns; the next tries once, with no backoff, and warns nothing more. A fetch that
     /// succeeds ends the streak: the next failure tries three times and warns again, a warning
@@ -3235,6 +3309,30 @@ mod tests {
             .fail(SinkOp::Evolve, Some(&t("a")), 1, || SinkError::Permanent {
                 reason: "evolved".into(),
             });
+    }
+
+    /// A session that fails for a reason of its own after its writer panicked, before it read
+    /// that the writer is gone, ends with the panic (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_failing_session_still_tells_its_writers_panic() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        let p = pipeline("", "flush: { seconds: 3600 }", "");
+        let (mut core, _control, _status) = w.core(&p, &["a"]);
+        let mut s = Session::open(&mut core).await.unwrap().unwrap();
+        let gone = tokio::spawn(async { panic!("boom") });
+        wait_until("the writer is gone", || gone.is_finished()).await;
+        s.writer.0 = Some(gone);
+        // The drain's flush meets a position it can't compare, before any event is read.
+        s.pending_schemas
+            .push((SourcePosition::MySqlGtid(Default::default()), schema("a")));
+        s.draining = true;
+        let end = s.run().await;
+        assert!(
+            matches!(&end, Err(e @ WorkerError::Panicked { .. })
+                if e.to_string() == "the sink writer panicked: boom"),
+            "{end:?}"
+        );
     }
 
     /// DA-OPS-17: the writer's recovery clears only its own `degraded` (a retry's shown since

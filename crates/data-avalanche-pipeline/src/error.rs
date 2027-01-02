@@ -6,6 +6,7 @@ use data_avalanche_core::{
 use data_avalanche_state::StateError;
 use data_avalanche_storage::StoreError;
 use thiserror::Error;
+use tokio::task::JoinError;
 
 use crate::hooks::HookPoint;
 
@@ -71,6 +72,9 @@ pub enum WorkerError {
     /// The commit guard refused a commit or a write: the lease is no longer held.
     #[error("the lease is no longer held: this worker stops before its next commit")]
     LeaseLost,
+    /// A task of the worker panicked: a bug, or a dependency's. What it had in hand isn't durable.
+    #[error("{task} panicked: {message}")]
+    Panicked { task: String, message: String },
     /// A drain was asked while a call was being retried: the run ends as drained.
     #[error("the worker was asked to stop while it retried")]
     Stopped,
@@ -120,6 +124,7 @@ impl WorkerError {
                 StoreError::Transient { .. } | StoreError::Contention { .. },
             ))
             | Self::Contended { .. }
+            | Self::Panicked { .. }
             | Self::Stopped => Recovery::Retry,
             Self::Source(e)
                 if e.is_transient()
@@ -137,6 +142,24 @@ impl WorkerError {
             | Self::WalLag { .. }
             | Self::Accumulator(_)
             | Self::Crashed(_) => Recovery::Error,
+        }
+    }
+}
+
+impl WorkerError {
+    /// `task` ended with `e`: its panic's message.
+    pub fn panicked(task: &str, e: JoinError) -> Self {
+        let message = match e.try_into_panic() {
+            Ok(p) => p
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".into()),
+            Err(e) => e.to_string(),
+        };
+        Self::Panicked {
+            task: task.to_owned(),
+            message,
         }
     }
 }
@@ -244,6 +267,13 @@ mod tests {
                 Recovery::Lease,
             ),
             (WorkerError::LeaseLost, Recovery::Lease),
+            (
+                WorkerError::Panicked {
+                    task: "the sink writer".into(),
+                    message: "boom".into(),
+                },
+                Recovery::Retry,
+            ),
             (WorkerError::Refused("iceberg".into()), Recovery::Error),
             (
                 WorkerError::Source(SourceError::Permanent("privilege".into())),

@@ -193,6 +193,10 @@ pub struct ControllerSettings {
 /// (DA-SRC-34) resets every table's marker at each run and streams nothing.
 pub const SOURCE_CHANGES_IN_A_ROW: u32 = 3;
 
+/// The panics in a row, none of the runs with a durable checkpoint past the one it started from,
+/// that put the pipeline in `ERROR`.
+const PANICS_IN_A_ROW: u32 = 3;
+
 /// How long after the server change counted before another one still counts toward
 /// [`SOURCE_CHANGES_IN_A_ROW`]. An alternation reruns within the restart backoff (a minute at
 /// most); genuine failovers come further apart and start the count again (DA-SRC-38). The
@@ -935,6 +939,10 @@ impl PipelineController {
         // before (DA-SRC-38), and when the last ended.
         let mut changed: u32 = 0;
         let mut changed_at: Option<Instant> = None;
+        // The runs in a row that ended in a panic, none with such a checkpoint either, and the
+        // desired state they are counted under.
+        let mut panicked: u32 = 0;
+        let mut counted_under: Option<DesiredState> = None;
         // The lag's start across this term's workers: what one read and didn't make durable still
         // counts while none runs and while the next one reads it again (I2).
         let mut pending = Lag::default();
@@ -966,6 +974,11 @@ impl PipelineController {
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         poll.tick().await;
         loop {
+            // The operator has acted since: the panics before don't count against what follows.
+            if desired != counted_under {
+                counted_under = desired;
+                panicked = 0;
+            }
             if desired == Some(DesiredState::Stopped) {
                 if let Some(w) = worker.take() {
                     // Cut off or not, the worker and its writer are gone: the lease stays held.
@@ -1092,11 +1105,13 @@ impl PipelineController {
                         let st = w.handle.status.borrow();
                         st.checkpoint.is_some() && st.checkpoint != st.started_from
                     };
-                    let ended = ended.unwrap_or_else(|e| {
-                        Err(WorkerError::Refused(format!(
-                            "the worker task ended abnormally: {e}"
-                        )))
-                    });
+                    let ended =
+                        ended.unwrap_or_else(|e| Err(WorkerError::panicked("the worker", e)));
+                    panicked = match &ended {
+                        Err(WorkerError::Panicked { .. }) if progressed => 1,
+                        Err(WorkerError::Panicked { .. }) => panicked + 1,
+                        _ => 0,
+                    };
                     let now = Instant::now();
                     let apart =
                         changed_at.is_some_and(|at| now.duration_since(at) > SOURCE_CHANGE_WINDOW);
@@ -1122,6 +1137,17 @@ impl PipelineController {
                                 failure.error
                             );
                             error = Some(failure);
+                        }
+                        // A panic may be a passing one (a race, a dependency's): the worker runs
+                        // again from the checkpoint. One that meets every run is a bug the
+                        // operator has to hear of.
+                        Err(e @ WorkerError::Panicked { .. }) if panicked >= PANICS_IN_A_ROW => {
+                            let why = format!("{e}, {panicked} runs in a row");
+                            tracing::error!(pipeline = %self.pipeline.name, "pipeline in ERROR: {why}");
+                            error = Some(Failure {
+                                error: why,
+                                code: None,
+                            });
                         }
                         Ok(Exit::Dumped) => dumped = true,
                         Ok(Exit::Drained) => {
@@ -1238,6 +1264,7 @@ impl PipelineController {
                         dumped = false;
                         retry = None;
                         failures = 0;
+                        panicked = 0;
                     }
                     if asked.flush {
                         match worker.as_ref() {
@@ -1276,6 +1303,7 @@ impl PipelineController {
                     dumped = false;
                     retry = None;
                     failures = 0;
+                    panicked = 0;
                     desired = self.desired().await;
                 }
                 Event::Update(Update::Remove) => {
@@ -3728,6 +3756,83 @@ mod tests {
             took <= timing().renewal_interval + Duration::from_secs(1),
             "{took:?}: a poll, not the drain timeout"
         );
+    }
+
+    /// A panic reruns the worker; the third in a row without a durable checkpoint puts the
+    /// pipeline in `ERROR`, with the panic's message (DA-CLUS-18). One that streamed on counts
+    /// from the start, and so does the count after an operator's restart.
+    #[tokio::test(start_paused = true)]
+    async fn panics_in_a_row_end_in_an_error() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        for id in 1..=4 {
+            f.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+            f.source.commit(FakeTxn::new().insert(&t("a"), row(id)));
+            eventually("the row lands after a rerun", || f.ids("a").contains(&id)).await;
+            until(&mut n.status, "running", is(Actual::Running)).await;
+        }
+        assert_eq!(f.builds(), 5);
+        f.sink.fail(SinkOp::Commit, None, 3, || panic!("boom"));
+        f.source.commit(FakeTxn::new().insert(&t("a"), row(5)));
+        until(&mut n.status, "error", |s| {
+            matches!(&s.actual, Some(Actual::Error { .. }))
+        })
+        .await;
+        let Some(Actual::Error { error, code }) = n.status.borrow().actual.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (error.as_str(), code),
+            ("the sink writer panicked: boom, 3 runs in a row", None)
+        );
+        let builds = f.builds();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(f.builds(), builds, "no rerun in ERROR");
+        f.sink.fail(SinkOp::Commit, None, 2, || panic!("boom"));
+        n.updates
+            .send(Update::Restart(Box::new(pipeline()), docs.clone()))
+            .unwrap();
+        eventually("the row lands after the restart", || {
+            f.ids("a").contains(&5)
+        })
+        .await;
+    }
+
+    /// A panic of the worker's own task counts like one of the writer's, and a pause and resume
+    /// between two starts the count again.
+    #[tokio::test(start_paused = true)]
+    async fn a_panicked_worker_task_counts_until_the_desired_state_changes() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let f = TestFactory::new(&["a"]);
+        f.sink.fail(SinkOp::TableState, None, 3, || panic!("boom"));
+        let mut n = node("n1", &store, &docs, &f);
+        until(&mut n.status, "error", |s| {
+            matches!(&s.actual, Some(Actual::Error { .. }))
+        })
+        .await;
+        let Some(Actual::Error { error, .. }) = n.status.borrow().actual.clone() else {
+            unreachable!()
+        };
+        assert_eq!(error, "the worker panicked: boom, 3 runs in a row");
+        assert_eq!(f.builds(), 3);
+
+        f.sink.fail(SinkOp::TableState, None, 2, || panic!("boom"));
+        n.updates
+            .send(Update::Restart(Box::new(pipeline()), docs.clone()))
+            .unwrap();
+        eventually("two panics, then a third worker", || f.builds() == 6).await;
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        docs.set_desired_state(DesiredState::Paused).await.unwrap();
+        until(&mut n.status, "paused", is(Actual::Paused)).await;
+        docs.set_desired_state(DesiredState::Running).await.unwrap();
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        f.sink.fail(SinkOp::Commit, None, 1, || panic!("boom"));
+        f.source.commit(FakeTxn::new().insert(&t("a"), row(1)));
+        eventually("the row lands after a rerun", || f.ids("a") == [1]).await;
     }
 
     /// A reload that moves the state documents: the restart writes its status at the new

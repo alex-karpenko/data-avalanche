@@ -291,6 +291,7 @@ struct Db {
     /// [`FakeSource::stall_retained`].
     retained_stalled: bool,
     faults: Vec<(Method, SourceError)>,
+    panics: Vec<Method>,
     hold_reads: bool,
     hold_stream: bool,
     /// [`FakeSource::flood_stream`].
@@ -413,6 +414,7 @@ impl FakeSource {
             detached: false,
             retained_stalled: false,
             faults: vec![],
+            panics: vec![],
             hold_reads: false,
             hold_stream: false,
             flood: false,
@@ -766,6 +768,11 @@ impl FakeSource {
         self.wake.notify_waiters();
     }
 
+    /// The next call of `method` panics.
+    pub fn panic_in(&self, method: Method) {
+        self.db().panics.push(method);
+    }
+
     /// Chunk reads wait, after taking their snapshot, until [`Self::release_reads`].
     pub fn hold_reads(&self) {
         self.db().hold_reads = true;
@@ -979,6 +986,11 @@ impl FakeSource {
 
     fn take_fault(&self, method: Method) -> Result<(), SourceError> {
         let mut db = self.db();
+        if let Some(i) = db.panics.iter().position(|m| *m == method) {
+            db.panics.remove(i);
+            drop(db);
+            panic!("{method:?} panicked");
+        }
         match db.faults.iter().position(|(m, _)| *m == method) {
             Some(i) => Err(db.faults.remove(i).1),
             None => Ok(()),
