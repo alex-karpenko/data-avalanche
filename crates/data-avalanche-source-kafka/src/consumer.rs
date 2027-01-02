@@ -206,13 +206,16 @@ impl<T: Send + 'static> Drop for Detached<T> {
     }
 }
 
-/// Runs a blocking broker call on tokio's blocking pool.
+/// Runs a blocking broker call on tokio's blocking pool. Its panic goes on here: as an error it
+/// would pass for an outage, retried for ever (DA-CLUS-18).
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
 ) -> Result<T, SourceError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| SourceError::Transient(format!("a broker call ended: {e}")))?
+    match tokio::task::spawn_blocking(f).await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(SourceError::Transient(format!("a broker call ended: {e}"))),
+    }
 }
 
 /// The broker-side facts of a control consumer: topics, partitions, watermarks, the cluster id.
@@ -927,6 +930,25 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("never dropped");
+    }
+
+    /// A panic on the blocking pool goes on as one: as an error it would pass for an outage, and
+    /// be retried for ever (DA-CLUS-18).
+    #[tokio::test]
+    async fn a_panic_in_a_blocking_call_goes_on() {
+        let call = tokio::spawn(blocking(|| -> Result<(), SourceError> { panic!("boom") }));
+        let e = call.await.expect_err("not an outage");
+        assert_eq!(e.into_panic().downcast_ref::<&str>(), Some(&"boom"));
+    }
+
+    /// A call the runtime's end cancelled is no panic.
+    #[test]
+    fn a_cancelled_blocking_call_is_transient() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ended = rt.handle().clone();
+        rt.shutdown_background();
+        let e = ended.block_on(blocking(|| Ok(()))).unwrap_err();
+        assert!(e.is_transient(), "{e}");
     }
 
     /// On a current-thread runtime the signal comes from a task of the same runtime: it runs

@@ -25,7 +25,7 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::Value;
 
-use crate::sink::BeforeCommit;
+use crate::sink::{BeforeCommit, blocking};
 use crate::{KafkaSink, KafkaSinkConfig, Sasl, SaslMechanism, Security};
 
 mod acls;
@@ -57,6 +57,25 @@ fn schema_of(table: TableRef, note: bool, keyed: bool) -> TableSchema {
 
 fn spec(keyed: bool) -> TableSpec {
     TableSpec::new(&schema(false, keyed), vec![]).unwrap()
+}
+
+/// A panic on the blocking pool goes on as one: as an error it would pass for an outage, and be
+/// retried for ever (DA-CLUS-18).
+#[tokio::test]
+async fn a_panic_in_a_blocking_call_goes_on() {
+    let call = tokio::spawn(blocking(|| -> () { panic!("boom") }));
+    let e = call.await.expect_err("not an outage");
+    assert_eq!(e.into_panic().downcast_ref::<&str>(), Some(&"boom"));
+}
+
+/// A call the runtime's end cancelled is no panic.
+#[test]
+fn a_cancelled_blocking_call_is_transient() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ended = rt.handle().clone();
+    rt.shutdown_background();
+    let e = ended.block_on(blocking(|| ())).unwrap_err();
+    assert!(e.is_transient(), "{e}");
 }
 
 /// A run's own names: each test's topics and transactional id are its own.

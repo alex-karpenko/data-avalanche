@@ -749,6 +749,62 @@ mod tests {
         assert!(matches!(err, SinkError::Permanent { .. }), "{err}");
     }
 
+    /// A panic in one of delta-rs's own tasks, which it gives as text, goes on as a panic
+    /// (DA-CLUS-18): here a column's function panics while a write's partition is read.
+    #[tokio::test]
+    async fn a_panic_in_a_task_of_delta_rs_goes_on() {
+        use deltalake::datafusion::logical_expr::{Volatility, create_udf};
+        use deltalake::datafusion::prelude::col;
+        let dir = tempfile::tempdir().unwrap();
+        let h = created(&dir).await;
+        let boom = create_udf(
+            "boom",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(|_| panic!("boom")),
+        );
+        let cs = change_set(10, vec![upserts(&full(), &[(1, Some("a"))], None)], vec![]);
+        let snapshot = h.table().snapshot().unwrap();
+        let types = check_columns(&cs, snapshot.schema().as_ref()).unwrap();
+        let batch = merge_source(&cs, &types).unwrap().remove(0);
+        let columns: Vec<Expr> = cs
+            .schema
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "id" => boom.call(vec![col("id")]).alias("id"),
+                name => col(Column::from_name(name)),
+            })
+            .collect();
+        let plan = SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .select(columns)
+            .unwrap()
+            .into_unoptimized_plan();
+        let err = h
+            .table()
+            .clone()
+            .write(vec![])
+            .with_input_plan(plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, deltalake::DeltaTableError::Generic(_)),
+            "{err:?}"
+        );
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::error::sink_error(err)
+        }))
+        .expect_err("not an outage");
+        let message = panic.downcast_ref::<String>().expect("delta-rs's text");
+        assert!(
+            message.ends_with("panicked with message \"boom\""),
+            "{message}"
+        );
+    }
+
     /// A hand-built set without identifier columns (core's `validate` refuses it first) is an
     /// error of the MERGE, not a panic.
     #[tokio::test]

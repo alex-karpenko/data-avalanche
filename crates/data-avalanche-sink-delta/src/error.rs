@@ -3,7 +3,7 @@
 //! storage and network errors included, is `Transient` and the pipeline retries with backoff
 //! (Data-Flow §Sink Commit Failure).
 
-use data_avalanche_core::SinkError;
+use data_avalanche_core::{SinkError, tells_a_panic};
 use deltalake::DeltaTableError;
 use deltalake::kernel::transaction::{CommitConflictError, TransactionError};
 
@@ -27,6 +27,10 @@ fn out_of_memory(text: &str) -> bool {
     text.contains("Resources exhausted")
 }
 
+/// # Panics
+/// On a panic in one of delta-rs's own tasks, which reaches us as `Generic` text: it goes on
+/// here, where every delta-rs error passes, for as an error it would pass for an outage, retried
+/// for ever (DA-CLUS-18).
 pub(crate) fn sink_error(e: DeltaTableError) -> SinkError {
     use CommitConflictError as C;
     use DeltaTableError as E;
@@ -39,6 +43,8 @@ pub(crate) fn sink_error(e: DeltaTableError) -> SinkError {
                  flush fewer rows per commit): {text}"
             ),
         },
+        // Its own panic was reported already, where it happened.
+        E::Generic(text) if tells_a_panic(&text) => std::panic::resume_unwind(Box::new(text)),
         // The conflicts that aren't a lost race: retrying reads the same table and fails again.
         E::Transaction {
             source:

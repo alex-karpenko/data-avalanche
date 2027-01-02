@@ -20,9 +20,9 @@ use data_avalanche_core::position::Lsn;
 use data_avalanche_core::{
     CdcEvent, ChangeStream, Checkpoint, ColumnSchema, ColumnValue, ColumnValueType, HaltReason, Op,
     Row, SchemaHint, SourceError, SourcePosition, SourceSeq, StreamItem, TableRef, TableSchema,
-    TransactionBoundary,
+    TransactionBoundary, tells_a_panic,
 };
-use pgwire_replication::{ReplicationClient, ReplicationEvent};
+use pgwire_replication::{PgWireError, ReplicationClient, ReplicationEvent};
 use tokio_postgres::Client;
 
 use crate::catalog::{load_types, table_key};
@@ -684,6 +684,26 @@ impl PgStream {
     }
 }
 
+/// The client's next event; `at` is the position its errors name. The client tells a panic of
+/// its own worker as text: it goes on as a panic here, for as an error it would pass for an
+/// outage, retried for ever (DA-CLUS-18).
+async fn received(
+    client: &mut ReplicationClient,
+    at: Lsn,
+) -> Result<ReplicationEvent, SourceError> {
+    match client.recv().await {
+        Ok(Some(ev)) => Ok(ev),
+        Ok(None) => Err(SourceError::Transient(
+            "the replication stream ended".into(),
+        )),
+        Err(PgWireError::Task(m)) if tells_a_panic(&m) => {
+            // Its own panic was reported already, where it happened.
+            std::panic::resume_unwind(Box::new(m))
+        }
+        Err(e) => Err(replication_error(e, Some(at.to_string()))),
+    }
+}
+
 #[async_trait]
 impl ChangeStream for PgStream {
     async fn next(&mut self) -> Result<StreamItem, SourceError> {
@@ -693,17 +713,10 @@ impl ChangeStream for PgStream {
             }
             let ev = match &self.inflight {
                 Some(ev) => ev.clone(),
-                None => match self.client.recv().await {
-                    Ok(Some(ev)) => self.inflight.insert(ev).clone(),
-                    Ok(None) => {
-                        return Err(SourceError::Transient(
-                            "the replication stream ended".into(),
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(replication_error(e, Some(self.acknowledged.to_string())));
-                    }
-                },
+                None => {
+                    let ev = received(&mut self.client, self.acknowledged).await?;
+                    self.inflight.insert(ev).clone()
+                }
             };
             self.event(ev).await?;
             self.inflight = None;
@@ -757,6 +770,50 @@ impl ChangeStream for PgStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic of the client's own worker ends the stream as one (DA-CLUS-18). On a runtime
+    /// without I/O the worker panics as it opens its socket.
+    #[test]
+    fn a_panic_in_the_replication_worker_goes_on() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let e = rt.block_on(async {
+            let config = pgwire_replication::ReplicationConfig::new(
+                "127.0.0.1",
+                "u",
+                "p",
+                "d",
+                "slot",
+                "pub",
+            );
+            let mut client = ReplicationClient::connect(config).await.unwrap();
+            tokio::spawn(async move { received(&mut client, Lsn(1)).await })
+                .await
+                .expect_err("not an outage")
+        });
+        let panic = e.into_panic();
+        let message = panic.downcast_ref::<String>().expect("the client's text");
+        assert!(
+            message.starts_with("replication worker panicked: task "),
+            "{message}"
+        );
+    }
+
+    /// Any other end of the worker is still an outage: here it is refused a connection.
+    #[tokio::test]
+    async fn a_replication_worker_that_ends_with_an_error_is_an_outage() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let config =
+            pgwire_replication::ReplicationConfig::new("127.0.0.1", "u", "p", "d", "slot", "pub")
+                .with_port(port);
+        let mut client = ReplicationClient::connect(config).await.unwrap();
+        let e = received(&mut client, Lsn(1)).await.unwrap_err();
+        assert!(e.is_transient(), "{e}");
+    }
 
     fn col(name: &str, key: bool, decode: Decode) -> StreamColumn {
         StreamColumn {

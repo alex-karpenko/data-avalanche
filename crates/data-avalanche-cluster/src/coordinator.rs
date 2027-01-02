@@ -23,7 +23,7 @@ use data_avalanche_telemetry::Metrics;
 use jiff::Timestamp;
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 
 use crate::{
@@ -617,7 +617,7 @@ impl Inner {
             Ok(loaded) => loaded.config,
             Err(report) => return refused(running, lines(&report)),
         };
-        let sets = table_sets(&*d.factory, &running.config, &new).await;
+        let sets = table_sets(&d.factory, &running.config, &new).await;
         let changes = diff(&running.config, &new, &|_, p| {
             sets.get(&p.id).copied().flatten()
         });
@@ -819,7 +819,7 @@ fn summary(changes: &ConfigDiff) -> String {
 /// table set changed, as its source answers now (config §1.2). `None` when either side can't be
 /// resolved: a restart, which is always safe.
 async fn table_sets(
-    factory: &dyn WorkerFactory,
+    factory: &Arc<dyn WorkerFactory>,
     old: &ResolvedConfig,
     new: &ResolvedConfig,
 ) -> BTreeMap<String, Option<bool>> {
@@ -840,9 +840,26 @@ async fn table_sets(
     out
 }
 
+/// [`source_tables`] in a task of its own: this runs in the config watch, and a panic in the
+/// source's code there would stop the node (DA-OPS-20). Dropped, it ends the task.
+async fn resolved(factory: &Arc<dyn WorkerFactory>, p: &Pipeline) -> Option<BTreeSet<TableRef>> {
+    let mut task = JoinSet::new();
+    task.spawn(source_tables(Arc::clone(factory), p.clone()));
+    match task.join_next().await? {
+        Ok(tables) => tables,
+        Err(e) => {
+            tracing::error!(
+                pipeline = %p.name,
+                "resolving the pipeline's tables ended abnormally, so the pipeline restarts: {e}"
+            );
+            None
+        }
+    }
+}
+
 /// The tables `p` names, as its source resolves them now: replicated or halted.
-async fn resolved(factory: &dyn WorkerFactory, p: &Pipeline) -> Option<BTreeSet<TableRef>> {
-    let source = factory.build(p).ok()?.source;
+async fn source_tables(factory: Arc<dyn WorkerFactory>, p: Pipeline) -> Option<BTreeSet<TableRef>> {
+    let source = factory.build(&p).ok()?.source;
     let t = source.resolve_tables().await.ok()?;
     Some(
         t.tables
@@ -917,7 +934,8 @@ mod tests {
     use crate::{Gossip, GossipKey, NodeIdentity, NodeMeta, Parts, Phase};
 
     /// Each build's source holds the tables its `tables.include` names: `public.*` is `a` and
-    /// `b`, `public.<t>` is `t`. Its builds are counted.
+    /// `b`, `public.<t>` is `t`. One that names `boom` panics as it resolves them. Its builds are
+    /// counted.
     #[derive(Debug, Default)]
     struct ByInclude(std::sync::atomic::AtomicUsize);
 
@@ -934,10 +952,13 @@ mod tests {
                     None => vec![],
                 })
                 .collect();
+            let source =
+                data_avalanche_testkit::FakeSource::new(names.iter().map(|t| schema(t)).collect());
+            if names.iter().any(|t| t == "boom") {
+                source.panic_in(data_avalanche_testkit::Method::ResolveTables);
+            }
             Ok(Parts {
-                source: Arc::new(data_avalanche_testkit::FakeSource::new(
-                    names.iter().map(|t| schema(t)).collect(),
-                )),
+                source: Arc::new(source),
                 sink: Arc::new(data_avalanche_testkit::MemorySink::new()),
                 hooks: Arc::new(data_avalanche_pipeline::NoHooks),
             })
@@ -1753,6 +1774,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kinds(&n.reload().await), ["restart p"]);
+    }
+
+    /// A source that panics as it resolves its tables restarts its pipeline, and leaves the
+    /// config watch running: the next generation is adopted (DA-OPS-20).
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_the_source_leaves_the_config_watch_running() {
+        let mut n = lone(&["p"]).await;
+        let ended = n.coordinator.ended();
+        let boom = config_text(&["p"]).replace("[public.*]", "[public.boom]");
+        n.publish_elsewhere(&boom).await;
+        assert_eq!(kinds(&n.reload().await), ["restart p"]);
+        n.publish_elsewhere(&config_text(&["p", "q"])).await;
+        let mut got = kinds(&n.reload().await);
+        got.sort();
+        assert_eq!(got, ["add q", "restart p"]);
+        let waited = tokio::time::timeout(Duration::from_secs(60), ended).await;
+        assert!(waited.is_err(), "the watch runs");
     }
 
     /// Once stopped, for the leave: no generation is adopted, a reload is refused.
