@@ -26,8 +26,8 @@ use data_avalanche_state::{
     PipelineDocs, RemovalDoc, Removals, RequestsDoc, SnapshotJobDoc, StatusDoc,
 };
 use data_avalanche_telemetry::{
-    JobOutcome, Metrics, PipelineLabels, PipelineMetrics, PipelineStatus, RowsRead, SnapshotState,
-    Totals, Written,
+    JobOutcome, LeaseState, Metrics, PipelineLabels, PipelineMetrics, PipelineStatus, RenewFailure,
+    RowsRead, SnapshotState, Totals, Written,
 };
 use jiff::Timestamp;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -1417,7 +1417,9 @@ impl PipelineController {
 
     /// The same lease under the next epoch, for the next worker ([`epoch_per_worker`]). Not a
     /// new term: no lease event. On a failure the renewer is stopped and the lease is left to be
-    /// claimed again, by this node or another.
+    /// claimed again, by this node or another; one found lost is recorded as a renewal records
+    /// it. The write is bounded: while it hangs, the controller hears no update, hand-off or
+    /// shutdown, and holds a start permit.
     async fn raise(&self, run: LeaseRun) -> Result<LeaseRun, String> {
         let held = match run.stop().await {
             RenewEnd::Stopped(held) => held,
@@ -1430,14 +1432,23 @@ impl PipelineController {
         let sent = Instant::now();
         let timing = self.settings.timing;
         // A write unanswered at the deadline it would give proves no lease.
-        let lease = tokio::time::timeout_at(
-            timing.deadline(sent),
+        let deadline = timing.deadline(sent);
+        let written = tokio::time::timeout_at(
+            deadline,
             self.leases
                 .take_over(&held, &self.holder, timing.duration, Timestamp::now()),
         )
         .await
-        .map_err(|_| "the lease's write got no answer".to_owned())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "the lease's write got no answer".to_owned())?;
+        let lease = match written {
+            Ok(lease) => lease,
+            Err(e) => {
+                if e.is_conflict() {
+                    self.lost_to_another(&held.doc.pipeline_id, deadline).await;
+                }
+                return Err(e.to_string());
+            }
+        };
         tracing::info!(
             pipeline = %self.pipeline.name,
             owner_epoch = lease.doc.owner_epoch,
@@ -1451,6 +1462,24 @@ impl PipelineController {
             sent,
             Arc::clone(&self.metrics),
         ))
+    }
+
+    /// After a lease write that conflicted: records the loss, as the renewer does, when the
+    /// lease names another holder or is gone. It still names this one when what moved it was
+    /// this node's own renewal, landed behind a lost answer; unread, nothing is known.
+    async fn lost_to_another(&self, pipeline_id: &str, deadline: Instant) {
+        let reason = match tokio::time::timeout_at(deadline, self.leases.observe(pipeline_id)).await
+        {
+            Ok(Ok(Some(seen))) if !seen.doc.is_held_by(&self.holder) => {
+                "the lease was taken by another holder"
+            }
+            Ok(Ok(None)) => "the lease was deleted",
+            _ => return,
+        };
+        self.metrics.renew_failed(RenewFailure::Lost);
+        self.metrics.lease(LeaseState::Lost);
+        tracing::error!(pipeline = %self.pipeline.name, "lease lost: {reason}");
+        self.lost(reason);
     }
 
     /// `reader_ended`: the term's [`WorkerDeps::reader_ended`].
@@ -3958,7 +3987,7 @@ mod tests {
         let store = ScriptedStore::new();
         let docs = pipeline_docs();
         let (f, p) = change_files();
-        let (mut n, _events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
+        let (mut n, events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
         until(&mut n.status, "running", is(Actual::Running)).await;
         let ls = leases(&store);
         let seen = ls.observe("p").await.unwrap().unwrap();
@@ -3978,6 +4007,58 @@ mod tests {
         })
         .await;
         assert_eq!(f.builds(), 1);
+        // Told as a renewal that finds the same tells it: an alert watches the count.
+        events_until(&events, "the lease lost", |e| {
+            e.iter().any(|(kind, _)| kind == "lease.lost")
+        })
+        .await;
+        let lost = format!(r#"data_avalanche_lease_renew_failures_total{{{P},class="lost"}} 1"#);
+        let text = n.metrics.encode();
+        assert!(line(&text, &lost), "{text}");
+    }
+
+    /// A raise that conflicts with this node's own renewal, one that landed and lost its answer:
+    /// nothing was lost. The lease is claimed again and one worker runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_raise_behind_its_own_landed_renewal_records_no_loss() {
+        let store = ScriptedStore::new();
+        let docs = pipeline_docs();
+        let (f, p) = change_files();
+        let (mut n, events) = recorded_node_of("n1", &store, &docs, &f, p.clone());
+        until(&mut n.status, "running", is(Actual::Running)).await;
+        store.fail_next(Fault {
+            kind: Kind::Transient,
+            lands: true,
+        });
+        let transient =
+            format!(r#"data_avalanche_lease_renew_failures_total{{{P},class="transient"}} 1"#);
+        eventually("the renewal loses its answer", || {
+            line(&n.metrics.encode(), &transient)
+        })
+        .await;
+        n.updates
+            .send(Update::Restart(Box::new(p), docs.clone()))
+            .unwrap();
+        until(&mut n.status, "running under the next epoch", |s| {
+            s.owner_epoch == Some(2) && s.actual == Some(Actual::Running)
+        })
+        .await;
+        assert_eq!(f.builds(), 2);
+        // Claimed again, not raised: the conflict happened.
+        let seen = events_until(&events, "the lease claimed again", |e| {
+            e.iter()
+                .filter(|(kind, _)| kind == "lease.acquired")
+                .count()
+                == 2
+        })
+        .await;
+        assert!(
+            seen.iter().all(|(kind, _)| kind != "lease.lost"),
+            "{seen:?}"
+        );
+        let none = format!(r#"data_avalanche_lease_renew_failures_total{{{P},class="lost"}} 0"#);
+        let text = n.metrics.encode();
+        assert!(line(&text, &none), "{text}");
     }
 
     /// A raise whose write lands and loses its answer, or never answers: the lease is claimed

@@ -192,7 +192,8 @@ pub struct ChartChunk {
     pub scope: ChartScope,
     /// The hour's start.
     pub hour: Timestamp,
-    /// The lease term (`e<epoch>`) or the process (`i<incarnation>`) that sampled it.
+    /// The owner epoch (`e<epoch>`: a lease term; for a change-file pipeline, one worker's run)
+    /// or the process (`i<incarnation>`) that sampled it.
     pub writer: String,
     /// The scope's own series, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
