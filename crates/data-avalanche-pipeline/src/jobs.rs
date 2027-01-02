@@ -392,7 +392,8 @@ mod tests {
 
     use data_avalanche_config::Pipeline;
     use data_avalanche_core::{
-        ColumnSchema, ColumnValue, ColumnValueType as V, HaltReason, Row, SourceError, TableSchema,
+        ColumnSchema, ColumnValue, ColumnValueType as V, HaltReason, Row, SourceError, SourceSeq,
+        StreamItem, TableSchema, position::Lsn,
     };
     use data_avalanche_state::{
         CursorKey, JobCancel, JobStatus, JobTableStatus, SnapshotCursor, SnapshotJobDoc,
@@ -616,12 +617,57 @@ mod tests {
         );
     }
 
+    /// A copy the stream halts mid-replay (a message it can't read) fails in its job at the next
+    /// start, with the halt's reason, and isn't complete; the job's other table is copied.
+    #[tokio::test]
+    async fn a_copy_the_stream_halts_fails_in_its_job() {
+        let w = World::new(&["a", "x"]);
+        w.source.replaying();
+        w.source.outside_config(&t("x"));
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(1, "x"))
+                .insert(&t("x"), row(1, "x")),
+        );
+        established(&w).await;
+        ask(&w, "p~1", &["a", "x"]).await;
+        w.source.inject_item(
+            0,
+            StreamItem::TableHalt {
+                table: t("x"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                reason: HaltReason::NotReplicable {
+                    reason: "a message can't be read".into(),
+                },
+            },
+        );
+        let (end, _) = run(&w, &never(2), async |status| {
+            wait_until("both copies are over", || {
+                status.borrow().snapshots.is_empty()
+            })
+            .await;
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert_ne!(snapshot_status(&w, "x").await, SnapshotStatus::Completed);
+        let (end, st) = run(&w, &never(2), async |status| streamed(&status, &w).await).await;
+        end.unwrap();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        let j = job(&w, "p~1").await;
+        let of = |name: &str| j.tables.iter().find(|j| j.table == t(name)).unwrap();
+        assert_eq!(snapshot_status(&w, "a").await, SnapshotStatus::Completed);
+        assert_eq!(w.ids("a"), [1]);
+        assert_eq!(of("x").status, JobTableStatus::Failed, "{j:?}");
+        let error = of("x").error.clone().unwrap();
+        assert!(error.starts_with("TABLE_NOT_REPLICABLE: "), "{error}");
+    }
+
     /// DA-SRC-32: a source change repositions every table the lake holds, a job's copy too,
     /// which the pipeline neither resolves nor caches: its marker leaves the old server's
     /// positions, so a later copy or stream of it isn't skipped below them.
     #[tokio::test]
     async fn a_source_change_repositions_a_copy_the_pipeline_doesnt_track() {
-        use data_avalanche_core::position::Lsn;
         use data_avalanche_core::{ServerIdentity, Sink, SourcePosition};
         let pg = |timeline| ServerIdentity::Postgres {
             system_identifier: 7,
@@ -792,6 +838,8 @@ mod tests {
                 commit_ts_micros: 0,
                 position: at.clone(),
                 seq: SourceSeq::Pg(Lsn(0)),
+                moved: false,
+                held: Default::default(),
             }],
             &Lineage {
                 source_db: "shop".into(),
@@ -815,6 +863,8 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            moved_unchanged: 0,
+            nulled_unchanged: 0,
         };
         w.sink.commit(cs, marked.clone()).await.unwrap();
         let ids = || {

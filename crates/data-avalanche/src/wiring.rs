@@ -9,7 +9,7 @@ use data_avalanche_config::{
     TimestampNtzAs,
 };
 use data_avalanche_core::{Sink, SourceConnector};
-use data_avalanche_pipeline::{Hooks, NoHooks};
+use data_avalanche_pipeline::Hooks;
 use data_avalanche_sink_delta::{
     DeltaLocation, DeltaSink, DeltaSinkConfig, MergeGate, MergeLimit, NtzAs, TableDefaults,
     node_memory,
@@ -360,16 +360,16 @@ impl Factory {
 
 #[cfg(feature = "e2e-hooks")]
 fn hooks() -> Result<Arc<dyn Hooks>, String> {
-    match std::env::var(crate::crash::CRASH_VAR) {
-        Ok(v) if !v.is_empty() => Ok(Arc::new(crate::crash::CrashAt::parse(&v)?)),
-        _ => Ok(Arc::new(NoHooks)),
-    }
+    crate::crash::hooks(
+        std::env::var_os(crate::crash::HOLD_VAR),
+        std::env::var(crate::crash::CRASH_VAR).ok(),
+    )
 }
 
 #[cfg(not(feature = "e2e-hooks"))]
 #[allow(clippy::unnecessary_wraps)]
 fn hooks() -> Result<Arc<dyn Hooks>, String> {
-    Ok(Arc::new(NoHooks))
+    Ok(Arc::new(data_avalanche_pipeline::NoHooks))
 }
 
 impl WorkerFactory for Factory {

@@ -125,6 +125,11 @@ impl Replaying {
             .join(",")
     }
 
+    /// Whether a message is past what this replay reads of its partition.
+    fn past(&self, partition: u32, offset: u64) -> bool {
+        offset >= self.ends.get(&partition).copied().unwrap_or(0) || self.done.contains(&partition)
+    }
+
     fn finished(&self) -> bool {
         self.done.len() == self.ends.len()
     }
@@ -166,6 +171,11 @@ pub(crate) struct KafkaStream {
     /// A message received and not decoded yet (D-M21c.9): kept until its decode returns, so a
     /// `next` cancelled while the decoder waits (for the registry) leaves it for the next call.
     undecoded: Option<OwnedMessage>,
+    /// The topics whose message the decoder halted, and why: their later messages carry the same
+    /// halt without asking it. A halted table's changes are dropped, and one the registry refuses
+    /// would else cost a request per message, and a registry that fails one of them would end the
+    /// stream for every table. Only a new stream brings a halted table back, so it starts empty.
+    refused: BTreeMap<String, HaltReason>,
     /// The topics whose changes the stream delivers live now.
     streamed: BTreeSet<String>,
     replays: BTreeMap<String, Replaying>,
@@ -343,6 +353,7 @@ impl KafkaStream {
             schemas,
             compared: BTreeMap::new(),
             undecoded: None,
+            refused: BTreeMap::new(),
             streamed,
             replays,
             assigned,
@@ -393,7 +404,7 @@ impl KafkaStream {
             partition: h.partition,
             offset: h.offset,
         };
-        let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(|m| m * 1000)).unwrap_or(0);
+        let ts = |c: Option<i64>| c.or(h.timestamp_ms.map(micros)).unwrap_or(0);
         // A change's or a truncate's writer columns are compared; a skip's change no schema, as
         // a skip sends no signal. A writer the table's schema holds is read into it (DA-SRC-44).
         let mut signal = None;
@@ -557,7 +568,7 @@ impl KafkaStream {
     fn replayed(&mut self, topic: &str, h: Held) -> Result<(), SourceError> {
         let rep = self.replays.get_mut(topic).expect("a replaying topic");
         let end = rep.ends.get(&h.partition).copied().unwrap_or(0);
-        if h.offset >= end || rep.done.contains(&h.partition) {
+        if rep.past(h.partition, h.offset) {
             if rep.then_stream {
                 rep.held.push(h);
             }
@@ -644,9 +655,7 @@ impl KafkaStream {
                     source_pos: SourcePosition::Kafka(one),
                     change_seq: seq,
                     xid: 0,
-                    commit_ts_micros: commit_ts_micros
-                        .or(h.timestamp_ms.map(|m| m * 1000))
-                        .unwrap_or(0),
+                    commit_ts_micros: commit_ts_micros.or(h.timestamp_ms.map(micros)).unwrap_or(0),
                 });
                 None
             }
@@ -693,7 +702,7 @@ impl KafkaStream {
     ) {
         let xid = self.next_xid();
         let position = SourcePosition::Kafka(self.position.clone());
-        let commit_ts = timestamp_ms.map_or(0, |m| m * 1000);
+        let commit_ts = timestamp_ms.map_or(0, micros);
         self.pending.push_back(StreamItem::Begin {
             xid,
             commit_ts_micros: commit_ts,
@@ -1234,10 +1243,24 @@ impl KafkaStream {
             key: m.key(),
             value: m.payload(),
         };
-        let decoded = match self.decoder.decode(schema, &raw).await {
-            Ok(r) => Ok(r),
-            Err(DecodeFailure::Halt(reason)) => Err(reason),
-            Err(DecodeFailure::Retry(e)) => return Err(e),
+        let decoded = match self.refused.get(&topic) {
+            Some(reason) => Err(reason.clone()),
+            None => match self.decoder.decode(schema, &raw).await {
+                Ok(r) => Ok(r),
+                Err(DecodeFailure::Halt(reason)) => {
+                    // Past a replaying partition's end the message is the stream's, held until
+                    // the replay is over: its halt mustn't take the other partitions' rows.
+                    let held = self
+                        .replays
+                        .get(&topic)
+                        .is_some_and(|r| r.past(partition, offset));
+                    if !held {
+                        self.refused.insert(topic.clone(), reason.clone());
+                    }
+                    Err(reason)
+                }
+                Err(DecodeFailure::Retry(e)) => return Err(e),
+            },
         };
         let held = Held {
             partition,
@@ -1258,6 +1281,11 @@ impl KafkaStream {
     }
 }
 
+/// A message's timestamp in microseconds. The producer sets it: one past the range saturates.
+fn micros(ms: i64) -> i64 {
+    ms.saturating_mul(1000)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1267,7 +1295,7 @@ mod tests {
         TableRef, TableSchema,
     };
 
-    use super::{holds, parse_cursor, project, signalled};
+    use super::{holds, micros, parse_cursor, project, signalled};
 
     /// DA-SRC-44 (S-M21d.3): the table's columns hold an older writer's (a subset, lacking any
     /// non-identifier column, NOT NULL or not; a narrower integer or float; NOT NULL where they're
@@ -1465,5 +1493,13 @@ mod tests {
                 other => panic!("{text}: {other:?}"),
             }
         }
+    }
+
+    /// A producer's timestamp past the range of microseconds saturates.
+    #[test]
+    fn a_message_s_timestamp_saturates() {
+        assert_eq!(micros(1_700_000_000_000), 1_700_000_000_000_000);
+        assert_eq!(micros(i64::MAX), i64::MAX);
+        assert_eq!(micros(i64::MIN), i64::MIN);
     }
 }

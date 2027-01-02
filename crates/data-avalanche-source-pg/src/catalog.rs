@@ -377,111 +377,130 @@ pub(crate) const NOT_NULL: &str = "(a.attnotnull AND NOT EXISTS (
      WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND NOT nn.convalidated
        AND nn.conkey[1] = a.attnum))";
 
-/// Describes the tables with these OIDs in three batched queries. An OID with no table is left
-/// out (the table was dropped).
+/// Describes the tables with these OIDs in one statement, so each table's columns and keys are of
+/// one snapshot of the catalog: a column renamed between two would leave a key naming a column the
+/// table doesn't have (DA-SRC-57). An OID with no table is left out (the table was dropped).
+///
+/// An index's key columns are its first `indnkeyatts`: `INCLUDE` columns follow them (DA-SRC-52).
 pub async fn describe(
     client: &Client,
     oids: &[u32],
 ) -> Result<BTreeMap<u32, Described>, tokio_postgres::Error> {
-    let mut out: BTreeMap<u32, Described> = BTreeMap::new();
-    for r in client
-        .query(
-            "SELECT c.oid, n.nspname, c.relname, c.relreplident::text, c.relpersistence = 'p'
-               FROM pg_catalog.pg_class c
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-              WHERE c.oid = ANY($1)",
-            &[&oids],
-        )
-        .await?
-    {
-        let oid: u32 = r.get(0);
-        out.insert(
-            oid,
-            Described {
-                oid,
-                table: TableRef::new(r.get::<_, String>(1), r.get::<_, String>(2)),
-                replica_identity: r.get::<_, String>(3).as_bytes()[0],
-                logged: r.get(4),
-                columns: vec![],
-                primary_key: vec![],
-                identity_index: vec![],
-                index_collations: vec![],
-            },
-        );
-    }
-    for r in client
+    let rows = client
         .query(
             &format!(
-                "SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, {NOT_NULL},
-                        pg_catalog.format_type(a.atttypid, a.atttypmod),
-                        CASE WHEN NOT co.collisdeterministic THEN co.collname::text END
-                   FROM pg_catalog.pg_attribute a
-                   LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
-                  WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped
-                    AND a.attgenerated = ''
-                  ORDER BY a.attrelid, a.attnum"
+                "SELECT c.oid, n.nspname, c.relname, c.relreplident::text, c.relpersistence = 'p',
+                        cols.attnums, cols.names, cols.type_oids, cols.typmods, cols.not_null,
+                        cols.type_texts, cols.nondeterministic,
+                        k.indisprimary, k.indisreplident, k.key, k.columns, k.collations
+                   FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                  CROSS JOIN LATERAL (
+                       SELECT array_agg(a.attnum ORDER BY a.attnum) AS attnums,
+                              array_agg(a.attname::text ORDER BY a.attnum) AS names,
+                              array_agg(a.atttypid ORDER BY a.attnum) AS type_oids,
+                              array_agg(a.atttypmod ORDER BY a.attnum) AS typmods,
+                              array_agg({NOT_NULL} ORDER BY a.attnum) AS not_null,
+                              array_agg(pg_catalog.format_type(a.atttypid, a.atttypmod)
+                                        ORDER BY a.attnum) AS type_texts,
+                              array_agg(CASE WHEN NOT co.collisdeterministic
+                                             THEN co.collname::text END
+                                        ORDER BY a.attnum) AS nondeterministic
+                         FROM pg_catalog.pg_attribute a
+                         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
+                        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                          AND a.attgenerated = '') AS cols
+                   LEFT JOIN LATERAL (
+                       SELECT i.indisprimary, i.indisreplident, o.key, o.columns, o.collations
+                         FROM pg_catalog.pg_index i
+                        CROSS JOIN LATERAL (
+                             SELECT array_agg(a.attname::text ORDER BY x.ord) AS key,
+                                    array_agg(a.attname::text ORDER BY x.ord)
+                                      FILTER (WHERE x.coll <> a.attcollation) AS columns,
+                                    array_agg(co.collname::text ORDER BY x.ord)
+                                      FILTER (WHERE x.coll <> a.attcollation) AS collations
+                               FROM unnest(i.indkey::int2[], i.indcollation::oid[])
+                                    WITH ORDINALITY AS x(attnum, coll, ord)
+                               JOIN pg_catalog.pg_attribute a
+                                 ON a.attrelid = i.indrelid AND a.attnum = x.attnum
+                               LEFT JOIN pg_catalog.pg_collation co ON co.oid = x.coll
+                              WHERE x.ord <= i.indnkeyatts) AS o
+                        WHERE i.indrelid = c.oid AND (i.indisprimary OR i.indisreplident)) AS k
+                     ON true
+                  WHERE c.oid = ANY($1)"
             ),
             &[&oids],
         )
-        .await?
-    {
-        if let Some(d) = out.get_mut(&r.get::<_, u32>(0)) {
-            d.columns.push(Attribute {
-                attnum: r.get(1),
-                name: r.get(2),
-                type_oid: r.get(3),
-                typmod: r.get(4),
-                not_null: r.get(5),
-                type_text: r.get(6),
-                nondeterministic: r.get(7),
-            });
+        .await?;
+    let mut out: BTreeMap<u32, Described> = BTreeMap::new();
+    for r in &rows {
+        let oid: u32 = r.get(0);
+        let d = out.entry(oid).or_insert_with(|| Described {
+            oid,
+            table: TableRef::new(r.get::<_, String>(1), r.get::<_, String>(2)),
+            replica_identity: r.get::<_, String>(3).as_bytes()[0],
+            logged: r.get(4),
+            columns: attributes(r),
+            primary_key: vec![],
+            identity_index: vec![],
+            index_collations: vec![],
+        });
+        // A table without a key or an identity index has one row, its index columns NULL.
+        let Some(primary) = r.get::<_, Option<bool>>(12) else {
+            continue;
+        };
+        let key: Vec<String> = r.get::<_, Option<_>>(14).unwrap_or_default();
+        let other: Vec<String> = r.get::<_, Option<_>>(15).unwrap_or_default();
+        let collations: Vec<String> = r.get::<_, Option<_>>(16).unwrap_or_default();
+        for (column, collation) in other.into_iter().zip(collations) {
+            if !d.index_collations.iter().any(|(c, _)| *c == column) {
+                d.index_collations.push((column, collation));
+            }
         }
-    }
-    for r in client
-        .query(
-            "SELECT i.indrelid, i.indisprimary, i.indisreplident,
-                    ARRAY(SELECT a.attname
-                            FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-                            JOIN pg_catalog.pg_attribute a
-                              ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-                           ORDER BY k.ord),
-                    o.columns, o.collations
-               FROM pg_catalog.pg_index i,
-                    LATERAL (SELECT array_agg(a.attname::text ORDER BY k.ord) AS columns,
-                                    array_agg(co.collname::text ORDER BY k.ord) AS collations
-                               FROM unnest(i.indkey::int2[], i.indcollation::oid[])
-                                    WITH ORDINALITY AS k(attnum, coll, ord)
-                               JOIN pg_catalog.pg_attribute a
-                                 ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-                               JOIN pg_catalog.pg_collation co ON co.oid = k.coll
-                              WHERE k.coll <> a.attcollation) AS o
-              WHERE i.indrelid = ANY($1) AND (i.indisprimary OR i.indisreplident)",
-            &[&oids],
-        )
-        .await?
-    {
-        if let Some(d) = out.get_mut(&r.get::<_, u32>(0)) {
-            let columns: Vec<String> = r.get(3);
-            let other: Option<Vec<String>> = r.get(4);
-            let collations: Option<Vec<String>> = r.get(5);
-            for (column, collation) in other
-                .unwrap_or_default()
-                .into_iter()
-                .zip(collations.unwrap_or_default())
-            {
-                if !d.index_collations.iter().any(|(c, _)| *c == column) {
-                    d.index_collations.push((column, collation));
-                }
-            }
-            if r.get::<_, bool>(1) {
-                d.primary_key = columns.clone();
-            }
-            if r.get::<_, bool>(2) {
-                d.identity_index = columns;
-            }
+        if primary {
+            d.primary_key = key.clone();
+        }
+        if r.get(13) {
+            d.identity_index = key;
         }
     }
     Ok(out)
+}
+
+/// The columns of a [`describe`] row, from its parallel arrays; none for a table without columns.
+fn attributes(r: &tokio_postgres::Row) -> Vec<Attribute> {
+    let attnums: Vec<i16> = r.get::<_, Option<_>>(5).unwrap_or_default();
+    if attnums.is_empty() {
+        return vec![];
+    }
+    let names: Vec<String> = r.get(6);
+    let type_oids: Vec<u32> = r.get(7);
+    let typmods: Vec<i32> = r.get(8);
+    let not_null: Vec<bool> = r.get(9);
+    let type_texts: Vec<String> = r.get(10);
+    let nondeterministic: Vec<Option<String>> = r.get(11);
+    attnums
+        .into_iter()
+        .zip(names)
+        .zip(type_oids)
+        .zip(typmods)
+        .zip(not_null)
+        .zip(type_texts)
+        .zip(nondeterministic)
+        .map(
+            |((((((attnum, name), type_oid), typmod), not_null), type_text), nondeterministic)| {
+                Attribute {
+                    attnum,
+                    name,
+                    type_oid,
+                    typmod,
+                    not_null,
+                    type_text,
+                    nondeterministic,
+                }
+            },
+        )
+        .collect()
 }
 
 /// Adds the `pg_type` rows of `oids` and of everything they refer to (array elements, domain

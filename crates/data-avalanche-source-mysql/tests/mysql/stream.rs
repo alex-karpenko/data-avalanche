@@ -692,3 +692,153 @@ async fn changes_keep_their_order_across_binlog_files() {
     shut(s).await;
     cleanup(&n).await;
 }
+
+/// Generated (`VIRTUAL`, `STORED`) and `INVISIBLE` columns, and MySQL's generated invisible
+/// primary key, are columns like any other: resolved, in a chunk's rows and in a change's image,
+/// with the same values.
+#[tokio::test]
+async fn generated_and_invisible_columns_are_read() {
+    require_it!();
+    let mysql = target().flavour == Flavour::Mysql;
+    let (n, mut a) = fresh(
+        "stream_hidden",
+        "CREATE TABLE g (id INT PRIMARY KEY, a INT,
+                         v INT GENERATED ALWAYS AS (a * 2) VIRTUAL,
+                         s INT GENERATED ALWAYS AS (a + 1) STORED,
+                         h INT INVISIBLE);",
+    )
+    .await;
+    if mysql {
+        a.query_drop("SET SESSION sql_generate_invisible_primary_key = ON")
+            .await
+            .expect("the setting");
+        a.query_drop("CREATE TABLE p (a INT)").await.expect("p");
+    }
+    a.query_drop("INSERT INTO g (id, a, h) VALUES (1, 10, 7)")
+        .await
+        .expect("a row");
+    let include: &[&str] = if mysql { &["g", "p"] } else { &["g"] };
+    let c = connector(&pipeline(&n, include, "", ""));
+    let r = c.resolve_tables().await.expect("resolve");
+    assert!(r.halted.is_empty(), "{:?}", r.halted);
+    let g = r.tables.iter().find(|t| t.table().name == "g").unwrap();
+    let names: Vec<_> = g.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "a", "v", "s", "h"]);
+    let values = |row: &data_avalanche_core::Row| -> Vec<ColumnValue> {
+        names.iter().map(|c| row.get(c).cloned().unwrap()).collect()
+    };
+    let ints = |v: [i32; 5]| v.map(ColumnValue::Int32).to_vec();
+    let chunk = c.read_chunk(g, None, 10).await.expect("a chunk");
+    assert_eq!(values(&chunk.rows[0]), ints([1, 10, 20, 11, 7]));
+
+    let mut s = open(&c, &r.tables).await;
+    a.query_drop("INSERT INTO g (id, a, h) VALUES (2, 20, 8)")
+        .await
+        .expect("a row");
+    if mysql {
+        a.query_drop("INSERT INTO p (a) VALUES (5)")
+            .await
+            .expect("a row");
+    }
+    let got = items(&mut s, if mysql { 2 } else { 1 }).await;
+    let rows: Vec<_> = got
+        .iter()
+        .filter_map(|i| match i {
+            StreamItem::Change(e) => e.after.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values(rows[0]), ints([2, 20, 40, 21, 8]));
+    if mysql {
+        let p = r.tables.iter().find(|t| t.table().name == "p").unwrap();
+        assert_eq!(p.identifier(), ["my_row_id"]);
+        assert_eq!(rows[1].get("my_row_id"), Some(&ColumnValue::UInt64(1)));
+        assert_eq!(rows[1].get("a"), Some(&ColumnValue::Int32(5)));
+    }
+    shut(s).await;
+    cleanup(&n).await;
+}
+
+/// A commit's offset is the one the server's binlog has, also on MariaDB, which leaves the
+/// `Annotate_rows` events out of a dump: the events between are counted short, the commit's header
+/// sets them right.
+#[tokio::test]
+async fn commits_end_where_the_servers_binlog_does() {
+    require_it!();
+    if target().innodb_binlog {
+        eprintln!("skipped: the InnoDB binlog has no file offsets");
+        return;
+    }
+    let mariadb = target().flavour == Flavour::Mariadb;
+    let (n, mut a) = fresh(
+        "stream_offsets",
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);",
+    )
+    .await;
+    if mariadb {
+        let on: Option<u8> = a
+            .query_first("SELECT @@binlog_annotate_row_events")
+            .await
+            .unwrap();
+        assert_eq!(on, Some(1), "the server's default");
+    }
+    let c = connector(&pipeline(&n, &["t"], "", ""));
+    let tables = c.resolve_tables().await.expect("resolve").tables;
+    let mut s = open(&c, &tables).await;
+    let start: mysql_async::Row = a
+        .query_first(target().flavour.status_statement())
+        .await
+        .unwrap()
+        .expect("the binlog status");
+    let (file, from): (String, u64) = (start.get(0).unwrap(), start.get(1).unwrap());
+    for id in [1, 2] {
+        let long = "x".repeat(3_000);
+        a.query_drop(format!("INSERT INTO t VALUES ({id}, '{long}')"))
+            .await
+            .expect("a row");
+    }
+    let got = items(&mut s, 2).await;
+    // Another test may rotate the binlog meanwhile: each commit is looked up in its own file.
+    let logs: Vec<mysql_async::Row> = a.query("SHOW BINARY LOGS").await.unwrap();
+    let logs: Vec<String> = logs.iter().map(|r| r.get(0).unwrap()).collect();
+    let mut commits = 0;
+    for item in &got {
+        let StreamItem::Commit(b) = item else {
+            continue;
+        };
+        let Some(SourceSeq::Binlog {
+            file_index,
+            end_log_pos,
+            ..
+        }) = b.commit_seq
+        else {
+            panic!("no offset: {b:?}");
+        };
+        let log = logs
+            .iter()
+            .find(|l| {
+                l.rsplit_once('.')
+                    .is_some_and(|(_, i)| i.parse() == Ok(file_index))
+            })
+            .expect("the commit's file");
+        let at = if *log == file { from } else { 4 };
+        let events: Vec<mysql_async::Row> = a
+            .query(format!("SHOW BINLOG EVENTS IN '{log}' FROM {at}"))
+            .await
+            .unwrap();
+        let of = |kind: &'static str| {
+            events
+                .iter()
+                .filter(move |r| r.get::<String, _>(2).as_deref() == Some(kind))
+        };
+        assert!(
+            of("Xid").any(|r| r.get::<u64, _>(4) == Some(end_log_pos)),
+            "no commit ends at {log}:{end_log_pos}"
+        );
+        assert!(!mariadb || of("Annotate_rows").next().is_some());
+        commits += 1;
+    }
+    assert_eq!(commits, 2);
+    shut(s).await;
+    cleanup(&n).await;
+}

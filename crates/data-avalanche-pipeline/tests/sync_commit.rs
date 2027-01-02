@@ -1,6 +1,7 @@
 //! DA-SNAP-9 through the worker, on a live server: a synchronous commit waiting for its standby
 //! is streamed and applied while the chunk that holds its row is read without it. The chunk's
-//! stale row must not undo the change. Its own test binary, which cargo never runs beside the
+//! stale row must not undo the change, and the large value the update left out must come from that
+//! row: it holds the only copy (DA-SNAP-34). Its own test binary, which cargo never runs beside the
 //! `pg` tests: it sets the server-wide `synchronous_standby_names` to a standby that never
 //! answers, which stalls every synchronous commit on the server.
 
@@ -11,6 +12,8 @@ mod common;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
 use data_avalanche_testkit::require_it;
 use futures_util::FutureExt;
 use tokio_postgres::NoTls;
@@ -24,8 +27,10 @@ async fn a_stalled_synchronous_commit_survives_the_chunk_that_missed_it() {
     let n = fresh(
         &a,
         "sync_commit",
-        "CREATE TABLE t (id bigint PRIMARY KEY, v text);
-         INSERT INTO t SELECT i, 'old' FROM generate_series(1, 5000) i;",
+        "CREATE TABLE t (id bigint PRIMARY KEY, v text, big text);
+         ALTER TABLE t ALTER COLUMN big SET STORAGE EXTERNAL;
+         INSERT INTO t SELECT i, 'old' FROM generate_series(1, 5000) i;
+         UPDATE t SET big = repeat('x', 100000) WHERE id = 5000;",
     )
     .await;
     let t = n.table("t");
@@ -123,17 +128,21 @@ async fn a_stalled_synchronous_commit_survives_the_chunk_that_missed_it() {
         run.wait("the snapshot is done", |st| st.snapshots.is_empty())
             .await;
         let rows = lake.rows(&t);
+        let content = lake.sink.content(&t).expect("the table");
+        let big = content.column_by_name("big").expect("a big column");
+        let big = big.as_string::<i32>();
+        let large = big.is_valid(4999).then(|| big.value(4999).len());
         a.batch_execute(
             "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'",
         )
         .await?;
         writer.await??;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((rows, large))
     })
     .catch_unwind()
     .await;
     standby(None).await.unwrap();
-    let rows = match run_stalled {
+    let (rows, large) = match run_stalled {
         Err(panic) => std::panic::resume_unwind(panic),
         Ok(r) => r.unwrap(),
     };
@@ -144,6 +153,7 @@ async fn a_stalled_synchronous_commit_survives_the_chunk_that_missed_it() {
         (5000, Some("new".into())),
         "the stream's change stays"
     );
+    assert_eq!(large, Some(100_000), "the value the change left out");
     converge(&a, &lake, &t).await;
     run.drain().await.unwrap();
     cleanup(&a, &n).await;

@@ -630,3 +630,44 @@ async fn a_server_change_found_at_the_dump_s_open_follows_the_purge_action() {
     assert_eq!(recovers.dump_id(), None, "no dump started");
     cleanup(&n).await;
 }
+
+/// A position past 4 GiB in a file the server holds is the server's own: the start resumes it, and
+/// the dump's open refuses it for what it is, as `binlog_purge_action` says. No real file here is
+/// that large, so the position is made up.
+#[tokio::test]
+async fn a_file_position_past_4_gib_is_refused_by_the_dump_s_open() {
+    require_it!();
+    if no_file_positions() {
+        return;
+    }
+    let (n, _a) = fresh("start_past_4_gib", "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    let halts = connector(&pipeline(&n, &["t"], "", FILE));
+    let recovers = connector(&pipeline(&n, &["t"], "", &format!("{FILE}{RE_SNAPSHOT}")));
+    let tables = halts.resolve_tables().await.unwrap().tables;
+    let SourcePosition::BinlogFile(now) = halts.position_now().await.unwrap() else {
+        panic!("a file position")
+    };
+    let past = format!("binlog:{}:4294967296", now.file());
+    let cp = Checkpoint {
+        position: SourcePosition::parse_tagged(&past).unwrap(),
+        server: Some(halts.server_identity().await.unwrap()),
+    };
+    for c in [&halts, &recovers] {
+        assert_eq!(prepare(c, &cp).await.unwrap(), StartPlan::Resume);
+    }
+    match halts.open_stream(&cp, &tables).await.err() {
+        Some(SourceError::Permanent(m)) => assert!(
+            m.contains("past 4 GiB") && m.contains("binlog_purge_action is error"),
+            "{m}"
+        ),
+        other => panic!("a halt, got {other:?}"),
+    }
+    match recovers.open_stream(&cp, &tables).await.err() {
+        Some(SourceError::PositionUnreachable { detail, .. }) => {
+            assert!(detail.contains("past 4 GiB"), "{detail}")
+        }
+        other => panic!("an unreachable position, got {other:?}"),
+    }
+    assert_eq!(recovers.dump_id(), None, "no dump started");
+    cleanup(&n).await;
+}

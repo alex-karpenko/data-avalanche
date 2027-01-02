@@ -819,9 +819,10 @@ impl<'c> Session<'c> {
             }
             // A table already halted (by the session, channel D or the writer) keeps its halt:
             // another would replace its reason, and its `at` with one past rows the sink
-            // doesn't hold (re-review N1).
+            // doesn't hold (re-review N1). A job's copy outside the config halts too, or its last
+            // chunk would record it complete.
             StreamItem::TableHalt { table, reason, .. } => {
-                if self.schemas.contains_key(&table) {
+                if self.read_schema(&table).is_some() {
                     self.halt(table, reason)?;
                 }
             }
@@ -919,7 +920,11 @@ impl<'c> Session<'c> {
             };
             let mut attempt = 0;
             let fetched = loop {
-                let r = self.core.source.fetch_rows(&schema, &keys).await;
+                let r = self
+                    .core
+                    .source
+                    .fetch_rows(&schema, &keys, Some(b.xid))
+                    .await;
                 match &r {
                     Err(SourceError::TableHalt { .. } | SourceError::Permanent(_)) => break r,
                     Err(_) if attempt + 1 < attempts => {
@@ -943,6 +948,8 @@ impl<'c> Session<'c> {
                             xid: b.xid,
                             commit_ts_micros: b.commit_ts_micros,
                         };
+                        // The row is whole: an older value from a chunk mustn't replace it.
+                        self.snaps.touch(&schema, &e);
                         self.apply(&e, Instant::now())?;
                     }
                 }
@@ -1438,6 +1445,7 @@ impl<'c> Session<'c> {
         }
         // A slice of a large transaction leaves the rest of it to wait.
         self.unflushed_since = self.open_since;
+        let copying = self.snaps.copying();
         let job = Job {
             pipeline: self.core.settings.lineage.pipeline.clone(),
             changes,
@@ -1451,6 +1459,7 @@ impl<'c> Session<'c> {
             halts: std::mem::take(&mut self.halts),
             snapshots: self.snaps.take_docs(self.handed),
             schemas,
+            copying,
             permit: None,
         };
         self.submitted = checkpoint;
@@ -1551,6 +1560,7 @@ impl<'c> Session<'c> {
                 r => break r?,
             }
         }
+        self.snaps.columns_changed(&table);
         self.schemas.insert(table, now.clone());
         if self.acc.in_transaction() {
             self.txn_schemas.push(now);
@@ -2505,6 +2515,54 @@ mod tests {
             (w.text("a", "doc"), w.text("a", "v")),
             (vec![Some("new".to_owned())], vec![Some("4".to_owned())])
         );
+    }
+
+    /// DA-SRC-59: the stream delivers a commit the source's reads don't see yet (a synchronous
+    /// commit waiting for its standby). The fetch mustn't write the row from before it over the
+    /// update: the update's own values land and `doc` keeps the sink's. Once the source's reads
+    /// see a later commit, its fetch works and the failure streak ends.
+    #[tokio::test]
+    async fn re_query_keeps_an_older_row_off_a_commit_its_read_doesn_t_see() {
+        let w = World::with(vec![with_v("a")]);
+        w.started(&["a"]).await;
+        let (end, st) = session(&w, &re_querying(), &["a"], async |status| {
+            let values = || (w.text("a", "doc"), w.text("a", "v"));
+            let was = |doc: &str, v: &str| (vec![Some(doc.to_owned())], vec![Some(v.to_owned())]);
+            w.source
+                .commit(FakeTxn::new().insert(&t("a"), v_row(1, "old", "0")));
+            durable(&status, w.source.wal_end()).await;
+            let stalled = w
+                .source
+                .commit_stalled(FakeTxn::new().update(&t("a"), toasted(1, "1")));
+            durable(&status, w.source.wal_end()).await;
+            assert_eq!(values(), was("old", "1"), "never the older row");
+            assert_eq!(w.source.fetches(&t("a")), 3, "the fetch was retried");
+            w.source.release(stalled);
+            w.source.load(&t("a"), vec![v_row(1, "new", "1")]);
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), toasted(1, "2")));
+            durable(&status, w.source.wal_end()).await;
+            assert_eq!(values(), was("new", "2"), "the read succeeds");
+            let before = w.source.fetches(&t("a"));
+            w.source
+                .commit_stalled(FakeTxn::new().update(&t("a"), toasted(1, "3")));
+            durable(&status, w.source.wal_end()).await;
+            assert_eq!(
+                w.source.fetches(&t("a")) - before,
+                3,
+                "the streak had ended"
+            );
+            assert_eq!(values(), was("new", "3"));
+        })
+        .await;
+        end.unwrap();
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+        assert!(
+            st.warnings[0].contains("doesn't see the transaction's commit"),
+            "{:?}",
+            st.warnings
+        );
+        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
     }
 
     /// A session over `w` with channel D every few milliseconds.

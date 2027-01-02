@@ -49,7 +49,8 @@ flowchart TB
   copying (not under a `dump_*` mode: see
   [What a job does](/data-avalanche/runbooks/snapshot-jobs/#what-a-job-does)).
 - A row the stream changes while the snapshot runs converges: the streamed change wins over the
-  chunk's older copy.
+  chunk's older copy. Where that change left a large value out (PostgreSQL), the value is taken from
+  the chunk's copy.
 - `parallelism` (1) tables are snapshotted at once; one table is read in order. On PostgreSQL each
   table being snapshotted holds about three connections: more than 4 at once warns (V-038). Each
   chunk read runs on a connection of its own, so a read that waits (on a lock, say) holds up

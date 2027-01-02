@@ -7,9 +7,11 @@
 #[path = "pg/common.rs"]
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use data_avalanche_core::{ChangeStream, ChunkVisibility, ColumnValue as V, StreamItem};
+use data_avalanche_core::{
+    ChangeStream, ChunkVisibility, ColumnValue as V, Row, SourceError, StreamItem,
+};
 use data_avalanche_testkit::require_it;
 use tokio_postgres::NoTls;
 
@@ -18,7 +20,7 @@ use crate::common::{admin, cleanup, connector, first_stream, fresh, pipeline, po
 type Fallible<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
-async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
+async fn a_stalled_synchronous_commit_is_streamed_before_a_read_sees_it() {
     require_it!();
     let a = admin().await;
     let n = fresh(
@@ -88,18 +90,42 @@ async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
             }
         }
         let chunk = c.read_chunk(&t, None, 10).await?;
+        let key = [Row(vec![("id".into(), V::Int32(1))])];
+        // DA-SRC-59: a keyed re-read for that commit waits for it, then fails rather than return
+        // the old row. Until a re-read sees its commit, the next ones wait a short time only.
+        let started = Instant::now();
+        let waiting = c.fetch_rows(&t, &key, Some(xid)).await;
+        let first = started.elapsed();
+        let again = c.fetch_rows(&t, &key, Some(xid)).await;
+        let waited = (first, started.elapsed() - first);
         let in_flight = c.in_flight().await?.ok_or("in_flight is None")?;
-        a.batch_execute(
-            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'",
-        )
-        .await?;
+        // A commit that becomes visible while a re-read waits is read by that same call.
+        let other = connector(&pipeline(&n, &["t"], "", ""));
+        let released = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            a.batch_execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'",
+            )
+            .await
+        };
+        let (caught, released) = tokio::join!(other.fetch_rows(&t, &key, Some(xid)), released);
+        released?;
         writer.await??;
         let after = c.read_chunk(&t, None, 10).await?;
-        Ok((xid, chunk, in_flight, after))
+        let fetched = c.fetch_rows(&t, &key, Some(xid)).await?;
+        Ok((
+            xid,
+            chunk,
+            in_flight,
+            after,
+            [waiting, again, caught],
+            waited,
+            fetched,
+        ))
     }
     .await;
     standby(None).await.unwrap();
-    let (xid, chunk, in_flight, after) = run.unwrap();
+    let (xid, chunk, in_flight, after, [waiting, again, caught], waited, fetched) = run.unwrap();
 
     let Some(ChunkVisibility::Xids(s)) = &chunk.visibility else {
         panic!("{chunk:?}")
@@ -116,6 +142,19 @@ async fn a_stalled_synchronous_commit_is_streamed_before_a_chunk_sees_it() {
     };
     assert!(s.sees(xid));
     assert_eq!(after.rows[0].get("v"), Some(&V::Int32(1)));
+    let unseen = || {
+        Err(SourceError::Transient(
+            "a read doesn't see the transaction's commit yet".into(),
+        ))
+    };
+    assert_eq!((waiting, again), (unseen(), unseen()));
+    assert!(
+        waited.0 >= Duration::from_millis(900) && waited.1 < Duration::from_millis(600),
+        "{waited:?}"
+    );
+    let caught = caught.expect("the commit became visible while the read waited");
+    assert_eq!(caught[0].get("v"), Some(&V::Int32(1)));
+    assert_eq!(fetched[0].get("v"), Some(&V::Int32(1)));
     stream.close().await.unwrap();
     cleanup(&a, &n).await;
 }

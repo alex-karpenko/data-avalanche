@@ -138,7 +138,8 @@ impl MySqlConnector {
     }
 
     /// The server's write position now, in the pipeline's dialect: MySQL `@@GLOBAL.gtid_executed`,
-    /// MariaDB `@@GLOBAL.gtid_binlog_pos`, or the binlog status statement's file and position.
+    /// MariaDB `@@GLOBAL.gtid_binlog_pos`, or the binlog status statement's file and position. For
+    /// the lag, the status and a rescan; a start takes [`Self::new_position`].
     pub async fn position_now(&self) -> Result<SourcePosition, SourceError> {
         let mode = self.mode().await?;
         let status = self.flavour().await?.status_statement();
@@ -167,6 +168,12 @@ impl MySqlConnector {
         parse(mode, &text)
     }
 
+    /// The position a start from now records: the one way a position read from the server becomes
+    /// one the stream is opened at ([`start_position`]).
+    pub(crate) async fn new_position(&self) -> Result<SourcePosition, SourceError> {
+        start_position(self.position_now().await?)
+    }
+
     /// The server a file/position belongs to: MySQL `@@server_uuid`, MariaDB `@@server_id`
     /// (MariaDB has no server UUID, S-MY10a).
     pub async fn server_identity(&self) -> Result<ServerIdentity, SourceError> {
@@ -187,7 +194,7 @@ impl MySqlConnector {
         // reads, a mispaired checkpoint then halts at the dump's identity check (D-M7b.7).
         let server = self.server_identity().await?;
         Ok(Checkpoint {
-            position: self.position_now().await?,
+            position: self.new_position().await?,
             server: Some(server),
         })
     }
@@ -259,6 +266,23 @@ impl MySqlConnector {
     }
 }
 
+/// The server's write position `now` as one a start can record. A file position past 4 GiB can't
+/// be: the dump would refuse it ([`crate::stream`]'s `COM_BINLOG_DUMP` holds 32 bits), and a
+/// re-snapshot would take the same file's position again. Only a transaction that large takes the
+/// server there, and it starts its next file once that one is written: a transient failure.
+fn start_position(now: SourcePosition) -> Result<SourcePosition, SourceError> {
+    match &now {
+        SourcePosition::BinlogFile(at) if u32::try_from(at.pos()).is_err() => {
+            Err(SourceError::Transient(
+                "the server is still in a binlog file past 4 GiB: waiting for it to rotate; FLUSH \
+                 BINARY LOGS, or replication_type: gtid"
+                    .into(),
+            ))
+        }
+        _ => Ok(now),
+    }
+}
+
 /// A position the server printed, in `mode`'s dialect.
 pub(crate) fn parse(mode: Mode, text: &str) -> Result<SourcePosition, SourceError> {
     SourcePosition::parse_tagged(&format!("{}:{text}", mode.dialect()))
@@ -311,6 +335,25 @@ mod tests {
 
     fn pos(s: &str) -> SourcePosition {
         SourcePosition::parse_tagged(s).unwrap()
+    }
+
+    /// A dump by file and position takes 32 bits: a new position past them waits for the server's
+    /// next file. A GTID set is a start position whatever its size.
+    #[test]
+    fn a_new_position_past_4_gib_waits() {
+        let last = u64::from(u32::MAX);
+        for served in [
+            format!("binlog:binlog.000003:{last}"),
+            "mysql-gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5000000000".to_owned(),
+            "mariadb-gtid:0-1-5000000000".to_owned(),
+        ] {
+            assert_eq!(start_position(pos(&served)).unwrap(), pos(&served));
+        }
+        let e = start_position(pos(&format!("binlog:binlog.000003:{}", last + 1))).unwrap_err();
+        assert!(
+            matches!(&e, SourceError::Transient(m) if m.contains("FLUSH BINARY LOGS")),
+            "{e}"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-31
+updated: 2027-01-02
 domain: Architecture
 tags: [v1.5, implementation-plan, index, kafka-source, debezium, console, docs]
 resolves: []
@@ -7,8 +7,8 @@ resolves: []
 
 # v1.5 planning artifacts
 
-This folder holds the plans for building 1.5.0 and its patch releases, 1.5.1 and
-1.5.2 ("For 1.5.1" and "For 1.5.2" below). 1.5.0 is a minor release: the Kafka source,
+This folder holds the plans for building 1.5.0 and its patch releases, 1.5.1, 1.5.2 and
+1.5.3 ("For 1.5.1", "For 1.5.2" and "For 1.5.3" below). 1.5.0 is a minor release: the Kafka source,
 reading Debezium's (or our own) change topics into any sink, the console's facts about each
 pipeline's sink beside its source, and an audit of the user-facing documentation. The research behind the source is
 `doc/research/Sources_and_Sinks_Expansion.md` (§7 the Kafka source, §11 the probes, §12 the
@@ -42,6 +42,7 @@ its own PR, and nothing is tagged until the last one merges.
 | [`v1.5.1-release.md`](v1.5.1-release.md) | 1.5.1's release: the refresh (OpenSSL 4.1.1), the Dependabot triage, the verification (an upgrade from 1.5.0 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#141), `v1.5.1` tagged on `ec80983`, `release.yml` run 52931947896 published the images, the chart and the GitHub release (gap §123) |
 | [`M21m-cancelled-copies.md`](M21m-cancelled-copies.md) | 1.5.2: a cancelled snapshot job puts each table back where it was, or halts it (DA-SNAP-28, DA-SNAP-29, DA-SNAP-31, DA-SNAP-32) | Merged 2026-12-31 (#143); spec patches S-M21m.1–4 applied. Gap v1 §124 (new: DA-SNAP-33) |
 | [`v1.5.2-release.md`](v1.5.2-release.md) | 1.5.2's release: the refresh (`deltalake` 2.0.0 held), the Dependabot triage, the verification (an upgrade from 1.5.1 and back among it), the docs, the bump and the tag | **Released** 2026-12-31: merged (#144), `v1.5.2` tagged on `b81b5cc`, `release.yml` run 53026180800 published the images, the chart and the GitHub release (gap §125) |
+| [`M21n-wrong-data.md`](M21n-wrong-data.md) | 1.5.3: what the code review of 1.5.2 found that puts a wrong value, key or order in the lake (DA-SRC-52…57, DA-FLOW-11, DA-SINK-27, DA-TYPE-9), and what execution found (DA-SRC-58, DA-SRC-59, DA-FLOW-12, DA-SNAP-34, DA-SNAP-36) | In progress: plan and spec patches S-M21n.1–4 approved 2027-01-01; built the same day; the whole-branch review is done, with two fix waves; its PR (#146) waits for the merge. S-M21n.5–7 approved and applied 2027-01-02. Gap v1 §126 |
 
 Each plan is written, replayed in a scratch worktree and approved before it runs
 (`doc/v1.0/README.md`).
@@ -189,6 +190,75 @@ Carried, not planned:
   job still runs goes on from its cursor, and misses rows changed behind it) needs a fact not stored
   today: whether the copy was read outside the config. The snapshot-jobs runbook warns of it.
 - **Probe K10** (MSK IAM, Event Hubs transactions) needs the clouds.
+
+## For 1.5.3
+
+A patch release from `main` (Oleksii, 2027-01-01): what the
+[full code review of 1.5.2](../reviews/code-review-full-20261231.md) found wrong or unsafe, as its
+[triage](../reviews/code-review-full-20261231-triage.md) splits it. Each milestone has its own branch and PR:
+
+1. **M21n, wrong data** (DA-SRC-52…59, DA-FLOW-11, DA-FLOW-12, DA-SINK-27, DA-TYPE-9, DA-SNAP-34,
+   DA-SNAP-36).
+2. **M21o, ownership and liveness**: a former owner's writes, a node whose cluster task died, a pipeline no node
+   owns, timers set to zero.
+3. **M21p, the console, the API, the chart, CI and the docs.**
+4. **The release** (`v1.5.3-release.md`), by the checklist.
+
+1.6.0 takes the rest: `deltalake` 2.0.0 first, then memory, throughput, the hot path, operations, and structure
+and tests (M22a–M22f in the triage).
+
+Carried, not planned:
+- **DA-SNAP-35** (PostgreSQL: while a table is copied, a row that changes key with a large value left out can
+  end with NULL, or with another row's value, uncounted) needs a chunk to wait for the stream; probe first
+  what an idle source makes it wait.
+
+Planned for 1.6.0: **DA-SNAP-37** (the memory a copy's log takes), with M22b.
+
+## For the 1.5.3 release notes
+
+Collected at the release:
+
+- **PostgreSQL keys with `INCLUDE` columns** (M21n): an included column was taken for a key column, so an
+  update of it added a second row. The first start on 1.5.3 halts such a table (`UNSAFE_DDL`);
+  `runbooks/upgrade.md`, "From 1.5.2 to 1.5.3", says how to find them before the upgrade and what to do.
+- **A changed table key halts at the start** (any source): if a table's primary key, or its
+  `tables.primary_key` entry, no longer matches the key its rows were written under, the first start halts
+  the table (`UNSAFE_DDL`) instead of writing on under the old key. Start the table afresh, or, if the old
+  key's columns still identify each row, name them in `tables.primary_key` and copy the table again. A Kafka
+  topic whose writers use different key schemas halts so too: there the second way is the right one, if those
+  columns identify each row.
+- **Going back to 1.5.2:** a table with `INCLUDE` columns that was copied again on 1.5.3 halts there
+  (`UNSAFE_DDL`) at the next rescan.
+- **Values lost during a copy** (PostgreSQL): an update that left a large value out while its row was being
+  copied could leave NULL for good. A snapshot job fills such rows. One rare case remains: a row whose key
+  changes while its table is being copied can still end with NULL, or with another row's value.
+  `REPLICA IDENTITY FULL` on the table avoids it.
+- **Rows lost when a table is rewritten during its copy** (PostgreSQL): the copy could end early and be
+  marked complete, and a column's type changed during a chunk could decode a wrong value. A role with
+  grants on the columns alone can still meet both: grant `SELECT` on the table.
+- **A row moved to a deleted row's key** (PostgreSQL), with a large value left out, kept the deleted row's
+  value. It now gets NULL and is counted by the new metric.
+- **A snapshot job** copying a table that isn't in the config could stop early after an error and still
+  report it complete.
+- **`toast_strategy: re_query`** could write the row as it was before an update over the update (a
+  synchronous standby, or a short race without one).
+- **Debezium's placeholder** keeps the lake's value in every form Debezium gives it, and our Kafka sink
+  writes it for `uuid[]`, `bytea[]` and `date[]`, where it wrote NULL.
+- **A 32-bit float inside a JSON value** from a Kafka source now reads `1.1`, not `1.100000023841858`.
+- **A schema registry's refusal** (unknown schema, not authorised) is no longer kept until a restart:
+  repair the registry and copy the table again.
+- **Unusual input** (an odd message timestamp or decimal scale, a malformed MySQL column type) no longer
+  crashes the pipeline or takes large amounts of memory.
+- **MySQL and MariaDB past 4 GiB** in one binlog file: offsets go on instead of wrapping; a file position
+  there can't be resumed from. Without GTIDs, a pipeline that needs a new position there waits until the
+  server starts its next binlog file, and says so.
+- **A new metric**, `data_avalanche_sink_rows_missing_values_total`, and a status warning: rows that got
+  NULL for a large value the source left out, where the Delta table had no value of that row's to keep (at
+  least).
+
+1.5.3 doesn't repair what is already in the lake. Run a snapshot job for each table one of these bugs may
+have touched. A copy doesn't remove the duplicate rows a key with `INCLUDE` columns left: for those tables,
+follow `runbooks/upgrade.md`.
 
 ## For the 1.5.2 release notes
 

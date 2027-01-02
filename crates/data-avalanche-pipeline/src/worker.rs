@@ -433,6 +433,36 @@ fn same_columns(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
             })
 }
 
+/// Whether a cached schema's identifier is the catalog's now, its names compared as
+/// [`same_columns`] compares them.
+fn same_key(cached: &TableSchema, now: &TableSchema, fold: bool) -> bool {
+    let (a, b) = (cached.identifier(), now.identifier());
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match fold {
+            true => x.to_lowercase() == y.to_lowercase(),
+            false => x == y,
+        })
+}
+
+/// The detail of the halt of a table whose key changed: the key `now`, the one its rows are
+/// `cached` under, and the ways out. A Kafka topic whose writers use different key schemas needs the
+/// second: a fresh table would halt again at the other writer's message.
+fn key_changed(cached: &[String], now: &[String]) -> String {
+    let now = match now {
+        [] => "it has no identifier now".to_owned(),
+        k => format!("its identifier is ({}) now", k.join(", ")),
+    };
+    match cached {
+        [] => format!("{now}, and the sink's rows have no key: start the table afresh"),
+        k => format!(
+            "{now}, and the sink's rows are keyed by ({}): start the table afresh, or, if the old \
+             key's columns still identify each row, name them in tables.primary_key and copy the \
+             table again",
+            k.join(", ")
+        ),
+    }
+}
+
 /// DA-SRC-33: the highest position the lake's markers name, at least `checkpoint`: every table
 /// the sink holds, `tracked` too (a reposition's set), for the source to decide whether its
 /// stream continues on another server. A marker another source kind wrote doesn't compare and
@@ -518,6 +548,8 @@ async fn commit_empty(
             // A truncate is never skipped as covered: the job asked for it now.
             snapshot: matches!(kind, Empty::Truncate { .. }),
             reposition: kind == Empty::Reposition,
+            moved_unchanged: 0,
+            nulled_unchanged: 0,
         }),
         // A changelog records a truncate as one event (D-M19a.6), a reposition as a bare marker.
         // The log's upsert schema is the sink table's without the before-image and the masks,
@@ -1200,6 +1232,23 @@ async fn phase_0(
                 };
             }
             Some(_) if cleared.contains(table) => {}
+            // The same columns under another key: the sink's rows are keyed by the cached
+            // one, and a changed key halts wherever it is found (`Schema_Change…` §7.1). Found
+            // here, it halts before another row is written under the wrong key.
+            Some(c)
+                if matches!(plan, Plan::Resume)
+                    && same_columns(c, now, fold)
+                    && !same_key(c, now, fold) =>
+            {
+                halts.push((
+                    table.clone(),
+                    HaltReason::UnsafeDdl {
+                        detail: key_changed(c.identifier(), now.identifier()),
+                    },
+                ));
+                tracked.insert(table.clone());
+                continue;
+            }
             Some(c) if matches!(plan, Plan::Resume) && !same_columns(c, now, fold) => {
                 drifted.insert(table.clone());
                 let idle = match core.settings.rescan_interval {
@@ -5761,6 +5810,123 @@ mod tests {
         ));
     }
 
+    /// The cached key isn't the catalog's, the columns alike (DA-SRC-52: 1.5.2 took a primary key's
+    /// `INCLUDE` columns for key columns): the table halts at the start, before a row is written
+    /// under the wrong key, and the other table streams on.
+    #[tokio::test]
+    async fn a_changed_identifier_halts_at_the_start() {
+        let w = World::new(&["a", "b"]);
+        let keyed = |by: &[&str]| {
+            TableSchema::new(
+                t("a"),
+                vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                    ColumnSchema::new("doc", V::Text, "text").not_null(),
+                ],
+                by.iter().map(ToString::to_string).collect(),
+            )
+            .unwrap()
+        };
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        w.source.alter(&t("a"), keyed(&["id"]));
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("a"), row(7, "halted"))
+                .insert(&t("b"), row(8, "streamed")),
+        );
+        let (end, _) = run(&w, &mode("mode: never"), async |status| {
+            streamed(&status, &w).await;
+        })
+        .await;
+        end.unwrap();
+        assert!(!w.ids("a").contains(&7), "nothing more under the old key");
+        assert!(w.ids("b").contains(&8));
+        let halts = w.docs.halts().await.unwrap();
+        let halt = halts.tables.iter().find(|h| h.table == t("a")).unwrap();
+        assert!(
+            matches!(&halt.reason, HaltReason::UnsafeDdl { detail }
+                if detail.contains("(id) now") && detail.contains("(id, doc)")),
+            "{:?}",
+            halt.reason
+        );
+    }
+
+    /// A Kafka topic whose writers use different key schemas: a start finds the other writer's key
+    /// and halts the table. The way out moves nothing aside: with the key its rows are written
+    /// under named in `tables.primary_key`, the catalog has that key again, a job copies the table,
+    /// with the change made while it was halted, and the starts after it halt nothing.
+    #[tokio::test]
+    async fn a_halted_key_named_in_the_config_is_copied_again() {
+        let w = World::new(&["a"]);
+        let keyed = |by: &[&str]| {
+            TableSchema::new(
+                t("a"),
+                vec![
+                    ColumnSchema::new("id", V::Int64, "bigint").not_null(),
+                    ColumnSchema::new("doc", V::Text, "text").not_null(),
+                ],
+                by.iter().map(ToString::to_string).collect(),
+            )
+            .unwrap()
+        };
+        let p = mode("mode: never");
+        let halted = async || {
+            let halts = w.docs.halts().await.unwrap();
+            halts.tables.iter().any(|h| h.table == t("a"))
+        };
+        let start = async || {
+            let (end, _) = run(&w, &p, async |status| streamed(&status, &w).await).await;
+            end.unwrap();
+        };
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(1, "before")));
+        start().await;
+        w.source.alter(&t("a"), keyed(&["id"]));
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(7, "while halted")));
+        start().await;
+        assert!(halted().await);
+        // The config names the recorded key.
+        w.source.alter(&t("a"), keyed(&["id", "doc"]));
+        asked_of_a(&w, "p~1", false).await;
+        start().await;
+        assert!(!halted().await, "the job cleared the halt");
+        assert_eq!(w.ids("a"), [1, 7]);
+        w.source
+            .commit(FakeTxn::new().insert(&t("a"), row(8, "after")));
+        start().await;
+        assert!(!halted().await);
+        assert_eq!(w.ids("a"), [1, 7, 8]);
+    }
+
+    /// What the halt says of the two keys, and of a table without one.
+    #[test]
+    fn a_changed_key_s_halt_names_both_keys_and_the_ways_out() {
+        let key = |by: &[&str]| by.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            key_changed(&key(&["id", "name"]), &key(&["id"])),
+            "its identifier is (id) now, and the sink's rows are keyed by (id, name): start the \
+             table afresh, or, if the old key's columns still identify each row, name them in \
+             tables.primary_key and copy the table again"
+        );
+        assert_eq!(
+            key_changed(&[], &key(&["id"])),
+            "its identifier is (id) now, and the sink's rows have no key: start the table afresh"
+        );
+        assert_eq!(
+            key_changed(&key(&["id"]), &[]),
+            "it has no identifier now, and the sink's rows are keyed by (id): start the table \
+             afresh, or, if the old key's columns still identify each row, name them in \
+             tables.primary_key and copy the table again"
+        );
+    }
+
     #[tokio::test]
     async fn a_lost_position_baselines_a_drifted_table() {
         let w = World::new(&["a"]);
@@ -6024,6 +6190,8 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: true,
+            moved_unchanged: 0,
+            nulled_unchanged: 0,
         };
         w.sink.commit(cs, marked.clone()).await.unwrap();
         marked

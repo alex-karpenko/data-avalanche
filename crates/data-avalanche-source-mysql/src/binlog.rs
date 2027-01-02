@@ -119,12 +119,13 @@ impl MariaGtidEvent {
 }
 
 /// The end offset of each event in its binlog file (Q-M7-4): the header's `log_pos` when the
-/// server set it, else the last end plus the event's size. MySQL leaves `log_pos` at 0 inside a
-/// compressed transaction and MariaDB 11.x on table maps and rows events (S-MY10f): the computed
-/// offsets still grow, and equal the header's wherever it is set. Events inside a
-/// `TRANSACTION_PAYLOAD` take the payload's end, and count its `uncompressed_size` down: an event
-/// with a set `log_pos` (the next transaction) or a heartbeat before the count reaches zero means
-/// the payload's events were lost (D-V1.6).
+/// server set it, which gives the offset's low 32 bits, else the last end plus the event's size.
+/// MySQL leaves `log_pos` at 0 inside a compressed transaction and MariaDB 11.4+ on table maps and
+/// rows events (S-MY10f): the computed offsets still grow. MariaDB also leaves events out of a
+/// dump (`Annotate_rows`), so there a computed offset falls short of the file's until the next set
+/// header. Events inside a `TRANSACTION_PAYLOAD` take the payload's end, and count its
+/// `uncompressed_size` down: an event with a set `log_pos` (the next transaction) or a heartbeat
+/// before the count reaches zero means the payload's events were lost (D-V1.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offsets {
     file: String,
@@ -204,9 +205,21 @@ impl Offsets {
             self.inner -= size;
             return Ok(self.end);
         }
+        let counted = self.end.saturating_add(size);
+        // The header gives the end's low 32 bits, the count only its high part, for a file past
+        // 4 GiB: the end is the value nearest to the count with those bits. Nearest, not equal,
+        // because events left out of a dump leave the count short (by less than 2 GiB, or this
+        // is wrong). Below 4 GiB the end is the header. A server never splits a transaction
+        // between files and rotates once the one passing `max_binlog_size` (at most 1 GiB) is
+        // written, so past 4 GiB a file holds one large transaction and what committed with it:
+        // a GTID dump, which starts between transactions with no count, rarely starts there.
         self.end = match log_pos {
-            0 => self.end + size,
-            set => u64::from(set),
+            0 => counted,
+            set => {
+                #[expect(clippy::cast_possible_truncation, reason = "the low half is compared")]
+                let ahead = i64::from(set.wrapping_sub(counted as u32).cast_signed());
+                counted.checked_add_signed(ahead).unwrap_or(u64::from(set))
+            }
         };
         Ok(self.end)
     }
@@ -551,5 +564,66 @@ mod tests {
         block.extend(compressed);
 
         assert!(inflate(&block).unwrap_err().contains("the header says 3"));
+    }
+
+    /// The header's `log_pos` is 32-bit: in a file past 4 GiB (one large transaction's) it wraps,
+    /// and the count goes on, so a later event's offset stays above an earlier one's.
+    #[test]
+    fn offsets_go_on_past_4_gib() {
+        let mut o = Offsets::new("b.000001", 4_294_967_200);
+        assert_eq!(o.event(4_294_967_290, 90), Ok(4_294_967_290));
+        assert_eq!(o.event(94, 100), Ok(4_294_967_390), "wrapped");
+        assert_eq!(o.event(0, 10), Ok(4_294_967_400), "unset: counted");
+        assert_eq!(o.event(114, 10), Ok(4_294_967_410));
+        // A header the count disagrees with is believed for its 32 bits.
+        assert_eq!(o.event(5_000, 10), Ok(4_294_972_296));
+    }
+
+    /// A server leaves events out of a dump (MariaDB's Annotate_rows), so the count runs short of
+    /// the next header: below 4 GiB, across it and past it, the header still gives the offset.
+    #[test]
+    fn an_event_left_out_of_a_dump_does_not_wrap_the_offsets() {
+        let mut o = Offsets::new("b.000001", 1_000);
+        assert_eq!(o.event(0, 50), Ok(1_050));
+        assert_eq!(o.event(4_081, 31), Ok(4_081), "below 4 GiB");
+        // The left-out event lies across 4 GiB: the count is below it, the header has wrapped.
+        let mut o = Offsets::new("b.000001", 4_294_964_000);
+        assert_eq!(o.event(0, 100), Ok(4_294_964_100));
+        assert_eq!(o.event(5_000, 31), Ok(4_294_972_296), "across");
+        assert_eq!(o.event(0, 100), Ok(4_294_972_396));
+        assert_eq!(o.event(9_000, 31), Ok(4_294_976_296), "past");
+    }
+
+    /// The count starts at a recorded position, which is input: it stops at the top, without
+    /// overflow.
+    #[test]
+    fn a_count_at_the_top_does_not_overflow() {
+        let mut o = Offsets::new("b.000001", u64::MAX - 1);
+        assert_eq!(o.event(0, 10), Ok(u64::MAX));
+    }
+
+    /// Below 4 GiB the header is the end offset, however far ahead of the count it is. The one
+    /// other answer is for a count more than 2 GiB past the header, which a count made of one
+    /// file's positions and event sizes can't be.
+    #[test]
+    fn below_4_gib_the_header_is_the_end_offset() {
+        let mut points: Vec<u32> = (0..=u32::MAX).step_by(1 << 24).collect();
+        for edge in [1, 1 << 31, u32::MAX] {
+            for d in 0..3 {
+                points.extend([edge.saturating_sub(d), edge.saturating_add(d)]);
+            }
+        }
+        for &counted in &points {
+            for &header in points.iter().filter(|h| **h != 0) {
+                let mut o = Offsets::new("b.000001", counted.into());
+                let past = u64::from(counted).saturating_sub(header.into()) > 1 << 31;
+                let want = u64::from(header) + if past { 1 << 32 } else { 0 };
+                assert_eq!(
+                    o.event(header, 0),
+                    Ok(want),
+                    "count {counted}, header {header}"
+                );
+            }
+        }
     }
 }

@@ -333,6 +333,11 @@ pub struct CommitCost {
     pub files: Option<u64>,
     /// How long the commit waited for the node's MERGE limit (config §6.9); zero when it didn't.
     pub waited: Duration,
+    /// Rows written with NULL for a value the source left out of an update (unchanged TOAST), where
+    /// the table had no value of that row's to keep. At least: a MERGE counts its inserts, not
+    /// which rows they were, so an update of a row never copied is counted only past the rows that
+    /// came whole.
+    pub rows_missing: u64,
 }
 
 /// A table as the sink holds it now, read on request for the table's page. A figure the sink
@@ -644,6 +649,8 @@ mod tests {
             split,
             snapshot: false,
             reposition: false,
+            moved_unchanged: 0,
+            nulled_unchanged: 0,
         }
     }
 

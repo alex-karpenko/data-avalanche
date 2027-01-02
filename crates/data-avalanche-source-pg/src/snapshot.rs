@@ -10,16 +10,20 @@
 //! they write: the pipeline orders a chunk against the stream by transaction visibility, not by
 //! WAL position (DA-SNAP-9).
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use data_avalanche_core::{
     Chunk, ChunkVisibility, ColumnValue, HaltReason, InFlightTxn, KeysetCursor, Row, SourceError,
     TableSchema, XidSnapshot, identifier_values,
 };
+use tokio::time::Instant;
 use tokio_postgres::SimpleQueryMessage;
 
 use crate::catalog::{NOT_NULL, load_types, table_key};
 use crate::connect::{SERVER_FIRST, server_millis};
 use crate::connector::PgConnector;
-use crate::error::sqlstate;
+use crate::error::SqlFailure;
 use crate::slot::{ident, qualified};
 use crate::types::plan_column;
 use crate::value::{self, Decode, ValueError, text_of};
@@ -27,8 +31,14 @@ use crate::value::{self, Decode, ValueError, text_of};
 /// Keys per `fetch_rows` statement, which bounds its size.
 pub const FETCH_BATCH: usize = 1000;
 
+/// How long a `re_query` fetch waits to see its transaction, and how often it looks.
+const SEEN_WAIT: Duration = Duration::from_secs(1);
+const SEEN_POLL: Duration = Duration::from_millis(20);
+/// The same wait after one in vain.
+const SEEN_WAIT_AGAIN: Duration = Duration::from_millis(100);
+
 /// How to read one column of a table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReadColumn {
     name: String,
     decode: Decode,
@@ -38,6 +48,8 @@ pub(crate) struct ReadColumn {
     collation: Option<KeyCollation>,
     /// One of the table's identifier columns: a value that clamps halts the table (Q-M5-18).
     identifier: bool,
+    /// The catalog's `atttypid`, `atttypmod` and `attcollation` the plan was made from.
+    catalog: (u32, i32, u32),
 }
 
 /// The collation a text key column is ordered and compared in (Snapshot_Resumability §2): one
@@ -60,12 +72,20 @@ impl KeyCollation {
     }
 }
 
+/// How to read a table.
+struct ReadPlan {
+    columns: Vec<ReadColumn>,
+    /// The role may `SELECT` the whole table, so it may `LOCK TABLE` it; grants on its columns
+    /// alone don't allow that.
+    lockable: bool,
+}
+
 /// The read plan of a table, checked against `schema`: the table is still the one the schema
 /// describes, and every column still exists and decodes to the type the schema says. A table gone,
 /// or another under its name, halts it; a key column that became nullable halts it (a NULL key
 /// sorts after every cursor, so its rows would be skipped). Another difference is transient: the
 /// stream's schema signal hasn't caught up with the catalog yet.
-async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColumn>, SourceError> {
+async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<ReadPlan, SourceError> {
     let client = c.conn.client().await?;
     // NULL when the table or its schema is gone: `to_regclass` doesn't raise (§2.1).
     let found = c
@@ -73,7 +93,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
         .command(
             "find the table",
             client.query_one(
-                "SELECT pg_catalog.to_regclass($1)::oid",
+                "SELECT t.oid, pg_catalog.has_table_privilege(t.oid, 'SELECT')
+                   FROM (SELECT pg_catalog.to_regclass($1)::oid) AS t(oid)",
                 &[&qualified(schema.table())],
             ),
         )
@@ -85,6 +106,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
     if schema.source_id().is_some_and(|id| id != u64::from(oid)) {
         return Err(halt_dropped(schema));
     }
+    // NULL only for a table dropped since the lookup; its read then says so.
+    let lockable = found.get::<_, Option<bool>>(1).unwrap_or(false);
     let names: Vec<&str> = schema.columns().iter().map(|c| c.name.as_str()).collect();
     let rows = c
         .conn
@@ -94,7 +117,8 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
                 &format!(
                     "SELECT a.attname, a.atttypid, a.atttypmod,
                             pg_catalog.format_type(a.atttypid, a.atttypmod), co.collname::text,
-                            co.collisdeterministic, {NOT_NULL}, cn.nspname::text
+                            co.collisdeterministic, {NOT_NULL}, cn.nspname::text,
+                            a.attcollation
                        FROM pg_catalog.pg_attribute a
                        LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
                        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
@@ -169,9 +193,59 @@ async fn read_plan(c: &PgConnector, schema: &TableSchema) -> Result<Vec<ReadColu
             type_text: r.get(3),
             collation,
             identifier: schema.identifier().contains(&col.name),
+            catalog: (r.get(1), r.get(2), r.get(8)),
         });
     }
-    Ok(out)
+    Ok(ReadPlan {
+        columns: out,
+        lockable,
+    })
+}
+
+/// A halt met reading with `plan` may come of the plan's age, not of the table: a column's type
+/// changed after the plan was read. `Some` is the transient error to return instead: the plan, read
+/// again, differs or can't be made yet.
+async fn outdated(c: &PgConnector, schema: &TableSchema, plan: &ReadPlan) -> Option<SourceError> {
+    match read_plan(c, schema).await {
+        Err(e @ SourceError::Transient(_)) => Some(e),
+        Ok(again) if again.columns != plan.columns => Some(changed(
+            schema,
+            "its columns changed during the read".into(),
+        )),
+        _ => None,
+    }
+}
+
+/// Whether the columns are still typed as the plan read them, by the rows of a catalog query in the
+/// chunk's own transaction. A value of another type can decode with the old plan, as another value:
+/// `05`, a text now, reads as the integer 5.
+fn same_types(
+    schema: &TableSchema,
+    columns: &[ReadColumn],
+    catalog: &[SimpleQueryMessage],
+) -> Result<(), SourceError> {
+    let now: Vec<&tokio_postgres::SimpleQueryRow> = catalog
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    for c in columns {
+        let (oid, typmod, collation) = c.catalog;
+        let planned = [oid.to_string(), typmod.to_string(), collation.to_string()];
+        let same = now.iter().any(|r| {
+            r.get(0) == Some(c.name.as_str())
+                && (1..).zip(&planned).all(|(i, p)| r.get(i) == Some(p))
+        });
+        if !same {
+            return Err(changed(
+                schema,
+                format!("column {} was altered during the read", c.name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The table's alias in snapshot queries. Columns are qualified with it.
@@ -301,8 +375,11 @@ async fn simple_query(
 ) -> Result<Vec<SimpleQueryMessage>, SourceError> {
     let client = c.conn.client().await?;
     let command = c.conn.timeouts.command;
+    // READ COMMITTED whatever the role or database defaults to: a REPEATABLE READ `SELECT` takes
+    // its snapshot before it waits for its table's lock, and sees a table rewritten meanwhile as
+    // empty.
     let sql = format!(
-        "SET LOCAL statement_timeout = {}; {sql}",
+        "SET LOCAL statement_timeout = {}; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; {sql}",
         server_millis(command)
     );
     c.conn
@@ -335,6 +412,18 @@ async fn rows(
 ) -> Result<Vec<Row>, SourceError> {
     let messages = simple_query(c, what, schema, sql).await?;
     decode_rows(schema, columns, &messages)
+}
+
+/// The snapshot a `SELECT pg_current_snapshot()::text` returned.
+fn snapshot_row(messages: &[SimpleQueryMessage]) -> Result<XidSnapshot, SourceError> {
+    let text = messages
+        .iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => r.get(0),
+            _ => None,
+        })
+        .ok_or_else(|| SourceError::Permanent("no pg_current_snapshot() row".into()))?;
+    parse_snapshot(text)
 }
 
 /// A `pg_snapshot` in its text form, `xmin:xmax:xip,…` (`735:740:736,738`).
@@ -406,27 +495,24 @@ fn changed(schema: &TableSchema, detail: String) -> SourceError {
 /// finding come late: dropped after the plan's catalog read and before the query took its lock,
 /// it is transient the same way. Any other permanent error ends the session; the chunk read alone
 /// narrows it further ([`chunk_error`]).
-fn dropped(schema: &TableSchema, e: SourceError) -> SourceError {
-    let SourceError::Permanent(m) = &e else {
-        return e;
-    };
-    match sqlstate(m) {
-        Some("42P01" | "3F000") => halt_dropped(schema),
-        Some("42703") => changed(schema, m.clone()),
-        _ => e,
+fn dropped(schema: &TableSchema, f: SqlFailure) -> SourceError {
+    match (f.code.as_deref(), f.error) {
+        (Some("42P01" | "3F000"), _) => halt_dropped(schema),
+        (Some("42703"), SourceError::Permanent(m)) => changed(schema, m),
+        (_, e) => e,
     }
 }
 
-/// A snapshot chunk read's error after [`dropped`] (DA-SRC-19): an error of this table's read
-/// alone halts the table (`TABLE_NOT_REPLICABLE`), since a restart reads it the same way: its key
-/// no longer compares with the cursor (42883 no such operator, 42804 a datatype mismatch, 42P22 an
-/// indeterminate collation, 42704 the cursor's collation gone), a value or a cursor literal its
-/// type refuses (class 22), or the role lost `SELECT` on it (42501). Any other permanent error
-/// ends the pipeline. Only the chunk read: a `re_query` fetch's permanent error ends the session
-/// (Data-Flow, `toast_strategy`).
-fn chunk_error(schema: &TableSchema, e: SourceError) -> SourceError {
-    match &e {
-        SourceError::Permanent(m) if sqlstate(m).is_some_and(table_scoped) => {
+/// A snapshot chunk read's error (DA-SRC-19): an error of this table's read alone halts the table
+/// (`TABLE_NOT_REPLICABLE`), since a restart reads it the same way: its key no longer compares with
+/// the cursor (42883 no such operator, 42804 a datatype mismatch, 42P22 an indeterminate
+/// collation, 42704 the cursor's collation gone), a value or a cursor literal its type refuses
+/// (class 22), or the role lost `SELECT` on it (42501). Any other is [`dropped`]'s to judge, and a
+/// permanent one it keeps ends the pipeline. Only the chunk read: a `re_query` fetch's permanent
+/// error ends the session (Data-Flow, `toast_strategy`).
+fn chunk_error(schema: &TableSchema, f: SqlFailure) -> SourceError {
+    match &f.error {
+        SourceError::Permanent(m) if f.code.as_deref().is_some_and(table_scoped) => {
             SourceError::TableHalt {
                 table: schema.table().clone(),
                 reason: HaltReason::NotReplicable {
@@ -434,7 +520,7 @@ fn chunk_error(schema: &TableSchema, e: SourceError) -> SourceError {
                 },
             }
         }
-        _ => e,
+        _ => dropped(schema, f),
     }
 }
 
@@ -477,6 +563,17 @@ impl PgConnector {
     /// One chunk: `SELECT … WHERE (key) > (cursor) ORDER BY key LIMIT n` in a REPEATABLE READ
     /// transaction, after `pg_current_snapshot()`: the chunk's [`ChunkVisibility`] is the snapshot
     /// its rows were read in (DA-SNAP-9).
+    ///
+    /// The transaction locks the table (`ACCESS SHARE`, as the `SELECT` does) before it takes that
+    /// snapshot. A table-rewriting `ALTER TABLE` isn't MVCC-safe: a snapshot from before it sees
+    /// the rewritten table empty, and an empty chunk ends the table's copy (DA-SNAP-36). A role
+    /// with grants on the columns alone may not lock the table: its chunks are read without the
+    /// lock, and a rewrite during the copy can lose rows.
+    ///
+    /// The rows are decoded with a plan read from the catalog before the transaction. A column
+    /// altered in between makes the read transient, whether the old plan fails on the new values
+    /// or reads them as other ones. Without the lock that is sure only for an `ALTER TABLE` committed
+    /// before the snapshot: the values of one the `SELECT` waits for can be read as other ones.
     pub async fn read_chunk(
         &self,
         table: &TableSchema,
@@ -489,12 +586,29 @@ impl PgConnector {
                 "a snapshot chunk of 0 rows: chunk_size is at least 1 (V-108)".into(),
             ));
         }
-        let columns = read_plan(self, table).await?;
-        let keys = key_columns(table, &columns);
+        let plan = read_plan(self, table).await?;
+        match self.planned_chunk(table, &plan, after, limit).await {
+            Err(halt @ SourceError::TableHalt { .. }) => {
+                Err(outdated(self, table, &plan).await.unwrap_or(halt))
+            }
+            read => read,
+        }
+    }
+
+    /// [`Self::read_chunk`] with the table's read plan.
+    async fn planned_chunk(
+        &self,
+        table: &TableSchema,
+        plan: &ReadPlan,
+        after: Option<&KeysetCursor>,
+        limit: usize,
+    ) -> Result<Chunk, SourceError> {
+        let ReadPlan { columns, lockable } = plan;
+        let keys = key_columns(table, columns);
         let collation = cursor_collation(&keys);
         let mut sql = format!(
             "SELECT {} FROM {} AS {ALIAS}",
-            select_list(&columns),
+            select_list(columns),
             qualified(table.table())
         );
         if let Some(cursor) = after {
@@ -522,11 +636,23 @@ impl PgConnector {
         }
         let order: Vec<String> = keys.iter().map(|c| key_expr(c)).collect();
         sql += &format!(" ORDER BY {} LIMIT {limit}", order.join(", "));
-        // The first query of a REPEATABLE READ transaction takes its snapshot; the chunk reads in
-        // the same one.
+        // The first query of a REPEATABLE READ transaction takes its snapshot (`LOCK TABLE` takes
+        // none); the chunk reads in the same one.
+        let lock = if *lockable {
+            format!(
+                "LOCK TABLE {} IN ACCESS SHARE MODE;",
+                qualified(table.table())
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
-             SELECT pg_catalog.pg_current_snapshot()::text; {sql}"
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; {lock}
+             SELECT pg_catalog.pg_current_snapshot()::text;
+             SELECT attname, atttypid, atttypmod, attcollation FROM pg_catalog.pg_attribute
+              WHERE attrelid = {}::pg_catalog.regclass AND NOT attisdropped;
+             {sql}",
+            quote(&qualified(table.table()))
         );
         let command = self.conn.timeouts.command;
         let sql = format!(
@@ -537,26 +663,18 @@ impl PgConnector {
             .conn
             .read("read a snapshot chunk", command + SERVER_FIRST, &sql)
             .await
-            .map_err(|e| dropped(table, e))
             .map_err(|e| chunk_error(table, e))?;
-        // Each SELECT's rows follow its row description: the snapshot's, then the chunk's.
+        // Each SELECT's rows follow its row description: the snapshot's, the columns', then the
+        // chunk's.
         let mut selects = messages
             .split_inclusive(|m| matches!(m, SimpleQueryMessage::CommandComplete(_)))
             .filter(|s| {
                 s.iter()
                     .any(|m| matches!(m, SimpleQueryMessage::RowDescription(_)))
             });
-        let snapshot = selects
-            .next()
-            .and_then(|s| {
-                s.iter().find_map(|m| match m {
-                    SimpleQueryMessage::Row(r) => r.get(0),
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| SourceError::Permanent("no pg_current_snapshot() row".into()))?;
-        let visibility = ChunkVisibility::Xids(parse_snapshot(snapshot)?);
-        let rows = decode_rows(table, &columns, selects.next().unwrap_or_default())?;
+        let visibility = ChunkVisibility::Xids(snapshot_row(selects.next().unwrap_or_default())?);
+        same_types(table, columns, selects.next().unwrap_or_default())?;
+        let rows = decode_rows(table, columns, selects.next().unwrap_or_default())?;
         let next = match rows.last() {
             None => None,
             Some(last) => Some(KeysetCursor {
@@ -610,15 +728,25 @@ impl PgConnector {
 
     /// The current rows of these keys (`toast_strategy: re_query`, Q-M5-6), [`FETCH_BATCH`] keys
     /// per statement. A key with no row is left out; rows come in no particular order.
+    ///
+    /// With `xid`, the reads wait until they see that transaction, and fail transiently when they
+    /// still don't (DA-SRC-59, [`Self::wait_seen`]): the stream can deliver a commit before other
+    /// sessions see it, as with a synchronous standby that hasn't confirmed, and the rows would be
+    /// the ones from before it. A transaction seen once stays seen, so one wait before the reads
+    /// covers them all.
     pub async fn fetch_rows(
         &self,
         table: &TableSchema,
         keys: &[Row],
+        xid: Option<u64>,
     ) -> Result<Vec<Row>, SourceError> {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        let columns = read_plan(self, table).await?;
+        if let Some(xid) = xid {
+            self.wait_seen(table, xid).await?;
+        }
+        let columns = read_plan(self, table).await?.columns;
         let key_cols = key_columns(table, &columns);
         let left: Vec<String> = key_cols
             .iter()
@@ -649,6 +777,36 @@ impl PgConnector {
         }
         Ok(out)
     }
+
+    /// Waits until a read sees `xid` committed, [`SEEN_WAIT`] at most: a commit that waits for no
+    /// standby is visible within milliseconds of its record in the WAL. The stream waits with it, so
+    /// after a wait in vain the next ones last [`SEEN_WAIT_AGAIN`], until one sees its transaction: a
+    /// standby that stays away costs each commit little, and the first commit after it is back is
+    /// still waited for.
+    async fn wait_seen(&self, table: &TableSchema, xid: u64) -> Result<(), SourceError> {
+        let wait = match self.unseen.load(Ordering::Relaxed) {
+            true => SEEN_WAIT_AGAIN,
+            false => SEEN_WAIT,
+        };
+        let started = Instant::now();
+        loop {
+            let sql = "SELECT pg_catalog.pg_current_snapshot()::text";
+            let seen = simple_query(self, "check what a re-read sees", table, sql).await?;
+            if snapshot_row(&seen)?.sees(xid) {
+                self.unseen.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
+            if started.elapsed() >= wait {
+                self.unseen.store(true, Ordering::Relaxed);
+                // No transaction id in the text: a repeated warning shows once only if it is
+                // the same.
+                return Err(SourceError::Transient(
+                    "a read doesn't see the transaction's commit yet".into(),
+                ));
+            }
+            tokio::time::sleep(SEEN_POLL).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -656,6 +814,7 @@ mod tests {
     use data_avalanche_core::{ColumnSchema, ColumnValueType, TableRef};
 
     use super::*;
+    use crate::error::server_error;
 
     /// `s.t`: `id bigint` (the key) and `extra text`.
     fn schema() -> TableSchema {
@@ -670,13 +829,29 @@ mod tests {
         .unwrap()
     }
 
+    fn failed(code: &str, message: &str) -> SqlFailure {
+        server_error(code, message, None, None)
+    }
+
+    /// The code decides, not the text: a failure of the client's own that quotes one isn't the
+    /// server's, and a server's that quotes another keeps its own.
+    #[test]
+    fn a_quoted_sqlstate_isnt_the_errors_own() {
+        let quoted = || SourceError::Permanent("TLS: a proxy said (SQLSTATE 42501)".into());
+        assert_eq!(chunk_error(&schema(), quoted().into()), quoted());
+        let other = server_error("XX000", "boom", None, Some("see (SQLSTATE 42P01)"));
+        assert!(matches!(
+            chunk_error(&schema(), other),
+            SourceError::Permanent(_)
+        ));
+    }
+
     /// A chunk query that meets a column dropped after its read plan (SQLSTATE 42703) is the plan's
     /// own finding come late: transient, so the pipeline rescans and reads again (owner ruling,
     /// Batch F concern 4). A table gone still halts it; other errors pass as they are.
     #[test]
     fn a_column_gone_under_the_query_is_transient() {
-        let gone =
-            SourceError::Permanent("column src.extra does not exist (SQLSTATE 42703)".into());
+        let gone = failed("42703", "column src.extra does not exist");
         match dropped(&schema(), gone) {
             SourceError::Transient(m) => assert!(
                 m.contains("changed under the snapshot")
@@ -685,8 +860,7 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        let table =
-            SourceError::Permanent("relation \"s.t\" does not exist (SQLSTATE 42P01)".into());
+        let table = failed("42P01", "relation \"s.t\" does not exist");
         assert!(matches!(
             dropped(&schema(), table),
             SourceError::TableHalt {
@@ -696,14 +870,14 @@ mod tests {
         ));
         // An error of our own SQL, or the server's, ends the pipeline.
         for code in ["42601", "XX000", "28000"] {
-            let other = SourceError::Permanent(format!("boom (SQLSTATE {code})"));
+            let other = failed(code, "boom");
             assert!(
                 matches!(dropped(&schema(), other), SourceError::Permanent(_)),
                 "{code}"
             );
         }
         assert!(matches!(
-            dropped(&schema(), SourceError::Transient("reset".into())),
+            dropped(&schema(), SourceError::Transient("reset".into()).into()),
             SourceError::Transient(_)
         ));
     }
@@ -715,8 +889,7 @@ mod tests {
         for code in [
             "42883", "42804", "42P22", "42704", "42501", "22P02", "22003", "22021",
         ] {
-            let e = SourceError::Permanent(format!("it failed (SQLSTATE {code})"));
-            match chunk_error(&schema(), dropped(&schema(), e)) {
+            match chunk_error(&schema(), failed(code, "it failed")) {
                 SourceError::TableHalt {
                     table,
                     reason: HaltReason::NotReplicable { reason },
@@ -737,7 +910,7 @@ mod tests {
     #[test]
     fn a_requery_error_of_the_table_ends_the_session() {
         for code in ["42501", "22P02", "42883"] {
-            let e = SourceError::Permanent(format!("it failed (SQLSTATE {code})"));
+            let e = failed(code, "it failed");
             assert!(
                 matches!(dropped(&schema(), e), SourceError::Permanent(_)),
                 "{code}"
@@ -752,6 +925,7 @@ mod tests {
             type_text: type_text.into(),
             collation,
             identifier: false,
+            catalog: (0, -1, 0),
         }
     }
 

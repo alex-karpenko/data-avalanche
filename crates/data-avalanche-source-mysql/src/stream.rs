@@ -919,7 +919,8 @@ impl MySqlConnector {
                     return Err(changed_by(action, why));
                 }
                 file = p.file().as_bytes().to_vec();
-                req = req.with_filename(&file[..]).with_pos(p.pos());
+                let pos = dump_pos(p).map_err(|e| purge_action(action, e))?;
+                req = req.with_filename(&file[..]).with_pos(pos);
                 Offsets::new(p.file(), p.pos())
             }
             _ => {
@@ -952,6 +953,19 @@ impl MySqlConnector {
             held: None,
             hold_limit: self.pipeline.sink.max_transaction_buffer_bytes,
         })
+    }
+}
+
+/// Where a dump by file and position starts. Its request holds 32 bits (`COM_BINLOG_DUMP`), and the
+/// client would cut a longer position down to another event's: one past 4 GiB can't be served.
+fn dump_pos(p: &BinlogFilePos) -> Result<u64, SourceError> {
+    match u32::try_from(p.pos()) {
+        Ok(pos) => Ok(pos.into()),
+        Err(_) => Err(SourceError::PositionUnreachable {
+            position: p.to_string(),
+            detail: "a server without GTIDs can't send its binlog from a position past 4 GiB"
+                .into(),
+        }),
     }
 }
 
@@ -2282,5 +2296,17 @@ mod tests {
         assert!(arrives_as("datetime").contains(&MYSQL_TYPE_DATETIME2));
         assert!(!arrives_as("int").contains(&MYSQL_TYPE_LONGLONG));
         assert!(arrives_as("nonsense").is_empty());
+    }
+
+    /// A dump by file and position asks in 32 bits: a position past 4 GiB is refused, not cut.
+    #[test]
+    fn a_file_dump_past_4_gib_is_refused() {
+        let at = |pos| BinlogFilePos::new("b.000001", pos).unwrap();
+        assert_eq!(dump_pos(&at(4_294_967_295)), Ok(4_294_967_295));
+        assert!(matches!(
+            dump_pos(&at(4_294_967_296)),
+            Err(SourceError::PositionUnreachable { position, .. })
+                if position.contains("4294967296")
+        ));
     }
 }

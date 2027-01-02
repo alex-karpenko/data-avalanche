@@ -136,10 +136,10 @@ pub struct ColumnPlan {
 
 /// The members of an `enum(…)` or `set(…)` `COLUMN_TYPE`, quotes undoubled.
 pub fn members(column_type: &str) -> Vec<String> {
-    let Some(start) = column_type.find('(') else {
+    let Some((_, list)) = column_type.split_once('(') else {
         return vec![];
     };
-    let inner = &column_type[start + 1..column_type.rfind(')').unwrap_or(column_type.len())];
+    let inner = list.rsplit_once(')').map_or(list, |(inner, _)| inner);
     let mut out = vec![];
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
@@ -594,5 +594,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A `COLUMN_TYPE` that isn't a list reads as what it holds, without a panic.
+    #[test]
+    fn members_of_a_malformed_type_dont_panic() {
+        for text in ["enum", "a)b(c", "enum(", ")(", "enum('a'"] {
+            members(text);
+        }
+        assert_eq!(members("enum('a'"), ["a"]);
+        assert_eq!(members("enum('a)','(b')"), ["a)", "(b"]);
     }
 }

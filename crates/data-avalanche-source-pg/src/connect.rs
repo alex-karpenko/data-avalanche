@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{Client, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::error::{sql_error, timed_out};
+use crate::error::{SqlFailure, sql_error, timed_out};
 
 /// How much longer the client waits than a server-side timeout (`statement_timeout`,
 /// `lock_timeout`): the server cancels a slow statement first, so the shared catalog connection
@@ -150,7 +150,7 @@ impl Connector {
         &self,
         what: &str,
         f: impl Future<Output = Result<T, tokio_postgres::Error>>,
-    ) -> Result<T, SourceError> {
+    ) -> Result<T, SqlFailure> {
         self.bounded(what, self.timeouts.command, f).await
     }
 
@@ -162,7 +162,7 @@ impl Connector {
         what: &str,
         after: Duration,
         f: impl Future<Output = Result<T, tokio_postgres::Error>>,
-    ) -> Result<T, SourceError> {
+    ) -> Result<T, SqlFailure> {
         // The connection `f` runs on: the caller has just taken it from [`Self::client`]. Had
         // another call replaced it in between, a timeout abandons the newer one. The wait for the
         // cache, which a reconnect holds, is inside the budget (DA-SRC-17).
@@ -174,7 +174,8 @@ impl Connector {
                 return Err(timed_out(
                     &format!("{what} (waiting for the catalog connection)"),
                     after,
-                ));
+                )
+                .into());
             }
         };
         match tokio::time::timeout_at(deadline, f).await {
@@ -183,7 +184,7 @@ impl Connector {
                 if let Some(client) = at_start {
                     self.abandon(&client).await;
                 }
-                Err(timed_out(what, after))
+                Err(timed_out(what, after).into())
             }
         }
     }
@@ -196,7 +197,7 @@ impl Connector {
         what: &str,
         after: Duration,
         sql: &str,
-    ) -> Result<Vec<SimpleQueryMessage>, SourceError> {
+    ) -> Result<Vec<SimpleQueryMessage>, SqlFailure> {
         let idle = {
             let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
             reads.retain(|c| !c.is_closed());
@@ -218,7 +219,7 @@ impl Connector {
             }
             Err(_) => {
                 self.cancel(&client).await;
-                Err(timed_out(what, after))
+                Err(timed_out(what, after).into())
             }
         }
     }
@@ -298,7 +299,7 @@ pub(crate) async fn within<T>(
     f: impl Future<Output = Result<T, tokio_postgres::Error>>,
 ) -> Result<T, SourceError> {
     match tokio::time::timeout(after, f).await {
-        Ok(r) => r.map_err(sql_error),
+        Ok(r) => Ok(r.map_err(sql_error)?),
         Err(_) => Err(timed_out(what, after)),
     }
 }
@@ -353,7 +354,9 @@ mod tests {
         )
         .await
         .expect("the call returns within its budget");
-        assert!(matches!(r, Err(SourceError::Transient(m)) if m.contains("timed out")));
+        assert!(
+            matches!(r.map_err(SourceError::from), Err(SourceError::Transient(m)) if m.contains("timed out"))
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(held);
     }
@@ -399,7 +402,9 @@ mod tests {
         )
         .await
         .expect("the call returns within its budget");
-        assert!(matches!(r, Err(SourceError::Transient(m)) if m.contains("timed out")));
+        assert!(
+            matches!(r.map_err(SourceError::from), Err(SourceError::Transient(m)) if m.contains("timed out"))
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(
             c.client.lock().await.is_none(),

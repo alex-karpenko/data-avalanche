@@ -564,6 +564,8 @@ mod tests {
             commit_ts_micros: 5,
             position: SourcePosition::Pg(Lsn(0x16_0000_0010)),
             seq: SourceSeq::Pg(Lsn(seq)),
+            moved: false,
+            held: Default::default(),
         }
     }
 
@@ -714,6 +716,8 @@ mod tests {
             commit_ts_micros: 5,
             position: SourcePosition::Pg(Lsn(0x10)),
             seq: SourceSeq::Pg(Lsn(id as u64)),
+            moved: false,
+            held: Default::default(),
         };
         let rows = vec![
             row(
@@ -785,6 +789,8 @@ mod tests {
             commit_ts_micros: 5,
             position: SourcePosition::Pg(Lsn(0x10)),
             seq: SourceSeq::Pg(Lsn(id as u64)),
+            moved: false,
+            held: Default::default(),
         };
         let rows = vec![
             row(

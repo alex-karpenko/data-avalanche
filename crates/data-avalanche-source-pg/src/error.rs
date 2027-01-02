@@ -15,7 +15,7 @@ fn transient_state(code: &str) -> bool {
 
 /// A server error on the replication connection, as `pgwire-replication` reports it:
 /// `"<message> (SQLSTATE <code>)"`.
-pub(crate) fn sqlstate(message: &str) -> Option<&str> {
+fn sqlstate(message: &str) -> Option<&str> {
     let start = message.rfind("(SQLSTATE ")? + "(SQLSTATE ".len();
     message.get(start..start + 5)
 }
@@ -91,21 +91,56 @@ fn chain(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// A query's failure: its class, and the server's SQLSTATE. `None` for the client's own failures,
+/// and for a connection that can't be made, also when the server refuses it: that is the source's
+/// failure, not the query's. A caller that narrows the class reads the code here, never out of the
+/// text; any other takes the class (`?`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SqlFailure {
+    pub code: Option<Box<str>>,
+    pub error: SourceError,
+}
+
+impl From<SqlFailure> for SourceError {
+    fn from(f: SqlFailure) -> Self {
+        f.error
+    }
+}
+
+/// A failure of the client's own: a timeout, a connection that can't be made.
+impl From<SourceError> for SqlFailure {
+    fn from(error: SourceError) -> Self {
+        Self { code: None, error }
+    }
+}
+
 /// A catalog-connection error (`tokio-postgres`).
-pub(crate) fn sql_error(e: tokio_postgres::Error) -> SourceError {
+pub(crate) fn sql_error(e: tokio_postgres::Error) -> SqlFailure {
     if let Some(db) = e.as_db_error() {
-        let message = db_message(db.message(), db.detail(), db.hint(), db.code().code());
-        return classify(Some(db.code().code()), message, None);
+        return server_error(db.code().code(), db.message(), db.detail(), db.hint());
     }
     if tls_failure(&e) {
-        return SourceError::Permanent(format!("TLS: {}", chain(&e)));
+        return SourceError::Permanent(format!("TLS: {}", chain(&e))).into();
     }
     // Closed connections, I/O and connect timeouts.
-    SourceError::Transient(chain(&e))
+    SourceError::Transient(chain(&e)).into()
+}
+
+/// A server's error on the catalog connection: its class, and its code beside it.
+pub(crate) fn server_error(
+    code: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) -> SqlFailure {
+    SqlFailure {
+        code: Some(code.into()),
+        error: classify(Some(code), db_message(message, detail, hint, code), None),
+    }
 }
 
 /// A server error as the pipeline reports it: the message, the server's detail and hint when it
-/// gave them (DA-SRC-17), then the SQLSTATE, last ([`sqlstate`] reads it there).
+/// gave them (DA-SRC-17), then the SQLSTATE.
 fn db_message(message: &str, detail: Option<&str>, hint: Option<&str>, code: &str) -> String {
     let mut out = message.to_owned();
     if let Some(d) = detail {
@@ -148,7 +183,6 @@ mod tests {
             m,
             "permission denied for table t: the role lost SELECT (hint: GRANT SELECT ON t) (SQLSTATE 42501)"
         );
-        assert_eq!(sqlstate(&m), Some("42501"));
     }
 
     fn server(m: &str) -> PgWireError {

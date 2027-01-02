@@ -1,8 +1,8 @@
 ---
-updated: 2026-12-23
+updated: 2027-01-01
 domain: Data Flow
 tags: [snapshot, resumability, incremental-snapshot, watermark, keyset, consistency, on-demand, cdc]
-resolves: [G-6, G-7, G-20, DA-SNAP-9, DA-SNAP-10]
+resolves: [G-6, G-7, G-20, DA-SNAP-9, DA-SNAP-10, DA-SNAP-34, DA-SNAP-36]
 ---
 
 # Snapshot Resumability and Consistency (Incremental Chunked Model)
@@ -82,15 +82,16 @@ The chunk loop the pipeline runs instead (Data-Flow Phase 1 step 2, spec edit S-
    be invisible to a read. A table's chunks are read only once none of its writers listed by
    `in_flight()` (PG: `pg_locks`) is still in flight, re-checked with backoff 0.5 s → 10 s (Q-M6a-2).
 2. **The read records what it saw.** Each chunk is read in a short REPEATABLE READ transaction that
-   first takes `pg_current_snapshot()` (`xmin`, `xmax`, `xip`).
-3. **Reconcile at emission**, between stream transactions. Every stream transaction applied while
-   a table is being snapshotted is logged with the keys it wrote in those tables, and its
-   TRUNCATEs. A chunk row whose key a logged transaction wrote, where the chunk's snapshot doesn't
-   see that transaction, is dropped: the stream already has the newer change. An unseen TRUNCATE
-   drops the chunk. A logged entry is kept until a chunk proves it visible, and until every read
-   still outstanding was issued after that proof: a read issued earlier may hold an older snapshot.
-   A source that can't say what a read saw (MySQL, `visibility: None`) uses the window rule: the
-   transactions applied after the read was issued.
+   locks the table (`ACCESS SHARE`, DA-SNAP-36; not with grants on the columns alone), then takes
+   `pg_current_snapshot()` (`xmin`, `xmax`, `xip`).
+3. **Reconcile at emission**, between stream transactions. Every stream transaction applied while a
+   table is being snapshotted is logged with the keys it wrote in those tables, and its TRUNCATEs. A
+   chunk row whose key a logged transaction wrote, where the chunk's snapshot doesn't see that
+   transaction, is dropped: the stream already has the newer change (but for a value that change
+   left out: see below). An unseen TRUNCATE drops the chunk. A logged entry is kept until a chunk
+   proves it visible, and until every read still outstanding was issued after that proof: a read
+   issued earlier may hold an older snapshot. A source that can't say what a read saw (MySQL,
+   `visibility: None`) uses the window rule: the transactions applied after the read was issued.
 4. **Emit.** The stream's buffered changes are flushed first. Then the chunk's rows are committed
    as their own change set, flagged `snapshot`. The position guard never skips such a set: its
    rows are read now, at a frontier the table's marker may already cover (Q-M6a-6). The cursor
@@ -102,6 +103,56 @@ The chunk loop the pipeline runs instead (Data-Flow Phase 1 step 2, spec edit S-
 Evidence (`crates/data-avalanche-pipeline`, M6a): the reconciler's unit tests; the busy-snapshot
 test (40,000 rows, four concurrent writers) fails without the reconciler's filtering; the
 stalled-synchronous-commit test fails without it and under the window rule.
+
+**The lock comes before the snapshot (DA-SNAP-36; M21n, 2027-01-01).** A table-rewriting `ALTER TABLE` isn't
+MVCC-safe: a snapshot older than the rewrite sees the table empty. A chunk that took its snapshot and then
+waited for the ALTER read no rows, and an empty chunk ends the copy. Measured on PostgreSQL 19 (a cursor at
+500 of 1,000 rows, a chunk of 100): 0 rows behind a volatile default or a type change, 100 behind an
+`ADD COLUMN` that rewrites nothing, and 100 behind a rewrite with `LOCK TABLE … IN ACCESS SHARE MODE` before
+`pg_current_snapshot()`. The lock needs `SELECT` on the table, so a role with grants on the columns alone
+reads without it, as before. The chunk also reads its columns' types after the snapshot and is read again
+where they differ from its plan: a type changed in between could decode wrong without an error.
+
+**A dropped row can hold the only copy of a value (DA-SNAP-34; M21n, 2027-01-01).** On PostgreSQL
+an update that leaves a large (TOAST) value unchanged doesn't send it. Of a row not copied yet the
+sink then holds NULL, and the chunk's row, dropped for that update, held the value: the NULL was
+permanent. So the log keeps, with a key whose logged writers all left some column out, the row as
+they made it, and a whole row goes out in place of the dropped one: that image, with the missing
+values from the chunk's row. It is the row's state at the emission, so it is emitted like the
+chunk's other rows, in every write mode.
+
+- A value one logged writer sent isn't missing: later images that leave it out take it from the
+  image before. An insert, a whole update, a delete or a move away leaves nothing missing, and the
+  chunk's row is only dropped.
+- After another row moved onto the key with values left out, only a read that saw the move completes
+  the row. A read that missed it read the key's old row, which is dropped: the value stays NULL.
+- After a change of the table's columns, a chunk whose read missed a logged change made before it is
+  read again: matching the two rows by name would put an older value in a renamed column. This is
+  rare. A chunk takes `ACCESS SHARE` on its table before its snapshot (DA-SNAP-36), so it waits for
+  an `ALTER TABLE`, which waited for every writer before it, a commit waiting for its standby
+  included. What is left: a chunk on its way while the columns changed and changed back; a chunk
+  read without the lock (a role with grants on the columns alone) that waited, its snapshot taken,
+  for a transaction that changed a row and dropped a column; and a commit that waits for its standby
+  while a type is renamed, which locks no table. In the first two the next read sees the change. In
+  the last, reads miss it until the wait ends; the status warns from the second in a row.
+- `re_query`: the fetched row is whole, so nothing is missing and the chunk's older value doesn't
+  replace it.
+
+The images are kept only while something is missing, without the missing values, and go with their
+log entry once a read proves the key's latest writer visible.
+
+**Known gap: a chunk read ahead of the stream (DA-SNAP-35).** A read can see a transaction that a
+lagging stream hasn't delivered. Where that transaction, or a later one the read saw, put another
+row under a key, the chunk writes the key's later row, and the older changes then run over it. In
+place updates converge. A row moved onto a vacated key with a value left out doesn't: the stream
+deletes the key's row, or nulls the value (DA-FLOW-12), and the value the chunk had written is lost.
+And a row moved away from a key and back in one flush, another row inserted under the key in
+between, keeps that other row's value. Only a key change with a large value left out meets
+this; REPLICA IDENTITY FULL avoids it.
+
+Evidence (`crates/data-avalanche-pipeline`): the reconciler's unit tests and its model
+(`reconcile/model.rs`: random histories, chunks read at any point, restarts); on a live server,
+`tests/sync_commit` and the end-to-end `toast` module. Each fails without the filling.
 
 **MySQL: the read locks the rows it reads (DA-SNAP-10; M7 planning, 2026-10-14, Q-M7-3).** The
 window rule alone misses the second case above. A semi-sync commit waiting at AFTER_SYNC for its

@@ -3,13 +3,13 @@
 use std::time::Duration;
 
 use data_avalanche_core::{
-    ChunkVisibility, ColumnValue as V, HaltReason, KeysetCursor, Row, SourceError, TableSchema,
-    identifier_values,
+    Chunk, ChunkVisibility, ColumnValue as V, HaltReason, KeysetCursor, Row, SourceError,
+    TableSchema, identifier_values,
 };
 use data_avalanche_source_pg::{FETCH_BATCH, PgConnector};
 use data_avalanche_testkit::require_it;
 
-use crate::common::{admin, cleanup, connector, fresh, pipeline, resolved};
+use crate::common::{Names, admin, cleanup, connector, fresh, pipeline, resolved};
 
 /// DA-SNAP-9: a chunk is read in one REPEATABLE READ transaction with its snapshot, which doesn't
 /// see a transaction still open; `in_flight` lists that transaction with the table it writes.
@@ -134,7 +134,7 @@ async fn a_dropped_table_or_a_null_key_halts_only_its_table() {
     let chunk = c.read_chunk(table("d"), None, 10).await.map(|_| ());
     assert!(dropped(chunk.clone()), "read_chunk: {chunk:?}");
     let key = Row(vec![("id".into(), V::Int32(1))]);
-    let rows = c.fetch_rows(table("d"), &[key]).await.map(|_| ());
+    let rows = c.fetch_rows(table("d"), &[key], None).await.map(|_| ());
     assert!(dropped(rows.clone()), "fetch_rows: {rows:?}");
     // The NULL row is the last of three: a cursor never reaches it.
     a.execute(&format!("INSERT INTO {sc}.k VALUES (2, 3)"), &[])
@@ -154,7 +154,7 @@ async fn a_dropped_table_or_a_null_key_halts_only_its_table() {
     let chunk = c.read_chunk(table("k"), None, 10).await.map(|_| ());
     assert!(dropped(chunk.clone()), "read_chunk, schema gone: {chunk:?}");
     let key = Row(vec![("k".into(), V::Int32(1))]);
-    let rows = c.fetch_rows(table("k"), &[key]).await.map(|_| ());
+    let rows = c.fetch_rows(table("k"), &[key], None).await.map(|_| ());
     assert!(dropped(rows.clone()), "fetch_rows, schema gone: {rows:?}");
     cleanup(&a, &n).await;
 }
@@ -456,7 +456,7 @@ async fn a_domain_over_char_key_resumes() {
     let (rows, _) = read_all(&c, t, 1).await;
     let keys: Vec<&V> = rows.iter().map(|r| r.get("k").unwrap()).collect();
     assert_eq!(keys, [&V::Int16(97), &V::Int16(98), &V::Int16(255)]);
-    let again = c.fetch_rows(t, &rows).await.unwrap();
+    let again = c.fetch_rows(t, &rows, None).await.unwrap();
     assert_eq!(again.len(), 3);
     cleanup(&a, &n).await;
 }
@@ -500,7 +500,7 @@ async fn a_domain_key_declared_with_another_collation_is_re_read() {
     let c = connector(&pipeline(&n, &["*"], "", ""));
     let t = &resolved(&c).await.tables[0];
     let key = |k: &str| Row(vec![("code".into(), V::Text(k.into()))]);
-    let rows = c.fetch_rows(t, &[key("a"), key("B")]).await.unwrap();
+    let rows = c.fetch_rows(t, &[key("a"), key("B")], None).await.unwrap();
     let mut got = texts(&rows);
     got.sort();
     assert_eq!(got, ["B", "a"]);
@@ -531,14 +531,14 @@ async fn fetch_rows_rereads_keys_in_batches() {
         .collect();
     keys.push(key("k'1", 99_999));
     assert!(keys.len() > 2 * FETCH_BATCH);
-    let rows = c.fetch_rows(t, &keys).await.unwrap();
+    let rows = c.fetch_rows(t, &keys, None).await.unwrap();
     assert_eq!(rows.len(), 2500, "the missing key is left out");
     let r7 = rows
         .iter()
         .find(|r| r.get("id") == Some(&V::Int32(7)))
         .unwrap();
     assert_eq!(r7.get("doc"), Some(&V::Text("d".repeat(7))));
-    assert!(c.fetch_rows(t, &[]).await.unwrap().is_empty());
+    assert!(c.fetch_rows(t, &[], None).await.unwrap().is_empty());
     cleanup(&a, &n).await;
 }
 
@@ -615,6 +615,341 @@ async fn a_timed_out_chunk_frees_the_connection() {
         .unwrap();
     locker.batch_execute("ROLLBACK").await.unwrap();
     cleanup(&a, &n).await;
+}
+
+/// Runs `ddl` in the test's schema in a transaction, reads a chunk of each of `tables` after
+/// `after` while its locks are held, and commits once every read waits for one.
+async fn read_across(
+    a: &tokio_postgres::Client,
+    n: &Names,
+    c: &std::sync::Arc<PgConnector>,
+    ddl: &str,
+    tables: &[TableSchema],
+    after: Option<&KeysetCursor>,
+) -> Vec<Result<Chunk, SourceError>> {
+    // Looked up before `ddl` runs: it may drop them.
+    let mut oids = vec![];
+    for t in tables {
+        let name = format!("{}.{}", n.schema, t.table().name);
+        let row = a
+            .query_one("SELECT $1::text::regclass::oid", &[&name])
+            .await
+            .unwrap();
+        oids.push(row.get::<_, u32>(0));
+    }
+    let other = admin().await;
+    other
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path = {}; {ddl}",
+            n.schema
+        ))
+        .await
+        .unwrap();
+    let mut reads = vec![];
+    for (t, oid) in tables.iter().zip(oids) {
+        let (c, t, after) = (c.clone(), t.clone(), after.cloned());
+        reads.push(tokio::spawn(async move {
+            c.read_chunk(&t, after.as_ref(), 100).await
+        }));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let waits = "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks \
+                         WHERE relation = $1 AND NOT granted)";
+            while !a.query_one(waits, &[&oid]).await.unwrap().get::<_, bool>(0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the chunk read waits for the lock");
+    }
+    other.batch_execute("COMMIT").await.unwrap();
+    let mut chunks = vec![];
+    for read in reads {
+        chunks.push(read.await.unwrap());
+    }
+    chunks
+}
+
+/// An `ALTER` that rewrites the table and its partitions.
+const REWRITE: &str = "ALTER TABLE t ADD COLUMN u uuid DEFAULT gen_random_uuid()";
+
+/// DA-SNAP-36: a chunk that waits for a table rewrite takes its snapshot after it. With a snapshot
+/// from before, PostgreSQL sees the rewritten table empty, and an empty chunk ends the table's
+/// copy.
+#[tokio::test]
+async fn a_chunk_that_waited_for_a_rewrite_reads_the_rows() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "chunks_rewrite",
+        "CREATE TABLE t (id int PRIMARY KEY, v int);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 1000) i;",
+    )
+    .await;
+    let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
+    let tables = resolved(&c).await.tables;
+    for chunk in read_across(&a, &n, &c, REWRITE, &tables, None).await {
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.rows.len(), 100);
+        assert!(chunk.next.is_some(), "the copy goes on");
+    }
+    cleanup(&a, &n).await;
+}
+
+/// The same under an `ALTER` of a partitioned table's root, for a partition (what a pipeline
+/// reads) and for a read through the root.
+#[tokio::test]
+async fn a_partitioned_table_s_chunks_that_waited_for_a_rewrite_read_the_rows() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "chunks_rewrite_parts",
+        "CREATE TABLE t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+         CREATE TABLE t_low PARTITION OF t FOR VALUES FROM (1) TO (501);
+         CREATE TABLE t_high PARTITION OF t FOR VALUES FROM (501) TO (1001);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 1000) i;",
+    )
+    .await;
+    let c = std::sync::Arc::new(connector(&pipeline(&n, &["t_low"], "", "")));
+    let leaf = resolved(&c).await.tables[0].clone();
+    // Resolution skips a partitioned parent (Q-M5-5), so its schema is made from the partition's.
+    let root = TableSchema::new(
+        n.table("t"),
+        leaf.columns().to_vec(),
+        leaf.identifier().to_vec(),
+    )
+    .unwrap();
+    for chunk in read_across(&a, &n, &c, REWRITE, &[leaf, root], None).await {
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.rows.len(), 100);
+        assert!(chunk.next.is_some(), "the copy goes on");
+    }
+    cleanup(&a, &n).await;
+}
+
+/// A chunk decodes with the plan read before it. A column's type changed by the time the chunk
+/// read the table, in a way the old plan fails on or reads as another value, makes the read
+/// transient: it is read again once the stream's schema caught up.
+#[tokio::test]
+async fn a_chunk_that_waited_for_a_type_change_is_read_again() {
+    require_it!();
+    let a = admin().await;
+    let mut wrong = vec![];
+    for (test, column, alter) in [
+        // The old plan fails on these.
+        ("retype_text", "v int", "v TYPE text USING 'x' || v"),
+        (
+            "retype_tz",
+            "v timestamp DEFAULT '2020-01-01 10:00'",
+            "v TYPE timestamptz",
+        ),
+        // The old plan reads these: `05` as 5, and `0.1234567890123` as a rounded float4.
+        ("retype_silent", "v int", "v TYPE text USING '0' || v"),
+        (
+            "retype_float",
+            "v real",
+            "v TYPE float8 USING 0.1234567890123",
+        ),
+        (
+            "retype_bpchar",
+            "v char(8) DEFAULT 'ab'",
+            "v TYPE text USING v || '  '",
+        ),
+        // The key: the cursor's literal is cast to the old type, which fails the read itself.
+        ("retype_key", "v int", "id TYPE text"),
+    ] {
+        let n = fresh(
+            &a,
+            test,
+            &format!(
+                "CREATE TABLE t (id int PRIMARY KEY, {column});
+                 INSERT INTO t (id) SELECT generate_series(1, 300);
+                 UPDATE t SET v = DEFAULT;"
+            ),
+        )
+        .await;
+        if column == "v int" {
+            a.batch_execute(&format!("UPDATE {}.t SET v = 5", n.schema))
+                .await
+                .unwrap();
+        }
+        let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
+        let tables = resolved(&c).await.tables;
+        let first = c.read_chunk(&tables[0], None, 100).await.unwrap();
+        let ddl = format!("ALTER TABLE t ALTER COLUMN {alter}");
+        let read = read_across(&a, &n, &c, &ddl, &tables, first.next.as_ref()).await;
+        match &read[0] {
+            Err(SourceError::Transient(m)) if m.contains("changed under the snapshot") => {}
+            Err(e) => wrong.push(format!("{test}: {e:?}")),
+            Ok(chunk) => wrong.push(format!("{test}: read {:?}", chunk.rows.first())),
+        }
+        cleanup(&a, &n).await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A table, or its schema, dropped while a chunk waits for its lock halts the table.
+#[tokio::test]
+async fn a_chunk_that_waited_for_a_drop_halts_its_table() {
+    require_it!();
+    let a = admin().await;
+    for (test, drop) in [
+        ("waited_drop_table", "DROP TABLE t"),
+        (
+            "waited_drop_schema",
+            "DROP SCHEMA it_waited_drop_schema CASCADE",
+        ),
+    ] {
+        let n = fresh(&a, test, "CREATE TABLE t (id int PRIMARY KEY);").await;
+        let c = std::sync::Arc::new(connector(&pipeline(&n, &["t"], "", "")));
+        let tables = resolved(&c).await.tables;
+        let read = read_across(&a, &n, &c, drop, &tables, None).await;
+        assert!(
+            matches!(
+                read[0],
+                Err(SourceError::TableHalt {
+                    reason: HaltReason::TableDropped,
+                    ..
+                })
+            ),
+            "{test}: {:?}",
+            read[0]
+        );
+        cleanup(&a, &n).await;
+    }
+}
+
+/// DA-SRC-59: a role whose transactions are REPEATABLE READ by default. A `SELECT` of such a
+/// transaction takes its snapshot before it waits for its table's lock, and sees a table rewritten
+/// meanwhile as empty: a `re_query` fetch reads at READ COMMITTED whatever the role says.
+#[tokio::test]
+async fn a_fetch_that_waited_for_a_rewrite_reads_the_rows() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "fetch_rewrite",
+        "CREATE TABLE t (id int PRIMARY KEY, v int);
+         INSERT INTO t VALUES (1, 1), (2, 2);",
+    )
+    .await;
+    // The schema `fresh` dropped took a failed run's grants with it.
+    a.batch_execute(&format!(
+        "DROP ROLE IF EXISTS it_fetch_reader;
+         CREATE ROLE it_fetch_reader LOGIN PASSWORD 'reader';
+         ALTER ROLE it_fetch_reader SET default_transaction_isolation = 'repeatable read';
+         GRANT USAGE ON SCHEMA {s} TO it_fetch_reader;
+         GRANT SELECT ON {s}.t TO it_fetch_reader;",
+        s = n.schema
+    ))
+    .await
+    .expect("a reading role");
+    let mut p = pipeline(&n, &["t"], "", "");
+    let t = resolved(&connector(&p)).await.tables[0].clone();
+    p.source.credentials = Some(data_avalanche_config::Credentials::Inline {
+        user: "it_fetch_reader".into(),
+        password: data_avalanche_config::Secret::new(
+            "reader",
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        ),
+    });
+    let c = std::sync::Arc::new(connector(&p));
+    let key = |id: i32| Row(vec![("id".into(), V::Int32(id))]);
+    // Fallible, not panicking, so the role is dropped whatever happens.
+    let run: Result<(bool, usize), Box<dyn std::error::Error + Send + Sync>> = async {
+        let locker = admin().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL search_path = {}; {REWRITE}",
+                n.schema
+            ))
+            .await?;
+        let read = tokio::spawn({
+            let (c, t) = (c.clone(), t.clone());
+            async move { c.fetch_rows(&t, &[key(1), key(2)], None).await }
+        });
+        // The fetch is waiting for the table the ALTER holds.
+        let mut waiting = false;
+        for _ in 0..100 {
+            let blocked: i64 = a
+                .query_one(
+                    "SELECT count(*) FROM pg_catalog.pg_locks
+                      WHERE NOT granted AND relation = to_regclass($1)::oid",
+                    &[&format!("{}.t", n.schema)],
+                )
+                .await?
+                .get(0);
+            waiting = blocked > 0;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        locker.batch_execute("COMMIT").await?;
+        Ok((waiting, read.await??.len()))
+    }
+    .await;
+    drop(c);
+    cleanup(&a, &n).await;
+    a.batch_execute("DROP ROLE it_fetch_reader").await.unwrap();
+    let (waiting, rows) = run.unwrap();
+    assert!(waiting, "the fetch never waited for the rewrite");
+    assert_eq!(rows, 2);
+}
+
+/// A role needs no `SELECT` on a whole table to copy it: grants on its columns are enough. A chunk
+/// doesn't lock such a table, which `LOCK TABLE` would refuse; one it may read whole it locks.
+#[tokio::test]
+async fn a_role_with_column_grants_only_reads_a_chunk() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "chunks_grants",
+        "CREATE TABLE by_column (id int PRIMARY KEY, v int);
+         CREATE TABLE by_table (id int PRIMARY KEY, v int);
+         INSERT INTO by_column VALUES (1, 1), (2, 2);
+         INSERT INTO by_table VALUES (1, 1), (2, 2);",
+    )
+    .await;
+    // The schema `fresh` dropped took a failed run's grants with it.
+    a.batch_execute(&format!(
+        "DROP ROLE IF EXISTS it_chunk_reader;
+         CREATE ROLE it_chunk_reader LOGIN PASSWORD 'reader';
+         GRANT USAGE ON SCHEMA {s} TO it_chunk_reader;
+         GRANT SELECT (id, v) ON {s}.by_column TO it_chunk_reader;
+         GRANT SELECT ON {s}.by_table TO it_chunk_reader;",
+        s = n.schema
+    ))
+    .await
+    .expect("a reading role");
+    let mut p = pipeline(&n, &["*"], "", "");
+    let tables = resolved(&connector(&p)).await.tables;
+    p.source.credentials = Some(data_avalanche_config::Credentials::Inline {
+        user: "it_chunk_reader".into(),
+        password: data_avalanche_config::Secret::new(
+            "reader",
+            &data_avalanche_config::FingerprintKey::from_bytes([1; 32]),
+        ),
+    });
+    let c = connector(&p);
+    // The role is dropped before anything is asserted, so a failure leaves none behind.
+    let mut read = vec![];
+    for t in &tables {
+        let chunk = c.read_chunk(t, None, 10).await;
+        read.push((t.table().name.clone(), chunk.map(|c| c.rows.len())));
+    }
+    cleanup(&a, &n).await;
+    a.batch_execute("DROP ROLE it_chunk_reader").await.unwrap();
+    read.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        read,
+        [
+            ("by_column".to_owned(), Ok(2)),
+            ("by_table".to_owned(), Ok(2))
+        ]
+    );
 }
 
 /// DA-SNAP-12: chunk reads run on connections of their own, so a read that waits (here on a

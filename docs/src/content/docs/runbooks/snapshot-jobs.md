@@ -90,6 +90,9 @@ After a minute, a running job shows its `rate` (rows a second since its first ta
 `eta_seconds`, from the rows its unended tables' estimates leave: an estimate moves, and so does
 the ETA. Without an estimate for each of them, there's no ETA.
 
+If the pipeline's status warns that a chunk is read again until a read sees a change (PostgreSQL), look
+for a commit that waits for its synchronous standby: the copy goes on once a read sees that commit.
+
 ## Cancel a job
 
 ```sh

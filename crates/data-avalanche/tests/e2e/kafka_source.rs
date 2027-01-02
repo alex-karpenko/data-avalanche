@@ -850,3 +850,84 @@ async fn a_kafka_source_into_a_kafka_mirror_keeps_each_key_s_row() {
     assert!(p.terminate().await.success());
     e.cleanup().await;
 }
+
+/// A PostgreSQL update that leaves large values alone carries Debezium's placeholder in each
+/// column type's own form, and the lake keeps the values it holds, in JSON, Avro and Protobuf.
+#[tokio::test]
+async fn debezium_s_placeholders_keep_every_type_s_value() {
+    require_it!();
+    crate::postgres_only!();
+    if !connect::available("debezium_s_placeholders_keep_every_type_s_value") {
+        return;
+    }
+    const COLUMNS: [&str; 8] = ["h", "u", "b", "j", "js", "t", "ts", "i"];
+    let registry = |encoding: &str| {
+        format!(
+            "{PLAINTEXT}, encoding: {encoding}, schema_registry: {{ url: \"{}\" }}",
+            crate::topics::REGISTRY
+        )
+    };
+    for (name, converter, source, hstore) in [
+        ("json", Converter::Json, PLAINTEXT.to_owned(), "json"),
+        ("avro", Converter::Avro, registry("avro"), "map"),
+        ("proto", Converter::Protobuf, registry("protobuf"), "json"),
+    ] {
+        // `EXTERNAL`: out of line and uncompressed, so each value is TOASTed.
+        let external =
+            COLUMNS.map(|c| format!("ALTER TABLE big ALTER COLUMN {c} SET STORAGE EXTERNAL;"));
+        let e = E2e::new(
+            &format!("ksrc_toast_{name}"),
+            &format!(
+                "CREATE EXTENSION IF NOT EXISTS hstore SCHEMA public;
+                 CREATE TABLE big (id bigint PRIMARY KEY, n int, h public.hstore, u uuid[],
+                     b bytea[], j jsonb[], js jsonb, t text, ts text[], i int[]);
+                 {}
+                 INSERT INTO big SELECT 1, 0,
+                     public.hstore('k', repeat('h', 9000)),
+                     (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 900)),
+                     ARRAY[decode(repeat('ab', 9000), 'hex')],
+                     ARRAY[jsonb_build_object('k', repeat('j', 9000))],
+                     jsonb_build_object('k', repeat('s', 9000)),
+                     repeat('t', 9000), ARRAY[repeat('a', 9000)],
+                     (SELECT array_agg(x) FROM generate_series(1, 3000) x);",
+                external.concat()
+            ),
+            Options {
+                tables: ", snapshots: { mode: initial }",
+                kafka_source: Some(&source),
+                ..Options::default()
+            },
+        )
+        .await;
+        let extra = json!({ "hstore.handling.mode": hstore });
+        connect::debezium(&e, converter, 1, extra, &["big"]).await;
+        let mut p = e.start(&[]);
+        p.ready().await;
+        let lake = async |n: &str| {
+            let cols = ["n", "h", "u", "b", "j", "js", "t", "ts", "i"];
+            let held = async || match e.try_rows("big", &cols).await {
+                Some(rows) if rows.len() == 1 && rows[0][0] == n => Some(rows[0][1..].to_vec()),
+                _ => None,
+            };
+            let what = format!("{name}: the lake holds n = {n}");
+            eventually(&what, Duration::from_secs(60), async || {
+                held().await.is_some()
+            })
+            .await;
+            held().await.expect("the row held")
+        };
+        let copied = lake("0").await;
+        for (c, v) in COLUMNS.iter().zip(&copied) {
+            assert!(v.len() > 2000, "{name}.{c}: {v:.100}");
+        }
+        e.exec("UPDATE big SET n = 1 WHERE id = 1").await;
+        let updated = lake("1").await;
+        for ((c, was), now) in COLUMNS.iter().zip(&copied).zip(&updated) {
+            assert!(was == now, "{name}.{c} became {now:.200}");
+        }
+        assert!(e.halts().await.tables.is_empty(), "no halt");
+        assert!(p.terminate().await.success());
+        connect::remove(&e).await;
+        e.cleanup().await;
+    }
+}

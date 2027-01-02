@@ -194,8 +194,9 @@ fn off_boundary(
 
 /// Why the checkpoint's file position isn't the connected server's, from one `SHOW BINARY LOGS`
 /// on `c` (and on MariaDB, `BINLOG_GTID_POS`): the file was never on the server ([`never_held`]),
-/// or the position isn't an event's boundary in it ([`at_boundary`]). `None` for a position the
-/// server holds or purged since. One sequence for the start's `prepare` and the dump's open.
+/// or the position isn't an event's boundary in it ([`at_boundary`], asked up to 4 GiB). `None`
+/// for a position the server holds or purged since. One sequence for the start's `prepare` and the
+/// dump's open.
 pub(crate) async fn foreign_position(
     c: &mut mysql_async::Conn,
     flavour: Flavour,
@@ -218,7 +219,9 @@ pub(crate) async fn foreign_position(
         )));
     }
     let held = logs.iter().any(|l| l.name == at.file());
-    if flavour != Flavour::Mariadb || !held {
+    // `BINLOG_GTID_POS` answers NULL past 32 bits, whatever the file holds there: that says
+    // nothing of the server. The dump's open refuses such a position for what it is.
+    if flavour != Flavour::Mariadb || !held || u32::try_from(at.pos()).is_err() {
         return Ok(None);
     }
     let answer: Option<Option<String>> =
@@ -280,7 +283,7 @@ impl MySqlConnector {
         let Some(cp) = checkpoint else {
             return Ok(Prepared {
                 plan: StartPlan::Snapshot {
-                    from: self.position_now().await?,
+                    from: self.new_position().await?,
                     reason: SnapshotReason::FirstStart,
                 },
                 added: vec![],
@@ -306,7 +309,7 @@ impl MySqlConnector {
             if self.live().binlog_purge_action == BinlogPurgeAction::ReSnapshot {
                 return Ok(Prepared {
                     plan: StartPlan::Snapshot {
-                        from: self.position_now().await?,
+                        from: self.new_position().await?,
                         reason: SnapshotReason::PositionLost,
                     },
                     added: vec![],
@@ -344,7 +347,7 @@ impl MySqlConnector {
         }
         Ok(Prepared {
             plan: StartPlan::Snapshot {
-                from: self.position_now().await?,
+                from: self.new_position().await?,
                 reason: SnapshotReason::SourceChanged,
             },
             added: vec![],

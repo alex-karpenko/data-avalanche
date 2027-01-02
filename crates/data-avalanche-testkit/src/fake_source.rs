@@ -7,7 +7,8 @@
 //! - Tests commit transactions ([`FakeTxn`]): the rows change and the log grows; an open stream
 //!   delivers them. [`FakeSource::commit_stalled`] commits one that the stream delivers but a
 //!   chunk doesn't see until [`FakeSource::release`], like a synchronous commit waiting for its
-//!   standby (DA-SNAP-9); [`FakeSource::open_writer`] is a transaction still running.
+//!   standby (DA-SNAP-9), and a fetch of rows that must show it fails until then (DA-SRC-59);
+//!   [`FakeSource::open_writer`] is a transaction still running.
 //! - The slot follows `Postgres_Slot…` §1 in short: a first start creates it, a checkpoint the slot
 //!   is past (or a lost slot) recreates it, and `acknowledge` moves it.
 //! - [`FakeSource::alter`] changes a table's schema: the stream signals it before the table's next
@@ -113,7 +114,8 @@ impl FakeTxn {
     }
 
     /// Moves the row with key `old` to `row`'s key (a PK-changing UPDATE), streamed with `old` as
-    /// its before-image.
+    /// its before-image. A [`ColumnValue::Unchanged`] in `row` keeps the stored value, as in
+    /// [`Self::update`].
     pub fn update_key(mut self, table: &TableRef, old: Row, row: Row) -> Self {
         self.ops.push(FakeOp::Move(table.clone(), old, row));
         self
@@ -136,6 +138,21 @@ impl FakeTxn {
         self.commit_seq = Some(seq);
         self
     }
+}
+
+/// What an UPDATE stores: `row`, a value it leaves unchanged taken from the `stored` row.
+fn merged(row: &Row, stored: Option<&Row>) -> Row {
+    let value = |name: &str, v: &ColumnValue| match v {
+        ColumnValue::Unchanged => stored
+            .and_then(|s| s.get(name).cloned())
+            .unwrap_or(ColumnValue::Null),
+        v => v.clone(),
+    };
+    Row(row
+        .0
+        .iter()
+        .map(|(name, v)| (name.clone(), value(name, v)))
+        .collect())
 }
 
 /// A key in identifier order, for sorting chunks.
@@ -1114,27 +1131,15 @@ impl Db {
                     let schema = self.schema(&t);
                     let key = key_of(&schema, &row);
                     let stored = self.rows[&t].get(&key).cloned();
-                    let merged = Row(row
-                        .0
-                        .iter()
-                        .map(|(n, v)| match v {
-                            ColumnValue::Unchanged => (
-                                n.clone(),
-                                stored
-                                    .as_ref()
-                                    .and_then(|s| s.get(n).cloned())
-                                    .unwrap_or(ColumnValue::Null),
-                            ),
-                            v => (n.clone(), v.clone()),
-                        })
-                        .collect());
+                    let merged = merged(&row, stored.as_ref());
                     write(self, &t, key, Some(merged));
                     changes.push(self.change(&t, Op::Update, None, Some(row), seq()));
                 }
                 FakeOp::Move(t, old, row) => {
                     let schema = self.schema(&t);
-                    write(self, &t, key_of(&schema, &old), None);
-                    write(self, &t, key_of(&schema, &row), Some(row.clone()));
+                    let stored = write(self, &t, key_of(&schema, &old), None);
+                    let merged = merged(&row, stored.as_ref());
+                    write(self, &t, key_of(&schema, &row), Some(merged));
                     changes.push(self.change(&t, Op::Update, Some(old), Some(row), seq()));
                 }
                 FakeOp::Delete(t, key) => {
@@ -1622,7 +1627,12 @@ impl SourceConnector for FakeSource {
         })
     }
 
-    async fn fetch_rows(&self, table: &TableSchema, keys: &[Row]) -> Result<Vec<Row>, SourceError> {
+    async fn fetch_rows(
+        &self,
+        table: &TableSchema,
+        keys: &[Row],
+        xid: Option<u64>,
+    ) -> Result<Vec<Row>, SourceError> {
         if !self.db().capabilities.fetch_rows {
             return Err(SourceError::Permanent(
                 "the fake log source reads no row back".into(),
@@ -1630,6 +1640,11 @@ impl SourceConnector for FakeSource {
         }
         *self.db().fetches.entry(table.table().clone()).or_default() += 1;
         self.take_fault(Method::FetchRows)?;
+        if xid.is_some_and(|x| !self.db().snapshot().sees(x)) {
+            return Err(SourceError::Transient(
+                "a read doesn't see the transaction's commit yet".into(),
+            ));
+        }
         let visible = self.db().visible(table.table());
         Ok(keys
             .iter()

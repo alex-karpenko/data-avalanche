@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2027-01-01
 domain: Data Types
 tags: [data-types, mapping, arrow, iceberg, delta-lake, multi-sink, postgres, mysql, mariadb, cdc, protobuf, upsert, kafka-source]
 resolves: [G-18, DA-TYPE-8, DA-SINK-19, DA-SRC-42]
@@ -763,13 +763,20 @@ plain `int32` where Debezium writes `io.debezium.time.Year` (`c_year`).
 
 **Unchanged TOAST (D-M20b.4, refined by K7).** A column PostgreSQL left out of the stream is
 written as Debezium's default placeholder `__debezium_unavailable_value` (28 bytes) in the column
-type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or without):
+type's own form, as Debezium does (measured on `k7_pg.keyed`, with `NOT NULL` or without; the
+`bytea[]` and `uuid[]` forms against a real connector at M21n):
 - text in `text` and `json`/`jsonb`;
 - its UTF-8 bytes in `bytea`;
 - a one-element list of the text in `text[]`;
-- the 28 bytes as numbers in `int[]` and `bigint[]`.
+- a one-element list of its bytes in `bytea[]`;
+- a one-element list of `b68a35a7-17ad-35b3-af2a-ae46edb4545a` in `uuid[]` (Java's
+  `UUID.nameUUIDFromBytes` of its bytes);
+- the 28 bytes as numbers in `int[]` and `bigint[]`, and as day numbers in `date[]` (measured
+  against a real connector at M21n).
 
-Any other type is null: K7 measured no other. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
+Any other type is null. Debezium writes null too for each one measured (at M21n, and by the code review
+before it: arrays of `smallint`, `numeric`, `real`, `double precision`, `boolean`, `time` and timestamps); an `interval[]` column isn't in its
+messages at all. (Debezium's own remedy is `REPLICA IDENTITY FULL`: stated in D-M20b.4, not measured.)
 A key column that was unchanged TOAST takes the before-image's value, since the placeholder isn't
 the key.
 
@@ -943,8 +950,25 @@ Nullability is the Connect schema's `optional`. There are no declared columns.
 | any other semantic name | its Connect base type |
 
 - **The placeholder.** Debezium's `__debezium_unavailable_value` is `ColumnValue::Unchanged`, in
-  each form a column type gives it: the text, its bytes, a one-element list of the text, or the
-  bytes as numbers.
+  each form a column type gives it:
+  - a text form: the text itself, the text as a JSON string (a `jsonb[]` element), or an
+    `hstore`'s JSON object of the one pair `{placeholder: placeholder}`;
+  - its bytes;
+  - an `hstore`'s map of that one pair;
+  - a one-element list of a text form, of its bytes, or of its UUID (`uuid[]`);
+  - the bytes as numbers.
+
+  Under `binary.handling.mode` there is no encoded form to recognise (measured 2027-01-01, Debezium
+  3.8, PostgreSQL 19, JSON converter): `base64` and `base64-url-safe` send NULL for an unchanged
+  `bytea` and `bytea[]`; `hex` sends the plain placeholder for `bytea` and NULL for `bytea[]`.
+
+  Debezium sends NULL for other large (TOAST) values that an update didn't change (measured there and
+  by the code review before it): arrays of `smallint`, `numeric`, `real`, `double precision`,
+  `boolean`, `time` and timestamps, and a `varbit`. Nothing tells it from a real NULL. Under `REPLICA IDENTITY FULL`
+  every such value comes whole, in all four modes.
+
+  A text form counts in any text column, as Protobuf has no semantic types (D-M21n.4). A value that
+  only names the placeholder is data.
 - **The envelopes** (`source.kafka.envelope`, D-M21c.3). `debezium`: `c` Insert, `u` Update, `d`
   Delete, `r` Snapshot (an upsert as a live change), `t` Truncate; a tombstone is skipped; the
   columns are `after`'s schema, else `before`'s. `upsert`: a row is an Update, a tombstone is a

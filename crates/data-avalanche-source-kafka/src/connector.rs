@@ -1087,6 +1087,7 @@ impl SourceConnector for KafkaConnector {
         &self,
         _table: &TableSchema,
         _keys: &[Row],
+        _: Option<u64>,
     ) -> Result<Vec<Row>, SourceError> {
         Err(SourceError::Permanent(
             "a Kafka source can't read rows back by key".into(),

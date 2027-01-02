@@ -828,6 +828,8 @@ mod tests {
             split: None,
             snapshot: false,
             reposition: false,
+            moved_unchanged: 0,
+            nulled_unchanged: 0,
         };
         let mut a = TableChanges::Set(set);
         let mut b = TableChanges::Log(ok());

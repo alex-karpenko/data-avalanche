@@ -23,11 +23,15 @@ impl CommitGuard for Unguarded {
     }
 }
 
-/// A point just after the worker made something durable.
+/// A point a test may act at: just after the worker made something durable, or just after a
+/// snapshot chunk's read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookPoint {
     /// One table's change set is committed to the sink; the checkpoint isn't persisted yet.
     SinkCommitted { table: TableRef },
+    /// A snapshot chunk of the table is read and not handed to the worker yet. The read's own
+    /// task asks, so the stream goes on while a hook takes its time; the answer is ignored.
+    ChunkRead { table: TableRef },
     /// The checkpoint is persisted; the stream isn't acknowledged yet.
     CheckpointPersisted { position: SourcePosition },
     /// A snapshot chunk of the table is in the accumulator; its cursor isn't persisted yet.

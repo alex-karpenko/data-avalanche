@@ -4,9 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use data_avalanche_codec::decode::{DecodeOptions, Envelope};
 use data_avalanche_config::{FingerprintKey, OffsetResetAction, Pipeline, SnapshotMode, load_str};
 use data_avalanche_core::position::{KafkaOffsets, PartitionOffset};
 use data_avalanche_core::{
@@ -2598,7 +2600,8 @@ async fn a_start_s_recovery_keeps_the_offsets_of_the_topics_left_out() {
 }
 
 /// A message that doesn't decode mid-replay halts the table in a transaction of its own, at the
-/// message's timestamp; the replay goes on to its end.
+/// message's timestamp; the replay goes on to its end, the table's later messages not decoded:
+/// each carries the same halt.
 #[tokio::test]
 async fn a_message_that_doesn_t_decode_mid_replay_halts_the_table_and_the_replay_ends() {
     require_it!();
@@ -2676,7 +2679,130 @@ async fn a_message_that_doesn_t_decode_mid_replay_halts_the_table_and_the_replay
             _ => 0,
         })
         .sum();
-    assert_eq!(replayed, 2, "the replay went on: {got:#?}");
+    assert_eq!(
+        replayed, 1,
+        "the row before the bad message alone: {got:#?}"
+    );
+    let halts = got
+        .iter()
+        .filter(|i| matches!(i, StreamItem::TableHalt { .. }))
+        .count();
+    assert_eq!(halts, 2, "the message after it too: {got:#?}");
+    s.close().await.unwrap();
+    delete(&topic).await;
+}
+
+/// [`Json`], telling when it refused a message.
+struct Refusals(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Decoder for Refusals {
+    async fn schema(
+        &self,
+        table: &TableRef,
+        topic: &str,
+        newest: Newest<'_>,
+    ) -> Result<Option<TableSchema>, SourceError> {
+        Json.schema(table, topic, newest).await
+    }
+
+    async fn decode(&self, s: &TableSchema, m: &RawMessage<'_>) -> Result<Reading, DecodeFailure> {
+        let r = Json.decode(s, m).await;
+        if r.is_err() {
+            self.0.notify_one();
+        }
+        r
+    }
+}
+
+/// A message past a replaying partition's end is the stream's, not the replay's: one that doesn't
+/// decode halts the table once the replay is over, and the other partitions' rows are replayed.
+#[tokio::test]
+async fn a_bad_message_past_a_partition_s_end_leaves_the_replay_whole() {
+    require_it!();
+    let prefix = unique("kpastend");
+    let topic = format!("{prefix}.public.orders");
+    create(&topic, 2).await;
+    // A transaction's marker ends partition 0's replay, so the message after it is read before
+    // the replay's tick pauses the partition.
+    let txn = transactional_producer(&prefix);
+    txn.begin_transaction().unwrap();
+    send(&txn, &topic, 0, json!({"op": "c", "id": 0})).await;
+    txn.commit_transaction(T).unwrap();
+    // The marker lands after the commit returns: without the wait the message could come before it.
+    committed(&topic, 1).await;
+    let p = producer();
+    send_garbage(&p, &topic, 0).await;
+    let refused = Arc::new(tokio::sync::Notify::new());
+    let mut c = KafkaConnector::new(
+        &pipeline(&prefix, "public.*", ""),
+        Arc::new(Refusals(Arc::clone(&refused))),
+    )
+    .unwrap();
+    c.replay_poll = Duration::from_secs(10);
+    let table = TableRef::new("public", "orders");
+    // The checkpoint is past the marker, and past partition 1's rows, which arrive below.
+    let mut from = KafkaOffsets::new();
+    from.set(&topic, 0, at(2, None));
+    from.set(&topic, 1, at(3, None));
+    let mut s = c
+        .open_replaying(
+            &Checkpoint::from(SourcePosition::Kafka(from)),
+            &[schema_of(&table)],
+            &[Replay {
+                schema: schema_of(&table),
+                after: None,
+                then_stream: true,
+                limit: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut got = items(&mut s, 1).await;
+    // The bad message is read now: it is held, and gives nothing. The stream is polled first, so it
+    // has done with the message when the refusal is seen.
+    loop {
+        tokio::select! {
+            biased;
+            item = s.next() => got.push(item.unwrap()),
+            () = refused.notified() => break,
+        }
+    }
+    for i in 1..=3 {
+        send(&p, &topic, 1, json!({"op": "c", "id": i})).await;
+    }
+    while !got
+        .iter()
+        .any(|i| matches!(i, StreamItem::TableHalt { .. }))
+    {
+        got.extend(items(&mut s, 1).await);
+    }
+    let replayed: usize = got
+        .iter()
+        .map(|i| match i {
+            StreamItem::Replay(c) => c.events.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(replayed, 4, "every row of the replay: {got:#?}");
+    assert!(
+        got.iter()
+            .any(|i| matches!(i, StreamItem::Replay(c) if c.next.is_none())),
+        "the replay ended first: {got:#?}"
+    );
+    assert!(
+        matches!(
+            got.last(),
+            Some(StreamItem::TableHalt {
+                seq: SourceSeq::Kafka {
+                    partition: 0,
+                    offset: 2
+                },
+                ..
+            })
+        ),
+        "the stream's message halts: {got:#?}"
+    );
     s.close().await.unwrap();
     delete(&topic).await;
 }
@@ -2963,12 +3089,108 @@ async fn a_topic_without_messages_or_a_registry_is_skipped() {
     delete(&topic).await;
 }
 
+/// A table the registry refused stays refused for the stream's life: its later messages don't ask
+/// again, and the other tables go on. A stream opened after the registry is repaired decodes it.
+#[tokio::test]
+async fn a_refused_table_asks_the_registry_once_a_stream() {
+    require_it!();
+    let prefix = unique("krefused");
+    let refused = format!("{prefix}.public.orders");
+    let other = format!("{prefix}.public.other");
+    create(&refused, 1).await;
+    create(&other, 1).await;
+    let (repaired, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let schema = json!({"type": "record", "name": "Value", "fields": [
+        {"name": "id", "type": "long"}, {"name": "v", "type": "string"}]});
+    let answer = json!({"schema": schema.to_string()}).to_string();
+    let (url, _requests) = data_avalanche_testkit::fake_http(
+        Box::new({
+            let (repaired, asked) = (Arc::clone(&repaired), Arc::clone(&asked));
+            move |r| {
+                if r.path == "/schemas/ids/1" {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    if !repaired.load(Ordering::SeqCst) {
+                        return (404, r#"{"message":"no"}"#.into());
+                    }
+                }
+                (200, answer.clone())
+            }
+        }),
+        None,
+    );
+    let decoder = crate::KafkaDecoder::new(crate::DecoderConfig {
+        encoding: crate::Encoding::Avro(data_avalanche_kafka::RegistryConfig::new(&url)),
+        options: DecodeOptions {
+            envelope: Envelope::Upsert,
+            ..DecodeOptions::default()
+        },
+        primary_key: BTreeMap::new(),
+        column_types: BTreeMap::new(),
+        keyless: false,
+    })
+    .unwrap();
+    let c = KafkaConnector::new(&pipeline(&prefix, "public.*", ""), Arc::new(decoder)).unwrap();
+    let p = producer();
+    for (topic, schema_id, n) in [(&refused, 1, 3), (&other, 2, 1)] {
+        for id in 1..=n {
+            // The frame (magic 0, the schema's id), then `id` and `v: "a"` in Avro.
+            let value = [0, 0, 0, 0, schema_id, 2 * id, 2, b'a'];
+            p.send(
+                FutureRecord::<str, [u8]>::to(topic)
+                    .partition(0)
+                    .payload(&value),
+                T,
+            )
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap();
+        }
+    }
+    let tables = [
+        schema_of(&TableRef::new("public", "orders")),
+        schema_of(&TableRef::new("public", "other")),
+    ];
+    let from = Checkpoint::from(SourcePosition::Kafka(KafkaOffsets::new()));
+    let halts = |got: &[StreamItem]| {
+        got.iter()
+            .filter(|i| matches!(i, StreamItem::TableHalt { .. }))
+            .count()
+    };
+
+    let mut s = c.open_stream(&from, &tables).await.unwrap();
+    let mut got = Vec::new();
+    while halts(&got) < 3
+        || ids(&got).is_empty()
+        || !matches!(got.last(), Some(StreamItem::Commit(_)))
+    {
+        got.extend(items(&mut s, 1).await);
+    }
+    assert_eq!(ids(&got), [1], "the other table's");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    s.close().await.unwrap();
+
+    repaired.store(true, Ordering::SeqCst);
+    let mut s = c.open_stream(&from, &tables).await.unwrap();
+    let got = take(&mut s, 4).await;
+    assert_eq!(halts(&got), 0, "{got:#?}");
+    let mut read = ids(&got);
+    read.sort_unstable();
+    assert_eq!(read, [1, 1, 2, 3]);
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again, then kept");
+    s.close().await.unwrap();
+    delete(&refused).await;
+    delete(&other).await;
+}
+
 /// A [`crate::KafkaDecoder`] of JSON for a mirror pipeline, without `tables.primary_key`.
 fn json_decoder() -> Arc<crate::KafkaDecoder> {
     Arc::new(
         crate::KafkaDecoder::new(crate::DecoderConfig {
             encoding: crate::Encoding::Json,
-            options: data_avalanche_codec::decode::DecodeOptions::default(),
+            options: DecodeOptions::default(),
             primary_key: BTreeMap::new(),
             column_types: BTreeMap::new(),
             keyless: false,

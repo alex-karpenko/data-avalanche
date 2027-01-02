@@ -1,5 +1,8 @@
 //! Preflight and channel A: the globs against a live catalog (config §11.2).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use data_avalanche_config::WriteMode;
 use data_avalanche_core::{
     ColumnValueType as V, HaltReason, LogicalType, SourceConnector, SourcePosition, TableRef,
@@ -392,5 +395,91 @@ async fn a_changelog_pipeline_tracks_a_keyless_table_with_an_index_identity() {
     assert!(r.tables[0].identifier().is_empty());
     assert!(r.skipped.is_empty(), "{:?}", r.skipped);
     assert!(r.halted.is_empty(), "{:?}", r.halted);
+    cleanup(&a, &n).await;
+}
+
+/// An index's `INCLUDE` columns aren't its key (DA-SRC-52): the identifier is the primary key's own
+/// columns, a nullable included column halts nothing, and the identity index reads the same way. A
+/// `tables.primary_key` that names an included column isn't inside the replica identity.
+#[tokio::test]
+async fn an_index_s_included_columns_arent_its_key() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "resolve_include",
+        "CREATE TABLE t (id int, name text COLLATE \"C\", PRIMARY KEY (id) INCLUDE (name));
+         CREATE TABLE k (code text COLLATE \"C\" NOT NULL, region int NOT NULL, note text);
+         CREATE UNIQUE INDEX k_code ON k (region, code COLLATE \"POSIX\") INCLUDE (note);
+         ALTER TABLE k REPLICA IDENTITY USING INDEX k_code;
+         CREATE TABLE named (id int, name text COLLATE \"C\" NOT NULL,
+                             PRIMARY KEY (id) INCLUDE (name));",
+    )
+    .await;
+    let p = pipeline(
+        &n,
+        &["t", "k", "named"],
+        &format!(
+            "      primary_key: {{ {s}.k: [region, code], {s}.named: [id, name] }}",
+            s = n.schema
+        ),
+        "",
+    );
+    let r = connector(&p).resolve_tables().await.expect("resolve");
+    assert_eq!(
+        r.halted,
+        [(
+            n.table("named"),
+            HaltReason::IdentifierNotInReplicaIdentity {
+                missing: vec!["name".into()]
+            }
+        )]
+    );
+    let identifier = |name: &str| {
+        let t = r.tables.iter().find(|s| s.table() == &n.table(name));
+        t.expect("tracked").identifier().to_vec()
+    };
+    assert_eq!(identifier("t"), ["id"]);
+    assert_eq!(identifier("k"), ["region", "code"]);
+    cleanup(&a, &n).await;
+}
+
+/// A table's columns and its key are read in one statement (DA-SRC-57): while its key column is renamed
+/// back and forth, no read pairs the columns of one moment with the key of another.
+#[tokio::test]
+async fn a_rename_never_splits_a_table_s_description() {
+    require_it!();
+    let a = admin().await;
+    let n = fresh(
+        &a,
+        "resolve_rename",
+        "CREATE TABLE t (id int PRIMARY KEY, name text);",
+    )
+    .await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let renames = tokio::spawn({
+        let (stop, schema) = (Arc::clone(&stop), n.schema.clone());
+        async move {
+            let a = admin().await;
+            let (mut from, mut to) = ("id", "key");
+            while !stop.load(Ordering::Relaxed) {
+                a.batch_execute(&format!(
+                    "ALTER TABLE {schema}.t RENAME COLUMN {from} TO {to}"
+                ))
+                .await
+                .expect("the rename");
+                std::mem::swap(&mut from, &mut to);
+            }
+        }
+    });
+    let c = connector(&pipeline(&n, &["t"], "", ""));
+    for i in 0..300 {
+        let r = c.resolve_tables().await.expect("resolve");
+        assert!(r.halted.is_empty(), "read {i}: {:?}", r.halted);
+        let t = &r.tables[0];
+        assert!(t.column(&t.identifier()[0]).is_some(), "read {i}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    renames.await.expect("the renames");
     cleanup(&a, &n).await;
 }

@@ -69,9 +69,10 @@ impl Parsed {
     }
 }
 
-/// A registry schema id's schema parsed, or why it was refused for good (the registry doesn't
-/// hold it, refused it, or it doesn't parse): an id's schema never changes, so neither is asked
-/// again. A registry that can't answer now isn't kept.
+/// A registry schema id's schema parsed, or why it doesn't parse: an id's schema never changes, so
+/// neither is asked again. What the registry itself refuses isn't kept: an id it doesn't
+/// hold yet (a replica behind), or credentials since repaired, would else stay refused, for every
+/// table, until the pipeline starts again.
 type ById = HashMap<u32, Result<Arc<Parsed>, HaltReason>>;
 
 /// A table's options ([`KafkaDecoder::options`]).
@@ -124,15 +125,6 @@ impl KafkaDecoder {
         })
     }
 
-    /// `f`, a failure to read or parse registry id `id`, kept when it is a refusal: an id's
-    /// schema never changes, so asking again gets the same answer. A retry isn't kept.
-    fn refused(&self, id: u32, f: DecodeFailure) -> DecodeFailure {
-        if let DecodeFailure::Halt(reason) = &f {
-            self.cache().insert(id, Err(reason.clone()));
-        }
-        f
-    }
-
     /// The parsed schema of registry id `id`.
     async fn parsed(
         &self,
@@ -142,10 +134,7 @@ impl KafkaDecoder {
         if let Some(p) = self.kept(id) {
             return p;
         }
-        let s = match registry.schema(id).await {
-            Ok(s) => s,
-            Err(e) => return Err(self.refused(id, registry_failure(e))),
-        };
+        let s = registry.schema(id).await.map_err(registry_failure)?;
         self.parse_new(registry, &s).await
     }
 
@@ -169,36 +158,22 @@ impl KafkaDecoder {
         registry: &SchemaRegistry,
         s: &RegisteredSchema,
     ) -> Result<Arc<Parsed>, DecodeFailure> {
-        let p = self
-            .compile(registry, s)
-            .await
-            .map_err(|f| self.refused(s.id, f))?;
-        let p = Arc::new(p);
-        self.cache().insert(s.id, Ok(Arc::clone(&p)));
-        Ok(p)
-    }
-
-    async fn compile(
-        &self,
-        registry: &SchemaRegistry,
-        s: &RegisteredSchema,
-    ) -> Result<Parsed, DecodeFailure> {
-        Ok(match (&self.config.encoding, s.kind) {
+        let references = registry.references(s).await.map_err(registry_failure)?;
+        let parsed = match (&self.config.encoding, s.kind) {
             (Encoding::Avro(_), SchemaType::Avro) => {
-                let references = registry.references(s).await.map_err(registry_failure)?;
-                Parsed::Avro(AvroSchema::parse_with(&s.text, &references).map_err(halt)?)
+                AvroSchema::parse_with(&s.text, &references).map(Parsed::Avro)
             }
             (Encoding::Protobuf(_), SchemaType::Protobuf) => {
-                let references = registry.references(s).await.map_err(registry_failure)?;
-                Parsed::Protobuf(ProtobufSchema::parse(&s.text, &references).map_err(halt)?)
+                ProtobufSchema::parse(&s.text, &references).map(Parsed::Protobuf)
             }
-            (_, kind) => {
-                return Err(halt(DecodeError::Malformed(format!(
-                    "schema id {} is a {kind:?} schema, which source.kafka.encoding doesn't read",
-                    s.id
-                ))));
-            }
-        })
+            (_, kind) => Err(DecodeError::Malformed(format!(
+                "schema id {} is a {kind:?} schema, which source.kafka.encoding doesn't read",
+                s.id
+            ))),
+        };
+        let parsed = parsed.map(Arc::new).map_err(refusal);
+        self.cache().insert(s.id, parsed.clone());
+        parsed.map_err(DecodeFailure::Halt)
     }
 
     /// `table`'s options: the pipeline's, with its `column_type_overrides` by column name, and
@@ -458,13 +433,17 @@ fn null_identifier(schema: &TableSchema, decoded: &Decoded) -> Result<(), HaltRe
 
 /// A message that can't be read halts its table.
 fn halt(e: DecodeError) -> DecodeFailure {
-    DecodeFailure::Halt(match e {
+    DecodeFailure::Halt(refusal(e))
+}
+
+fn refusal(e: DecodeError) -> HaltReason {
+    match e {
         DecodeError::Malformed(reason) => HaltReason::NotReplicable {
             reason: format!("a message can't be read: {reason}"),
         },
         DecodeError::Value { column, detail } => HaltReason::SchemaMismatch { column, detail },
         DecodeError::Overflow { column } => HaltReason::NumericOverflow { column },
-    })
+    }
 }
 
 /// A registry that can't answer now ends the stream (it reopens from the durable position); one
@@ -761,6 +740,44 @@ mod tests {
         assert_eq!(keyed.identifier(), ["id"]);
     }
 
+    /// A table's key comes from its newest message, unless `tables.primary_key` names it: with
+    /// writers of different key schemas only the entry keeps the key the same at every start.
+    #[tokio::test]
+    async fn a_configured_key_wins_over_the_newest_message_s() {
+        let field = |name: &str| json!({"type": "int64", "optional": false, "field": name});
+        let value = json!({
+            "schema": {"type": "struct", "optional": false, "name": "dbz.public.orders.Envelope", "fields": [
+                {"type": "struct", "optional": true, "field": "after", "name": "dbz.public.orders.Value",
+                 "fields": [field("id"), field("region")]},
+                {"type": "string", "optional": false, "field": "op"},
+            ]},
+            "payload": {"after": {"id": 1, "region": 2}, "op": "c"},
+        })
+        .to_string();
+        let key = json!({
+            "schema": {"type": "struct", "optional": false, "name": "dbz.public.orders.Key",
+                       "fields": [field("id"), field("region")]},
+            "payload": {"id": 1, "region": 2},
+        })
+        .to_string();
+        let table = TableRef::new("public", "orders");
+        for (configured, want) in [
+            (&[][..], &["id", "region"][..]),
+            (&[("public.orders", &["id"][..])][..], &["id"][..]),
+        ] {
+            let newest = Newest {
+                value: Some(raw(Some(key.as_bytes()), value.as_bytes())),
+                keyed: None,
+            };
+            let schema = decoder(Encoding::Json, false, configured)
+                .schema(&table, "dbz.public.orders", newest)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(schema.identifier(), want);
+        }
+    }
+
     fn upsert_decoder(
         encoding: Encoding,
         keyless: bool,
@@ -924,12 +941,12 @@ mod tests {
         );
     }
 
-    /// A schema id the registry refuses (here one it doesn't hold) halts the table once, and is
-    /// kept: the table's later messages don't ask again. A registry that fails now is asked again.
+    /// What the registry answers isn't kept: an id it doesn't hold (yet) or credentials it
+    /// refuses halt the table, and the next message asks again; so does one after a failure.
     #[tokio::test]
-    async fn a_refused_schema_id_is_kept_and_a_failure_asked_again() {
+    async fn a_registry_s_refusal_is_asked_again() {
         let framed = [0u8, 0, 0, 0, 1, 2];
-        for (status, asked) in [(404, 1), (500, 2)] {
+        for (status, asked) in [(404, 2), (500, 2)] {
             let (url, requests) = data_avalanche_testkit::fake_http(
                 Box::new(move |_| (status, r#"{"message":"no"}"#.into())),
                 None,
@@ -946,6 +963,42 @@ mod tests {
             }
             assert_eq!(requests.try_iter().count(), asked, "{status}");
         }
+    }
+
+    /// A schema that doesn't parse never will: its refusal is kept. One read after a refusal
+    /// decodes.
+    #[tokio::test]
+    async fn a_schema_that_doesnt_parse_is_kept() {
+        let framed = [0u8, 0, 0, 0, 1, 2];
+        let (url, _requests) = data_avalanche_testkit::fake_http(
+            Box::new(|_| (200, json!({"schema": "{\"type\": \"nope\"}"}).to_string())),
+            None,
+        );
+        let d = upsert_decoder(Encoding::Avro(RegistryConfig::new(&url)), false, &[]);
+        for _ in 0..2 {
+            let r = d.decode(&orders(), &raw(None, &framed)).await;
+            assert!(matches!(r, Err(DecodeFailure::Halt(_))), "{r:?}");
+        }
+        // The registry's client keeps the text itself, so the request count says nothing.
+        assert!(matches!(d.kept(1), Some(Err(_))), "the refusal is kept");
+
+        let schema = json!({"type": "record", "name": "Value", "fields": [
+            {"name": "id", "type": "long"}]});
+        let good = json!({"schema": schema.to_string()}).to_string();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (url, _requests) = data_avalanche_testkit::fake_http(
+            Box::new(
+                move |_| match first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    true => (401, "{}".into()),
+                    false => (200, good.clone()),
+                },
+            ),
+            None,
+        );
+        let d = upsert_decoder(Encoding::Avro(RegistryConfig::new(&url)), false, &[]);
+        assert!(d.decode(&orders(), &raw(None, &framed)).await.is_err());
+        let read = d.decode(&orders(), &raw(None, &framed)).await;
+        assert!(read.is_ok(), "the credentials were repaired: {read:?}");
     }
 
     /// An Avro writer's schema that uses a named type of a schema it references reads, the

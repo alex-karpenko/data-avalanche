@@ -5,9 +5,10 @@
 //! A chunk is emitted between two stream transactions, as a transaction of its own at the
 //! frontier: its rows are `Op::Snapshot` events placed after every change applied so far and
 //! before every later one (`batch::made_order`, DA-FLOW-10). Before that, the reconciler drops
-//! the rows the stream holds newer changes for (DA-SNAP-9). The cursor is persisted once the flush that carries the chunk is
-//! durable. A table's completion is persisted the same way, and only then does a `dump_*` table
-//! stop streaming.
+//! the rows the stream holds newer changes for (DA-SNAP-9), or completes those changes from them
+//! (DA-SNAP-34). The cursor is persisted once the flush that carries the chunk is durable. A
+//! table's completion is persisted the same way, and only then does a `dump_*` table stop
+//! streaming.
 //!
 //! A transaction that was in flight when the session started may have committed before its
 //! checkpoint and be in the sink already, while a chunk can't see it yet. A table's chunks wait
@@ -51,6 +52,9 @@ struct Snap {
     done: bool,
     /// After a failed read: not before this, and how many failed in a row.
     retry: Option<(Instant, u32)>,
+    /// How many reads in a row the reconciler sent back to be read again: a read that fails, or
+    /// whose chunk is dropped, ends the count as a good one does.
+    sent_back: u32,
 }
 
 /// A finished chunk read.
@@ -195,6 +199,7 @@ impl Snapshots {
                             reading: false,
                             done: false,
                             retry: None,
+                            sent_back: 0,
                         },
                     );
                 }
@@ -262,6 +267,16 @@ impl Snapshots {
         self.tables.keys()
     }
 
+    /// The tables whose copy in chunks still has chunks to come: a later one fills a row
+    /// inserted without a value meanwhile. A replay reads its log in order and fills nothing.
+    pub(super) fn copying(&self) -> BTreeSet<TableRef> {
+        self.tables
+            .iter()
+            .filter(|(_, s)| !self.replay && !s.done)
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
     /// Each running snapshot's progress so far.
     pub(super) fn progress(&self) -> impl Iterator<Item = (TableRef, SnapshotProgress)> + '_ {
         self.tables.iter().map(|(t, s)| {
@@ -290,11 +305,13 @@ impl Snapshots {
         if !self.tables.get(&e.table).is_some_and(|s| !s.done) {
             return;
         }
-        for row in e.before.iter().chain(&e.after) {
-            if let Some(key) = identity(schema, row) {
-                self.touched.key(&e.table, key);
-            }
-        }
+        self.touched.change(schema, e);
+    }
+
+    /// The stream brought `table` other columns, in the open transaction or after the last.
+    pub(super) fn columns_changed(&mut self, table: &TableRef) {
+        self.touched.columns_changed(table);
+        self.reconciler.columns_changed(table);
     }
 
     pub(super) fn truncated(&mut self, tables: &[TableRef]) {
@@ -516,6 +533,7 @@ impl Session<'_> {
             let ticket = self.snaps.reconciler.issue();
             let source = Arc::clone(&self.core.source);
             let observer = Arc::clone(&self.core.observer);
+            let hooks = Arc::clone(&self.core.hooks);
             let after = snap.cursor.clone();
             let limit = self.core.settings.chunk_size;
             let table = table.clone();
@@ -534,6 +552,9 @@ impl Session<'_> {
                 if let Ok(chunk) = &result {
                     observer.chunk_read(started.elapsed());
                     tracing::Span::current().record("rows", chunk.rows.len());
+                    hooks.at(&HookPoint::ChunkRead {
+                        table: table.clone(),
+                    });
                 }
                 Read {
                     table,
@@ -614,6 +635,7 @@ impl Session<'_> {
             Ok(_) => {
                 // The table's schema changed while the chunk was read: read it again.
                 self.snaps.reconciler.cancel(ticket);
+                snap.sent_back = 0;
                 return Ok(None);
             }
             Err(SourceError::TableHalt { reason, .. }) => {
@@ -626,6 +648,7 @@ impl Session<'_> {
                 let failed = snap.retry.map_or(0, |(_, n)| n);
                 let delay = self.core.tuning.source_backoff.delay(failed);
                 snap.retry = Some((Instant::now() + delay, failed + 1));
+                snap.sent_back = 0;
                 self.snaps.rescan = true;
                 // The first failure of the table's streak warns; a read that succeeds ends it.
                 let streak = self.core.read_failing.entry(table.clone()).or_default();
@@ -662,15 +685,33 @@ impl Session<'_> {
             };
             keyed.push((key, row));
         }
-        let read = chunk.rows.len() as u64;
-        self.core.rows_read.count(Op::Snapshot, read);
-        let kept =
+        let Some(kept) =
             self.snaps
                 .reconciler
-                .reconcile(ticket, &table, chunk.visibility.as_ref(), keyed);
-        let Some(snap) = self.snaps.tables.get_mut(&table) else {
+                .reconcile(ticket, &table, chunk.visibility.as_ref(), keyed)
+        else {
+            // The read missed a change the stream brought before the table's columns changed. That
+            // is rare: a source that locks the table before the read's snapshot waits for an
+            // `ALTER TABLE`, which waited for the change. The next read sees the change when this
+            // chunk was on its way while the columns changed and changed back, or when it was read
+            // without that lock (the role has grants on the columns alone) and waited, its snapshot
+            // taken, for a transaction that changed a row and dropped a column. Reads go on missing
+            // it only while its commit waits for a standby and the columns' change locked no table
+            // (a type was renamed).
+            snap.retry = Some((Instant::now() + self.core.tuning.source_backoff.delay(0), 0));
+            snap.sent_back = snap.sent_back.saturating_add(1);
+            if snap.sent_back == 2 {
+                self.core.update(|st| {
+                    st.warn(format!(
+                        "table {table}: two snapshot chunk reads in a row missed a change made before the table's columns changed: the chunk is read again until a read sees that change, and the snapshot goes no further until then; a commit that waits for a synchronous standby can hold it up"
+                    ));
+                });
+            }
             return Ok(None);
         };
+        snap.sent_back = 0;
+        let read = chunk.rows.len() as u64;
+        self.core.rows_read.count(Op::Snapshot, read);
         let rows_done = snap.doc.cursor.as_ref().map_or(0, |c| c.rows_done) + read;
         snap.cursor = chunk.next.clone();
         let next = match &chunk.next {
@@ -959,7 +1000,7 @@ impl Session<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use data_avalanche_config::Pipeline;
@@ -1164,6 +1205,462 @@ mod tests {
             docs,
             [Some("x"), Some("new"), Some("x")].map(|d| d.map(String::from))
         );
+    }
+
+    /// `public.a`: `id`, `doc`, a large value, and `v`, a small one.
+    fn docs_and_v() -> World {
+        let mut columns = crate::test_support::schema("a").columns().to_vec();
+        columns.push(ColumnSchema::new("v", V::Text, "text"));
+        World::with(vec![
+            TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
+        ])
+    }
+
+    fn with_v(id: i64, doc: ColumnValue, v: &str) -> Row {
+        Row(vec![
+            ("id".into(), ColumnValue::Int64(id)),
+            ("doc".into(), doc),
+            ("v".into(), ColumnValue::Text(v.into())),
+        ])
+    }
+
+    /// Rows `ids` with a document each, `v` "0".
+    fn documents(ids: std::ops::RangeInclusive<i64>) -> Vec<Row> {
+        ids.map(|id| with_v(id, ColumnValue::Text(format!("doc {id}")), "0"))
+            .collect()
+    }
+
+    /// An update of `v` that leaves the document out, as PostgreSQL sends an unchanged TOAST value.
+    fn sets_v(id: i64, v: &str) -> Row {
+        with_v(id, ColumnValue::Unchanged, v)
+    }
+
+    /// The mirror's rows: id, document, `v`.
+    fn mirrored(w: &World) -> Vec<(i64, Option<String>, Option<String>)> {
+        let (docs, vs) = (w.text("a", "doc"), w.text("a", "v"));
+        w.ids("a")
+            .into_iter()
+            .zip(docs)
+            .zip(vs)
+            .map(|((id, doc), v)| (id, doc, v))
+            .collect()
+    }
+
+    fn mirror(rows: &[(i64, Option<&str>, &str)]) -> Vec<(i64, Option<String>, Option<String>)> {
+        rows.iter()
+            .map(|(id, doc, v)| (*id, doc.map(String::from), Some((*v).to_owned())))
+            .collect()
+    }
+
+    /// Runs the snapshot of `a` with pipeline `p`, and `during` while its first chunk is out: the
+    /// stream has read what it commits before the chunk is emitted.
+    async fn during_the_read(w: &World, p: &Pipeline, during: impl FnOnce(&FakeSource)) {
+        w.source.hold_reads();
+        let (core, control, status) = w.core(p, &["a"]);
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
+            during(&w.source);
+            let end = w.source.wal_end();
+            wait_until("the changes are read", || {
+                status.borrow().read.as_ref() == Some(&end)
+            })
+            .await;
+            w.source.release_reads();
+            snapshot_done(w, &status, "a").await;
+        })
+        .await;
+        assert!(st.halted.is_empty(), "{:?}", st.halted);
+    }
+
+    /// DA-SNAP-34: the update the read missed doesn't carry the document, so the chunk's row is
+    /// the only one that does.
+    #[tokio::test]
+    async fn a_masked_update_the_chunk_didnt_see_takes_its_value_from_the_chunk() {
+        let w = docs_and_v();
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), documents(1..=3));
+        w.request(&["a"]).await;
+        during_the_read(&w, &chunks_of(10), |source| {
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
+        })
+        .await;
+        assert_eq!(
+            mirrored(&w),
+            mirror(&[
+                (1, Some("doc 1"), "0"),
+                (2, Some("doc 2"), "1"),
+                (3, Some("doc 3"), "0"),
+            ])
+        );
+    }
+
+    /// The same for a snapshot an earlier session left at key 2.
+    #[tokio::test]
+    async fn a_resumed_snapshot_s_chunk_fills_a_masked_update_too() {
+        let w = docs_and_v();
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), documents(1..=4));
+        w.docs
+            .save_table_snapshot(&snapshot_doc(None, 2))
+            .await
+            .unwrap();
+        during_the_read(&w, &chunks_of(10), |source| {
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(4, "1")));
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(4, "2")));
+        })
+        .await;
+        assert_eq!(
+            mirrored(&w),
+            mirror(&[(3, Some("doc 3"), "0"), (4, Some("doc 4"), "2")])
+        );
+    }
+
+    /// In a changelog the chunk's row comes after the update, whole: the latest event of the key
+    /// is the row as it stands.
+    #[tokio::test]
+    async fn a_changelog_chunk_appends_the_filled_row_after_the_masked_update() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        let w = docs_and_v();
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), documents(1..=3));
+        w.request(&["a"]).await;
+        let p = Yaml {
+            tables: "\n      snapshots: { chunk_size: 10 }",
+            sink: "write_mode: changelog, flush: { seconds: 0 }",
+            ..Yaml::default()
+        }
+        .build();
+        during_the_read(&w, &p, |source| {
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
+        })
+        .await;
+        let mut two = vec![];
+        for b in w.sink.log(&t("a")) {
+            let ids = b.column_by_name("id").unwrap();
+            let ids = ids.as_primitive::<arrow_array::types::Int64Type>();
+            let text = |name: &str, i: usize| {
+                let c = b.column_by_name(name).unwrap().as_string::<i32>();
+                c.is_valid(i).then(|| c.value(i).to_owned())
+            };
+            for i in (0..b.num_rows()).filter(|i| ids.value(*i) == 2) {
+                two.push([
+                    text("_seq", i),
+                    text("_op", i),
+                    text("doc", i),
+                    text("v", i),
+                ]);
+            }
+        }
+        two.sort();
+        let rows: Vec<Vec<Option<&str>>> = two
+            .iter()
+            .map(|r| r[1..].iter().map(|v| v.as_deref()).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                [Some("U"), None, Some("1")],
+                [Some("r"), Some("doc 2"), Some("1")]
+            ]
+        );
+    }
+
+    /// The chunk's row under key 1 is the deleted row: its document must not land in the row
+    /// that took the key.
+    #[tokio::test]
+    async fn a_row_moved_onto_a_key_doesnt_take_the_old_rows_value_from_the_chunk() {
+        let w = docs_and_v();
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), documents(1..=3));
+        w.request(&["a"]).await;
+        during_the_read(&w, &chunks_of(10), |source| {
+            let key = |id| Row(vec![("id".into(), ColumnValue::Int64(id))]);
+            source.commit(FakeTxn::new().delete(&t("a"), key(1)).update_key(
+                &t("a"),
+                key(2),
+                sets_v(1, "1"),
+            ));
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(1, "2")));
+        })
+        .await;
+        assert_eq!(
+            mirrored(&w),
+            mirror(&[(1, None, "2"), (3, Some("doc 3"), "0")])
+        );
+    }
+
+    /// Makes the source's stalled transaction visible once `reads` chunks were read.
+    #[derive(Debug)]
+    struct ReleaseAfter {
+        source: FakeSource,
+        xid: AtomicU64,
+        reads: AtomicUsize,
+    }
+
+    impl Hooks for ReleaseAfter {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            if matches!(point, HookPoint::ChunkRead { .. })
+                && self.reads.fetch_sub(1, Ordering::SeqCst) == 1
+            {
+                self.source.release(self.xid.load(Ordering::SeqCst));
+            }
+            HookAction::Continue
+        }
+    }
+
+    /// A masked update no read sees yet, then a column added: the chunk read under the new schema
+    /// can't be completed from an image of the old one, so it is read again until it sees the
+    /// update. One such read is ordinary; from the second in a row the status says so, once.
+    #[tokio::test]
+    async fn a_chunk_that_misses_a_masked_update_before_a_schema_change_is_read_again() {
+        for (misses, warned) in [(1, 0), (2, 1), (4, 1)] {
+            let w = docs_and_v();
+            w.started(&["a"]).await;
+            w.source.load(&t("a"), documents(1..=3));
+            w.request(&["a"]).await;
+            w.source.hold_reads();
+            let (mut core, control, status) = w.core(&chunks_of(10), &["a"]);
+            // The read under the old schema comes first.
+            let release = Arc::new(ReleaseAfter {
+                source: w.source.clone(),
+                xid: AtomicU64::new(0),
+                reads: AtomicUsize::new(1 + misses),
+            });
+            core.hooks = release.clone();
+            let (_, st) = run(core, control, status, async |status| {
+                wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
+                let xid = w
+                    .source
+                    .commit_stalled(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
+                release.xid.store(xid, Ordering::SeqCst);
+                let mut columns = w.source.schema(&t("a")).columns().to_vec();
+                columns.push(ColumnSchema::new("note", V::Text, "text"));
+                w.source.alter(
+                    &t("a"),
+                    TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
+                );
+                let mut r = with_v(3, ColumnValue::Unchanged, "1");
+                r.0.push(("note".into(), ColumnValue::Text("n".into())));
+                w.source.commit(FakeTxn::new().update(&t("a"), r));
+                let end = w.source.wal_end();
+                wait_until("the change is read", || {
+                    status.borrow().read.as_ref() == Some(&end)
+                })
+                .await;
+                w.source.release_reads();
+                snapshot_done(&w, &status, "a").await;
+            })
+            .await;
+            assert_eq!(
+                w.source.reads(&t("a")),
+                1 + misses + 2,
+                "{misses} misses: then the read that sees it, and the empty one"
+            );
+            assert_eq!(
+                mirrored(&w),
+                mirror(&[
+                    (1, Some("doc 1"), "0"),
+                    (2, Some("doc 2"), "1"),
+                    (3, Some("doc 3"), "1"),
+                ]),
+                "{misses} misses"
+            );
+            assert_eq!(w.text("a", "note"), [None, None, Some("n".to_owned())]);
+            let said = st
+                .warnings
+                .iter()
+                .filter(|m| m.contains("public.a") && m.contains("is read again"))
+                .count();
+            assert_eq!(said, warned, "{misses} misses: {:?}", st.warnings);
+        }
+    }
+
+    /// What a test does as a chunk read ends, by the read's number (from 1).
+    struct OnRead {
+        reads: AtomicUsize,
+        act: Box<dyn Fn(usize) + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for OnRead {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OnRead").finish_non_exhaustive()
+        }
+    }
+
+    impl Hooks for OnRead {
+        fn at(&self, point: &HookPoint) -> HookAction {
+            if matches!(point, HookPoint::ChunkRead { .. }) {
+                (self.act)(self.reads.fetch_add(1, Ordering::SeqCst) + 1);
+            }
+            HookAction::Continue
+        }
+    }
+
+    /// Two reads that miss a change, but not in a row: a good chunk comes between them, or a read
+    /// that fails. Nothing is said.
+    #[tokio::test]
+    async fn misses_with_another_read_between_them_arent_in_a_row() {
+        for fails_between in [false, true] {
+            let w = docs_and_v();
+            w.started(&["a"]).await;
+            w.source.load(&t("a"), documents(1..=4));
+            w.request(&["a"]).await;
+            w.source.hold_reads();
+            let chunk = if fails_between { 10 } else { 2 };
+            let (mut core, control, status) = w.core(&chunks_of(chunk), &["a"]);
+            let stalled: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+            // Read 1 is under the old schema, and 2 misses the first change.
+            let act: Box<dyn Fn(usize) + Send + Sync> = {
+                let (source, stalled) = (w.source.clone(), Arc::clone(&stalled));
+                Box::new(move |read| {
+                    let release = |i: usize| source.release(stalled.lock().unwrap()[i]);
+                    match (fails_between, read) {
+                        // Read 3 is good, and 4 misses the second change, in the second chunk.
+                        (false, 2) => release(0),
+                        (false, 4) => release(1),
+                        // The read after 2 fails, and the next one misses the change again.
+                        (true, 2) => source.fail(
+                            Method::ReadChunk,
+                            SourceError::Transient("the connection is gone".into()),
+                        ),
+                        (true, 3) => {
+                            release(0);
+                            release(1);
+                        }
+                        _ => {}
+                    }
+                })
+            };
+            core.hooks = Arc::new(OnRead {
+                reads: AtomicUsize::new(0),
+                act,
+            });
+            let (_, st) = run(core, control, status, async |status| {
+                wait_until("the chunk is being read", || w.source.reads(&t("a")) == 1).await;
+                for id in [2, 4] {
+                    let xid = w
+                        .source
+                        .commit_stalled(FakeTxn::new().update(&t("a"), sets_v(id, "1")));
+                    stalled.lock().unwrap().push(xid);
+                }
+                let mut columns = w.source.schema(&t("a")).columns().to_vec();
+                columns.push(ColumnSchema::new("note", V::Text, "text"));
+                w.source.alter(
+                    &t("a"),
+                    TableSchema::new(t("a"), columns, vec!["id".into()]).unwrap(),
+                );
+                let mut r = with_v(3, ColumnValue::Unchanged, "1");
+                r.0.push(("note".into(), ColumnValue::Text("n".into())));
+                w.source.commit(FakeTxn::new().update(&t("a"), r));
+                let end = w.source.wal_end();
+                wait_until("the change is read", || {
+                    status.borrow().read.as_ref() == Some(&end)
+                })
+                .await;
+                w.source.release_reads();
+                snapshot_done(&w, &status, "a").await;
+            })
+            .await;
+            let reads = if fails_between { 5 } else { 6 };
+            assert_eq!(
+                w.source.reads(&t("a")),
+                reads,
+                "fails between: {fails_between}"
+            );
+            assert_eq!(
+                mirrored(&w),
+                mirror(&[
+                    (1, Some("doc 1"), "0"),
+                    (2, Some("doc 2"), "1"),
+                    (3, Some("doc 3"), "1"),
+                    (4, Some("doc 4"), "1"),
+                ]),
+            );
+            assert!(
+                !st.warnings.iter().any(|m| m.contains("is read again")),
+                "fails between: {fails_between}: {:?}",
+                st.warnings
+            );
+        }
+    }
+
+    /// `re_query` fetched the document after the chunk was read: the chunk's older one doesn't
+    /// replace it.
+    #[tokio::test]
+    async fn a_value_re_query_fetched_stays_over_the_chunk_s() {
+        let w = docs_and_v();
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), documents(1..=3));
+        w.request(&["a"]).await;
+        let p = Yaml {
+            source: "\n      toast_strategy: re_query",
+            tables: "\n      snapshots: { chunk_size: 10 }",
+            sink: "flush: { seconds: 0 }",
+            ..Yaml::default()
+        }
+        .build();
+        during_the_read(&w, &p, |source| {
+            let newer = ColumnValue::Text("newer".into());
+            source.load(&t("a"), vec![with_v(2, newer, "0")]);
+            source.commit(FakeTxn::new().update(&t("a"), sets_v(2, "1")));
+        })
+        .await;
+        assert_eq!(
+            mirrored(&w),
+            mirror(&[
+                (1, Some("doc 1"), "0"),
+                (2, Some("newer"), "1"),
+                (3, Some("doc 3"), "0"),
+            ])
+        );
+    }
+
+    /// A masked update of a row not copied yet is inserted with NULL, and a later chunk fills
+    /// it: while a table is being copied nothing is counted or warned of. After the copy the same
+    /// update is.
+    #[tokio::test]
+    async fn a_table_being_copied_neither_counts_nor_warns() {
+        let w = World::new(&["a"]);
+        w.started(&["a"]).await;
+        w.source.load(&t("a"), rows(1..=2));
+        w.request(&["a"]).await;
+        w.source.hold_reads();
+        let (core, control, status) = w.core(&chunks_of(1), &["a"]);
+        let masked = |id| {
+            FakeTxn::new().update(
+                &t("a"),
+                Row(vec![
+                    ("id".into(), ColumnValue::Int64(id)),
+                    ("doc".into(), ColumnValue::Unchanged),
+                ]),
+            )
+        };
+        let warned = |st: &WorkerStatus| st.warnings.iter().any(|w| w.contains("rows hold NULL"));
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the first chunk is being read", || {
+                w.source.reads(&t("a")) == 1
+            })
+            .await;
+            w.source.commit(masked(2));
+            wait_until("the update is in before its row's chunk", || {
+                w.text("a", "doc") == [None]
+            })
+            .await;
+            w.source.release_reads();
+            snapshot_done(&w, &status, "a").await;
+            let x = || Some("x".to_owned());
+            assert_eq!(w.text("a", "doc"), [x(), x()]);
+            assert_eq!(w.ears.rows_missing(), 0);
+            assert!(!warned(&status.borrow()), "{:?}", status.borrow().warnings);
+            // A row the copy never saw: the lake holds nothing to keep.
+            w.source.load(&t("a"), rows(5..=5));
+            w.source.commit(masked(5));
+            wait_until("the row is in", || w.ids("a") == [1, 2, 5]).await;
+        })
+        .await;
+        assert_eq!(w.ears.rows_missing(), 1);
+        assert!(warned(&st), "{:?}", st.warnings);
     }
 
     /// DA-SNAP-9: a synchronous commit is streamed, and applied, before a chunk read issued after
@@ -2543,6 +3040,51 @@ mod tests {
         w
     }
 
+    /// A replay reads its log in order and no chunk fills a row later: one it leaves without a
+    /// value (its earlier message gone from the log) is counted and warned of. A healthy replay
+    /// counts nothing: a whole message then a masked one, in one flush or two, and a masked one
+    /// held until the replay's end.
+    #[tokio::test]
+    async fn a_replay_counts_only_the_rows_it_leaves_without_a_value() {
+        let unchanged = |id| {
+            Row(vec![
+                ("id".into(), ColumnValue::Int64(id)),
+                ("doc".into(), ColumnValue::Unchanged),
+            ])
+        };
+        for (chunk_size, lost) in [(1, false), (10, false), (1, true), (10, true)] {
+            let case = format!("chunk {chunk_size}, lost {lost}");
+            let w = World::new(&["a"]);
+            w.source.replaying();
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(1, "x")));
+            w.source
+                .commit(FakeTxn::new().update(&t("a"), unchanged(1)));
+            if lost {
+                w.source
+                    .commit(FakeTxn::new().update(&t("a"), unchanged(2)));
+            }
+            w.started(&["a"]).await;
+            w.request(&["a"]).await;
+            let (core, control, status) = w.core(&chunks_of(chunk_size), &["a"]);
+            let (_, st) = run(core, control, status, async |status| {
+                // Past the replay's end: held, and delivered after its last chunk.
+                w.source
+                    .commit(FakeTxn::new().update(&t("a"), unchanged(1)));
+                let end = w.source.wal_end();
+                snapshot_done(&w, &status, "a").await;
+                wait_until("the held update is durable", || {
+                    status.borrow().checkpoint.as_ref() == Some(&end)
+                })
+                .await;
+            })
+            .await;
+            assert_eq!(w.text("a", "doc")[0].as_deref(), Some("x"), "{case}");
+            assert_eq!(w.ears.rows_missing(), u64::from(lost), "{case}");
+            let warned = st.warnings.iter().any(|w| w.contains("rows hold NULL"));
+            assert_eq!(warned, lost, "{case}: {:?}", st.warnings);
+        }
+    }
+
     /// D-M21c.14: an unchanged value in a replayed update keeps the replay's earlier image's
     /// value, in one chunk and across chunks; a key whose first replayed image is unchanged gets
     /// null, as the live stream's carry-forward gives it.
@@ -2857,6 +3399,60 @@ mod tests {
             ids.iter().all(|id| *id <= 2),
             "no row from after the halt: {ids:?}"
         );
+    }
+
+    /// A job's copy of a table outside the config, halted mid-replay: the halt is recorded as a
+    /// copy's, and the copy isn't complete, though its replay's last chunk still comes.
+    #[tokio::test]
+    async fn a_copy_halted_mid_replay_isn_t_complete() {
+        let w = World::new(&["a", "x"]);
+        w.source.replaying();
+        w.source.outside_config(&t("x"));
+        w.source.commit(
+            FakeTxn::new()
+                .insert(&t("x"), row(1, "x"))
+                .insert(&t("x"), row(2, "x"))
+                .insert(&t("x"), row(3, "x")),
+        );
+        w.started(&["a", "x"]).await;
+        w.request(&["x"]).await;
+        // After the first chunk (inserts 1 and 2).
+        w.source.inject_item(
+            1,
+            StreamItem::TableHalt {
+                table: t("x"),
+                seq: SourceSeq::Pg(Lsn(1)),
+                reason: HaltReason::TableDropped,
+            },
+        );
+        let (mut core, control, status) = w.core(&chunks_of(2), &["a"]);
+        core.copies.insert(t("x"), w.source.schema(&t("x")));
+        let (_, st) = run(core, control, status, async |status| {
+            wait_until("the copy is over", || {
+                !status.borrow().snapshots.contains_key(&t("x"))
+            })
+            .await;
+            w.source.commit(FakeTxn::new().insert(&t("a"), row(9, "x")));
+            let end = w.source.wal_end();
+            wait_until("the stream goes on", || {
+                status.borrow().checkpoint.as_ref() == Some(&end)
+            })
+            .await;
+        })
+        .await;
+        let halts = w.docs.halts().await.unwrap().tables;
+        assert!(
+            matches!(&halts[..], [h] if h.table == t("x") && h.copy),
+            "a copy's halt: {halts:?}"
+        );
+        assert!(st.halted.is_empty(), "a copy's halt isn't shown: {st:?}");
+        assert_eq!(doc(&w, "x").await.status, SnapshotStatus::InProgress);
+        let ids = w.ids("x");
+        assert!(
+            ids.iter().all(|id| *id <= 2),
+            "no row from after the halt: {ids:?}"
+        );
+        assert_eq!(w.ids("a"), [9]);
     }
 
     /// A keyset cursor under a replay source starts the snapshot over, with a warning, a new

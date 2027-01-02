@@ -553,6 +553,7 @@ impl PgConnector {
                 ),
             )
             .await
+            .map_err(Into::into)
             .map(drop)
     }
 
@@ -874,6 +875,7 @@ impl PgConnector {
                 client.batch_execute(&batch),
             )
             .await
+            .map_err(Into::into)
     }
 
     /// The slot state machine, with the publication's repair (its changes are decoded with the
@@ -1067,6 +1069,7 @@ impl PgConnector {
                 )),
             )
             .await
+            .map_err(Into::into)
     }
 
     /// Ends the walsender that holds the slot when it runs as the pipeline's own role, and waits up

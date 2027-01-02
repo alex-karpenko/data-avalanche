@@ -535,24 +535,28 @@ fn batch_events<'a>(
             _ => None,
         };
         // A key column the source didn't send (unchanged TOAST) takes the before-image's value:
-        // the placeholder isn't the key. Without that value the key isn't known, and the event
-        // isn't split below.
-        let mut key_known = true;
-        let key = match op {
+        // the placeholder isn't the key. Without that value the key isn't known, and a message
+        // keyed by the placeholder would be another row's: the log is refused.
+        let mut key = match op {
             Op::Truncate => None,
-            _ => key_of(&row_values).map(|mut key| {
-                for (cell, &i) in key.iter_mut().zip(columns.key_at) {
-                    if !masked[i] {
-                        continue;
-                    }
-                    match before_image.as_deref().and_then(|b| b.get(i)) {
-                        Some(old) if *old != Cell::Null => *cell = old.clone(),
-                        _ => key_known = false,
-                    }
-                }
-                key
-            }),
+            _ => key_of(&row_values),
         };
+        for (cell, &i) in key.iter_mut().flatten().zip(columns.key_at) {
+            if !masked[i] {
+                continue;
+            }
+            match before_image.as_deref().and_then(|b| b.get(i)) {
+                Some(old) if *old != Cell::Null => *cell = old.clone(),
+                _ => {
+                    return Err(CodecError::Value {
+                        column: values[i].1.name().clone(),
+                        detail: "a key column the source didn't send (an unchanged large value), \
+                                 and its before-image doesn't hold it"
+                            .into(),
+                    });
+                }
+            }
+        }
         let after = matches!(op, Op::Create | Op::Update | Op::Read).then_some(row_values);
         let txn = txns.next_event();
         // Only a job's truncate is in a snapshot log: a replayed chunk holds rows alone.
@@ -574,7 +578,7 @@ fn batch_events<'a>(
         // under the old key (its tombstone after it), then a create under the new.
         let old_key = before_image
             .as_deref()
-            .filter(|_| op == Op::Update && key_known)
+            .filter(|_| op == Op::Update)
             .and_then(key_of)
             .filter(|old| old.iter().all(|c| *c != Cell::Null) && Some(old) != key.as_ref());
         match old_key {
@@ -606,17 +610,26 @@ fn batch_events<'a>(
     Ok(())
 }
 
+/// The placeholder in a `uuid` array, `b68a35a7-17ad-35b3-af2a-ae46edb4545a`: Java's
+/// `UUID.nameUUIDFromBytes` of its bytes.
+pub(crate) const UNAVAILABLE_UUID: [u8; 16] =
+    0xb68a_35a7_17ad_35b3_af2a_ae46_edb4_545a_u128.to_be_bytes();
+
 /// An unchanged (TOAST) column's value, as Debezium 3.8 writes its placeholder (measured, K7):
 /// the text in a string or `json` column, its UTF-8 bytes in a binary one, the list of the text
-/// in a list of strings, and the bytes as numbers in a list of 32- or 64-bit integers. Every
-/// other type (none that K7 measured) is null; the column is optional in the value's schema.
+/// in a list of strings, its bytes in a list of binaries, its UUID in a list of uuids, and the
+/// bytes as numbers in a list of 32- or 64-bit integers or of dates (its day numbers). Every other
+/// type is null, as Debezium writes each one measured (lists of `smallint`, `numeric`, floats,
+/// `boolean`, times and timestamps); the column is optional in the value's schema.
 pub(crate) fn unavailable(field: &Field) -> Cell<'static> {
     match field.data_type() {
         DataType::Utf8 => Cell::Text(UNAVAILABLE),
         DataType::Binary => Cell::Bytes(UNAVAILABLE.as_bytes()),
         DataType::List(element) => match element.data_type() {
             DataType::Utf8 => Cell::List(vec![Cell::Text(UNAVAILABLE)]),
-            DataType::Int32 | DataType::Int64 => Cell::List(
+            DataType::Binary => Cell::List(vec![Cell::Bytes(UNAVAILABLE.as_bytes())]),
+            DataType::FixedSizeBinary(16) => Cell::List(vec![Cell::Uuid(&UNAVAILABLE_UUID)]),
+            DataType::Int32 | DataType::Int64 | DataType::Date32 => Cell::List(
                 UNAVAILABLE
                     .bytes()
                     .map(|b| Cell::Int(i64::from(b)))

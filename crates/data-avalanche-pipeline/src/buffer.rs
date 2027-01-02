@@ -32,6 +32,40 @@ pub struct CollapsedRow {
     /// Commit position of the event's transaction (the `_lsn` lineage column).
     pub position: SourcePosition,
     pub seq: SourceSeq,
+    /// An UPDATE in the buffer gave the row a key the buffer held nothing under: the target holds
+    /// no value under it for an unchanged one to keep.
+    pub moved: bool,
+    /// Which of the target's rows holds the values still unchanged, and whether it is this one.
+    pub(crate) held: Held,
+}
+
+/// Where a buffered row's still-unchanged values are: a sink keeps them from the row it holds
+/// under this row's key, which is wrong once the key has changed hands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Held {
+    origin: Origin,
+    /// The buffer holds, or held, a delete image of this row's key: the key was vacated.
+    vacated: bool,
+}
+
+/// The stored row that holds a row's still-unchanged values.
+#[derive(Debug, Clone, Default, PartialEq)]
+enum Origin {
+    /// The one under the row's own key.
+    #[default]
+    Own,
+    /// The one under another key, which an UPDATE moved the row from.
+    Other(Key),
+    /// None: the row was created over a deleted key with the values left out.
+    Nowhere,
+}
+
+impl Held {
+    /// The target's row under this key is another row's, or a deleted one's: keeping its values
+    /// would put them in this row.
+    fn would_take_another_rows_values(&self) -> bool {
+        self.vacated && self.origin != Origin::Own
+    }
 }
 
 /// A key: the identifier values, compared exactly. Identifier columns are never float, array or
@@ -367,7 +401,31 @@ impl TableBuffer {
             commit_ts_micros: e.commit_ts_micros,
             position: e.source_pos.clone(),
             seq: e.change_seq,
+            moved: false,
+            held: Held::default(),
         }
+    }
+
+    /// What the upsert of `key` with the values `after` knows of the stored rows, before the event
+    /// that writes it is put in the buffer. `from` is the key an UPDATE moved the row from.
+    fn held(&self, key: &Key, from: Option<&Key>, after: &[ColumnValue]) -> Held {
+        let vacated = self
+            .latest(key)
+            .is_some_and(|p| p.kind == RowKind::Delete || p.held.vacated);
+        let mut origin = Origin::Own;
+        if after.contains(&ColumnValue::Unchanged) {
+            let source = from.unwrap_or(key);
+            origin = match self.latest(source) {
+                Some(p) if p.kind == RowKind::Delete => Origin::Nowhere,
+                Some(p) if p.held.origin != Origin::Own => p.held.origin.clone(),
+                _ => Origin::Other(source.clone()),
+            };
+            // Moved away and back, or never moved.
+            if matches!(&origin, Origin::Other(k) if k == key) {
+                origin = Origin::Own;
+            }
+        }
+        Held { origin, vacated }
     }
 
     /// The newest image of `key` in either layer.
@@ -427,17 +485,28 @@ impl TableBuffer {
                     }
                     // A value still unchanged stays masked: the sink keeps the target's value, or
                     // writes NULL for a moved key the target doesn't have yet (Data-Flow TOAST
-                    // step 4; its metric comes with a later milestone).
+                    // step 4), and counts the row (`CommitCost::rows_missing`). The flush writes
+                    // it NULL instead where the target's value is another row's.
                 }
                 self.ordered(&key, event)?;
                 if let Some(old) = &moved {
                     self.ordered(old, event)?;
                 }
+                // Does the target hold a row under this key? The buffer's own image of the key
+                // answers first: a row moved here earlier still isn't there, while a key this
+                // buffer deleted or moved away from may be.
+                let new_key = match self.latest(&key) {
+                    Some(image) => image.kind == RowKind::Upsert && image.moved,
+                    None => moved.is_some(),
+                };
+                let held = self.held(&key, moved.as_ref(), &after);
                 if let (Some(old), Some((_, before))) = (moved, before) {
                     let row = self.row(RowKind::Delete, before, event);
                     self.put_open(old, row);
                 }
-                let row = self.row(RowKind::Upsert, after, event);
+                let mut row = self.row(RowKind::Upsert, after, event);
+                row.moved = new_key;
+                row.held = held;
                 self.put_open(key, row);
             }
         }
@@ -611,7 +680,26 @@ impl TableBuffer {
         position: PositionRange,
         split: Option<SplitInfo>,
     ) -> TableChangeSet {
-        let rows = self.take_committed();
+        let mut rows = self.take_committed();
+        // Decided here, not at the event: a later change in the buffer may give the row its
+        // values, or move it back to its own key (DA-FLOW-12).
+        let mut nulled_unchanged = 0;
+        for row in &mut rows {
+            if row.held.would_take_another_rows_values()
+                && row.values.contains(&ColumnValue::Unchanged)
+            {
+                for v in &mut row.values {
+                    if matches!(v, ColumnValue::Unchanged) {
+                        *v = ColumnValue::Null;
+                    }
+                }
+                nulled_unchanged += 1;
+            }
+        }
+        let moved_unchanged = rows
+            .iter()
+            .filter(|r| r.moved && r.values.contains(&ColumnValue::Unchanged))
+            .count();
         let (upserts, deletes) = batch::build(
             &self.schema,
             &self.delete_columns,
@@ -630,6 +718,8 @@ impl TableBuffer {
             split,
             snapshot: false,
             reposition: false,
+            moved_unchanged,
+            nulled_unchanged,
         }
     }
 }
@@ -654,8 +744,13 @@ fn supersede(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
     use data_avalanche_core::position::Lsn;
-    use data_avalanche_core::{ColumnSchema, ColumnValueType as V, TableRef};
+    use data_avalanche_core::{
+        ColumnSchema, ColumnValueType as V, TableRef, UNCHANGED_MASK_PREFIX,
+    };
 
     use super::*;
 
@@ -1432,5 +1527,150 @@ mod tests {
             identity(&s, &Row(vec![("k".into(), ColumnValue::Null)])),
             None
         );
+    }
+
+    /// A row moved to a new key with a value still unchanged is counted, whatever unmasked
+    /// or masked update follows it in the buffer; one whose value the buffer or the before-image
+    /// has isn't.
+    #[test]
+    fn a_moved_row_still_masked_is_counted() {
+        let moved = |seq, from, to| {
+            event(
+                Op::Update,
+                seq,
+                Some(row(from, ColumnValue::Unchanged)),
+                Some(row(to, ColumnValue::Unchanged)),
+            )
+        };
+        let count = |events: &[CdcEvent]| {
+            let mut b = buffer();
+            for e in events {
+                b.apply(e).unwrap();
+            }
+            b.commit_txn();
+            b.flush(&lineage(), range(), None).moved_unchanged
+        };
+        assert_eq!(count(&[moved(1, 1, 2)]), 1);
+        assert_eq!(
+            count(&[moved(1, 1, 2), update(2, 2, ColumnValue::Unchanged)]),
+            1
+        );
+        assert_eq!(
+            count(&[moved(1, 1, 2), moved(2, 2, 3)]),
+            1,
+            "one row, moved twice"
+        );
+        assert_eq!(count(&[moved(1, 1, 2), update(2, 2, text("whole"))]), 0);
+        assert_eq!(count(&[insert(1, 1, "a"), moved(2, 1, 2)]), 0, "buffered");
+        assert_eq!(
+            count(&[update(1, 1, ColumnValue::Unchanged)]),
+            0,
+            "not moved"
+        );
+        assert_eq!(count(&[moved(1, 1, 2), moved(2, 2, 1)]), 0, "moved back");
+        assert_eq!(
+            count(&[delete(1, 1), moved(2, 2, 1)]),
+            0,
+            "onto a deleted key: written NULL, counted as such"
+        );
+    }
+
+    /// The upserts of a flush as `(id, doc, doc masked unchanged)`, by id, and the rows it wrote
+    /// NULL.
+    fn upserted(b: &mut TableBuffer) -> (Vec<(i64, Option<String>, bool)>, usize) {
+        b.commit_txn();
+        let cs = b.flush(&lineage(), range(), None);
+        let mut rows = vec![];
+        for batch in &cs.upserts {
+            let id = batch["id"].as_primitive::<Int64Type>();
+            let doc = batch["doc"].as_string::<i32>();
+            // A batch with nothing masked has no mask column.
+            let mask = batch.column_by_name(&format!("{UNCHANGED_MASK_PREFIX}doc"));
+            for i in 0..batch.num_rows() {
+                let value = doc.is_valid(i).then(|| doc.value(i).to_owned());
+                let masked = mask.is_some_and(|m| m.as_boolean().value(i));
+                rows.push((id.value(i), value, masked));
+            }
+        }
+        rows.sort();
+        (rows, cs.nulled_unchanged)
+    }
+
+    fn flushed(events: &[CdcEvent]) -> (Vec<(i64, Option<String>, bool)>, usize) {
+        let mut b = buffer();
+        for e in events {
+            b.apply(e).unwrap();
+        }
+        upserted(&mut b)
+    }
+
+    /// An UPDATE that moves `from` to `to` and leaves `doc` out.
+    fn moved_to(seq: u64, from: i64, to: i64) -> CdcEvent {
+        event(
+            Op::Update,
+            seq,
+            Some(row(from, ColumnValue::Unchanged)),
+            Some(row(to, ColumnValue::Unchanged)),
+        )
+    }
+
+    /// DA-FLOW-12: the target's row under a key the buffer deleted isn't the row moved onto it,
+    /// so the sink mustn't keep its value: NULL, unmasked, counted.
+    #[test]
+    fn a_row_moved_onto_a_deleted_key_doesnt_keep_its_value() {
+        let null = |id| (id, None, false);
+        let masked = |id| (id, None, true);
+        assert_eq!(
+            flushed(&[delete(1, 1), moved_to(2, 2, 1)]),
+            (vec![null(1)], 1)
+        );
+        // A swap through a third key, and a rotation.
+        let swap = [moved_to(1, 3, 9), moved_to(2, 4, 3), moved_to(3, 9, 4)];
+        assert_eq!(flushed(&swap), (vec![null(3), null(4)], 2));
+        let rotation = [
+            moved_to(1, 1, 9),
+            moved_to(2, 2, 1),
+            moved_to(3, 3, 2),
+            moved_to(4, 9, 3),
+        ];
+        assert_eq!(flushed(&rotation), (vec![null(1), null(2), null(3)], 3));
+        // A masked update after the move is still the moved row's.
+        assert_eq!(
+            flushed(&[
+                delete(1, 1),
+                moved_to(2, 2, 1),
+                update(3, 1, ColumnValue::Unchanged)
+            ]),
+            (vec![null(1)], 1)
+        );
+        // A delete, then a row of its key with the value left out (Debezium's `d`, then `c`).
+        let created = event(Op::Insert, 2, None, Some(row(1, ColumnValue::Unchanged)));
+        assert_eq!(flushed(&[delete(1, 1), created]), (vec![null(1)], 1));
+        // Back to its own key, the row keeps its own value.
+        assert_eq!(
+            flushed(&[moved_to(1, 1, 2), moved_to(2, 2, 1)]),
+            (vec![masked(1)], 0)
+        );
+        // A whole row after the delete gives the later update its value.
+        assert_eq!(
+            flushed(&[
+                delete(1, 1),
+                insert(2, 1, "new"),
+                update(3, 1, ColumnValue::Unchanged)
+            ]),
+            (vec![(1, Some("new".into()), false)], 0)
+        );
+        // Without a delete of the key the row stays masked.
+        assert_eq!(flushed(&[moved_to(1, 2, 1)]), (vec![masked(1)], 0));
+    }
+
+    /// DA-FLOW-12: the delete committed by an earlier transaction, the move in the open one.
+    #[test]
+    fn a_move_onto_a_key_an_earlier_transaction_deleted_is_null() {
+        let mut b = buffer();
+        b.apply(&delete(1, 1)).unwrap();
+        b.commit_txn();
+        b.apply(&moved_to(2, 2, 1)).unwrap();
+        assert_eq!(upserted(&mut b), (vec![(1, None, false)], 1));
     }
 }

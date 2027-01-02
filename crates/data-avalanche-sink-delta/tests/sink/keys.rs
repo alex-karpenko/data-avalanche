@@ -78,6 +78,8 @@ fn cs(end: u64, up: Vec<RecordBatch>, del: Vec<RecordBatch>) -> TableChangeSet {
         split: None,
         snapshot: false,
         reposition: false,
+        moved_unchanged: 0,
+        nulled_unchanged: 0,
     }
 }
 
